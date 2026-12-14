@@ -11,6 +11,7 @@
 | [BLK-001](#blk-001) | 2026-12-14 | Build/Link (Windows SDK 10.0.26100 + Rust std) | Símbolos futex `__imp_WaitOnAddress` sin resolver al enlazar `yotei_core.lib` | `2e38b15` |
 | [BLK-002](#blk-002) | 2026-12-14 | Build/Script (`cmd.exe` `shift` + `%~dp0`) | Ruta raíz truncada al ejecutar `scripts\build.cmd --run` | `917a705` |
 | [BLK-003] | 2026-12-14 | Loader/ELF (`PT_SCE_PROC_PARAM`, endianness) | SDK leído como `0x05000000` en vez de `5` | (Fase 1) |
+| [BLK-004] | 2026-12-14 | Loader/ELF (`PT_SCE_PROC_PARAM`, layout) | `+0x0C` es `entry_count`, no `sdk_version` (SDK 9.04 en `+0x10`) | `pre-v0.02` |
 
 ---
 
@@ -51,3 +52,15 @@
 - **Solución:** corregir la aserción y el test sintético a `5` (`0x00000005`), documentando que el SDK real de `eboot.bin` es 5 (en `param.json` venía 0) y el de los PRX es 3.
 - **Archivos afectados:** `rust/loader/src/lib.rs`, `rust/loader/src/elf64.rs`.
 - **Verificación:** `cargo test --workspace` en verde (20 tests) y smoke test con `sdk_version (PT_SCE_PROC_PARAM): 0x5`, exit 0, 0 warnings VK_LAYER.
+
+### [BLK-004] `+0x0C` de `PT_SCE_PROC_PARAM` es `entry_count`, no `sdk_version` (SDK real en `+0x10`)
+
+- **ID:** `BLK-004`
+- **Fecha:** 2026-12-14
+- **Categoría:** Loader/ELF (`PT_SCE_PROC_PARAM`, layout SceProcessParam)
+- **Commit:** corte `pre-v0.02`
+- **Síntoma:** el parser exponía `sdk_version=5` (leía el u32 de `+0x0C`), cuando ese campo es `entry_count`; el SDK real (`0x09040001`, SDK 9.04) está en `+0x10`.
+- **Causa raíz:** lectura inicial del layout sin contrastar los bytes completos `+0x08..+0x14`: `+0x08` magic `"ORBI"`, `+0x0C` entry_count (`5` en eboot, `3` en PRX), `+0x10` sdk_version (`0x09040001` en ambos).
+- **Solución:** `SceProcParam` expone ahora `entry_count` (`+0x0C`) y `sdk_version` (`+0x10`); `ImageSummaryFlat`/`YoteiImageSummary` añaden `proc_param_entry_count`; tests sintético e integración corregidos a `entry_count=5`, `sdk_version=0x09040001`.
+- **Archivos afectados:** `rust/loader/src/elf64.rs`, `rust/loader/src/lib.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `docs/phase1_loader_report.md`, `ESTADO_PROYECTO.md`.
+- **Verificación:** `cargo test --workspace` en verde (20 tests) y smoke test con `PT_SCE_PROC_PARAM: entry_count=5 sdk_version=0x9040001`, exit 0, 0 warnings VK_LAYER. Corrige y sustituye la interpretación de `[BLK-003]`.

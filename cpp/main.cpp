@@ -179,7 +179,8 @@ int main(int argc, char** argv) {
             std::cout << "  undefined_symbols (imports): " << img.undefined_symbol_count
                       << " RELA: " << img.rela_count
                       << " JMPREL: " << img.jmprel_count << "\n";
-            std::cout << "  sdk_version (PT_SCE_PROC_PARAM): 0x" << std::hex << img.sdk_version << std::dec << "\n";
+            std::cout << "  PT_SCE_PROC_PARAM: entry_count=" << img.proc_param_entry_count
+                      << " sdk_version=0x" << std::hex << img.sdk_version << std::dec << "\n";
         } else {
             std::cout << "--- Fase 1: eboot.bin image summary: no disponible (status "
                       << static_cast<int>(inspect_status) << ") ---\n";

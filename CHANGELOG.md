@@ -2,6 +2,35 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.02] - 2026-12-14
+
+Segundo corte: loader SELF/ELF64 completo + tabla dinámica SCE/NID, corrección de `PT_SCE_PROC_PARAM` y cierre limpio de Fase 1.
+
+### Loader SELF/ELF64 (`rust/loader`)
+
+- Parser de solo lectura en 4 submódulos: `self_container` (cabeceras SELF, magics `0x4F153D1D` y `0x5414F5EE`, 12 entradas), `elf64` (ELF64 en `0x1A0`, 14 Program Headers: 5 `PT_LOAD` con span virtual de 122.307.176 B, `PT_TLS` de 392 B, `PT_SCE_PROC_PARAM` con entry_count=5 y SDK 9.04 `0x09040001`), `sce_dynamic` y `image_plan` (plano virtual desde `PT_LOAD`, con validación de traslapes).
+- Corrección quirúrgica de `PT_SCE_PROC_PARAM`: `+0x0C` es `entry_count` (5) y `+0x10` es el `sdk_version` real (`0x09040001` = SDK 9.04); antes se exponía el entry_count como SDK.
+
+### Tabla dinámica SCE y NIDs
+
+- 239 entradas `PT_DYNAMIC`, 50 módulos requeridos (`DT_NEEDED`), 50 import libs, **721 símbolos indefinidos**, **209.790 RELA** y **715 JMPREL**, con atribución por sufijo base64 `#X#Y` (Top: libc 138, libkernel 109, libSceAgc 71, libSceAmpr 60).
+
+### FFI y HLE
+
+- `YoteiImageSummary` + `yotei_runtime_inspect_eboot` en `rust/ffi` (resumen plano de `eboot.bin` a C++), sincronización dinámica de módulos en `rust/hle` (`sync_with_loader_modules` con las librerías reales del loader) y salida del resumen en el smoke test de `cpp/main.cpp`.
+
+### Análisis y planificación
+
+- Análisis de los 4 módulos locales (`.prx`/`.sprx`) en [`docs/phase1_loader_report.md`](docs/phase1_loader_report.md) y plan de Fase 2 en `SIGUIENTE_PASO.md` (Agc primero, luego AgcDriver/Psml; LLE de `libc.prx` pospuesto a Fase 4).
+
+### Gobernanza
+
+- Reinicio de Compactaciones a `0/4` en cada nueva sesión/cierre limpio (§1.4); reseteo total de `SESION_ACTUAL.md` al cerrar fase/release y reporte temporal local `Reporte fin de Fase.MD` ignorado en git (§1.5). Entrada de `.gitignore` para ese reporte.
+
+### Verificación
+
+- **20+ tests de Rust en verde** (`cargo test --workspace`) y smoke test en RTX 3070 Ti con `VK_LAYER_KHRONOS_validation` ON y **0 warnings** (`SMOKE TEST OK`, exit code 0, `sdk_version=0x09040001`).
+
 ## [pre-v0.01] - 2026-12-14
 
 Primer corte público del bootstrap híbrido y del reconocimiento de Fase 0.

@@ -1,11 +1,11 @@
-Compactaciones: 3/4 | Ciclo: 1
+Compactaciones: 0/4 | Ciclo: 1
 
 # AGENTS.md — Constitución operativa compartida (OpenCode + Antigravity)
 
 > **Única fuente de verdad operativa de `yotei-vk`.** Toda sesión de agente (OpenCode, Antigravity o cualquier otro) debe leer este archivo al inicio y obedecerlo por encima de cualquier hábito o instrucción puntual que lo contradiga.
 >
 > **Proyecto:** runtime híbrido Rust + C++20 + Vulkan 1.3 + VMA (Windows x64).
-> **Versión actual:** `pre-v0.01` · **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
+> **Versión actual:** `pre-v0.02` · **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
 > **Push:** solo gobernado con aprobación explícita (§5).
 > **Juego (SOLO LECTURA ESTRICTA):** `H:\PC Ports Rooms\PS5\Ghost of Yotei\`
 
@@ -21,13 +21,9 @@ Compactaciones: 0/4 | Ciclo: 1
 
 ### 1.1 Regla principal
 
-Cada **compactación de historial**, **inicio de nueva sesión** o **relevo entre OpenCode y Antigravity** obliga al agente a **actualizar la línea de control en este archivo sumando +1**:
+El contador `Compactaciones: X/4` **solo suma +1 por compactaciones reales de historial dentro de la sesión activa** (`0/4 -> 1/4 -> 2/4 -> 3/4 -> 4/4`). No se incrementa por iniciar sesión ni por relevo entre OpenCode y Antigravity: esos eventos **reinician** el contador según §1.4.
 
-```
-0/4 -> 1/4 -> 2/4 -> 3/4 -> 4/4
-```
-
-El incremento se hace **antes de continuar** con la tarea en curso (es lo primero que se hace tras tomar conciencia de la compactación, inicio o relevo).
+El incremento se hace **antes de continuar** con la tarea en curso (es lo primero que se hace tras tomar conciencia de la compactación).
 
 ### 1.2 Al llegar a 4/4: Reconciliación Completa obligatoria
 
@@ -45,6 +41,19 @@ La línea debe permanecer como **primera línea** de este archivo, con este form
 ```
 Compactaciones: <0..4>/4 | Ciclo: <n>
 ```
+
+### 1.4 Reinicio al cerrar limpio o iniciar sesión nueva
+
+Cada vez que se cierre limpiamente una sesión/fase o se inicie una sesión nueva de OpenCode o Antigravity, la línea de control debe quedar reiniciada a `Compactaciones: 0/4` (sin heredar compactaciones de sesiones anteriores). El valor de `Ciclo` se conserva salvo reconciliación §1.2, que lo incrementa en `+1` al reiniciar tras `4/4`.
+
+### 1.5 Regla de Cierre de Fase y Release
+
+Antes de cerrar fase o publicar release:
+
+1. Todo hallazgo permanente se migra a `ESTADO_PROYECTO.md`, `BLOQUEOS_SUPERADOS.md` y `CHANGELOG.md`.
+2. `SESION_ACTUAL.md` se reescribe desde cero dejando solo el punto de partida de la siguiente fase.
+3. Al finalizar el cierre se genera o sobrescribe el archivo temporal local `Reporte fin de Fase.MD` (ignorado en git vía `.gitignore`) con el reporte completo del corte.
+4. La línea de control queda en `Compactaciones: 0/4` (§1.4).
 
 ---
 
@@ -65,8 +74,9 @@ Estas reglas no son negociables y prevalecen sobre cualquier atajo:
 | --- | --- | --- |
 | `AGENTS.md` | Constitución operativa y control de compactaciones. | Solo se cambia para gobernar; la primera línea se actualiza según §1. |
 | `ESTADO_PROYECTO.md` | Hechos permanentes del proyecto (arquitectura, entorno, crates, smoke test, resumen de fases, versión actual). | Se actualiza al cerrar cada fase y en cada corte de versión. |
-| `SESION_ACTUAL.md` | Memoria viva acotada de la sesión/fase actual (**máx. 100 líneas**). | Se reescribe al cerrar fase; los hechos permanentes migran a `ESTADO_PROYECTO.md`. |
+| `SESION_ACTUAL.md` | Memoria viva acotada de la sesión/fase actual (**máx. 60 líneas**). | Se reescribe desde cero al cerrar fase (§1.5); los hechos permanentes migran a `ESTADO_PROYECTO.md`. |
 | `SIGUIENTE_PASO.md` | Plan concreto y criterios de salida del siguiente paso. | Se reemplaza cuando se completa el paso. |
+| `Reporte fin de Fase.MD` | Reporte temporal local de cierre de fase/release (ignorado por git). | Se genera o sobrescribe al cerrar (§1.5); nunca se sube a GitHub. |
 | `BLOQUEOS_SUPERADOS.md` | Historial **append-only** de bloqueos resueltos (índice + entradas). | Solo se añaden entradas al final; **nunca** se borran ni reescriben registros pasados. |
 | `CHANGELOG.md` | Historial de cambios por corte de versión (`pre-v0.01`, `pre-v0.02`, ...). | Se añade una entrada nueva al inicio en cada corte; no se borra el histórico. |
 | `docs/phase0_recon.md` | Informe de reconocimiento de Fase 0. | Evidencia histórica; no se edita salvo corrección factual documentada. |
@@ -75,11 +85,11 @@ Estas reglas no son negociables y prevalecen sobre cualquier atajo:
 
 ## 4. Flujo de trabajo estándar
 
-1. **Al iniciar sesión / tras compactación / tras relevo:** leer este archivo y aplicar §1 (incrementar contador; si toca `4/4`, Reconciliación Completa).
+1. **Al iniciar sesión / tras compactación:** leer este archivo y aplicar §1 (el contador solo suma por compactaciones reales dentro de la sesión activa; al iniciar sesión nueva o cerrar limpio queda en `0/4` según §1.4; si toca `4/4`, Reconciliación Completa).
 2. **Leer contexto acotado:** `SESION_ACTUAL.md` y `SIGUIENTE_PASO.md`. Consultar `ESTADO_PROYECTO.md` solo para hechos permanentes y `BLOQUEOS_SUPERADOS.md` por índice/búsqueda.
 3. **Antes de tocar código:** confirmar que el paso está en `SIGUIENTE_PASO.md` o justificar el desvío; respetar la barandilla de solo lectura sobre el juego.
 4. **Antes de commitear:** ejecutar `scripts\build.cmd --run` y comprobar `cargo test --workspace` (10 tests), build limpio, `SMOKE TEST OK`, exit code 0 y 0 warnings de validación.
-5. **Al cerrar fase:** migrar hechos permanentes a `ESTADO_PROYECTO.md`, limpiar `SESION_ACTUAL.md`, actualizar `SIGUIENTE_PASO.md` y registrar bloqueos resueltos en `BLOQUEOS_SUPERADOS.md`.
+5. **Al cerrar fase (cierre limpio, §1.5):** migrar hechos permanentes a `ESTADO_PROYECTO.md`/`BLOQUEOS_SUPERADOS.md`/`CHANGELOG.md`, reescribir `SESION_ACTUAL.md` desde cero, actualizar `SIGUIENTE_PASO.md`, generar `Reporte fin de Fase.MD` (ignorado) y dejar el contador en `0/4`.
 6. **Nunca** ejecutar `git push` ni crear tags por iniciativa propia; solo tras aprobación explícita y según §5.
 
 ---

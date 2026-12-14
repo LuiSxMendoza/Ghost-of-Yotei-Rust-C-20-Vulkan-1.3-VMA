@@ -1,7 +1,7 @@
 # yotei-vk — Estado del proyecto
 
 > **Proyecto:** `yotei-vk` — runtime híbrido Rust + C++20 + Vulkan 1.3 + VMA
-> **Versión actual:** `pre-v0.01` ([`CHANGELOG.md`](CHANGELOG.md))
+> **Versión actual:** `pre-v0.02` ([`CHANGELOG.md`](CHANGELOG.md))
 > **Última actualización:** 2026-12-14
 > **Fase actual:** Fase 1 completada (loader SELF/ELF64 + dinámica SCE); Fase 2 activa
 > **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
@@ -121,7 +121,7 @@ PRX/SPRX modules found: 4
   e_entry: 0x70 PT_TLS memsz: 392 bytes
   PT_DYNAMIC entries: 239 needed_modules: 50 import_libs: 50
   undefined_symbols (imports): 721 RELA: 209790 JMPREL: 715
-  sdk_version (PT_SCE_PROC_PARAM): 0x5
+  PT_SCE_PROC_PARAM: entry_count=5 sdk_version=0x9040001
 SPIR-V lift: status=Ok words=5 magic=0x7230203 version=0x10600
 Runtime step: Ok
 Pipeline cache saved: yes (36 bytes)
@@ -150,7 +150,7 @@ Informe completo: [`docs/phase0_recon.md`](docs/phase0_recon.md) — generado si
 Informe completo: [`docs/phase1_loader_report.md`](docs/phase1_loader_report.md).
 
 - **Contenedor SELF:** 12 entradas alternas (pares de metadatos en cero, impares de datos con bit `0x800`); `filesz == memsz` en las 12 (sin compresión aparente). Los `p_offset` del ELF son lógicos: el contenido real se localiza cruzando cada `PT_LOAD` con su entrada SELF de datos por `filesz` coincidente.
-- **ELF64:** en `0x1A0`, `e_type=0xFE10`, `e_entry=0x70`, 14 PH; span virtual `0x74A4268` (122.307.176 B; 4 KiB → `0x74A5000`, 16 KiB → `0x74A8000`). `PT_TLS` memsz `0x188`; `PT_SCE_PROC_PARAM` con SDK real **5** (en `param.json` venía 0).
+- **ELF64:** en `0x1A0`, `e_type=0xFE10`, `e_entry=0x70`, 14 PH; span virtual `0x74A4268` (122.307.176 B; 4 KiB → `0x74A5000`, 16 KiB → `0x74A8000`). `PT_TLS` memsz `0x188`; `PT_SCE_PROC_PARAM` con entry_count `5` (`+0x0C`) y SDK real **9.04** (`0x09040001` en `+0x10`; en `param.json` venía 0).
 - **Dinámica SCE:** 239 entradas; 50 NEEDED, 50 import libs, 56 export libs; **721 imports**, RELA **209.790**, JMPREL **715**. NIDs `<11 base64>#<X>#<Y>`: `X` es el índice base64 en export libs. Top imports: libc 138, libkernel 109, Agc 71, Ampr 60.
 - **4 módulos locales:** patrón SELF idéntico; `libc.prx` con 3.067 símbolos (2.950 definidos / 117 indefinidos), candidato LLE viable con reserva (objetivo Fase 4, no Fase 2).
 - **FFI:** `YoteiImageSummary` + `yotei_runtime_inspect_eboot` entregan el resumen plano a C++; `main.cpp` lo imprime conservando intacta la salida previa. HLE sincronizado con librerías reales vía `sync_with_loader_modules`.

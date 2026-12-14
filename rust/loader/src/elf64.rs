@@ -130,20 +130,23 @@ impl ProgramHeader {
 }
 
 /// Parametros del proceso leidos de `PT_SCE_PROC_PARAM` en plano.
-/// Layout observado (u32s): tamano, 0, magic `"ORBI"` (`0x4942524F`),
-/// version SDK (`5` en eboot, `3` en PRX; bytes `05 00 00 00` / `03 00 00 00`),
-/// word de proceso/stack `0x09040001`, `0x04000031`, ceros y `1` al final.
+/// Layout real observado en `eboot.bin` (desde +0x00):
+/// - `+0x00` u64 `size` (`0x60` en eboot, `0x20` en PRX).
+/// - `+0x08` u32 `magic` (`0x4942524F` = "ORBI" en eboot; `0x3C13F4BF` en PRX).
+/// - `+0x0C` u32 `entry_count` (`5` en eboot, `3` en PRX).
+/// - `+0x10` u32 `sdk_version` (`0x09040001` = SDK 9.04).
+/// - `+0x14` u32 `capability_word` (`0x04000031`), `+0x58` `tail_flag` (`1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SceProcParam {
     /// Tamano declarado de la estructura (0x60 en eboot, 0x20 en PRX).
     pub size: u32,
-    /// Magic crudo (deberia ser `0x4942524F` = "ORBI" LE).
+    /// Magic crudo (deberia ser `0x4942524F` = "ORBI" LE en eboot).
     pub magic: u32,
-    /// Version real del SDK con que se compilo (en param.json venia 0).
+    /// Numero de entradas declaradas (`+0x0C`; 5 en eboot, 3 en PRX).
+    pub entry_count: u32,
+    /// Version real del SDK con que se compilo (`+0x10`; `0x09040001` = SDK 9.04).
     pub sdk_version: u32,
-    /// Palabra de parametros de proceso/stack (cruda, sin interpretar).
-    pub process_word: u32,
-    /// Mascara de capacidades del proceso (cruda).
+    /// Mascara de capacidades del proceso (`+0x14`, cruda).
     pub capability_word: u32,
     /// Ultimo campo observado (1 en eboot; posible flag de proceso).
     pub tail_flag: u32,
@@ -250,8 +253,8 @@ pub fn parse_proc_param(raw: &[u8]) -> Option<SceProcParam> {
     Some(SceProcParam {
         size: u32le(raw, 0),
         magic: u32le(raw, 8),
-        sdk_version: u32le(raw, 0x0C),
-        process_word: u32le(raw, 0x10),
+        entry_count: u32le(raw, 0x0C),
+        sdk_version: u32le(raw, 0x10),
         capability_word: u32le(raw, 0x14),
         tail_flag: if raw.len() >= 0x60 { u32le(raw, 0x58) } else { 0 },
     })
@@ -359,10 +362,12 @@ mod tests {
         assert!(parse_proc_param(&[0u8; 4]).is_none());
         let mut pp = vec![0u8; 0x60];
         pp[0..4].copy_from_slice(&0x60u32.to_le_bytes());
-        pp[8..12].copy_from_slice(&0x4942_524Fu32.to_le_bytes());
-        pp[0x0C..0x10].copy_from_slice(&5u32.to_le_bytes()); // SDK version bytes 05 00 00 00
+        pp[8..12].copy_from_slice(&0x4942_524Fu32.to_le_bytes()); // "ORBI"
+        pp[0x0C..0x10].copy_from_slice(&5u32.to_le_bytes()); // entry_count
+        pp[0x10..0x14].copy_from_slice(&0x0904_0001u32.to_le_bytes()); // sdk_version 9.04
         let p = parse_proc_param(&pp).expect("proc param");
-        assert_eq!(p.sdk_version, 5);
         assert_eq!(p.magic, 0x4942_524F);
+        assert_eq!(p.entry_count, 5);
+        assert_eq!(p.sdk_version, 0x0904_0001);
     }
 }

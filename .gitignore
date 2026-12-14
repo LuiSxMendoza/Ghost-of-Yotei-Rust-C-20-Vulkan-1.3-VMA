@@ -19,3 +19,6 @@ local_config.toml
 # IDEs
 .vs/
 .vscode/
+
+# Reporte temporal local de cierre de fase (nunca subir a GitHub)
+Reporte fin de Fase.MD

@@ -52,7 +52,7 @@ Layout virtual: base `0x0`, fin `0x74A4268` (fin de PH8) → **span total 122.30
 
 ### PT_SCE_PROC_PARAM (en plano, vía PT_LOAD[3]/E7)
 
-`u32[0]=0x60` (tamaño), `u32[2]=0x4942524F` ("ORBI"), `u32[3]=5` (**SDK real 5**, bytes `05 00 00 00`; en `param.json` venía 0), `u32[4]=0x09040001`, `u32[5]=0x04000031`, `u32[22]=1`, resto 0. En los PRX es de `0x20` bytes con SDK `3` y magic distinto (`0x3C13F4BF`).
+`u64[0]=0x60` (tamaño), `u32@+0x08=0x4942524F` ("ORBI"), `u32@+0x0C=5` (**entry_count**), `u32@+0x10=0x09040001` (**sdk_version real = SDK 9.04**; en `param.json` venía 0), `u32@+0x14=0x04000031`, `u32@+0x58=1`, resto 0. En los PRX es de `0x20` bytes con entry_count `3`, mismo sdk_version `0x09040001` y magic distinto (`0x3C13F4BF`).
 
 ## 3. PT_DYNAMIC SCA — codificación y conteos exactos
 
@@ -141,4 +141,4 @@ Secuencia propuesta Fase 2: stubs HLE con firma real para Agc (contexto+memoria)
 
 - `cargo test --workspace`: **20 tests, todos ok** (ffi 3, hle 3, loader 12, shader-lifter 2). Incluye test de integración condicional contra la carpeta real (se omite limpio si no existe).
 - `scripts\build.cmd --run`: compilación limpia, exit code 0, **0 warnings** de `VK_LAYER_KHRONOS_validation`, `SMOKE TEST OK`.
-- Salida del resumen real: `is_self: yes (12)`, `PT_LOAD: 5`, `virtual_span: 122307176`, `e_entry: 0x70`, `PT_TLS: 392`, `PT_DYNAMIC: 239`, `needed: 50`, `import_libs: 50`, `undefined: 721`, `RELA: 209790`, `JMPREL: 715`, `sdk_version: 0x5`.
+- Salida del resumen real: `is_self: yes (12)`, `PT_LOAD: 5`, `virtual_span: 122307176`, `e_entry: 0x70`, `PT_TLS: 392`, `PT_DYNAMIC: 239`, `needed: 50`, `import_libs: 50`, `undefined: 721`, `RELA: 209790`, `JMPREL: 715`, `entry_count: 5`, `sdk_version: 0x09040001` (SDK 9.04).

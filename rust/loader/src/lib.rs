@@ -402,7 +402,9 @@ pub struct ImageSummaryFlat {
     pub rela_count: u32,
     /// Entradas JMPREL (PLT).
     pub jmprel_count: u32,
-    /// Version de SDK de PT_SCE_PROC_PARAM (0 si no accesible).
+    /// Numero de entradas declaradas en PT_SCE_PROC_PARAM (`+0x0C`).
+    pub proc_param_entry_count: u32,
+    /// Version de SDK de PT_SCE_PROC_PARAM (`+0x10`; 0 si no accesible).
     pub sdk_version: u32,
 }
 
@@ -421,6 +423,7 @@ impl ImageSummaryFlat {
             undefined_symbol_count: sce_dynamic::undefined_count(&a.dynamic) as u32,
             rela_count: a.dynamic.rela.len() as u32,
             jmprel_count: a.dynamic.jmprel.len() as u32,
+            proc_param_entry_count: a.proc_param.map(|p| p.entry_count).unwrap_or(0),
             sdk_version: a.proc_param.map(|p| p.sdk_version).unwrap_or(0),
         }
     }
@@ -472,8 +475,9 @@ mod tests {
         assert_eq!(sce_dynamic::undefined_count(&analysis.dynamic), 721);
         assert_eq!(analysis.dynamic.rela.len(), 209790);
         assert_eq!(analysis.dynamic.jmprel.len(), 715);
-        let sdk = analysis.proc_param.expect("PT_SCE_PROC_PARAM accesible").sdk_version;
-        assert_eq!(sdk, 5); // bytes 05 00 00 00 en el campo SDK de PT_SCE_PROC_PARAM
+        let pp = analysis.proc_param.expect("PT_SCE_PROC_PARAM accesible");
+        assert_eq!(pp.entry_count, 5);
+        assert_eq!(pp.sdk_version, 0x0904_0001);
         // Los 4 modulos locales tambien deben analizarse sin error.
         for rel in ["sce_module/libc.prx", "fakelib/libSceAgc.sprx", "fakelib/libSceAgcDriver.sprx", "fakelib/libScePsml.sprx"] {
             let p = data_dir.join(rel);

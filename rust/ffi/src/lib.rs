@@ -100,7 +100,9 @@ pub struct YoteiImageSummary {
     pub rela_count: u32,
     /// Entradas JMPREL (tabla PLT de saltos a funciones importadas).
     pub jmprel_count: u32,
-    /// Version real de SDK de `PT_SCE_PROC_PARAM` (0 si no accesible).
+    /// Numero de entradas declaradas en `PT_SCE_PROC_PARAM` (`+0x0C`).
+    pub proc_param_entry_count: u32,
+    /// Version real de SDK de `PT_SCE_PROC_PARAM` (`+0x10`; 0 si no accesible).
     pub sdk_version: u32,
 }
 
@@ -119,6 +121,7 @@ impl From<&ImageSummaryFlat> for YoteiImageSummary {
             undefined_symbol_count: f.undefined_symbol_count,
             rela_count: f.rela_count,
             jmprel_count: f.jmprel_count,
+            proc_param_entry_count: f.proc_param_entry_count,
             sdk_version: f.sdk_version,
         }
     }
