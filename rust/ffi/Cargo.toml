@@ -1,0 +1,16 @@
+[package]
+name = "yotei-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "yotei_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+yotei-loader = { path = "../loader" }
+yotei-hle = { path = "../hle" }
+yotei-shader-lifter = { path = "../shader-lifter" }
+
+[build-dependencies]
+cbindgen = "0.27"

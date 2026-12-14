@@ -1,0 +1,6 @@
+[package]
+name = "yotei-hle"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

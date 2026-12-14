@@ -1,0 +1,8 @@
+language = "C"
+cpp_compat = true
+include_guard = "YOTEI_CORE_H"
+autogen_warning = "/* WARNING: generado automaticamente por cbindgen desde rust/ffi/src/lib.rs. No editar a mano. */"
+style = "both"
+sort_by = "None"
+documentation_style = "c"
+usize_is_size_t = true

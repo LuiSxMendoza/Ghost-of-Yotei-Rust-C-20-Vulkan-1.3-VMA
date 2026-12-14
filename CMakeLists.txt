@@ -1,0 +1,119 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(yotei_vk VERSION 0.1.0 LANGUAGES CXX)
+
+# ---------------------------------------------------------------------------
+# C++20 estricto
+# ---------------------------------------------------------------------------
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# ---------------------------------------------------------------------------
+# Alineacion CRT con Rust std: Rust (x86_64-pc-windows-msvc) enlaza siempre la
+# CRT dinamica release (/MD). Forzamos MultiThreadedDLL tambien en Debug para
+# evitar LNK2038 al enlazar yotei_core.lib (Rust std) en la configuracion Debug.
+# ---------------------------------------------------------------------------
+if(POLICY CMP0091)
+  cmake_policy(SET CMP0091 NEW)
+endif()
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+
+# ---------------------------------------------------------------------------
+# Simbolos unificados (/Zi + /DEBUG:FULL) para un PDB navegable C++ <-> Rust
+# ---------------------------------------------------------------------------
+if(MSVC)
+  add_compile_options(/Zi /utf-8)
+  add_link_options(/DEBUG:FULL)
+endif()
+
+add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+
+# ---------------------------------------------------------------------------
+# Dependencias: Vulkan 1.3 + VulkanMemoryAllocator (FetchContent)
+# ---------------------------------------------------------------------------
+find_package(Vulkan REQUIRED)
+find_package(Git REQUIRED)
+
+include(FetchContent)
+FetchContent_Declare(
+  vulkan_memory_allocator
+  GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
+  GIT_TAG v3.1.0
+  GIT_SHALLOW TRUE
+  GIT_PROGRESS TRUE
+)
+FetchContent_MakeAvailable(vulkan_memory_allocator)
+
+# ---------------------------------------------------------------------------
+# Integracion Cargo -> CMake (workspace Rust en la raiz)
+# ---------------------------------------------------------------------------
+find_program(CARGO_EXECUTABLE cargo
+  REQUIRED
+  HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{CARGO_HOME}/bin")
+
+set(YOTEI_RUST_LIB
+  "$<IF:$<CONFIG:Debug>,${CMAKE_SOURCE_DIR}/target/debug/yotei_core.lib,${CMAKE_SOURCE_DIR}/target/release/yotei_core.lib>")
+set(YOTEI_RUST_HEADER "${CMAKE_SOURCE_DIR}/cpp/include/yotei_core.h")
+
+file(GLOB_RECURSE YOTEI_RUST_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/rust/*/src/*.rs"
+  "${CMAKE_SOURCE_DIR}/rust/ffi/build.rs"
+  "${CMAKE_SOURCE_DIR}/rust/ffi/cbindgen.toml"
+  "${CMAKE_SOURCE_DIR}/Cargo.toml")
+
+# Genera la staticlib yotei_core.lib y el header cpp/include/yotei_core.h (cbindgen).
+add_custom_command(
+  OUTPUT "${YOTEI_RUST_LIB}" "${YOTEI_RUST_HEADER}"
+  COMMAND "${CARGO_EXECUTABLE}" build -p yotei-ffi --profile $<IF:$<CONFIG:Debug>,dev,release>
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  DEPENDS ${YOTEI_RUST_SOURCES}
+  COMMENT "Cargo: compilando yotei-ffi (staticlib yotei_core + cbindgen)"
+  VERBATIM
+  USES_TERMINAL
+)
+
+add_custom_target(yotei_rust_core ALL
+  DEPENDS "${YOTEI_RUST_LIB}" "${YOTEI_RUST_HEADER}")
+
+# ---------------------------------------------------------------------------
+# Ejecutable yotei_vk
+# ---------------------------------------------------------------------------
+add_executable(yotei_vk
+  cpp/main.cpp
+  cpp/gpu-vk/vk_context.cpp
+  cpp/gpu-vk/vma_impl.cpp
+  cpp/vk-cache/pipeline_cache.cpp
+  cpp/futex_shim.cpp
+)
+
+add_dependencies(yotei_vk yotei_rust_core)
+
+target_include_directories(yotei_vk PRIVATE
+  "${CMAKE_SOURCE_DIR}/cpp"
+  "${CMAKE_SOURCE_DIR}/cpp/include"
+  "${vulkan_memory_allocator_SOURCE_DIR}/include"
+)
+
+target_compile_options(yotei_vk PRIVATE
+  $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive->)
+
+target_link_libraries(yotei_vk PRIVATE
+  Vulkan::Vulkan
+  VulkanMemoryAllocator
+  "${YOTEI_RUST_LIB}"
+  # Librerias de Windows requeridas por Rust std (staticlib)
+  kernel32
+  ws2_32
+  userenv
+  bcrypt
+  advapi32
+  # ntdll al final: Rust std referencia WaitOnAddress/WakeByAddressSingle/
+  # WakeByAddressAll, que en el Windows SDK 10.0.26100 no estan en kernel32.lib.
+  $<$<CXX_COMPILER_ID:MSVC>:ntdll>
+)
+
+if(MSVC)
+  set_target_properties(yotei_vk PROPERTIES
+    VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()

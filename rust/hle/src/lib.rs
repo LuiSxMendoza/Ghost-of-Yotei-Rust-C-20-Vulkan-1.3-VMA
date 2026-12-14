@@ -1,0 +1,215 @@
+//! `yotei-hle`: capa base de High-Level Emulation para modulos `libSce*` de PS5.
+//!
+//! Fase 0: registro de modulos y despacho de stubs. Las implementaciones reales
+//! de cada NID (memoria, sincronizacion, AGC, audio, video, redes, etc.) se
+//! iran anadiendo sobre `HleContext`.
+
+use std::collections::BTreeMap;
+
+/// Metadatos de un modulo `libSce*` registrado en el HLE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HleModule {
+    /// Nombre exportado por el modulo (p. ej. `libSceAgc`).
+    pub name: String,
+    /// Numero de NIDs registrados.
+    pub nid_count: usize,
+    /// Numero de NIDs con stub activo.
+    pub stub_count: usize,
+}
+
+/// Error de despacho HLE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HleError {
+    /// El modulo no esta registrado.
+    UnknownModule(String),
+    /// El NID no tiene implementacion registrada.
+    UnimplementedNid { module: String, nid: u32 },
+}
+
+impl std::fmt::Display for HleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HleError::UnknownModule(m) => write!(f, "modulo HLE desconocido: {m}"),
+            HleError::UnimplementedNid { module, nid } => {
+                write!(f, "NID no implementado en {module}: 0x{nid:08X}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HleError {}
+
+/// Contexto HLE base: registro de modulos `libSce*` y contadores de despacho.
+#[derive(Debug, Default)]
+pub struct HleContext {
+    modules: BTreeMap<String, HleModule>,
+    dispatch_count: u64,
+}
+
+/// Modulos `libSce*` observados en `eboot.bin` de Ghost of Yotei (Fase 0).
+pub const DEFAULT_LIBCE_MODULES: &[&str] = &[
+    "libSceAcm",
+    "libSceAgc",
+    "libSceAgcDriver",
+    "libSceAjm",
+    "libSceAmpr",
+    "libSceAppContent",
+    "libSceAudioIn",
+    "libSceAudioOut",
+    "libSceAudioOut2",
+    "libSceCommonDialog",
+    "libSceCoredump",
+    "libSceCoredumpStructuredData",
+    "libSceErrorDialog",
+    "libSceGameLiveStreaming",
+    "libSceGameUpdate",
+    "libSceHmac",
+    "libSceHttp",
+    "libSceHttp2",
+    "libSceIme",
+    "libSceImeDialog",
+    "libSceMouse",
+    "libSceMsgDialog",
+    "libSceNet",
+    "libSceNetCtl",
+    "libSceNpAuth",
+    "libSceNpCommerce",
+    "libSceNpEntitlementAccess",
+    "libSceNpGameIntent",
+    "libSceNpManager",
+    "libSceNpSessionSignaling",
+    "libSceNpTrophy2",
+    "libSceNpUniversalDataSystem",
+    "libSceNpWebApi2",
+    "libSceOpenPsId",
+    "libScePad",
+    "libScePlayGo",
+    "libScePlayGoDialog",
+    "libScePosix",
+    "libScePsml",
+    "libScePsr",
+    "libSceRandom",
+    "libSceRazorCpu",
+    "libSceRtc",
+    "libSceSaveData",
+    "libSceSaveDataDialog",
+    "libSceSha1",
+    "libSceSha256",
+    "libSceShare",
+    "libSceSsl",
+    "libSceSysmodule",
+    "libSceSystemService",
+    "libSceUsbd",
+    "libSceUserService",
+    "libSceUserServicePlatformPrivacyWs1",
+    "libSceVideoOut",
+    "libSceVideoOutVrrStatus",
+    "libSceVideodec2",
+    "libSceVoiceQoS",
+    "libSceWebBrowserDialog",
+];
+
+impl HleContext {
+    /// Crea un contexto HLE vacio.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registra un modulo `libSce*` (idempotente).
+    pub fn register_module(&mut self, name: &str) -> &mut HleModule {
+        self.modules
+            .entry(name.to_owned())
+            .or_insert_with(|| HleModule {
+                name: name.to_owned(),
+                nid_count: 0,
+                stub_count: 0,
+            })
+    }
+
+    /// Registra un NID con stub en un modulo (lo crea si no existe).
+    pub fn register_stub(&mut self, module: &str, _nid: u32) -> &mut HleModule {
+        let entry = self.register_module(module);
+        entry.nid_count += 1;
+        entry.stub_count += 1;
+        entry
+    }
+
+    /// Precarga los modulos `libSce*` por defecto (lista de Fase 0).
+    /// Devuelve el numero de modulos registrados.
+    pub fn register_default_modules(&mut self) -> usize {
+        for name in DEFAULT_LIBCE_MODULES {
+            self.register_module(name);
+        }
+        DEFAULT_LIBCE_MODULES.len()
+    }
+
+    /// Numero de modulos registrados.
+    pub fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Nombres de modulos registrados en orden alfabetico.
+    pub fn module_names(&self) -> Vec<&str> {
+        self.modules.keys().map(String::as_str).collect()
+    }
+
+    /// Devuelve los metadatos de un modulo registrado.
+    pub fn module(&self, name: &str) -> Option<&HleModule> {
+        self.modules.get(name)
+    }
+
+    /// Numero total de despachos realizados.
+    pub fn dispatch_count(&self) -> u64 {
+        self.dispatch_count
+    }
+
+    /// Despacha una llamada a `module::nid`. En Fase 0 devuelve `Ok(0)` para
+    /// modulos registrados sin NID (stub de retorno) y error si el NID no esta.
+    pub fn dispatch(&mut self, module: &str, nid: u32, _args: &[u64]) -> Result<u64, HleError> {
+        let Some(entry) = self.modules.get(module) else {
+            return Err(HleError::UnknownModule(module.to_owned()));
+        };
+        if entry.nid_count == 0 {
+            self.dispatch_count += 1;
+            return Ok(0);
+        }
+        if entry.stub_count == 0 {
+            return Err(HleError::UnimplementedNid {
+                module: module.to_owned(),
+                nid,
+            });
+        }
+        self.dispatch_count += 1;
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registra_modulos_por_defecto() {
+        let mut ctx = HleContext::new();
+        let n = ctx.register_default_modules();
+        assert_eq!(n, DEFAULT_LIBCE_MODULES.len());
+        assert_eq!(ctx.module_count(), n);
+        assert!(ctx.module("libSceAgc").is_some());
+        assert!(ctx.module("libSceVideoOut").is_some());
+    }
+
+    #[test]
+    fn despacho_de_modulo_desconocido_falla() {
+        let mut ctx = HleContext::new();
+        let err = ctx.dispatch("libSceNoExiste", 0x1234, &[]).unwrap_err();
+        assert_eq!(err, HleError::UnknownModule("libSceNoExiste".to_owned()));
+    }
+
+    #[test]
+    fn registro_de_stub_y_despacho() {
+        let mut ctx = HleContext::new();
+        ctx.register_stub("libScePad", 0xDEAD_BEEF);
+        assert_eq!(ctx.dispatch("libScePad", 0xDEAD_BEEF, &[1, 2]).unwrap(), 0);
+        assert_eq!(ctx.dispatch_count(), 1);
+    }
+}

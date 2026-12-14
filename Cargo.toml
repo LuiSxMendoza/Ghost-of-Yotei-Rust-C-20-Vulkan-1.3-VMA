@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/ffi",
+    "rust/loader",
+    "rust/hle",
+    "rust/shader-lifter",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+# PDB unificado C++/Rust: informacion de depuracion completa tambien en release.
+[profile.dev]
+debug = true
+
+[profile.release]
+debug = true

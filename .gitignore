@@ -1,0 +1,21 @@
+# Build C++ / CMake
+build/
+
+# Cargo / Rust
+target/
+
+# Header C autogenerado por cbindgen (rust/ffi/build.rs)
+cpp/include/yotei_core.h
+
+# Cache en disco de pipelines Vulkan
+cache/
+
+# Configuracion local (rutas de la maquina)
+local_config.toml
+
+# Simbolos de depuracion
+*.pdb
+
+# IDEs
+.vs/
+.vscode/
