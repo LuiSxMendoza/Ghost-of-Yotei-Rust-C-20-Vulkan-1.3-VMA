@@ -151,9 +151,11 @@ cmd /c "call ""H:\Archivos de Programa\Visual Studio\Productos\VC\Auxiliary\Buil
 
 ---
 
-## 8. Siguiente fase (propuesto)
+## 8. Siguiente fase y gobernanza
 
-1. **Loader SELF/ELF:** parsear el SELF (`0x1A0`) y los 14 program headers, resolver `PT_DYNAMIC` SCE (NIDs + tablas de módulos) para mapear la superficie HLE real.
-2. **HLE `libSceAgc`/`libSceAgcDriver`:** primera superficie GPU (RDNA2) + memoria `libScePsml`; stub de render con swapchain.
-3. **Shader lifter real:** decodificar RDNA2 (`s_endpgm`, VALU/escalar, recursos) y emitir SPIR-V 1.6; ColdPrecompile/LoadingScreen/AsyncBackground sobre el pipeline cache.
-4. **SysV↔Win64 ABI + TLS + VEH** (`cpp/abi-sys/`).
+El plan detallado de la siguiente fase y la documentación operativa viven en archivos dedicados para evitar duplicidad:
+
+- **Siguiente paso (Fase 1):** [`SIGUIENTE_PASO.md`](SIGUIENTE_PASO.md)
+- **Memoria viva de la sesión actual:** [`SESION_ACTUAL.md`](SESION_ACTUAL.md)
+- **Historial de bloqueos resueltos (append-only):** [`BLOQUEOS_SUPERADOS.md`](BLOQUEOS_SUPERADOS.md)
+- **Constitución operativa compartida (OpenCode + Antigravity):** [`AGENTS.md`](AGENTS.md)
