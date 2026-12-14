@@ -1,9 +1,10 @@
 # yotei-vk — Estado del proyecto
 
 > **Proyecto:** `yotei-vk` — runtime híbrido Rust + C++20 + Vulkan 1.3 + VMA
+> **Versión actual:** `pre-v0.01` ([`CHANGELOG.md`](CHANGELOG.md))
 > **Última actualización:** 2026-12-14
 > **Fase actual:** Fase 0 (bootstrap completo + reconocimiento de solo lectura)
-> **Rama:** `master` (commit inicial local, sin push)
+> **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
 > **Juego (solo lectura, nunca se escribe sobre él):** `H:/PC Ports Rooms/PS5/Ghost of Yotei/Data` (title_id `PPSA26344`, contentId `UP9000-PPSA26344_00-GHOST2SHIP000000`)
 
 ---
@@ -159,3 +160,5 @@ El plan detallado de la siguiente fase y la documentación operativa viven en ar
 - **Memoria viva de la sesión actual:** [`SESION_ACTUAL.md`](SESION_ACTUAL.md)
 - **Historial de bloqueos resueltos (append-only):** [`BLOQUEOS_SUPERADOS.md`](BLOQUEOS_SUPERADOS.md)
 - **Constitución operativa compartida (OpenCode + Antigravity):** [`AGENTS.md`](AGENTS.md)
+- **Historial de versiones:** [`CHANGELOG.md`](CHANGELOG.md)
+- **Repositorio remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`

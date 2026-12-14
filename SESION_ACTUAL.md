@@ -4,7 +4,7 @@
 
 ## Propósito de la sesión actual
 
-Cerrar el bootstrap del proyecto y dejar lista la gobernanza multiagente (OpenCode + Antigravity), el control de sesiones/bloqueos, la documentación para GitHub, la licencia y el build unificado (`scripts/build.cmd`). **No se modifica código del runtime** en esta fase; solo se crea `scripts/build.cmd` y documentación.
+Preparar y publicar el corte **`pre-v0.01`** en GitHub: política de push gobernado en `AGENTS.md`, `CHANGELOG.md`, referencias de versión en `ESTADO_PROYECTO.md`/`README.md`, auditoría de seguridad, verificación completa, commit de release, tag anotado y push autorizado de rama + tag. Sin cambios de código del runtime.
 
 ## Mapa de fases activas
 
@@ -18,10 +18,9 @@ Cerrar el bootstrap del proyecto y dejar lista la gobernanza multiagente (OpenCo
 
 ## Qué está activo en este momento
 
-- Bootstrap híbrido funcional en `2e38b15`: C++20 + Vulkan 1.3 + VMA 3.1.0 + Rust `staticlib` + cbindgen.
-- Smoke test `yotei_vk.exe` en verde (validación ON, 0 errores/warnings).
-- Gobernanza recién creada: `AGENTS.md`, `SESION_ACTUAL.md`, `BLOQUEOS_SUPERADOS.md`, `SIGUIENTE_PASO.md`, `LICENSE`, `README.md`, `scripts/build.cmd`, `.agent/rules/agents.md`.
-- **Pendiente inmediato:** arrancar Fase 1 (parser de solo lectura SELF/ELF en `rust/loader`).
+- Corte `pre-v0.01` en curso: gobernanza + changelog + auditoría + push autorizado explícitamente por el usuario.
+- Gobernanza vigente: `AGENTS.md` (compactaciones `1/4`, Ciclo 1; §5 Política de Versionado y Push Gobernado), `.agent/rules/agents.md`, `CHANGELOG.md`, `BLOQUEOS_SUPERADOS.md` (`BLK-001`, `BLK-002`), `SIGUIENTE_PASO.md`, `LICENSE`, `README.md`, `scripts/build.cmd`.
+- **Pendiente inmediato tras el push:** arrancar Fase 1 (parser de solo lectura SELF/ELF en `rust/loader`).
 
 ## Descubrimientos confirmados (resumen Fase 0)
 
@@ -35,21 +34,20 @@ Cerrar el bootstrap del proyecto y dejar lista la gobernanza multiagente (OpenCo
 ## Probado y visto
 
 - `cargo test --workspace`: **10 tests en verde** (3 ffi, 2 loader, 3 hle, 2 shader-lifter).
-- `scripts\build.cmd --run`: compila limpio (MSVC 19.52, Ninja, CMake 4.5.1), `SMOKE TEST OK`, exit code 0, 0 warnings de validación.
-- `git check-ignore`: `local_config.toml`, `build/`, `target/`, `cache/` y `cpp/include/yotei_core.h` siguen ignorados.
+- `scripts\build.cmd --run`: compilación limpia (MSVC 19.52, Ninja, CMake 4.5.1), `SMOKE TEST OK`, exit code 0, 0 warnings de validación.
+- `git ls-files` auditado sin `local_config.toml`, `build/`, `target/`, `cache/`, `cpp/include/yotei_core.h` ni binarios/assets del juego.
 
 ## Descartado (con motivo)
 
 - **No tocar swapchain/HLE/shader lifter todavía:** sin la tabla de imports NIDs resuelta no se sabe qué funciones HLE y qué recursos GPU solicita realmente `eboot.bin`; hacerlo antes sería adivinar y generar retrabajo.
 - **No escribir nada en `H:\PC Ports Rooms\PS5\Ghost of Yotei\`:** barandilla de solo lectura estricta (ni caches ni temporales).
 - **No usar `cl.exe` del PATH global:** no está; siempre activar MSVC vía `vcvars64.bat` dentro de `scripts\build.cmd`.
-- **No hacer `git push`:** prohibido sin instrucción explícita del usuario.
+- **No hacer `git push` ni tags por iniciativa propia:** solo con aprobación explícita del usuario/coordinador y según `AGENTS.md` §5; nunca `--force`.
 
 ## Pendiente
 
 - Implementar Fase 1 en `rust/loader` (ver `SIGUIENTE_PASO.md`).
 - Evaluar carga LLE futura de `sce_module/libc.prx` y planificar integración de `volk` para Fase 2.
-- Ejecutar `scripts\build.cmd --run` y commitear la gobernanza en local.
 
 ## Regla de mantenimiento
 
