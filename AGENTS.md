@@ -1,4 +1,4 @@
-Compactaciones: 1/4 | Ciclo: 1
+Compactaciones: 3/4 | Ciclo: 1
 
 # AGENTS.md — Constitución operativa compartida (OpenCode + Antigravity)
 
@@ -16,7 +16,7 @@ Compactaciones: 1/4 | Ciclo: 1
 La primera línea de este archivo es el marcador de control:
 
 ```
-Compactaciones: 1/4 | Ciclo: 1
+Compactaciones: 0/4 | Ciclo: 1
 ```
 
 ### 1.1 Regla principal

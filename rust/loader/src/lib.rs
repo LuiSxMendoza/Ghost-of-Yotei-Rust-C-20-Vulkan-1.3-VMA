@@ -1,12 +1,28 @@
-//! `yotei-loader`: sondeo seguro y de solo lectura del arbol de datos del juego.
+//! `yotei-loader`: sondeo seguro y parseo de solo lectura de imagenes PS5.
 //!
-//! En Fase 0 este crate solo inspecciona metadatos (existencia, tamano, magic
-//! bytes) sin abrir en escritura ni modificar nada dentro de la carpeta del
-//! juego.
+//! Fase 1: ademas del sondeo de la raiz (`probe_game_root`, conservado),
+//! este crate parsea por completo en memoria (sin escribir nunca sobre el
+//! juego) el contenedor SELF, el ELF64 embebido, `PT_SCE_PROC_PARAM`,
+//! `PT_DYNAMIC` SCE con simbolos/NIDs, RELA y JMPREL.
+//!
+//! Submodulos (uno por capa del formato):
+//! - `self_container`: cabecera SELF y tabla de entradas (solo inspeccion).
+//! - `elf64`: cabecera ELF64, program headers y `PT_SCE_PROC_PARAM`.
+//! - `sce_dynamic`: `PT_DYNAMIC` SCE, modulos, librerias y simbolos NID.
+//! - `image_plan`: plano de memoria virtual desde los `PT_LOAD`.
+
+pub mod elf64;
+pub mod image_plan;
+pub mod sce_dynamic;
+pub mod self_container;
 
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use elf64::{Elf64Header, SceProcParam};
+use sce_dynamic::DynamicInfo;
+use self_container::SelfHeader;
 
 /// Formato detectado por los primeros 4 bytes de una imagen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,14 +130,8 @@ fn is_eboot_name(path: &Path) -> bool {
 }
 
 /// Sondea `path` en modo estrictamente de solo lectura:
-///
-/// - Verifica que la ruta exista, sea directorio y sea legible.
-/// - Busca `eboot.bin` en la raiz y, si no esta, en las subcarpetas directas.
-/// - Cuenta modulos `.prx` / `.sprx` en la raiz y subcarpetas directas.
-///
-/// No sigue enlaces simbolicos ni desciende a subcarpetas de segundo nivel
-/// (evita recorrer los ~95k assets de `cache_ps5`, `sounds` o `movies`).
-/// Si la ruta no existe devuelve `Ok` con `root_exists = false`.
+/// verifica que exista, busca `eboot.bin` en raiz/subcarpetas directas y
+/// cuenta modulos `.prx`/`.sprx` sin seguir symlinks ni descender a 2º nivel.
 pub fn probe_game_root(path: &Path) -> Result<GameRootSummary, String> {
     let mut summary = GameRootSummary {
         root: path.to_path_buf(),
@@ -140,7 +150,6 @@ pub fn probe_game_root(path: &Path) -> Result<GameRootSummary, String> {
         return Ok(summary);
     }
 
-    // Comprueba legibilidad real del directorio raiz.
     let root_entries = fs::read_dir(path)
         .map_err(|e| format!("read_dir {}: {e}", path.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -152,7 +161,6 @@ pub fn probe_game_root(path: &Path) -> Result<GameRootSummary, String> {
 
     for entry in &root_entries {
         let entry_path = entry.path();
-        // `DirEntry::file_type` no sigue enlaces simbolicos.
         let ft = match entry.file_type() {
             Ok(ft) => ft,
             Err(_) => continue,
@@ -164,7 +172,6 @@ pub fn probe_game_root(path: &Path) -> Result<GameRootSummary, String> {
         }
     }
 
-    // Subcarpetas directas: solo un nivel, sin seguir symlinks.
     for dir in &direct_subdirs {
         let Ok(iter) = fs::read_dir(dir) else { continue };
         for entry in iter.flatten() {
@@ -189,7 +196,6 @@ pub fn probe_game_root(path: &Path) -> Result<GameRootSummary, String> {
         }
     }
 
-    // Prioriza `eboot.bin` en la raiz; si no, la primera subcarpeta directa.
     eboot_candidates.sort_by_key(|p| p.parent() != Some(path));
     if let Some(eboot_path) = eboot_candidates.first() {
         let info = inspect_image(eboot_path, path)?;
@@ -200,6 +206,224 @@ pub fn probe_game_root(path: &Path) -> Result<GameRootSummary, String> {
     summary.prx_modules.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     summary.prx_count = summary.prx_modules.len() as u32;
     Ok(summary)
+}
+
+// ---------------------------------------------------------------------------
+// Fase 1: analisis completo de una imagen (SELF/ELF/SCE) en solo lectura.
+// ---------------------------------------------------------------------------
+
+/// Error de analisis de imagen (agrega errores de cada capa).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnalyzeError {
+    /// Fallo al leer el archivo (ruta inexistente, permisos, etc.).
+    Io(String),
+    /// El buffer no es SELF ni ELF64 reconocible.
+    UnknownFormat,
+    /// Fallo del parser SELF.
+    SelfError(self_container::SelfError),
+    /// Fallo del parser ELF64.
+    ElfError(elf64::ElfError),
+    /// Fallo del parser dinamico SCE.
+    DynamicError(sce_dynamic::DynamicError),
+    /// No hay PT_LOAD del que construir el plano de memoria.
+    NoLoadSegments,
+}
+
+impl std::fmt::Display for AnalyzeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AnalyzeError::Io(e) => write!(f, "error de lectura: {e}"),
+            AnalyzeError::UnknownFormat => write!(f, "formato de imagen desconocido"),
+            AnalyzeError::SelfError(e) => write!(f, "SELF: {e}"),
+            AnalyzeError::ElfError(e) => write!(f, "ELF64: {e}"),
+            AnalyzeError::DynamicError(e) => write!(f, "dinamico SCE: {e}"),
+            AnalyzeError::NoLoadSegments => write!(f, "sin segmentos PT_LOAD"),
+        }
+    }
+}
+impl std::error::Error for AnalyzeError {}
+
+impl From<self_container::SelfError> for AnalyzeError {
+    fn from(e: self_container::SelfError) -> Self { AnalyzeError::SelfError(e) }
+}
+impl From<elf64::ElfError> for AnalyzeError {
+    fn from(e: elf64::ElfError) -> Self { AnalyzeError::ElfError(e) }
+}
+impl From<sce_dynamic::DynamicError> for AnalyzeError {
+    fn from(e: sce_dynamic::DynamicError) -> Self { AnalyzeError::DynamicError(e) }
+}
+
+/// Analisis completo de una imagen PS5 (SELF + ELF64 + SCE dinamico).
+#[derive(Debug, Clone)]
+pub struct ImageAnalysis {
+    /// `true` si la imagen venia envuelta en contenedor SELF.
+    pub is_self: bool,
+    /// Cabecera SELF si aplica.
+    pub self_header: Option<SelfHeader>,
+    /// Cabecera ELF64 parseada.
+    pub elf: Elf64Header,
+    /// `PT_SCE_PROC_PARAM` decodificado en plano, si es accesible.
+    pub proc_param: Option<SceProcParam>,
+    /// Analisis dinamico SCE/Get completo.
+    pub dynamic: DynamicInfo,
+    /// Plano de memoria virtual derivado de los `PT_LOAD`.
+    pub plan: image_plan::ImagePlan,
+}
+
+/// Lee un u64 LE de forma segura (devuelve None si falta).
+fn u64le_opt(b: &[u8], off: usize) -> Option<u64> {
+    b.get(off..off + 8).map(|s| {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(s);
+        u64::from_le_bytes(a)
+    })
+}
+
+/// Resuelve un rango virtual (vaddr + tamano) a bytes del buffer via PT_LOAD.
+/// Devuelve una copia de los bytes (vacios si no se puede mapear).
+fn slice_by_vaddr(bytes: &[u8], elf: &Elf64Header, self_entries: &[self_container::SelfEntry], vaddr: u64, size: u64) -> Vec<u8> {
+    match elf64::vaddr_to_file_offset(elf, self_entries, vaddr, size.max(1)) {
+        Some(off) => {
+            let end = off.saturating_add(size as usize);
+            if end <= bytes.len() {
+                bytes[off..end].to_vec()
+            } else {
+                Vec::new()
+            }
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Analiza bytes de una imagen (SELF o ELF plano) en memoria, solo lectura.
+/// Nunca hace panic: entradas corruptas devuelven `Err` tipado.
+pub fn analyze_image_bytes(bytes: &[u8]) -> Result<ImageAnalysis, AnalyzeError> {
+    let (is_self, self_header, elf_base) = if self_container::is_self_magic(bytes) {
+        let h = self_container::parse_self_header(bytes)?;
+        let base = h.elf_offset();
+        (true, Some(h), base)
+    } else if bytes.len() >= 4 && bytes[..4] == [0x7F, b'E', b'L', b'F'] {
+        (false, None, 0usize)
+    } else {
+        return Err(AnalyzeError::UnknownFormat);
+    };
+    let elf = elf64::parse_elf64(bytes, elf_base)?;
+    let self_entries: Vec<self_container::SelfEntry> = self_header
+        .as_ref()
+        .map(|h| h.entries.clone())
+        .unwrap_or_default();
+
+    // PT_SCE_PROC_PARAM en plano: se busca por offset logico del ELF.
+    let proc_param = elf.proc_param_phdr().and_then(|ph| {
+        let off = elf64::elf_offset_to_file_offset(&elf, &self_entries, ph.offset, ph.filesz)?;
+        let s = off;
+        let e = s.saturating_add(ph.filesz as usize);
+        if e <= bytes.len() {
+            elf64::parse_proc_param(&bytes[s..e])
+        } else {
+            None
+        }
+    });
+
+    // PT_DYNAMIC SCE completo.
+    let dynamic = match elf.dynamic() {
+        Some(dyn_ph) => {
+            let dyn_raw = {
+                let off = elf64::elf_offset_to_file_offset(&elf, &self_entries, dyn_ph.offset, dyn_ph.filesz).unwrap_or(0);
+                let end = off.saturating_add(dyn_ph.filesz as usize);
+                if end <= bytes.len() { bytes[off..end].to_vec() } else { Vec::new() }
+            };
+            let entries = sce_dynamic::parse_dyn_entries(&dyn_raw)?;
+            let tag = |t: u64, entries: &[sce_dynamic::DynEntry]| -> Option<u64> {
+                entries.iter().find(|e| e.tag == t).map(|e| e.value)
+            };
+            let strtab_va = tag(5, &entries).unwrap_or(0);
+            let strsz = tag(0x0A, &entries).unwrap_or(0);
+            let symtab_va = tag(6, &entries).unwrap_or(0);
+            let hash_va = tag(4, &entries).unwrap_or(0);
+            let syment = tag(0x0B, &entries).unwrap_or(24);
+            let rela_va = tag(7, &entries).unwrap_or(0);
+            let relasz = tag(8, &entries).unwrap_or(0);
+            let jmprel_va = tag(0x17, &entries).unwrap_or(0);
+            let pltrelsz = tag(2, &entries).unwrap_or(0);
+            let strtab = slice_by_vaddr(bytes, &elf, &self_entries, strtab_va, strsz);
+            let hash_raw = slice_by_vaddr(bytes, &elf, &self_entries, hash_va, 8);
+            let symbol_count = sce_dynamic::symbol_count_from_hash(&hash_raw)
+                .ok_or(AnalyzeError::DynamicError(sce_dynamic::DynamicError::MissingHash))?;
+            let _ = syment;
+            let symtab_raw = slice_by_vaddr(bytes, &elf, &self_entries, symtab_va, symbol_count.saturating_mul(24));
+            let rela_raw = if relasz > 0 { slice_by_vaddr(bytes, &elf, &self_entries, rela_va, relasz) } else { Vec::new() };
+            let jmprel_raw = if pltrelsz > 0 && jmprel_va != 0 { slice_by_vaddr(bytes, &elf, &self_entries, jmprel_va, pltrelsz) } else { Vec::new() };
+            if strtab.is_empty() || symtab_raw.is_empty() {
+                return Err(AnalyzeError::DynamicError(sce_dynamic::DynamicError::MissingTables));
+            }
+            // Nota: si DT_HASH/DT_STRTAB no mapean, build_dynamic_info degrada
+            // a vacio en vez de panic (lo validamos arriba con Err tipado).
+            let _ = u64le_opt(&strtab, 0);
+            sce_dynamic::build_dynamic_info(entries, &strtab, &symtab_raw, symbol_count, &rela_raw, &jmprel_raw)
+        }
+        None => DynamicInfo::default(),
+    };
+
+    let plan = image_plan::build_image_plan(&elf.phdrs).map_err(|_| AnalyzeError::NoLoadSegments)?;
+    Ok(ImageAnalysis { is_self, self_header, elf, proc_param, dynamic, plan })
+}
+
+/// Analiza una imagen por ruta leyendo el archivo en solo lectura.
+pub fn analyze_image_path(path: &Path) -> Result<ImageAnalysis, AnalyzeError> {
+    let bytes = fs::read(path).map_err(|e| AnalyzeError::Io(format!("{}: {e}", path.display())))?;
+    analyze_image_bytes(&bytes)
+}
+
+/// Resumen plano (POD) apto para cruzar la frontera FFI hacia C++.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageSummaryFlat {
+    /// `true` si venia envuelta en SELF.
+    pub is_self: bool,
+    /// Numero de entradas SELF (0 en ELF plano).
+    pub self_entry_count: u32,
+    /// Numero de segmentos PT_LOAD.
+    pub pt_load_count: u32,
+    /// Tamano total del rango virtual (sin alinear).
+    pub total_virtual_span_bytes: u64,
+    /// Punto de entrada ELF.
+    pub entry_point: u64,
+    /// Tamano TLS en memoria (0 si no hay PT_TLS).
+    pub tls_memsz: u64,
+    /// Numero de entradas PT_DYNAMIC.
+    pub dynamic_entry_count: u32,
+    /// Numero de modulos requeridos (DT_NEEDED).
+    pub needed_module_count: u32,
+    /// Numero de librerias importadas (DT_SCE_IMPORT_LIB).
+    pub import_lib_count: u32,
+    /// Simbolos indefinidos (imports reales).
+    pub undefined_symbol_count: u32,
+    /// Entradas RELA.
+    pub rela_count: u32,
+    /// Entradas JMPREL (PLT).
+    pub jmprel_count: u32,
+    /// Version de SDK de PT_SCE_PROC_PARAM (0 si no accesible).
+    pub sdk_version: u32,
+}
+
+impl ImageSummaryFlat {
+    pub fn from_analysis(a: &ImageAnalysis) -> Self {
+        Self {
+            is_self: a.is_self,
+            self_entry_count: a.self_header.as_ref().map(|h| h.entries.len() as u32).unwrap_or(0),
+            pt_load_count: a.plan.ranges.len() as u32,
+            total_virtual_span_bytes: a.plan.total_span_bytes,
+            entry_point: a.elf.entry,
+            tls_memsz: a.elf.tls().map(|t| t.memsz).unwrap_or(0),
+            dynamic_entry_count: a.dynamic.entries.len() as u32,
+            needed_module_count: a.dynamic.needed_modules.len() as u32,
+            import_lib_count: a.dynamic.import_libs.len() as u32,
+            undefined_symbol_count: sce_dynamic::undefined_count(&a.dynamic) as u32,
+            rela_count: a.dynamic.rela.len() as u32,
+            jmprel_count: a.dynamic.jmprel.len() as u32,
+            sdk_version: a.proc_param.map(|p| p.sdk_version).unwrap_or(0),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -220,5 +444,43 @@ mod tests {
         assert!(!summary.root_exists);
         assert!(summary.eboot.is_none());
         assert_eq!(summary.prx_count, 0);
+    }
+
+    #[test]
+    fn analyzing_garbage_no_panic() {
+        assert!(analyze_image_bytes(&[]).is_err());
+        assert!(analyze_image_bytes(&[0xDE, 0xAD, 0xBE, 0xEF]).is_err());
+        assert!(analyze_image_bytes(b"\x7FELF").is_err());
+    }
+
+    /// Test de integracion condicional: solo si existe la copia local del
+    /// juego en la ruta canonica. En otras PC se omite limpiamente (pasa).
+    /// Solo lectura estricta: nunca escribe dentro de la ruta del juego.
+    #[test]
+    fn integracion_condicional_eboot_real() {
+        let data_dir = Path::new(r"H:\PC Ports Rooms\PS5\Ghost of Yotei\Data");
+        let eboot = data_dir.join("eboot.bin");
+        if !eboot.exists() {
+            return; // sin el juego en esta maquina: omitido limpio
+        }
+        let analysis = analyze_image_path(&eboot).expect("eboot.bin real analizable");
+        assert!(analysis.is_self);
+        assert_eq!(analysis.elf.phdrs.len(), 14);
+        assert_eq!(analysis.plan.ranges.len(), 5);
+        assert_eq!(analysis.dynamic.entries.len(), 239);
+        assert_eq!(analysis.dynamic.needed_modules.len(), 50);
+        assert_eq!(sce_dynamic::undefined_count(&analysis.dynamic), 721);
+        assert_eq!(analysis.dynamic.rela.len(), 209790);
+        assert_eq!(analysis.dynamic.jmprel.len(), 715);
+        let sdk = analysis.proc_param.expect("PT_SCE_PROC_PARAM accesible").sdk_version;
+        assert_eq!(sdk, 5); // bytes 05 00 00 00 en el campo SDK de PT_SCE_PROC_PARAM
+        // Los 4 modulos locales tambien deben analizarse sin error.
+        for rel in ["sce_module/libc.prx", "fakelib/libSceAgc.sprx", "fakelib/libSceAgcDriver.sprx", "fakelib/libScePsml.sprx"] {
+            let p = data_dir.join(rel);
+            if p.exists() {
+                let a = analyze_image_path(&p).expect("modulo local analizable");
+                assert_eq!(a.elf.phdrs.len(), 14, "{rel}");
+            }
+        }
     }
 }

@@ -4,50 +4,50 @@
 
 ## Propósito de la sesión actual
 
-Preparar y publicar el corte **`pre-v0.01`** en GitHub: política de push gobernado en `AGENTS.md`, `CHANGELOG.md`, referencias de versión en `ESTADO_PROYECTO.md`/`README.md`, auditoría de seguridad, verificación completa, commit de release, tag anotado y push autorizado de rama + tag. Sin cambios de código del runtime.
+Fase 1 **completada**: parser de solo lectura SELF/ELF64 + tabla dinámica SCE/NID en `rust/loader`, resumen plano `YoteiImageSummary` por FFI, sincronización HLE con módulos reales, bloque de salida en `cpp/main.cpp`, tests sintéticos + integración condicional e informe `docs/phase1_loader_report.md`. **Sin push ni tags** (gobernado, §5).
 
 ## Mapa de fases activas
 
 | Fase | Nombre | Estado |
 | --- | --- | --- |
 | **Fase 0** | Reconocimiento (solo lectura del árbol del juego) | **Completada** (`docs/phase0_recon.md`) |
-| **Fase 1** | Loader SELF/ELF + tabla dinámica SCE | **Activa** (siguiente a implementar) |
-| **Fase 2** | HLE inicial + swapchain + volk | Planificada |
+| **Fase 1** | Loader SELF/ELF + tabla dinámica SCE | **Completada** (`docs/phase1_loader_report.md`) |
+| **Fase 2** | HLE inicial + swapchain + volk | **Activa** (ver `SIGUIENTE_PASO.md`) |
 | **Fase 3** | Shader lifter RDNA2 -> SPIR-V + pipeline cache en 3 etapas | Planificada |
 | **Fase 4** | ABI SysV/Win64 + TLS + VEH | Planificada |
 
 ## Qué está activo en este momento
 
-- Corte `pre-v0.01` en curso: gobernanza + changelog + auditoría + push autorizado explícitamente por el usuario.
-- Gobernanza vigente: `AGENTS.md` (compactaciones `1/4`, Ciclo 1; §5 Política de Versionado y Push Gobernado), `.agent/rules/agents.md`, `CHANGELOG.md`, `BLOQUEOS_SUPERADOS.md` (`BLK-001`, `BLK-002`), `SIGUIENTE_PASO.md`, `LICENSE`, `README.md`, `scripts/build.cmd`.
-- **Pendiente inmediato tras el push:** arrancar Fase 1 (parser de solo lectura SELF/ELF en `rust/loader`).
+- Fase 1 cerrada y verificada: parser completo, FFI `yotei_runtime_inspect_eboot`, HLE sincronizado, salida real en smoke test, 20 tests en verde.
+- Contador: `Compactaciones: 2/4 | Ciclo: 1` (incrementado al iniciar esta sesión).
+- **Pendiente inmediato:** Fase 2 — HLE de `libSceAgc` primero (contexto GPU + memoria), luego AgcDriver y Psml; integración de `volk`; evaluación LLE de `libc.prx` ya documentada en el informe (viable con reserva, objetivo Fase 4).
 
-## Descubrimientos confirmados (resumen Fase 0)
+## Descubrimientos confirmados (resumen Fase 1)
 
-- Juego: `PPSA26344`, `contentId UP9000-PPSA26344_00-GHOST2SHIP000000`, 95.391 archivos / 184,18 GB. Solo lectura estricta.
-- `eboot.bin` = 39.327.606 B, contenedor **SELF** (`4F 15 3D 1D`), `header_size=0x560`, `meta_size=0x510`, 12 entradas SELF, `flags=0x22`.
-- **ELF64** embebido en offset `0x1A0`, LE, `ET_SCE_EXEC` (`0xFE10`), x86-64, `e_phnum=14`: 5× `PT_LOAD`, `PT_TLS`, `PT_SCE_PROC_PARAM` (`0x61000001`), `PT_NOTE`×2, `PT_DYNAMIC` formato SCE (239 entradas de 16 B, NIDs SHA1, sin `DT_NULL` normalizado), `PT_0x6fffff00/01`, sin section headers.
-- 60 módulos `libSce*` principales (+ `libkernel`/`libc`). Prioridad HLE: Agc/AgcDriver, Psml/Psr, VideoOut, Pad, AudioOut2, Net.
-- 4 módulos `.prx`/`.sprx`: `libSceAgc.sprx`, `libSceAgcDriver.sprx`, `libScePsml.sprx`, `sce_module/libc.prx`.
-- GPU local: RTX 3070 Ti, Vulkan 1.4, validación ON, `VK_EXT_descriptor_buffer` y `VK_EXT_memory_budget` activas.
+- SELF: 12 entradas alternas (6 metadatos en cero + 6 datos con bit `0x800`); `p_offset` del ELF es lógico, contenido real vía entradas de datos por `filesz` coincidente. ELF en `0x1A0`, `e_type=0xFE10`, 14 PH, 5 PT_LOAD.
+- Span virtual `eboot.bin`: `0x74A4268` (122.307.176 B); 4 KiB → `0x74A5000`, 16 KiB → `0x74A8000`.
+- `PT_SCE_PROC_PARAM`: SDK real **5** (PRX: 3), magic `"ORBI"`; en `param.json` venía 0.
+- PT_DYNAMIC SCE: 239 entradas, 50 NEEDED, 50 import libs (ids 1..50), 56 export libs; símbolos NID `<11 b64>#<X>#<Y>` con `X` = índice base64 en export libs → Top: libc 138, libkernel 109, Agc 71, Ampr 60.
+- Conteos exactos: 721 imports, RELA 209.790, JMPREL 715.
+- 4 módulos locales analizados; `libc.prx` = 3.067 símbolos (2.950 def / 117 undef), candidato LLE viable con reserva.
 
 ## Probado y visto
 
-- `cargo test --workspace`: **10 tests en verde** (3 ffi, 2 loader, 3 hle, 2 shader-lifter).
-- `scripts\build.cmd --run`: compilación limpia (MSVC 19.52, Ninja, CMake 4.5.1), `SMOKE TEST OK`, exit code 0, 0 warnings de validación.
-- `git ls-files` auditado sin `local_config.toml`, `build/`, `target/`, `cache/`, `cpp/include/yotei_core.h` ni binarios/assets del juego.
+- `cargo test --workspace`: **20 tests en verde** (3 ffi, 3 hle, 12 loader, 2 shader-lifter).
+- `scripts\build.cmd --run`: compilación limpia, `SMOKE TEST OK`, exit code 0, 0 warnings de validación.
+- Salida FFI real: `is_self: yes (12)`, `PT_LOAD: 5`, `virtual_span: 122307176`, `e_entry: 0x70`, `PT_TLS: 392`, `PT_DYNAMIC: 239`, `needed: 50`, `import_libs: 50`, `undefined: 721`, `RELA: 209790`, `JMPREL: 715`, `sdk_version: 0x5`.
 
 ## Descartado (con motivo)
 
-- **No tocar swapchain/HLE/shader lifter todavía:** sin la tabla de imports NIDs resuelta no se sabe qué funciones HLE y qué recursos GPU solicita realmente `eboot.bin`; hacerlo antes sería adivinar y generar retrabajo.
+- **No asignar símbolos por nombre de función visible:** los NIDs en PS5 son hashes base64 (`<11>#<X>#<Y>`); la atribución real sale del sufijo `#X#Y`, no de heurística de texto.
+- **No leer `p_offset` como offset directo del SELF:** es lógico; sin el cruce PT_LOAD↔entradas de datos el PT_DYNAMIC se leería mal (probado en inspección).
 - **No escribir nada en `H:\PC Ports Rooms\PS5\Ghost of Yotei\`:** barandilla de solo lectura estricta (ni caches ni temporales).
-- **No usar `cl.exe` del PATH global:** no está; siempre activar MSVC vía `vcvars64.bat` dentro de `scripts\build.cmd`.
 - **No hacer `git push` ni tags por iniciativa propia:** solo con aprobación explícita del usuario/coordinador y según `AGENTS.md` §5; nunca `--force`.
 
 ## Pendiente
 
-- Implementar Fase 1 en `rust/loader` (ver `SIGUIENTE_PASO.md`).
-- Evaluar carga LLE futura de `sce_module/libc.prx` y planificar integración de `volk` para Fase 2.
+- Fase 2: stubs HLE con firma real de Agc/AgcDriver/Psml (orden en `SIGUIENTE_PASO.md`), swapchain y `volk`.
+- Corte `pre-v0.02`: pendiente de aprobación explícita (CHANGELOG + versión + tag + push gobernados).
 
 ## Regla de mantenimiento
 

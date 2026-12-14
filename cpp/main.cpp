@@ -160,6 +160,32 @@ int main(int argc, char** argv) {
     std::cout << "\n";
     std::cout << "PRX/SPRX modules found: " << probe.prx_count << "\n";
 
+    // Fase 1: resumen real de eboot.bin (SELF + ELF64 + dinamico SCE)
+    // devuelto por Rust via FFI gruesa. Conserva intacta la salida anterior.
+    {
+        YoteiImageSummary img{};
+        const YoteiStatus inspect_status = yotei_runtime_inspect_eboot(runtime, &img);
+        if (inspect_status == YoteiStatus::Ok) {
+            std::cout << "--- Fase 1: eboot.bin image summary (FFI) ---\n";
+            std::cout << "  is_self: " << (img.is_self ? "yes" : "no")
+                      << " self_entries: " << img.self_entry_count << "\n";
+            std::cout << "  PT_LOAD segments: " << img.pt_load_count
+                      << " virtual_span: " << img.total_virtual_span_bytes << " bytes\n";
+            std::cout << "  e_entry: 0x" << std::hex << img.entry_point << std::dec
+                      << " PT_TLS memsz: " << img.tls_memsz << " bytes\n";
+            std::cout << "  PT_DYNAMIC entries: " << img.dynamic_entry_count
+                      << " needed_modules: " << img.needed_module_count
+                      << " import_libs: " << img.import_lib_count << "\n";
+            std::cout << "  undefined_symbols (imports): " << img.undefined_symbol_count
+                      << " RELA: " << img.rela_count
+                      << " JMPREL: " << img.jmprel_count << "\n";
+            std::cout << "  sdk_version (PT_SCE_PROC_PARAM): 0x" << std::hex << img.sdk_version << std::dec << "\n";
+        } else {
+            std::cout << "--- Fase 1: eboot.bin image summary: no disponible (status "
+                      << static_cast<int>(inspect_status) << ") ---\n";
+        }
+    }
+
     if (probe_status != YoteiStatus::Ok || !probe.root_exists) {
         std::cerr << "[ERROR] yotei_runtime_probe_data no pudo leer la carpeta de datos del juego\n";
         yotei_runtime_destroy(runtime);

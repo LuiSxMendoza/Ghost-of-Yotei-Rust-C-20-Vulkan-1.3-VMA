@@ -3,7 +3,7 @@
 > **Proyecto:** `yotei-vk` — runtime híbrido Rust + C++20 + Vulkan 1.3 + VMA
 > **Versión actual:** `pre-v0.01` ([`CHANGELOG.md`](CHANGELOG.md))
 > **Última actualización:** 2026-12-14
-> **Fase actual:** Fase 0 (bootstrap completo + reconocimiento de solo lectura)
+> **Fase actual:** Fase 1 completada (loader SELF/ELF64 + dinámica SCE); Fase 2 activa
 > **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
 > **Juego (solo lectura, nunca se escribe sobre él):** `H:/PC Ports Rooms/PS5/Ghost of Yotei/Data` (title_id `PPSA26344`, contentId `UP9000-PPSA26344_00-GHOST2SHIP000000`)
 
@@ -78,13 +78,13 @@ Salida del smoke test del 2026-12-14 (ver §5):
 
 | Crate | Qué contiene |
 | --- | --- |
-| `yotei-ffi` | `staticlib` `yotei_core`, cbindgen 0.27 (`build.rs` → `cpp/include/yotei_core.h`, guard `YOTEI_CORE_H`). API `extern "C"`: `yotei_runtime_create/destroy/probe_data/step`, `yotei_lift_shader`, `yotei_free_spirv_blob`. Tipos `YoteiStatus`, `YoteiConfig`, `YoteiSpirvBlob`, `YoteiProbeResult`, handle opaco `YoteiRuntime`. |
-| `yotei-loader` | `LoadedImageInfo`, `probe_game_root` (solo lectura: localiza `eboot.bin` en raíz/subcarpetas directas y cuenta `.prx`/`.sprx`, sin seguir symlinks ni descender a 2º nivel). |
-| `yotei-hle` | `HleContext` con precarga de los 60 `libSce*` observados en `eboot.bin` (Agc, AgcDriver, Psml, VideoOut, Pad, AudioOut2, Net, …), registro de stubs y despacho contador. |
+| `yotei-ffi` | `staticlib` `yotei_core`, cbindgen 0.27 (`build.rs` → `cpp/include/yotei_core.h`, guard `YOTEI_CORE_H`). API `extern "C"`: `yotei_runtime_create/destroy/probe_data/step/inspect_eboot`, `yotei_lift_shader`, `yotei_free_spirv_blob`. Tipos `YoteiStatus`, `YoteiConfig`, `YoteiSpirvBlob`, `YoteiProbeResult`, `YoteiImageSummary`, handle opaco `YoteiRuntime`. |
+| `yotei-loader` | Sondeo de solo lectura (`probe_game_root`) + parser completo Fase 1 en 4 submódulos: `self_container` (cabecera SELF + 12 entradas), `elf64` (ELF64, PH, `PT_SCE_PROC_PARAM`), `sce_dynamic` (`PT_DYNAMIC` SCE, NIDs, RELA/JMPREL) e `image_plan` (plano virtual desde `PT_LOAD`). API: `analyze_image_path/bytes`, `ImageSummaryFlat`. |
+| `yotei-hle` | `HleContext` con precarga de los 60 `libSce*` observados en `eboot.bin` (Agc, AgcDriver, Psml, VideoOut, Pad, AudioOut2, Net, …), registro de stubs y despacho contador. Fase 1: `sync_with_loader_modules` sincroniza el registro con las librerías reales importadas detectadas por el loader. |
 | `yotei-shader-lifter` | `lift_rdna2_to_spirv` (valida no vacío; stub SPIR-V 1.6 válido, magic `0x07230203`, versión `0x00010600`). |
 
 - Workspace con `debug = true` en `[profile.dev]` y `[profile.release]` (PDB unificado C++/Rust).
-- **10 tests unitarios en verde** (`cargo test --workspace`): 3 en `yotei-ffi`, 2 en `yotei-loader`, 3 en `yotei-hle`, 2 en `yotei-shader-lifter`.
+- **20 tests unitarios en verde** (`cargo test --workspace`): 3 en `yotei-ffi`, 12 en `yotei-loader` (incluido test de integración condicional contra la carpeta real, omitido limpio si no existe), 3 en `yotei-hle`, 2 en `yotei-shader-lifter`.
 - `cpp/abi-sys/abi_stub.hpp` y `cpp/overlay/overlay_stub.hpp` son placeholders documentados (trampolines SysV↔Win64, TLS PS5, VEH; HUD de telemetría y compilación en 3 etapas) — sin implementar todavía.
 
 ---
@@ -115,6 +115,13 @@ Probe status: 0 (0=Ok, 1=InvalidArg, 2=NotFound)
 Data root exists: yes
 eboot.bin found: yes (39327606 bytes)
 PRX/SPRX modules found: 4
+--- Fase 1: eboot.bin image summary (FFI) ---
+  is_self: yes self_entries: 12
+  PT_LOAD segments: 5 virtual_span: 122307176 bytes
+  e_entry: 0x70 PT_TLS memsz: 392 bytes
+  PT_DYNAMIC entries: 239 needed_modules: 50 import_libs: 50
+  undefined_symbols (imports): 721 RELA: 209790 JMPREL: 715
+  sdk_version (PT_SCE_PROC_PARAM): 0x5
 SPIR-V lift: status=Ok words=5 magic=0x7230203 version=0x10600
 Runtime step: Ok
 Pipeline cache saved: yes (36 bytes)
@@ -138,7 +145,19 @@ Informe completo: [`docs/phase0_recon.md`](docs/phase0_recon.md) — generado si
 
 ---
 
-## 7. Cómo compilar y ejecutar
+## 7. Resumen Fase 1 (loader SELF/ELF64 + dinámica SCE)
+
+Informe completo: [`docs/phase1_loader_report.md`](docs/phase1_loader_report.md).
+
+- **Contenedor SELF:** 12 entradas alternas (pares de metadatos en cero, impares de datos con bit `0x800`); `filesz == memsz` en las 12 (sin compresión aparente). Los `p_offset` del ELF son lógicos: el contenido real se localiza cruzando cada `PT_LOAD` con su entrada SELF de datos por `filesz` coincidente.
+- **ELF64:** en `0x1A0`, `e_type=0xFE10`, `e_entry=0x70`, 14 PH; span virtual `0x74A4268` (122.307.176 B; 4 KiB → `0x74A5000`, 16 KiB → `0x74A8000`). `PT_TLS` memsz `0x188`; `PT_SCE_PROC_PARAM` con SDK real **5** (en `param.json` venía 0).
+- **Dinámica SCE:** 239 entradas; 50 NEEDED, 50 import libs, 56 export libs; **721 imports**, RELA **209.790**, JMPREL **715**. NIDs `<11 base64>#<X>#<Y>`: `X` es el índice base64 en export libs. Top imports: libc 138, libkernel 109, Agc 71, Ampr 60.
+- **4 módulos locales:** patrón SELF idéntico; `libc.prx` con 3.067 símbolos (2.950 definidos / 117 indefinidos), candidato LLE viable con reserva (objetivo Fase 4, no Fase 2).
+- **FFI:** `YoteiImageSummary` + `yotei_runtime_inspect_eboot` entregan el resumen plano a C++; `main.cpp` lo imprime conservando intacta la salida previa. HLE sincronizado con librerías reales vía `sync_with_loader_modules`.
+
+---
+
+## 8. Cómo compilar y ejecutar
 
 ```powershell
 # 1) Activar MSVC x64 (cl no está en el PATH global)
@@ -152,11 +171,11 @@ cmd /c "call ""H:\Archivos de Programa\Visual Studio\Productos\VC\Auxiliary\Buil
 
 ---
 
-## 8. Siguiente fase y gobernanza
+## 9. Siguiente fase y gobernanza
 
 El plan detallado de la siguiente fase y la documentación operativa viven en archivos dedicados para evitar duplicidad:
 
-- **Siguiente paso (Fase 1):** [`SIGUIENTE_PASO.md`](SIGUIENTE_PASO.md)
+- **Siguiente paso (Fase 2):** [`SIGUIENTE_PASO.md`](SIGUIENTE_PASO.md)
 - **Memoria viva de la sesión actual:** [`SESION_ACTUAL.md`](SESION_ACTUAL.md)
 - **Historial de bloqueos resueltos (append-only):** [`BLOQUEOS_SUPERADOS.md`](BLOQUEOS_SUPERADOS.md)
 - **Constitución operativa compartida (OpenCode + Antigravity):** [`AGENTS.md`](AGENTS.md)

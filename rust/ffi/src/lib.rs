@@ -14,7 +14,7 @@ use std::path::Path;
 use std::ptr;
 
 use yotei_hle::HleContext;
-use yotei_loader::{probe_game_root, GameRootSummary};
+use yotei_loader::{analyze_image_path, probe_game_root, GameRootSummary, ImageSummaryFlat};
 use yotei_shader_lifter::lift_rdna2_to_spirv;
 
 /// Codigo de estado plano devuelto por la API FFI.
@@ -67,6 +67,61 @@ pub struct YoteiProbeResult {
     pub eboot_size_bytes: u64,
     /// Numero de modulos `.prx` / `.sprx` encontrados.
     pub prx_count: u32,
+}
+
+/// Resumen plano de la imagen principal (`eboot.bin`) de Fase 1.
+/// Frontera FFI gruesa: Rust parsea todo y entrega numeros ya calculados
+/// a C++ en un unico struct POD, sin punteros complejos.
+/// `YoteiImageSummary` se rellena con `yotei_runtime_inspect_eboot`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiImageSummary {
+    /// `true` si `eboot.bin` venia envuelto en contenedor SELF.
+    pub is_self: bool,
+    /// Numero de entradas SELF (ej. 12 en eboot.bin).
+    pub self_entry_count: u32,
+    /// Numero de segmentos `PT_LOAD` mapeables.
+    pub pt_load_count: u32,
+    /// Tamano del rango virtual total (end - base, sin alinear).
+    pub total_virtual_span_bytes: u64,
+    /// Punto de entrada ELF (`e_entry`).
+    pub entry_point: u64,
+    /// Tamano TLS en memoria (`PT_TLS.memsz`, 0 si no hay).
+    pub tls_memsz: u64,
+    /// Numero de entradas `PT_DYNAMIC`.
+    pub dynamic_entry_count: u32,
+    /// Numero de modulos requeridos (`DT_NEEDED`).
+    pub needed_module_count: u32,
+    /// Numero de librerias importadas (`DT_SCE_IMPORT_LIB`).
+    pub import_lib_count: u32,
+    /// Simbolos indefinidos (imports reales del binario).
+    pub undefined_symbol_count: u32,
+    /// Entradas RELA (relocalizaciones de datos).
+    pub rela_count: u32,
+    /// Entradas JMPREL (tabla PLT de saltos a funciones importadas).
+    pub jmprel_count: u32,
+    /// Version real de SDK de `PT_SCE_PROC_PARAM` (0 si no accesible).
+    pub sdk_version: u32,
+}
+
+impl From<&ImageSummaryFlat> for YoteiImageSummary {
+    fn from(f: &ImageSummaryFlat) -> Self {
+        Self {
+            is_self: f.is_self,
+            self_entry_count: f.self_entry_count,
+            pt_load_count: f.pt_load_count,
+            total_virtual_span_bytes: f.total_virtual_span_bytes,
+            entry_point: f.entry_point,
+            tls_memsz: f.tls_memsz,
+            dynamic_entry_count: f.dynamic_entry_count,
+            needed_module_count: f.needed_module_count,
+            import_lib_count: f.import_lib_count,
+            undefined_symbol_count: f.undefined_symbol_count,
+            rela_count: f.rela_count,
+            jmprel_count: f.jmprel_count,
+            sdk_version: f.sdk_version,
+        }
+    }
 }
 
 /// Handle opaco del runtime Rust.
@@ -175,6 +230,53 @@ pub unsafe extern "C" fn yotei_runtime_probe_data(
         YoteiStatus::Ok
     } else {
         YoteiStatus::NotFound
+    }
+}
+
+/// Fase 1: inspecciona `eboot.bin` en solo lectura (SELF + ELF64 + SCE
+/// dinamico) y rellena `out_summary` con numeros ya calculados para C++.
+/// Localiza el `eboot.bin` con el mismo sondeo que `probe_data` y, si
+/// existe, lo parsea completo en memoria sin escribir nada en el juego.
+/// Devuelve `Ok` si el resumen se relleno; `NotFound` si no hay eboot;
+/// `InvalidArg` si algun puntero es nulo.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_summary` un puntero escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_inspect_eboot(
+    runtime: *mut YoteiRuntime,
+    out_summary: *mut YoteiImageSummary,
+) -> YoteiStatus {
+    if runtime.is_null() || out_summary.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let summary = match runtime.probe_summary() {
+        Some(s) => s.clone(),
+        None => {
+            *out_summary = YoteiImageSummary::default();
+            return YoteiStatus::NotFound;
+        }
+    };
+    let Some(eboot) = summary.eboot else {
+        *out_summary = YoteiImageSummary::default();
+        return YoteiStatus::NotFound;
+    };
+    match analyze_image_path(&eboot.path) {
+        Ok(analysis) => {
+            let flat = ImageSummaryFlat::from_analysis(&analysis);
+            *out_summary = YoteiImageSummary::from(&flat);
+            // Fase 1: sincronizar el registro HLE con las librerias reales
+            // importadas detectadas por el loader (no solo la lista Fase 0).
+            let names: Vec<String> = analysis.dynamic.import_libs.iter().map(|l| l.name.clone()).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            runtime.hle.sync_with_loader_modules(&refs);
+            YoteiStatus::Ok
+        }
+        Err(_) => {
+            *out_summary = YoteiImageSummary::default();
+            YoteiStatus::NotFound
+        }
     }
 }
 

@@ -143,6 +143,32 @@ impl HleContext {
         DEFAULT_LIBCE_MODULES.len()
     }
 
+    /// Sincroniza el registro con la lista REAL de librerias importadas
+    /// detectada por el loader de Fase 1 (`rust/loader`), en vez de depender
+    /// solo de la lista fija de Fase 0. Registra cada libreria nueva y
+    /// devuelve (nuevos_registrados, total_actual). Idempotente.
+    pub fn sync_with_loader_modules(&mut self, loader_names: &[&str]) -> (usize, usize) {
+        let mut added = 0usize;
+        for name in loader_names {
+            if !name.is_empty() && !self.modules.contains_key(*name) {
+                self.register_module(name);
+                added += 1;
+            }
+        }
+        (added, self.modules.len())
+    }
+
+    /// Registra una libreria + NID concreto detectado por el loader como
+    /// import real (cuenta stubs). Util para la tabla de imports de Fase 2.
+    pub fn register_import(&mut self, module: &str, nid_hash: &str) {
+        let entry = self.register_module(module);
+        entry.nid_count += 1;
+        let _ = nid_hash; // el NID textual se conserva en el reporte Fase 1
+        if entry.stub_count == 0 {
+            entry.stub_count = 1;
+        }
+    }
+
     /// Numero de modulos registrados.
     pub fn module_count(&self) -> usize {
         self.modules.len()

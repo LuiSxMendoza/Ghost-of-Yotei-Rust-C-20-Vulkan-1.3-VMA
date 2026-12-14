@@ -10,6 +10,7 @@
 | --- | --- | --- | --- | --- |
 | [BLK-001](#blk-001) | 2026-12-14 | Build/Link (Windows SDK 10.0.26100 + Rust std) | Símbolos futex `__imp_WaitOnAddress` sin resolver al enlazar `yotei_core.lib` | `2e38b15` |
 | [BLK-002](#blk-002) | 2026-12-14 | Build/Script (`cmd.exe` `shift` + `%~dp0`) | Ruta raíz truncada al ejecutar `scripts\build.cmd --run` | `917a705` |
+| [BLK-003] | 2026-12-14 | Loader/ELF (`PT_SCE_PROC_PARAM`, endianness) | SDK leído como `0x05000000` en vez de `5` | (Fase 1) |
 
 ---
 
@@ -38,3 +39,15 @@
 - **Solución:** capturar `ROOT` con `%~dp0..` antes de iniciar el parseo de argumentos (y antes de cualquier `shift`); `scripts/build.cmd` se guarda con CRLF.
 - **Archivos afectados:** `scripts/build.cmd`.
 - **Verificación:** `scripts\build.cmd --run` con compilación limpia desde cero, 10 tests en verde, `SMOKE TEST OK`, exit code 0 y 0 warnings de validación.
+
+### [BLK-003] SDK version leída como `0x05000000` en vez de `5` (endianness del campo)
+
+- **ID:** `BLK-003`
+- **Fecha:** 2026-12-14
+- **Categoría:** Loader/ELF (PT_SCE_PROC_PARAM)
+- **Commit:** (Fase 1, pendiente de commit local)
+- **Síntoma:** el test de integración condicional esperaba `sdk_version == 0x05000000` porque la inspección Python inicial mostraba el u32 como `0x05000000` (leído en BE por error de formato), pero el parser Rust devolvía `5` y la aserción fallaba.
+- **Causa raíz:** los bytes reales del campo son `05 00 00 00` (LE) → u32 = `5`. La lectura inicial en Python con formato incorrecto invirtió el orden.
+- **Solución:** corregir la aserción y el test sintético a `5` (`0x00000005`), documentando que el SDK real de `eboot.bin` es 5 (en `param.json` venía 0) y el de los PRX es 3.
+- **Archivos afectados:** `rust/loader/src/lib.rs`, `rust/loader/src/elf64.rs`.
+- **Verificación:** `cargo test --workspace` en verde (20 tests) y smoke test con `sdk_version (PT_SCE_PROC_PARAM): 0x5`, exit 0, 0 warnings VK_LAYER.
