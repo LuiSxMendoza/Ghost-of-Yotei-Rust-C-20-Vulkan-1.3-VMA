@@ -1,0 +1,620 @@
+//! Mapeo virtual en Windows (`VirtualAlloc`/`VirtualProtect`) y relocalizacion
+//! de imagenes ELF64/SELF de PS5 (`eboot.bin`).
+//!
+//! Flujo de Fase 2 (sin saltar nunca a `e_entry`):
+//! 1. Calcula el span virtual continuo de los segmentos `PT_LOAD` alineado a
+//!    la granularidad de asignacion de Windows (64 KiB = `0x10000`).
+//! 2. Reserva y compromete la region con `VirtualAlloc` (`PAGE_READWRITE`).
+//! 3. Copia el contenido de cada `PT_LOAD` desde su entrada de datos SELF
+//!    (`flags & 0x800`) y garantiza que la region `.bss` (`filesz..memsz`)
+//!    quede inicializada a cero.
+//! 4. Parchea las entradas `DT_RELA` (`R_X86_64_RELATIVE`, `R_X86_64_64` y
+//!    `R_X86_64_GLOB_DAT`) y enlaza cada entrada `DT_JMPREL` (`R_X86_64_JUMP_SLOT`)
+//!    a un trampolin HLE seguro consultando `(modulo, nid)`.
+//! 5. Aplica permisos finales por segmento con `VirtualProtect`
+//!    (`PAGE_EXECUTE_READ`, `PAGE_READONLY`, `PAGE_READWRITE`).
+//! 6. Libera automaticamente la region mediante `VirtualFree(..., MEM_RELEASE)`
+//!    al soltar [`MappedImage`].
+
+use std::ffi::c_void;
+use std::fs;
+use std::path::Path;
+use std::ptr;
+
+use crate::elf64::{elf_offset_to_file_offset, ProgramHeader};
+use crate::sce_dynamic::module_for_symbol;
+use crate::self_container::SelfEntry;
+use crate::{analyze_image_bytes, AnalyzeError, ImageAnalysis};
+
+/// Granularidad de reserva de memoria virtual en Windows (64 KiB).
+pub const WINDOWS_ALLOC_GRANULARITY: u64 = 0x1_0000;
+
+const MEM_COMMIT: u32 = 0x0000_1000;
+const MEM_RESERVE: u32 = 0x0000_2000;
+const MEM_RELEASE: u32 = 0x0000_8000;
+
+const PAGE_READONLY: u32 = 0x02;
+const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE_READ: u32 = 0x20;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+const R_X86_64_64: u32 = 1;
+const R_X86_64_GLOB_DAT: u32 = 6;
+const R_X86_64_JUMP_SLOT: u32 = 7;
+const R_X86_64_RELATIVE: u32 = 8;
+
+/// Tipo de simbolo ELF `STT_OBJECT` (datos globales como `__stack_chk_guard`).
+const STT_OBJECT: u8 = 1;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn VirtualAlloc(
+        lp_address: *mut c_void,
+        dw_size: usize,
+        fl_allocation_type: u32,
+        fl_protect: u32,
+    ) -> *mut c_void;
+
+    fn VirtualProtect(
+        lp_address: *mut c_void,
+        dw_size: usize,
+        fl_new_protect: u32,
+        lpfl_old_protect: *mut u32,
+    ) -> i32;
+
+    fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
+}
+
+/// Trampolin HLE seguro para slots `R_X86_64_JUMP_SLOT` y funciones importadas.
+/// Devuelve `0` (`SCE_OK`) si llegara a invocarse antes de instalar el puente JIT/trampolin.
+extern "C" fn hle_unimplemented_trampoline() -> u64 {
+    0
+}
+
+/// Errores tipados del mapeo virtual y relocalizacion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryMapError {
+    Analyze(AnalyzeError),
+    InvalidSpan,
+    VirtualAllocFailed,
+    SegmentOutOfBounds { load_index: usize },
+    SegmentDataMissing { load_index: usize, offset: u64, filesz: u64 },
+    RelocationOutOfBounds { offset: u64, rel_type: u32 },
+    UnsupportedRelocation { rel_type: u32, offset: u64 },
+    VirtualProtectFailed { load_index: usize, vaddr: u64, size: u64 },
+}
+
+impl std::fmt::Display for MemoryMapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MemoryMapError::Analyze(e) => write!(f, "analisis de imagen fallido: {e}"),
+            MemoryMapError::InvalidSpan => write!(f, "span virtual vacio o desbordado"),
+            MemoryMapError::VirtualAllocFailed => {
+                write!(f, "VirtualAlloc(MEM_RESERVE | MEM_COMMIT) fallo")
+            }
+            MemoryMapError::SegmentOutOfBounds { load_index } => {
+                write!(f, "segmento PT_LOAD[{load_index}] fuera del span reservado")
+            }
+            MemoryMapError::SegmentDataMissing {
+                load_index,
+                offset,
+                filesz,
+            } => write!(
+                f,
+                "datos SELF ausentes/truncados para PT_LOAD[{load_index}] (offset=0x{offset:x}, filesz=0x{filesz:x})"
+            ),
+            MemoryMapError::RelocationOutOfBounds { offset, rel_type } => {
+                write!(f, "relocalizacion tipo {rel_type} fuera de rango en vaddr 0x{offset:x}")
+            }
+            MemoryMapError::UnsupportedRelocation { rel_type, offset } => {
+                write!(f, "tipo de relocalizacion no soportado: {rel_type} en vaddr 0x{offset:x}")
+            }
+            MemoryMapError::VirtualProtectFailed {
+                load_index,
+                vaddr,
+                size,
+            } => write!(
+                f,
+                "VirtualProtect fallo en PT_LOAD[{load_index}] (vaddr=0x{vaddr:x}, size=0x{size:x})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MemoryMapError {}
+
+impl From<AnalyzeError> for MemoryMapError {
+    fn from(e: AnalyzeError) -> Self {
+        MemoryMapError::Analyze(e)
+    }
+}
+
+/// Estadisticas del mapeo y relocalizacion de una imagen en memoria virtual.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryMapStats {
+    /// Direccion base real devuelta por `VirtualAlloc`.
+    pub mapped_base: u64,
+    /// Bytes reservados y comprometidos (alineados a 64 KiB).
+    pub reserved_bytes: u64,
+    /// Numero de segmentos `PT_LOAD` copiados.
+    pub pt_load_copied: u32,
+    /// Entradas `R_X86_64_RELATIVE` (tipo 8) aplicadas.
+    pub rela_relative_applied: u32,
+    /// Entradas `R_X86_64_64` (tipo 1) aplicadas.
+    pub rela_64_applied: u32,
+    /// Entradas `R_X86_64_GLOB_DAT` (tipo 6) aplicadas.
+    pub rela_glob_dat_applied: u32,
+    /// Entradas `R_X86_64_JUMP_SLOT` (`JMPREL`, tipo 7) enlazadas.
+    pub jmprel_bound: u32,
+    /// Entradas `JMPREL` cuyo `(modulo, nid)` coincide con el despachador HLE.
+    pub jmprel_known_nids: u32,
+    /// Segmentos protegidos con `VirtualProtect`.
+    pub protected_segments: u32,
+}
+
+/// Imagen ELF64/SELF mapeada en memoria virtual Windows con limpieza RAII.
+#[derive(Debug)]
+pub struct MappedImage {
+    base_ptr: *mut u8,
+    base_vaddr: u64,
+    reserved_bytes: usize,
+    /// Bloque estable de datos sinteticos para simbolos `STT_OBJECT` externos
+    /// (como `__stack_chk_guard`) referenciados por `R_X86_64_GLOB_DAT` o `R_X86_64_64`.
+    #[allow(dead_code)]
+    synthetic_globals: Box<[u64; 16]>,
+    pub stats: MemoryMapStats,
+}
+
+impl MappedImage {
+    /// Direccion base asignada por `VirtualAlloc`.
+    pub fn base_addr(&self) -> u64 {
+        self.base_ptr as usize as u64
+    }
+
+    /// Direccion virtual minima del ELF (`base_vaddr`).
+    pub fn elf_base_vaddr(&self) -> u64 {
+        self.base_vaddr
+    }
+
+    /// Bytes totales reservados y comprometidos en Windows.
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+    }
+
+    /// Lee un `u64` little-endian desde una direccion virtual del ejecutable mapeado.
+    pub fn read_u64_at_vaddr(&self, vaddr: u64) -> Option<u64> {
+        let rel = vaddr.checked_sub(self.base_vaddr)? as usize;
+        if rel.checked_add(8)? > self.reserved_bytes {
+            return None;
+        }
+        // Safety: `rel + 8 <= self.reserved_bytes` dentro de la region comprometida por VirtualAlloc.
+        unsafe {
+            let ptr = self.base_ptr.add(rel) as *const u64;
+            Some(ptr::read_unaligned(ptr))
+        }
+    }
+
+    /// Lee una porcion de bytes desde una direccion virtual del ejecutable mapeado.
+    pub fn read_bytes_at_vaddr(&self, vaddr: u64, len: usize) -> Option<&[u8]> {
+        let rel = vaddr.checked_sub(self.base_vaddr)? as usize;
+        if rel.checked_add(len)? > self.reserved_bytes {
+            return None;
+        }
+        // Safety: rango validado dentro de la asignacion comprometida.
+        unsafe { Some(std::slice::from_raw_parts(self.base_ptr.add(rel), len)) }
+    }
+}
+
+impl Drop for MappedImage {
+    fn drop(&mut self) {
+        if !self.base_ptr.is_null() {
+            #[cfg(windows)]
+            unsafe {
+                let _ = VirtualFree(self.base_ptr.cast::<c_void>(), 0, MEM_RELEASE);
+            }
+            self.base_ptr = ptr::null_mut();
+        }
+    }
+}
+
+fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
+    if alignment == 0 {
+        return Some(value);
+    }
+    value
+        .checked_add(alignment - 1)
+        .map(|v| v & !(alignment - 1))
+}
+
+/// Convierte los flags ELF de un `PT_LOAD` (`R=4, W=2, X=1`) a proteccion Win32.
+/// Para segmentos SCE auxiliares con `flags == 0` (como `PT_LOAD[8]` de metadatos
+/// dinamicos), se usa `PAGE_READONLY` para conservar lectura diagnostica.
+fn elf_flags_to_win32_protect(flags: u32) -> u32 {
+    let r = (flags & 4) != 0;
+    let w = (flags & 2) != 0;
+    let x = (flags & 1) != 0;
+    match (r, w, x) {
+        (_, true, true) => PAGE_EXECUTE_READWRITE,
+        (_, false, true) => PAGE_EXECUTE_READ,
+        (_, true, false) => PAGE_READWRITE,
+        (true, false, false) => PAGE_READONLY,
+        (false, false, false) => PAGE_READONLY,
+    }
+}
+
+/// Localiza los bytes fuente de un segmento `PT_LOAD` dentro del archivo SELF o ELF plano.
+fn slice_segment_bytes<'a>(
+    bytes: &'a [u8],
+    analysis: &ImageAnalysis,
+    self_entries: &[SelfEntry],
+    load: &ProgramHeader,
+) -> Option<&'a [u8]> {
+    if load.filesz == 0 {
+        return Some(&[]);
+    }
+    let file_off = elf_offset_to_file_offset(&analysis.elf, self_entries, load.offset, load.filesz)?;
+    let end = file_off.checked_add(load.filesz as usize)?;
+    bytes.get(file_off..end)
+}
+
+/// Mapea en memoria virtual Windows una imagen SELF/ELF64 desde ruta en disco
+/// (solo lectura sobre el archivo fuente) y aplica sus relocalizaciones.
+pub fn map_and_relocate_image_path<F>(
+    path: &Path,
+    is_known_nid: F,
+) -> Result<MappedImage, MemoryMapError>
+where
+    F: FnMut(&str, &str) -> bool,
+{
+    let bytes = fs::read(path).map_err(|e| AnalyzeError::Io(format!("{}: {e}", path.display())))?;
+    map_and_relocate_image_bytes(&bytes, is_known_nid)
+}
+
+/// Mapea en memoria virtual Windows una imagen SELF/ELF64 desde un buffer en memoria,
+/// aplica `DT_RELA` + `DT_JMPREL` y establece los permisos finales con `VirtualProtect`.
+pub fn map_and_relocate_image_bytes<F>(
+    bytes: &[u8],
+    mut is_known_nid: F,
+) -> Result<MappedImage, MemoryMapError>
+where
+    F: FnMut(&str, &str) -> bool,
+{
+    let analysis = analyze_image_bytes(bytes)?;
+    if analysis.plan.total_span_bytes == 0 {
+        return Err(MemoryMapError::InvalidSpan);
+    }
+
+    let reserved_u64 = align_up_u64(analysis.plan.total_span_bytes, WINDOWS_ALLOC_GRANULARITY)
+        .ok_or(MemoryMapError::InvalidSpan)?;
+    let reserved_bytes = usize::try_from(reserved_u64).map_err(|_| MemoryMapError::InvalidSpan)?;
+
+    #[cfg(windows)]
+    let base_ptr = unsafe {
+        VirtualAlloc(
+            ptr::null_mut(),
+            reserved_bytes,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+        .cast::<u8>()
+    };
+
+    #[cfg(not(windows))]
+    let base_ptr: *mut u8 = ptr::null_mut();
+
+    if base_ptr.is_null() {
+        return Err(MemoryMapError::VirtualAllocFailed);
+    }
+
+    let mut synthetic_globals = Box::new([0u64; 16]);
+    // Canary de stack inicial no nulo para simbolos `__stack_chk_guard` (`f7uOxY9mM1U`).
+    synthetic_globals[0] = 0x594F_5445_495F_474F;
+    let synthetic_global_addr = synthetic_globals.as_ptr() as usize as u64;
+
+    let mut mapped = MappedImage {
+        base_ptr,
+        base_vaddr: analysis.plan.base_vaddr,
+        reserved_bytes,
+        synthetic_globals,
+        stats: MemoryMapStats {
+            mapped_base: base_ptr as usize as u64,
+            reserved_bytes: reserved_u64,
+            ..MemoryMapStats::default()
+        },
+    };
+
+    let self_entries: &[SelfEntry] = analysis
+        .self_header
+        .as_ref()
+        .map(|h| h.entries.as_slice())
+        .unwrap_or(&[]);
+
+    // 1) Copiar cada segmento PT_LOAD y dejar a cero la cola BSS (`filesz..memsz`).
+    for (idx, ph) in analysis.elf.phdrs.iter().enumerate() {
+        if !ph.is_load() {
+            continue;
+        }
+        let rel_start = ph
+            .vaddr
+            .checked_sub(mapped.base_vaddr)
+            .ok_or(MemoryMapError::SegmentOutOfBounds { load_index: idx })?;
+        let rel_end = rel_start
+            .checked_add(ph.memsz)
+            .ok_or(MemoryMapError::SegmentOutOfBounds { load_index: idx })?;
+        if (rel_end as usize) > mapped.reserved_bytes || ph.filesz > ph.memsz {
+            return Err(MemoryMapError::SegmentOutOfBounds { load_index: idx });
+        }
+
+        let src = slice_segment_bytes(bytes, &analysis, self_entries, ph).ok_or(
+            MemoryMapError::SegmentDataMissing {
+                load_index: idx,
+                offset: ph.offset,
+                filesz: ph.filesz,
+            },
+        )?;
+
+        // Safety: `rel_start + ph.memsz <= mapped.reserved_bytes` dentro de VirtualAlloc.
+        unsafe {
+            let dst = mapped.base_ptr.add(rel_start as usize);
+            if !src.is_empty() {
+                ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+            }
+            let bss_len = (ph.memsz - ph.filesz) as usize;
+            if bss_len > 0 {
+                ptr::write_bytes(dst.add(src.len()), 0, bss_len);
+            }
+        }
+        mapped.stats.pt_load_copied += 1;
+    }
+
+    let mapped_base = mapped.base_addr();
+    let trampoline_addr = hle_unimplemented_trampoline as *const () as usize as u64;
+
+    // Helper local para escribir un u64 en `vaddr` verificando limites del span.
+    let write_u64 = |vaddr: u64, rel_type: u32, value: u64| -> Result<(), MemoryMapError> {
+        let rel = vaddr
+            .checked_sub(mapped.base_vaddr)
+            .ok_or(MemoryMapError::RelocationOutOfBounds { offset: vaddr, rel_type })? as usize;
+        if rel.checked_add(8).map_or(true, |end| end > mapped.reserved_bytes) {
+            return Err(MemoryMapError::RelocationOutOfBounds { offset: vaddr, rel_type });
+        }
+        // Safety: `rel + 8 <= mapped.reserved_bytes` y todas las paginas siguen PAGE_READWRITE.
+        unsafe {
+            ptr::write_unaligned(mapped.base_ptr.add(rel).cast::<u64>(), value);
+        }
+        Ok(())
+    };
+
+    // 2) Aplicar relocalizaciones de datos `DT_RELA`.
+    for rela in &analysis.dynamic.rela {
+        match rela.rel_type {
+            R_X86_64_RELATIVE => {
+                let patched = mapped_base.wrapping_add_signed(rela.addend);
+                write_u64(rela.offset, rela.rel_type, patched)?;
+                mapped.stats.rela_relative_applied += 1;
+            }
+            R_X86_64_64 => {
+                let sym = analysis.dynamic.symbols.get(rela.sym_index as usize);
+                let target_base = match sym {
+                    Some(s) if s.is_defined() => mapped_base.wrapping_add(s.value),
+                    Some(s) if (s.info & 0x0F) == STT_OBJECT => synthetic_global_addr,
+                    _ => trampoline_addr,
+                };
+                let patched = target_base.wrapping_add_signed(rela.addend);
+                write_u64(rela.offset, rela.rel_type, patched)?;
+                mapped.stats.rela_64_applied += 1;
+            }
+            R_X86_64_GLOB_DAT => {
+                let sym = analysis.dynamic.symbols.get(rela.sym_index as usize);
+                let target_base = match sym {
+                    Some(s) if s.is_defined() => mapped_base.wrapping_add(s.value),
+                    Some(s) if (s.info & 0x0F) == STT_OBJECT => synthetic_global_addr,
+                    _ => trampoline_addr,
+                };
+                let patched = target_base.wrapping_add_signed(rela.addend);
+                write_u64(rela.offset, rela.rel_type, patched)?;
+                mapped.stats.rela_glob_dat_applied += 1;
+            }
+            other => {
+                return Err(MemoryMapError::UnsupportedRelocation {
+                    rel_type: other,
+                    offset: rela.offset,
+                });
+            }
+        }
+    }
+
+    // 3) Enlazar tabla PLT `DT_JMPREL` (`R_X86_64_JUMP_SLOT`) al trampolin HLE.
+    for jmp in &analysis.dynamic.jmprel {
+        if jmp.rel_type != R_X86_64_JUMP_SLOT {
+            return Err(MemoryMapError::UnsupportedRelocation {
+                rel_type: jmp.rel_type,
+                offset: jmp.offset,
+            });
+        }
+        if let Some(sym) = analysis.dynamic.symbols.get(jmp.sym_index as usize) {
+            if let Some(module_name) = module_for_symbol(&analysis.dynamic, sym) {
+                if is_known_nid(&module_name, sym.nid_hash()) {
+                    mapped.stats.jmprel_known_nids += 1;
+                }
+            }
+        }
+        let patched = trampoline_addr.wrapping_add_signed(jmp.addend);
+        write_u64(jmp.offset, jmp.rel_type, patched)?;
+        mapped.stats.jmprel_bound += 1;
+    }
+
+    // 4) Aplicar permisos reales por segmento con `VirtualProtect`.
+    for (idx, ph) in analysis.elf.phdrs.iter().enumerate() {
+        if !ph.is_load() || ph.memsz == 0 {
+            continue;
+        }
+        let rel_start = (ph.vaddr - mapped.base_vaddr) as usize;
+        let protect = elf_flags_to_win32_protect(ph.flags);
+        #[cfg(windows)]
+        unsafe {
+            let mut old_protect: u32 = 0;
+            let ok = VirtualProtect(
+                mapped.base_ptr.add(rel_start).cast::<c_void>(),
+                ph.memsz as usize,
+                protect,
+                &mut old_protect,
+            );
+            if ok == 0 {
+                return Err(MemoryMapError::VirtualProtectFailed {
+                    load_index: idx,
+                    vaddr: ph.vaddr,
+                    size: ph.memsz,
+                });
+            }
+        }
+        mapped.stats.protected_segments += 1;
+    }
+
+    Ok(mapped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf64::{EM_X86_64, ET_SCE_EXEC, PT_DYNAMIC, PT_LOAD};
+    use crate::sce_dynamic::{DT_SCE_EXPORT_LIB, DT_SCE_IMPORT_LIB};
+
+    fn build_synthetic_relocatable_elf() -> Vec<u8> {
+        // ELF64 sintetico con 2 PT_LOAD:
+        // - PT_LOAD[0] (R+X, vaddr 0x0, filesz=0x400, memsz=0x400)
+        // - PT_LOAD[1] (R+W, vaddr 0x1000, filesz=0x400, memsz=0x800 -> 0x400 BSS)
+        let mut buf = vec![0u8; 0x2000];
+        buf[0..4].copy_from_slice(b"\x7FELF");
+        buf[4] = 2; // 64-bit
+        buf[5] = 1; // LE
+        buf[16..18].copy_from_slice(&ET_SCE_EXEC.to_le_bytes());
+        buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x100u64.to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum
+
+        let write_phdr = |b: &mut [u8], idx: usize, p_type: u32, flags: u32, off: u64, va: u64, fsz: u64, msz: u64| {
+            let o = 64 + idx * 56;
+            b[o..o + 4].copy_from_slice(&p_type.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&flags.to_le_bytes());
+            b[o + 8..o + 16].copy_from_slice(&off.to_le_bytes());
+            b[o + 16..o + 24].copy_from_slice(&va.to_le_bytes());
+            b[o + 24..o + 32].copy_from_slice(&va.to_le_bytes());
+            b[o + 32..o + 40].copy_from_slice(&fsz.to_le_bytes());
+            b[o + 40..o + 48].copy_from_slice(&msz.to_le_bytes());
+            b[o + 48..o + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
+
+        // Segmento 0: codigo en vaddr 0x0, file offset 0x0
+        write_phdr(&mut buf, 0, PT_LOAD, 5, 0x0, 0x0, 0x400, 0x400);
+        // Segmento 1: datos + BSS en vaddr 0x1000, file offset 0x1000
+        write_phdr(&mut buf, 1, PT_LOAD, 6, 0x1000, 0x1000, 0x400, 0x800);
+        // PT_DYNAMIC dentro del segmento 1 (vaddr 0x1020, size 0x100)
+        write_phdr(&mut buf, 2, PT_DYNAMIC, 6, 0x1020, 0x1020, 0x100, 0x100);
+
+        // Codigo dummy en 0x100
+        buf[0x100..0x104].copy_from_slice(&[0x90, 0x90, 0x90, 0xC3]);
+
+        // STRTAB en vaddr 0x1120 (file 0x1120)
+        let strtab_off = 0x1120usize;
+        buf[strtab_off] = 0;
+        let mod_off = 1usize;
+        buf[strtab_off + mod_off..strtab_off + mod_off + 11].copy_from_slice(b"libkernel\0\0");
+        let nid_off = 12usize;
+        buf[strtab_off + nid_off..strtab_off + nid_off + 16].copy_from_slice(b"pO96TwzOm5E#A#B\0");
+
+        // HASH en vaddr 0x1160: nbucket=1, nchain=2
+        let hash_off = 0x1160usize;
+        buf[hash_off..hash_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        buf[hash_off + 4..hash_off + 8].copy_from_slice(&2u32.to_le_bytes());
+
+        // SYMTAB en vaddr 0x1180: sym[0] null, sym[1] import NID
+        let sym_off = 0x1180usize;
+        let s1 = sym_off + 24;
+        buf[s1..s1 + 4].copy_from_slice(&(nid_off as u32).to_le_bytes());
+        buf[s1 + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+
+        // RELA en vaddr 0x11C0: 1 entrada R_X86_64_RELATIVE apuntando a vaddr 0x1000 con addend 0x100
+        let rela_off = 0x11C0usize;
+        buf[rela_off..rela_off + 8].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[rela_off + 8..rela_off + 16].copy_from_slice(&(R_X86_64_RELATIVE as u64).to_le_bytes());
+        buf[rela_off + 16..rela_off + 24].copy_from_slice(&0x100i64.to_le_bytes());
+
+        // JMPREL en vaddr 0x11E0: 1 entrada R_X86_64_JUMP_SLOT para sym[1] en vaddr 0x1008
+        let jmprel_off = 0x11E0usize;
+        buf[jmprel_off..jmprel_off + 8].copy_from_slice(&0x1008u64.to_le_bytes());
+        buf[jmprel_off + 8..jmprel_off + 16]
+            .copy_from_slice(&((1u64 << 32) | (R_X86_64_JUMP_SLOT as u64)).to_le_bytes());
+        buf[jmprel_off + 16..jmprel_off + 24].copy_from_slice(&0i64.to_le_bytes());
+
+        // PT_DYNAMIC en 0x1020
+        let mut d = 0x1020usize;
+        let mut push_dyn = |tag: u64, val: u64| {
+            buf[d..d + 8].copy_from_slice(&tag.to_le_bytes());
+            buf[d + 8..d + 16].copy_from_slice(&val.to_le_bytes());
+            d += 16;
+        };
+        push_dyn(5, 0x1120); // DT_STRTAB
+        push_dyn(0x0A, 0x40); // DT_STRSZ
+        push_dyn(4, 0x1160); // DT_HASH
+        push_dyn(6, 0x1180); // DT_SYMTAB
+        push_dyn(7, 0x11C0); // DT_RELA
+        push_dyn(8, 24); // DT_RELASZ
+        push_dyn(0x17, 0x11E0); // DT_JMPREL
+        push_dyn(2, 24); // DT_PLTRELSZ
+        push_dyn(DT_SCE_IMPORT_LIB, mod_off as u64);
+        push_dyn(DT_SCE_EXPORT_LIB, mod_off as u64);
+        push_dyn(0, 0);
+
+        buf
+    }
+
+    #[test]
+    fn mapea_y_relocaliza_elf_sintetico_en_memoria_virtual() {
+        let elf_bytes = build_synthetic_relocatable_elf();
+        let mapped = map_and_relocate_image_bytes(&elf_bytes, |m, nid| {
+            m == "libkernel" && nid == "pO96TwzOm5E"
+        })
+        .expect("mapeo sintetico exitoso");
+
+        assert_eq!(mapped.stats.pt_load_copied, 2);
+        assert_eq!(mapped.stats.rela_relative_applied, 1);
+        assert_eq!(mapped.stats.jmprel_bound, 1);
+        assert_eq!(mapped.stats.jmprel_known_nids, 1);
+        assert_eq!(mapped.stats.protected_segments, 2);
+        assert_eq!(mapped.reserved_bytes(), WINDOWS_ALLOC_GRANULARITY as usize);
+
+        // Verifica que R_X86_64_RELATIVE haya escrito `mapped_base + 0x100` en 0x1000.
+        let patched_rel = mapped.read_u64_at_vaddr(0x1000).expect("lectura 0x1000");
+        assert_eq!(patched_rel, mapped.base_addr() + 0x100);
+
+        // Verifica que JMPREL haya enlazado el slot 0x1008 al trampolin HLE.
+        let patched_jmp = mapped.read_u64_at_vaddr(0x1008).expect("lectura 0x1008");
+        assert_eq!(patched_jmp, hle_unimplemented_trampoline as *const () as usize as u64);
+
+        // Verifica que la cola BSS (0x1400..0x1800) este a cero.
+        let bss = mapped.read_bytes_at_vaddr(0x1400, 32).expect("lectura BSS");
+        assert!(bss.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn integracion_condicional_mapeo_eboot_real() {
+        let eboot = Path::new(r"H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\eboot.bin");
+        if !eboot.exists() {
+            return;
+        }
+        let mapped = map_and_relocate_image_path(eboot, |_, _| true)
+            .expect("mapeo virtual real de eboot.bin");
+        assert_eq!(mapped.stats.pt_load_copied, 5);
+        assert_eq!(mapped.stats.rela_relative_applied, 209_666);
+        assert_eq!(mapped.stats.rela_64_applied, 121);
+        assert_eq!(mapped.stats.rela_glob_dat_applied, 3);
+        assert_eq!(mapped.stats.jmprel_bound, 715);
+        assert_eq!(mapped.stats.protected_segments, 5);
+        assert_eq!(mapped.reserved_bytes(), 0x74B_0000);
+    }
+}

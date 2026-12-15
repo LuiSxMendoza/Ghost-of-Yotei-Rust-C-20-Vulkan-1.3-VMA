@@ -8,9 +8,11 @@
 #endif
 
 #define VMA_IMPLEMENTATION
-#define VMA_STATIC_VULKAN_FUNCTIONS 1
-#define VMA_DYNAMIC_VULKAN_FUNCTIONS 0
+// Con volk y VK_NO_PROTOTYPES, VMA resuelve funciones Vulkan dinamicamente via VmaVulkanFunctions.
+#define VMA_STATIC_VULKAN_FUNCTIONS 0
+#define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
 
+#include <volk.h>
 #include <vk_mem_alloc.h>
 
 #if defined(_MSC_VER)

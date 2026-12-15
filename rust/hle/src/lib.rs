@@ -1,8 +1,16 @@
 //! `yotei-hle`: capa base de High-Level Emulation para modulos `libSce*` de PS5.
 //!
-//! Fase 0: registro de modulos y despacho de stubs. Las implementaciones reales
-//! de cada NID (memoria, sincronizacion, AGC, audio, video, redes, etc.) se
-//! iran anadiendo sobre `HleContext`.
+//! Fase 0: registro de modulos y despacho de stubs (`HleContext`).
+//! Fase 2: despachador real por par `(modulo, nid)` (`HleDispatcher`) con
+//! tablas para `libSceAgc`, `libSceAgcDriver`, `libScePsml`, `libSceVideoOut`
+//! y `libkernel`.
+
+pub mod agc;
+pub mod agc_driver;
+pub mod dispatcher;
+pub mod kernel;
+pub mod psml;
+pub mod video_out;
 
 use std::collections::BTreeMap;
 
@@ -237,5 +245,41 @@ mod tests {
         ctx.register_stub("libScePad", 0xDEAD_BEEF);
         assert_eq!(ctx.dispatch("libScePad", 0xDEAD_BEEF, &[1, 2]).unwrap(), 0);
         assert_eq!(ctx.dispatch_count(), 1);
+    }
+
+    #[test]
+    fn dispatcher_fase2_carga_tablas_y_despacha_nids_reales() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+        assert_eq!(disp.module_count(), 5);
+        assert_eq!(disp.module_nid_count("libSceAgc"), 71);
+        assert_eq!(disp.module_nid_count("libSceAgcDriver"), 36);
+        assert_eq!(disp.module_nid_count("libScePsml"), 13);
+        assert_eq!(disp.module_nid_count("libSceVideoOut"), 15);
+        assert_eq!(disp.module_nid_count("libkernel"), 109);
+        assert_eq!(disp.registered_nid_count(), 244);
+
+        let dm = disp.dispatch_nid("libkernel", "pO96TwzOm5E#1#J", &[]);
+        assert!(!dm.used_fallback);
+        assert_eq!(dm.symbol_name, "sceKernelGetDirectMemorySize");
+        assert_eq!(dm.value, 12 * 1024 * 1024 * 1024);
+
+        let vo = disp.dispatch_nid("libSceVideoOut", "Up36PTk687E", &[]);
+        assert!(!vo.used_fallback);
+        assert!(vo.value >= 1);
+
+        let flip1 = disp.dispatch_nid("libSceVideoOut", "U46NwOiJpys#A#B", &[]);
+        assert_eq!(flip1.value, 0);
+        let flip2 = disp.dispatch_nid("libSceAgcDriver", "cwbxjPSJ7WQ", &[]);
+        assert_eq!(flip2.value, 0);
+        assert_eq!(disp.state.flip_count, 2);
+
+        let eq_true = disp.dispatch_nid("libkernel", "3PtV6p3QNX4", &[42, 42]);
+        assert_eq!(eq_true.value, 1);
+
+        let fb = disp.dispatch_nid("libScePad", "NoExisteNID", &[]);
+        assert!(fb.used_fallback);
+        assert_eq!(fb.value, 0);
+        assert_eq!(disp.state.fallback_dispatches, 1);
+        assert_eq!(disp.total_dispatches(), 6);
     }
 }

@@ -21,7 +21,7 @@ Runtime de portabilidad híbrido de investigación técnica para ejecutar binari
 | Shader lifter RDNA2 -> SPIR-V | Rust (stub SPIR-V 1.6 válido) | `rust/shader-lifter/` |
 | Pipeline cache en disco | C++20 (`VkPipelineCache`, 3 etapas) | `cpp/vk-cache/` |
 
-- **Backend Vulkan 1.3 + VMA:** instancia con `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` en Debug; selección de GPU con `dynamicRendering`, `synchronization2`, `bufferDeviceAddress`, `descriptorIndexing` y `timelineSemaphore`; extensiones dinámicas `VK_EXT_descriptor_buffer` y `VK_EXT_memory_budget`; colas dedicadas Graphics / Async Compute / Transfer DMA; presupuesto de VRAM real.
+- **Backend Vulkan 1.3 + `volk` + VMA:** cargador dinámico `volk` (`VK_NO_PROTOTYPES`), instancia con `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` en Debug, WSI Win32 + swapchain con `VK_KHR_swapchain` y Dynamic Rendering (`vkCmdBeginRendering`/`vkCmdPipelineBarrier2`/`vkQueueSubmit2`); selección de GPU con `dynamicRendering`, `synchronization2`, `bufferDeviceAddress`, `descriptorIndexing` y `timelineSemaphore`; extensiones dinámicas `VK_EXT_descriptor_buffer` y `VK_EXT_memory_budget`; colas dedicadas Graphics / Async Compute / Transfer DMA; presupuesto de VRAM real.
 - **Pipeline cache:** `cache/pipelines.vkcache` con etapas `ColdPrecompile`, `LoadingScreen` y `AsyncBackground`.
 - **Shim de futex:** `cpp/futex_shim.cpp` resuelve `WaitOnAddress`/`WakeByAddress*` delegando en `Rtl*` de `ntdll` (ver `BLOQUEOS_SUPERADOS.md`, `[BLK-001]`).
 
@@ -34,7 +34,7 @@ Runtime de portabilidad híbrido de investigación técnica para ejecutar binari
 - **CMake** >= 3.24 y **Ninja**.
 - **Vulkan SDK** 1.3+ (headers, `vulkan-1.lib`, capa de validación y `glslc`).
 - **Rust** con toolchain MSVC (`x86_64-pc-windows-msvc`), `cargo` en el `PATH`.
-- **Git** (CMake usa `FetchContent` para descargar VMA 3.1.0).
+- **Git** (CMake usa `FetchContent` para descargar `volk` `vulkan-sdk-1.4.363.0` y VMA 3.1.0).
 
 Versiones verificadas en la máquina de referencia: MSVC 19.52, CMake 4.5.1, Ninja 1.13.2, Rust 1.100.0, Vulkan SDK 1.4.363, Windows SDK 10.0.26100.
 
@@ -107,6 +107,7 @@ scripts\build.cmd --run
 | Componente | Licencia |
 | --- | --- |
 | Vulkan SDK / Headers | Apache-2.0 |
+| volk (`vulkan-sdk-1.4.363.0`) | MIT |
 | VulkanMemoryAllocator (VMA) 3.1.0 | MIT |
 | Rust std / toolchain | MIT / Apache-2.0 |
 | cbindgen 0.27 | MPL-2.0 (solo herramienta de compilación, no enlazada al binario final) |
@@ -115,7 +116,6 @@ scripts\build.cmd --run
 
 | Componente | Licencia |
 | --- | --- |
-| volk | MIT |
 | Dear ImGui | MIT |
 | SPIRV-Tools | Apache-2.0 |
 | Tracy | BSD-3-Clause |

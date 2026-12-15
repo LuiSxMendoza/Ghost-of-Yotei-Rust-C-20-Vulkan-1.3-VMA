@@ -296,9 +296,12 @@ pub fn vaddr_to_file_offset(
     let data: Vec<&SelfEntry> = self_entries.iter().filter(|e| e.is_data_segment()).collect();
     for load in elf.phdrs.iter().filter(|p| p.is_load()) {
         if vaddr >= load.vaddr && vaddr + size <= load.vaddr + load.filesz {
+            let delta = vaddr - load.vaddr;
             if let Some(entry) = data.iter().find(|e| e.file_size == load.filesz) {
-                let delta = vaddr - load.vaddr;
                 return usize::try_from(entry.offset + delta).ok();
+            }
+            if self_entries.is_empty() {
+                return usize::try_from(load.offset + delta).ok();
             }
         }
     }

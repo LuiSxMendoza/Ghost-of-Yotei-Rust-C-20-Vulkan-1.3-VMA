@@ -12,6 +12,7 @@
 | [BLK-002](#blk-002) | 2026-12-14 | Build/Script (`cmd.exe` `shift` + `%~dp0`) | Ruta raíz truncada al ejecutar `scripts\build.cmd --run` | `917a705` |
 | [BLK-003] | 2026-12-14 | Loader/ELF (`PT_SCE_PROC_PARAM`, endianness) | SDK leído como `0x05000000` en vez de `5` | (Fase 1) |
 | [BLK-004] | 2026-12-14 | Loader/ELF (`PT_SCE_PROC_PARAM`, layout) | `+0x0C` es `entry_count`, no `sdk_version` (SDK 9.04 en `+0x10`) | `pre-v0.02` |
+| [BLK-005](#blk-005) | 2026-12-15 | Vulkan WSI / Swapchain (`volk` + Dynamic Rendering) | Semáforo `render_finished` reutilizado por frame-in-flight y orden de destrucción `VkSurfaceKHR` vs `HWND` | (Fase 2) |
 
 ---
 
@@ -64,3 +65,15 @@
 - **Solución:** `SceProcParam` expone ahora `entry_count` (`+0x0C`) y `sdk_version` (`+0x10`); `ImageSummaryFlat`/`YoteiImageSummary` añaden `proc_param_entry_count`; tests sintético e integración corregidos a `entry_count=5`, `sdk_version=0x09040001`.
 - **Archivos afectados:** `rust/loader/src/elf64.rs`, `rust/loader/src/lib.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `docs/phase1_loader_report.md`, `ESTADO_PROYECTO.md`.
 - **Verificación:** `cargo test --workspace` en verde (20 tests) y smoke test con `PT_SCE_PROC_PARAM: entry_count=5 sdk_version=0x9040001`, exit 0, 0 warnings VK_LAYER. Corrige y sustituye la interpretación de `[BLK-003]`.
+
+### [BLK-005] Semáforo `render_finished` reutilizado por frame-in-flight y orden de destrucción `VkSurfaceKHR` vs `HWND`
+
+- **ID:** `BLK-005`
+- **Fecha:** 2026-12-15
+- **Categoría:** Vulkan WSI / Swapchain (`volk` + Dynamic Rendering)
+- **Commit:** (Fase 2)
+- **Síntoma:** indexar `render_finished_semaphores` por `frame_in_flight` (2) con 3 imágenes en swapchain permite reutilizar un semáforo aún retenido por el motor de presentación; además, destruir `HWND` dentro de `WM_CLOSE` antes de `vkDestroySurfaceKHR` invalida la superficie antes de destruirla.
+- **Causa raíz:** desacoplamiento entre el número de frames en vuelo (2) y el número de imágenes del swapchain (3), más destrucción inmediata de ventana en `WM_CLOSE`.
+- **Solución:** dimensionar `render_finished_semaphores_` al número de imágenes del swapchain (indexado por `image_index`) y diferir `DestroyWindow` a `Win32Window::destroy()` tras `VkSwapchain::shutdown()`.
+- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/gpu-vk/win32_window.cpp`.
+- **Verificación:** `scripts\build.cmd --run` presenta 3 frames con `VK_FORMAT_B8G8R8A8_SRGB` y `MAILBOX` con **0 warnings/errores de `VK_LAYER_KHRONOS_validation`**, exit code 0.

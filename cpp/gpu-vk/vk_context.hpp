@@ -1,23 +1,26 @@
-// Backend Vulkan 1.3 + VMA para yotei-vk.
+// Backend Vulkan 1.3 + VMA + volk para yotei-vk.
 //
 // Responsabilidades:
+// - Inicializar volk (volkInitialize / volkLoadInstance / volkLoadDevice) sin
+//   enlazar estaticamente vulkan-1.lib (VK_NO_PROTOTYPES).
 // - Crear VkInstance 1.3 (validacion + debug utils solo si enable_validation
-//   y la capa existe en el sistema).
+//   y la capa existe en el sistema) con extensiones WSI Win32.
 // - Seleccionar la mejor GPU (prioriza discreta) exigiendo Vulkan 1.3:
 //   dynamicRendering, synchronization2, bufferDeviceAddress,
 //   descriptorIndexing y timelineSemaphore.
-// - Habilitar dinamicamente VK_EXT_descriptor_buffer y VK_EXT_memory_budget
-//   si la GPU los soporta.
+// - Habilitar dinamicamente VK_KHR_swapchain, VK_EXT_descriptor_buffer y
+//   VK_EXT_memory_budget si la GPU los soporta.
 // - Familias de cola dedicadas: Graphics, Async Compute (sin graphics, con
 //   fallback a graphics) y Transfer DMA (con fallback a graphics).
 // - Consultar VRAM total y presupuesto real (VK_EXT_memory_budget o 85%).
-// - Inicializar VmaAllocator con BUFFER_DEVICE_ADDRESS y EXT_MEMORY_BUDGET.
+// - Inicializar VmaAllocator con VmaVulkanFunctions dinamicos (volk),
+//   BUFFER_DEVICE_ADDRESS y EXT_MEMORY_BUDGET.
 // - shutdown() destruye en orden estricto: VMA, VkDevice, debug messenger,
 //   VkInstance.
 
 #pragma once
 
-#include <vulkan/vulkan.h>
+#include <volk.h>
 #include <vk_mem_alloc.h>
 
 #include <cstdint>
@@ -41,6 +44,7 @@ struct QueueFamilies {
 
 struct VkContextConfig {
     bool enable_validation = true;
+    bool enable_surface = true;
     const char* application_name = "yotei_vk";
     std::uint32_t application_version = 1;
 };
@@ -55,12 +59,19 @@ public:
     VkContext(VkContext&&) = delete;
     VkContext& operator=(VkContext&&) = delete;
 
-    /// Inicializa instancia, GPU, device, colas, VMA y presupuesto de VRAM.
+    /// Inicializa volk, instancia, GPU, device, colas, VMA y presupuesto de VRAM.
     /// Devuelve true si todo el subsistema Vulkan 1.3 + VMA quedo operativo.
     bool initialize(const VkContextConfig& config);
 
     /// Destruye en orden estricto: VMA -> VkDevice -> debug messenger -> VkInstance.
     void shutdown() noexcept;
+
+    /// Espera a que el dispositivo termine todo el trabajo pendiente.
+    void wait_idle() const noexcept;
+
+    /// Busca una familia de cola con soporte de presentacion para `surface`
+    /// (prioriza la cola Graphics si ya soporta presentacion).
+    [[nodiscard]] std::optional<std::uint32_t> find_present_queue_family(VkSurfaceKHR surface) const noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return device_ != VK_NULL_HANDLE && vma_allocator_ != nullptr; }
 
@@ -81,6 +92,9 @@ public:
     [[nodiscard]] std::uint32_t api_version_major() const noexcept { return api_major_; }
     [[nodiscard]] std::uint32_t api_version_minor() const noexcept { return api_minor_; }
     [[nodiscard]] bool validation_enabled() const noexcept { return validation_enabled_; }
+    [[nodiscard]] std::uint32_t validation_message_count() const noexcept { return validation_message_count_; }
+    [[nodiscard]] bool surface_enabled() const noexcept { return surface_enabled_; }
+    [[nodiscard]] bool swapchain_enabled() const noexcept { return swapchain_enabled_; }
     [[nodiscard]] bool descriptor_buffer_enabled() const noexcept { return descriptor_buffer_enabled_; }
     [[nodiscard]] bool memory_budget_enabled() const noexcept { return memory_budget_enabled_; }
     [[nodiscard]] bool dynamic_rendering_enabled() const noexcept { return dynamic_rendering_enabled_; }
@@ -133,6 +147,8 @@ private:
     std::uint32_t api_minor_ = 0;
 
     bool validation_enabled_ = false;
+    bool surface_enabled_ = false;
+    bool swapchain_enabled_ = false;
     bool descriptor_buffer_enabled_ = false;
     bool memory_budget_enabled_ = false;
     bool dynamic_rendering_enabled_ = false;

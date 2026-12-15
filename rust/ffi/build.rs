@@ -6,7 +6,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
     println!("cargo:rerun-if-changed=../loader/src/lib.rs");
+    println!("cargo:rerun-if-changed=../loader/src/memory_map.rs");
     println!("cargo:rerun-if-changed=../hle/src/lib.rs");
+    println!("cargo:rerun-if-changed=../hle/src/dispatcher.rs");
     println!("cargo:rerun-if-changed=../shader-lifter/src/lib.rs");
 
     let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));

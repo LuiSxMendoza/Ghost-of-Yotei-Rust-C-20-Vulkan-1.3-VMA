@@ -1,15 +1,22 @@
-// yotei_vk: smoke test de bootstrap del runtime hibrido Rust/C++20 + Vulkan 1.3 + VMA.
+// yotei_vk: smoke test y bootstrap grafico/virtual del runtime hibrido
+// Rust/C++20 + Vulkan 1.3 + VMA + volk.
 //
-// Flujo:
-//   1. Resuelve la ruta del juego: argv[1] > local_config.toml > ".".
-//   2. Inicializa VkContext (validacion activa en Debug) y VMA.
-//   3. Crea PipelineCacheManager sobre cache/pipelines.vkcache.
-//   4. Crea YoteiRuntime (Rust FFI), ejecuta yotei_runtime_probe_data.
-//   5. Smoke test FFI: yotei_lift_shader con s_endpgm -> valida magic/version,
-//      libera el blob con yotei_free_spirv_blob.
-//   6. yotei_runtime_step, guarda la cache de pipelines y cierra limpiamente.
+// Flujo de Fase 2:
+//   1. Parsea argumentos CLI: ruta del juego (opcional > local_config.toml > ".")
+//      y bandera opcional `--window` (mantiene la ventana abierta hasta cierre).
+//   2. Inicializa VkContext (volk + Vulkan 1.3 Dynamic Rendering + synchronization2
+//      + validacion activa en Debug) y VMA.
+//   3. Crea la ventana nativa Win32 (1280x720) y el swapchain Vulkan 1.3.
+//   4. Inicializa PipelineCacheManager sobre cache/pipelines.vkcache.
+//   5. Crea YoteiRuntime (Rust FFI), inspecciona y mapea virtualmente eboot.bin
+//      (VirtualAlloc + copia SELF/BSS + parcheo RELA/JMPREL + VirtualProtect),
+//      sin ejecutar e_entry.
+//   6. Presenta 3 frames (o bucle continuo con --window), guarda cache y cierra
+//      en orden inverso estricto.
 
 #include "gpu-vk/vk_context.hpp"
+#include "gpu-vk/vk_swapchain.hpp"
+#include "gpu-vk/win32_window.hpp"
 #include "vk-cache/pipeline_cache.hpp"
 #include "yotei_core.h"
 
@@ -20,6 +27,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -62,12 +70,53 @@ std::optional<std::string> read_game_data_dir_from_local_config(const std::files
     return std::nullopt;
 }
 
+const char* vk_format_label(VkFormat format) noexcept {
+    switch (format) {
+        case VK_FORMAT_B8G8R8A8_SRGB:
+            return "VK_FORMAT_B8G8R8A8_SRGB";
+        case VK_FORMAT_R8G8B8A8_SRGB:
+            return "VK_FORMAT_R8G8B8A8_SRGB";
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            return "VK_FORMAT_B8G8R8A8_UNORM";
+        case VK_FORMAT_R8G8B8A8_UNORM:
+            return "VK_FORMAT_R8G8B8A8_UNORM";
+        default:
+            return "VK_FORMAT_OTHER";
+    }
+}
+
+const char* vk_present_mode_label(VkPresentModeKHR mode) noexcept {
+    switch (mode) {
+        case VK_PRESENT_MODE_MAILBOX_KHR:
+            return "MAILBOX";
+        case VK_PRESENT_MODE_FIFO_KHR:
+            return "FIFO";
+        case VK_PRESENT_MODE_IMMEDIATE_KHR:
+            return "IMMEDIATE";
+        default:
+            return "OTHER";
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    std::optional<std::string> cli_game_root;
+    bool keep_window_open = false;
+
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] == nullptr || argv[i][0] == '\0') continue;
+        const std::string_view arg(argv[i]);
+        if (arg == "--window") {
+            keep_window_open = true;
+        } else if (!cli_game_root.has_value()) {
+            cli_game_root = std::string(arg);
+        }
+    }
+
     std::string game_root;
-    if (argc > 1 && argv[1] != nullptr && argv[1][0] != '\0') {
-        game_root = argv[1];
+    if (cli_game_root.has_value()) {
+        game_root = *cli_game_root;
     } else if (const auto from_cfg = read_game_data_dir_from_local_config("local_config.toml")) {
         game_root = *from_cfg;
     } else {
@@ -76,6 +125,7 @@ int main(int argc, char** argv) {
 
     std::cout << "=== yotei_vk bootstrap smoke test ===\n";
     std::cout << "Game root: " << game_root << "\n";
+    std::cout << "Window mode: " << (keep_window_open ? "interactive (--window)" : "smoke (3 frames)") << "\n";
 
 #ifdef NDEBUG
     constexpr bool kEnableValidation = false;
@@ -83,12 +133,12 @@ int main(int argc, char** argv) {
     constexpr bool kEnableValidation = true;
 #endif
 
-    // 1) Vulkan 1.3 + VMA.
+    // 1) Vulkan 1.3 + volk + VMA.
     yotei::gpu::VkContext vk;
     yotei::gpu::VkContextConfig vk_cfg{};
     vk_cfg.enable_validation = kEnableValidation;
     vk_cfg.application_name = "yotei_vk";
-    vk_cfg.application_version = 1;
+    vk_cfg.application_version = 2;
 
     if (!vk.initialize(vk_cfg)) {
         std::cerr << "[ERROR] VkContext::initialize: " << vk.last_error() << "\n";
@@ -97,7 +147,8 @@ int main(int argc, char** argv) {
 
     std::cout << "GPU: " << vk.gpu_name()
               << (vk.is_discrete_gpu() ? " (discrete)" : " (non-discrete)") << "\n";
-    std::cout << "Vulkan API: " << vk.api_version_major() << "." << vk.api_version_minor() << "\n";
+    std::cout << "Vulkan API: " << vk.api_version_major() << "." << vk.api_version_minor()
+              << " (loader: volk dynamic dispatch)\n";
     std::cout << "Validation: " << (vk.validation_enabled() ? "ON (VK_LAYER_KHRONOS_validation)" : "OFF") << "\n";
     std::cout << "VRAM total: " << vk.vram_total_mb() << " MiB\n";
     std::cout << "VRAM budget: " << vk.vram_budget_mb() << " MiB"
@@ -120,10 +171,43 @@ int main(int argc, char** argv) {
     std::cout << "VMA: initialized (BUFFER_DEVICE_ADDRESS"
               << (vk.memory_budget_enabled() ? " + EXT_MEMORY_BUDGET" : "") << ")\n";
 
-    // 2) Pipeline cache en disco.
+    // 2) Ventana Win32 + Swapchain Vulkan 1.3 (Dynamic Rendering + synchronization2).
+    yotei::gpu::Win32Window window;
+    yotei::gpu::Win32WindowConfig win_cfg{};
+    win_cfg.width = 1280;
+    win_cfg.height = 720;
+    win_cfg.title = "yotei-vk | Ghost of Yotei (PPSA26344)";
+    win_cfg.visible = true;
+
+    if (!window.create(win_cfg)) {
+        std::cerr << "[ERROR] Win32Window::create: " << window.last_error() << "\n";
+        vk.shutdown();
+        return 1;
+    }
+
+    yotei::gpu::VkSwapchain swapchain;
+    yotei::gpu::VkSwapchainConfig sc_cfg{};
+    sc_cfg.prefer_mailbox = true;
+
+    if (!swapchain.initialize(vk, window, sc_cfg)) {
+        std::cerr << "[ERROR] VkSwapchain::initialize: " << swapchain.last_error() << "\n";
+        window.destroy();
+        vk.shutdown();
+        return 1;
+    }
+
+    std::cout << "Swapchain: " << swapchain.extent().width << "x" << swapchain.extent().height
+              << " images=" << swapchain.image_count()
+              << " format=" << vk_format_label(swapchain.color_format())
+              << " (" << static_cast<int>(swapchain.color_format()) << ")"
+              << " present_mode=" << vk_present_mode_label(swapchain.present_mode()) << "\n";
+
+    // 3) Pipeline cache en disco.
     yotei::vk_cache::PipelineCacheManager pipeline_cache;
     if (!pipeline_cache.initialize(vk.device(), std::filesystem::path("cache") / "pipelines.vkcache")) {
         std::cerr << "[ERROR] PipelineCacheManager::initialize: " << pipeline_cache.last_error() << "\n";
+        swapchain.shutdown();
+        window.destroy();
         vk.shutdown();
         return 1;
     }
@@ -135,7 +219,7 @@ int main(int argc, char** argv) {
               << yotei::vk_cache::compile_stage_name(yotei::vk_cache::CompileStage::LoadingScreen) << ", "
               << yotei::vk_cache::compile_stage_name(yotei::vk_cache::CompileStage::AsyncBackground) << "\n";
 
-    // 3) Runtime Rust FFI.
+    // 4) Runtime Rust FFI.
     YoteiConfig cfg{};
     cfg.game_root_utf8 = game_root.c_str();
     cfg.vram_budget_mb = vk.vram_budget_mb();
@@ -145,6 +229,8 @@ int main(int argc, char** argv) {
     if (runtime == nullptr) {
         std::cerr << "[ERROR] yotei_runtime_create devolvio NULL\n";
         pipeline_cache.shutdown();
+        swapchain.shutdown();
+        window.destroy();
         vk.shutdown();
         return 1;
     }
@@ -160,8 +246,7 @@ int main(int argc, char** argv) {
     std::cout << "\n";
     std::cout << "PRX/SPRX modules found: " << probe.prx_count << "\n";
 
-    // Fase 1: resumen real de eboot.bin (SELF + ELF64 + dinamico SCE)
-    // devuelto por Rust via FFI gruesa. Conserva intacta la salida anterior.
+    // Fase 1: resumen real de eboot.bin (SELF + ELF64 + dinamico SCE).
     {
         YoteiImageSummary img{};
         const YoteiStatus inspect_status = yotei_runtime_inspect_eboot(runtime, &img);
@@ -187,15 +272,42 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Fase 2: mapeo virtual en Windows (VirtualAlloc), relocalizacion RELA/JMPREL
+    // y enlace de stubs HLE por NID (sin ejecutar e_entry).
+    {
+        YoteiMapReport map_report{};
+        const YoteiStatus map_status = yotei_runtime_map_and_relocate_eboot(runtime, &map_report);
+        if (map_status == YoteiStatus::Ok) {
+            std::cout << "--- Fase 2: eboot.bin virtual map & relocations (FFI) ---\n";
+            std::cout << "  mapped_base: 0x" << std::hex << map_report.mapped_base << std::dec
+                      << " reserved: " << map_report.reserved_bytes << " bytes (64 KiB aligned)\n";
+            std::cout << "  PT_LOAD copied: " << map_report.pt_load_copied
+                      << " VirtualProtect segments: " << map_report.protected_segments << "\n";
+            std::cout << "  RELA applied: relative=" << map_report.rela_relative_applied
+                      << " r64=" << map_report.rela_64_applied
+                      << " glob_dat=" << map_report.rela_glob_dat_applied << "\n";
+            std::cout << "  JMPREL bound: " << map_report.jmprel_bound
+                      << " (known in HLE: " << map_report.jmprel_known_nids << ")\n";
+            std::cout << "  HLE dispatcher: " << map_report.hle_registered_nids
+                      << " NIDs registered (" << map_report.hle_implemented_nids
+                      << " implemented handlers)\n";
+        } else {
+            std::cout << "--- Fase 2: eboot.bin virtual map: no disponible (status "
+                      << static_cast<int>(map_status) << ") ---\n";
+        }
+    }
+
     if (probe_status != YoteiStatus::Ok || !probe.root_exists) {
         std::cerr << "[ERROR] yotei_runtime_probe_data no pudo leer la carpeta de datos del juego\n";
         yotei_runtime_destroy(runtime);
         pipeline_cache.shutdown();
+        swapchain.shutdown();
+        window.destroy();
         vk.shutdown();
         return 1;
     }
 
-    // 4) Smoke test FFI: s_endpgm (0x00, 0x00, 0x81, 0xBF) -> SPIR-V 1.6.
+    // 5) Smoke test FFI: s_endpgm (0x00, 0x00, 0x81, 0xBF) -> SPIR-V 1.6.
     constexpr std::uint8_t kSEndpgm[4] = {0x00, 0x00, 0x81, 0xBF};
     YoteiSpirvBlob blob{};
     const YoteiStatus lift_status = yotei_lift_shader(kSEndpgm, sizeof(kSEndpgm), &blob);
@@ -203,6 +315,8 @@ int main(int argc, char** argv) {
         std::cerr << "[ERROR] yotei_lift_shader devolvio estado " << static_cast<int>(lift_status) << "\n";
         yotei_runtime_destroy(runtime);
         pipeline_cache.shutdown();
+        swapchain.shutdown();
+        window.destroy();
         vk.shutdown();
         return 1;
     }
@@ -211,6 +325,8 @@ int main(int argc, char** argv) {
         yotei_free_spirv_blob(&blob);
         yotei_runtime_destroy(runtime);
         pipeline_cache.shutdown();
+        swapchain.shutdown();
+        window.destroy();
         vk.shutdown();
         return 1;
     }
@@ -227,21 +343,48 @@ int main(int argc, char** argv) {
                   << " version=0x" << version << std::dec << "\n";
         yotei_runtime_destroy(runtime);
         pipeline_cache.shutdown();
+        swapchain.shutdown();
+        window.destroy();
         vk.shutdown();
         return 1;
     }
 
-    // 5) Step del runtime.
-    const YoteiStatus step_status = yotei_runtime_step(runtime);
-    std::cout << "Runtime step: " << (step_status == YoteiStatus::Ok ? "Ok" : "Failed") << "\n";
-    if (step_status != YoteiStatus::Ok) {
-        yotei_runtime_destroy(runtime);
-        pipeline_cache.shutdown();
-        vk.shutdown();
-        return 1;
+    // 6) Bucle de presentacion Vulkan 1.3 + paso del runtime HLE.
+    constexpr std::uint64_t kSmokeTargetFrames = 3;
+    while (!window.should_close()) {
+        window.poll_events();
+        if (window.should_close()) break;
+
+        if (!swapchain.render_frame(window)) {
+            std::cerr << "[ERROR] VkSwapchain::render_frame: " << swapchain.last_error() << "\n";
+            yotei_runtime_destroy(runtime);
+            pipeline_cache.shutdown();
+            swapchain.shutdown();
+            window.destroy();
+            vk.shutdown();
+            return 1;
+        }
+
+        const YoteiStatus step_status = yotei_runtime_step(runtime);
+        if (step_status != YoteiStatus::Ok) {
+            std::cerr << "[ERROR] yotei_runtime_step fallo\n";
+            yotei_runtime_destroy(runtime);
+            pipeline_cache.shutdown();
+            swapchain.shutdown();
+            window.destroy();
+            vk.shutdown();
+            return 1;
+        }
+
+        if (!keep_window_open && swapchain.frames_presented() >= kSmokeTargetFrames) {
+            break;
+        }
     }
 
-    // 6) Guarda la cache de pipelines y cierra en orden.
+    std::cout << "Frames presented (Vulkan 1.3 Dynamic Rendering): " << swapchain.frames_presented() << "\n";
+    std::cout << "Runtime step: Ok\n";
+
+    // 7) Guarda la cache de pipelines y cierra en orden estricto.
     const bool cache_saved = pipeline_cache.save();
     std::cout << "Pipeline cache saved: " << (cache_saved ? "yes" : "no")
               << " (" << pipeline_cache.saved_bytes() << " bytes)\n";
@@ -249,15 +392,19 @@ int main(int argc, char** argv) {
         std::cerr << "[ERROR] PipelineCacheManager::save: " << pipeline_cache.last_error() << "\n";
         yotei_runtime_destroy(runtime);
         pipeline_cache.shutdown();
+        swapchain.shutdown();
+        window.destroy();
         vk.shutdown();
         return 1;
     }
 
     yotei_runtime_destroy(runtime);
     pipeline_cache.shutdown();
+    swapchain.shutdown();
+    window.destroy();
     vk.shutdown();
 
-    std::cout << "Shutdown: clean (VMA -> VkDevice -> debug messenger -> VkInstance)\n";
+    std::cout << "Shutdown: clean (VirtualFree -> swapchain -> window -> VMA -> VkDevice -> VkInstance)\n";
     std::cout << "SMOKE TEST OK\n";
     return 0;
 }

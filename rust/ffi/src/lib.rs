@@ -13,7 +13,9 @@ use std::ffi::{c_char, CStr};
 use std::path::Path;
 use std::ptr;
 
+use yotei_hle::dispatcher::HleDispatcher;
 use yotei_hle::HleContext;
+use yotei_loader::memory_map::{map_and_relocate_image_path, MappedImage};
 use yotei_loader::{analyze_image_path, probe_game_root, GameRootSummary, ImageSummaryFlat};
 use yotei_shader_lifter::lift_rdna2_to_spirv;
 
@@ -127,13 +129,43 @@ impl From<&ImageSummaryFlat> for YoteiImageSummary {
     }
 }
 
+/// Reporte plano (POD) del mapeo virtual y relocalizacion de `eboot.bin` en Fase 2.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiMapReport {
+    /// Direccion base real reservada con `VirtualAlloc`.
+    pub mapped_base: u64,
+    /// Bytes totales reservados y comprometidos (alineados a 64 KiB).
+    pub reserved_bytes: u64,
+    /// Segmentos `PT_LOAD` copiados.
+    pub pt_load_copied: u32,
+    /// Relocalizaciones `R_X86_64_RELATIVE` (tipo 8) aplicadas.
+    pub rela_relative_applied: u32,
+    /// Relocalizaciones `R_X86_64_64` (tipo 1) aplicadas.
+    pub rela_64_applied: u32,
+    /// Relocalizaciones `R_X86_64_GLOB_DAT` (tipo 6) aplicadas.
+    pub rela_glob_dat_applied: u32,
+    /// Entradas `JMPREL` (`R_X86_64_JUMP_SLOT`) enlazadas al trampolin HLE.
+    pub jmprel_bound: u32,
+    /// Entradas `JMPREL` reconocidas directamente en las tablas HLE de Fase 2.
+    pub jmprel_known_nids: u32,
+    /// Total de NIDs registrados en el despachador HLE.
+    pub hle_registered_nids: u32,
+    /// Total de NIDs con handler especifico implementado en el despachador HLE.
+    pub hle_implemented_nids: u32,
+    /// Segmentos protegidos con `VirtualProtect`.
+    pub protected_segments: u32,
+}
+
 /// Handle opaco del runtime Rust.
 pub struct YoteiRuntime {
     game_root: Option<String>,
     #[allow(dead_code)] vram_budget_mb: u64,
     #[allow(dead_code)] enable_async_shader_compile: bool,
     #[allow(dead_code)] hle: HleContext,
+    dispatcher: HleDispatcher,
     probe: Option<GameRootSummary>,
+    mapped_image: Option<MappedImage>,
     step_count: u64,
 }
 
@@ -181,13 +213,16 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
 
     let mut hle = HleContext::new();
     hle.register_default_modules();
+    let dispatcher = HleDispatcher::with_default_tables();
 
     let runtime = Box::new(YoteiRuntime {
         game_root: Some(game_root),
         vram_budget_mb: cfg.vram_budget_mb,
         enable_async_shader_compile: cfg.enable_async_shader_compile,
         hle,
+        dispatcher,
         probe: None,
+        mapped_image: None,
         step_count: 0,
     });
     Box::into_raw(runtime)
@@ -283,7 +318,65 @@ pub unsafe extern "C" fn yotei_runtime_inspect_eboot(
     }
 }
 
-/// Avanza un paso del bucle del runtime (stub de Fase 0).
+/// Fase 2: mapea `eboot.bin` en memoria virtual Windows (`VirtualAlloc`),
+/// copia los `PT_LOAD` desde el SELF, aplica `RELA` y `JMPREL` enlazando los
+/// NIDs al despachador HLE y protege cada segmento con `VirtualProtect`.
+/// Nunca ejecuta `e_entry`. La memoria se conserva viva en `YoteiRuntime` y se
+/// libera con `VirtualFree(..., MEM_RELEASE)` al llamar a `yotei_runtime_destroy`.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_report` un puntero escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_map_and_relocate_eboot(
+    runtime: *mut YoteiRuntime,
+    out_report: *mut YoteiMapReport,
+) -> YoteiStatus {
+    if runtime.is_null() || out_report.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let summary = match runtime.probe_summary() {
+        Some(s) => s.clone(),
+        None => {
+            *out_report = YoteiMapReport::default();
+            return YoteiStatus::NotFound;
+        }
+    };
+    let Some(eboot) = summary.eboot else {
+        *out_report = YoteiMapReport::default();
+        return YoteiStatus::NotFound;
+    };
+
+    let dispatcher = &runtime.dispatcher;
+    match map_and_relocate_image_path(&eboot.path, |module, nid| {
+        dispatcher.lookup(module, nid).is_some()
+    }) {
+        Ok(mapped) => {
+            let stats = mapped.stats;
+            *out_report = YoteiMapReport {
+                mapped_base: stats.mapped_base,
+                reserved_bytes: stats.reserved_bytes,
+                pt_load_copied: stats.pt_load_copied,
+                rela_relative_applied: stats.rela_relative_applied,
+                rela_64_applied: stats.rela_64_applied,
+                rela_glob_dat_applied: stats.rela_glob_dat_applied,
+                jmprel_bound: stats.jmprel_bound,
+                jmprel_known_nids: stats.jmprel_known_nids,
+                hle_registered_nids: runtime.dispatcher.registered_nid_count() as u32,
+                hle_implemented_nids: runtime.dispatcher.implemented_nid_count() as u32,
+                protected_segments: stats.protected_segments,
+            };
+            runtime.mapped_image = Some(mapped);
+            YoteiStatus::Ok
+        }
+        Err(_) => {
+            *out_report = YoteiMapReport::default();
+            YoteiStatus::NotFound
+        }
+    }
+}
+
+/// Avanza un paso del bucle del runtime.
 ///
 /// # Safety
 /// `runtime` debe ser un handle valido.
@@ -294,8 +387,10 @@ pub unsafe extern "C" fn yotei_runtime_step(runtime: *mut YoteiRuntime) -> Yotei
     }
     let runtime = &mut *runtime;
     runtime.step_count = runtime.step_count.wrapping_add(1);
-    // Fase 0: despacho HLE de ejemplo (stub) para ejercitar el contexto libSce*.
-    let _ = runtime.hle.dispatch("libSceAgc", 0, &[]);
+    // Fase 2: ejercita el despachador HLE por (modulo, nid) real.
+    let _ = runtime
+        .dispatcher
+        .dispatch_nid("libkernel", "pO96TwzOm5E#1#J", &[]);
     YoteiStatus::Ok
 }
 

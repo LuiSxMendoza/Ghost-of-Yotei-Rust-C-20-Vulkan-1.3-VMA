@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(yotei_vk VERSION 0.1.0 LANGUAGES CXX)
+project(yotei_vk VERSION 0.1.0 LANGUAGES C CXX)
 
 # ---------------------------------------------------------------------------
 # C++20 estricto
@@ -30,12 +30,21 @@ endif()
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 
 # ---------------------------------------------------------------------------
-# Dependencias: Vulkan 1.3 + VulkanMemoryAllocator (FetchContent)
+# Dependencias: headers de Vulkan 1.3 + volk + VulkanMemoryAllocator (FetchContent)
+# No enlazamos Vulkan::Vulkan: volk carga vulkan-1.dll dinamicamente.
 # ---------------------------------------------------------------------------
 find_package(Vulkan REQUIRED)
 find_package(Git REQUIRED)
 
 include(FetchContent)
+set(VOLK_STATIC_DEFINES VK_USE_PLATFORM_WIN32_KHR CACHE STRING "" FORCE)
+FetchContent_Declare(
+  volk
+  GIT_REPOSITORY https://github.com/zeux/volk.git
+  GIT_TAG vulkan-sdk-1.4.363.0
+  GIT_SHALLOW TRUE
+  GIT_PROGRESS TRUE
+)
 FetchContent_Declare(
   vulkan_memory_allocator
   GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
@@ -43,7 +52,7 @@ FetchContent_Declare(
   GIT_SHALLOW TRUE
   GIT_PROGRESS TRUE
 )
-FetchContent_MakeAvailable(vulkan_memory_allocator)
+FetchContent_MakeAvailable(volk vulkan_memory_allocator)
 
 # ---------------------------------------------------------------------------
 # Integracion Cargo -> CMake (workspace Rust en la raiz)
@@ -82,12 +91,19 @@ add_custom_target(yotei_rust_core ALL
 add_executable(yotei_vk
   cpp/main.cpp
   cpp/gpu-vk/vk_context.cpp
+  cpp/gpu-vk/vk_swapchain.cpp
+  cpp/gpu-vk/win32_window.cpp
   cpp/gpu-vk/vma_impl.cpp
   cpp/vk-cache/pipeline_cache.cpp
   cpp/futex_shim.cpp
 )
 
 add_dependencies(yotei_vk yotei_rust_core)
+
+target_compile_definitions(yotei_vk PRIVATE
+  VK_NO_PROTOTYPES
+  VK_USE_PLATFORM_WIN32_KHR
+)
 
 target_include_directories(yotei_vk PRIVATE
   "${CMAKE_SOURCE_DIR}/cpp"
@@ -99,10 +115,11 @@ target_compile_options(yotei_vk PRIVATE
   $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive->)
 
 target_link_libraries(yotei_vk PRIVATE
-  Vulkan::Vulkan
+  volk::volk
   VulkanMemoryAllocator
   "${YOTEI_RUST_LIB}"
-  # Librerias de Windows requeridas por Rust std (staticlib)
+  # Librerias de Windows requeridas por Win32 WSI y Rust std (staticlib)
+  user32
   kernel32
   ws2_32
   userenv

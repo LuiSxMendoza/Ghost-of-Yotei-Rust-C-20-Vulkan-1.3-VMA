@@ -10,9 +10,12 @@
 //! - `elf64`: cabecera ELF64, program headers y `PT_SCE_PROC_PARAM`.
 //! - `sce_dynamic`: `PT_DYNAMIC` SCE, modulos, librerias y simbolos NID.
 //! - `image_plan`: plano de memoria virtual desde los `PT_LOAD`.
+//! - `memory_map`: mapeo virtual real en Windows (VirtualAlloc/VirtualProtect),
+//!   copia de segmentos SELF, relocalizacion RELA/JMPREL y enlace HLE por NID.
 
 pub mod elf64;
 pub mod image_plan;
+pub mod memory_map;
 pub mod sce_dynamic;
 pub mod self_container;
 

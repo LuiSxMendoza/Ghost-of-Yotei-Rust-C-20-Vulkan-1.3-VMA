@@ -7,7 +7,8 @@
 
 #pragma once
 
-#include <vulkan/vulkan.h>
+// Usamos volk en lugar de <vulkan/vulkan.h> para respetar VK_NO_PROTOTYPES.
+#include <volk.h>
 
 #include <cstdint>
 #include <filesystem>

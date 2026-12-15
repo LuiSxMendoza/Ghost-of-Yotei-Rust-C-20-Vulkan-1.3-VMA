@@ -1,3 +1,10 @@
+// Implementacion del backend Vulkan 1.3 + VMA + volk para yotei-vk.
+//
+// Todos los puntos de entrada Vulkan se resuelven dinamicamente mediante volk
+// (VK_NO_PROTOTYPES): volkInitialize() carga vulkan-1.dll, volkLoadInstance()
+// carga las funciones de instancia/WSI y volkLoadDevice() enlaza las funciones
+// de dispositivo sin pasar por el trampoline del loader en el hot path.
+
 #include "gpu-vk/vk_context.hpp"
 
 #include <vk_mem_alloc.h>
@@ -6,7 +13,6 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
-#include <sstream>
 
 namespace yotei::gpu {
 
@@ -20,6 +26,7 @@ std::string vk_result_name(VkResult r) {
         case VK_EVENT_SET: return "VK_EVENT_SET";
         case VK_EVENT_RESET: return "VK_EVENT_RESET";
         case VK_INCOMPLETE: return "VK_INCOMPLETE";
+        case VK_SUBOPTIMAL_KHR: return "VK_SUBOPTIMAL_KHR";
         case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
         case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
         case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
@@ -80,6 +87,13 @@ bool VkContext::initialize(const VkContextConfig& config) {
     last_error_.clear();
     validation_message_count_ = 0;
 
+    // volkInitialize() carga vulkan-1.dll dinamicamente sin enlazar vulkan-1.lib.
+    const VkResult vr = volkInitialize();
+    if (vr != VK_SUCCESS) {
+        last_error_ = "volkInitialize fallo (vulkan-1.dll no disponible): " + vk_result_name(vr);
+        return false;
+    }
+
     if (!create_instance(config)) return false;
     if (!pick_physical_device()) return false;
     if (!create_device_and_queues()) return false;
@@ -94,8 +108,19 @@ bool VkContext::create_instance(const VkContextConfig& config) {
     validation_enabled_ = want_validation;
 
     std::vector<const char*> layers;
-    std::vector<const char*> extensions;
+    std::vector<const char*> base_extensions;
 
+    // Extensiones WSI Win32 para crear VkSurfaceKHR cuando enable_surface esta activo.
+    surface_enabled_ = false;
+    if (config.enable_surface &&
+        has_instance_extension(VK_KHR_SURFACE_EXTENSION_NAME) &&
+        has_instance_extension(VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) {
+        base_extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        base_extensions.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+        surface_enabled_ = true;
+    }
+
+    std::vector<const char*> extensions = base_extensions;
     if (want_validation) {
         layers.push_back("VK_LAYER_KHRONOS_validation");
         if (has_instance_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
@@ -122,13 +147,13 @@ bool VkContext::create_instance(const VkContextConfig& config) {
 
     VkResult r = vkCreateInstance(&ci, nullptr, &instance_);
     if (r != VK_SUCCESS) {
-        // Si la capa de validacion falla por cualquier motivo, reintenta sin ella.
+        // Si la capa de validacion falla, reintenta conservando las extensiones WSI.
         if (want_validation) {
             validation_enabled_ = false;
             ci.enabledLayerCount = 0;
             ci.ppEnabledLayerNames = nullptr;
-            ci.enabledExtensionCount = 0;
-            ci.ppEnabledExtensionNames = nullptr;
+            ci.enabledExtensionCount = static_cast<std::uint32_t>(base_extensions.size());
+            ci.ppEnabledExtensionNames = base_extensions.empty() ? nullptr : base_extensions.data();
             r = vkCreateInstance(&ci, nullptr, &instance_);
         }
         if (r != VK_SUCCESS) {
@@ -136,6 +161,9 @@ bool VkContext::create_instance(const VkContextConfig& config) {
             return false;
         }
     }
+
+    // volkLoadInstance() resuelve todos los punteros de instancia y extensiones (KHR_surface, debug_utils...).
+    volkLoadInstance(instance_);
 
     if (validation_enabled_) {
         setup_debug_messenger();
@@ -216,6 +244,7 @@ bool VkContext::pick_physical_device() {
         VkPhysicalDeviceProperties props{};
         int score = std::numeric_limits<int>::min();
         bool discrete = false;
+        bool supports_swapchain = false;
         bool supports_descriptor_buffer = false;
         bool supports_memory_budget = false;
     };
@@ -256,6 +285,7 @@ bool VkContext::pick_physical_device() {
         }
 
         c.discrete = (c.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        c.supports_swapchain = has_device_extension(dev, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         c.supports_descriptor_buffer = has_device_extension(dev, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
         c.supports_memory_budget = has_device_extension(dev, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
@@ -263,6 +293,7 @@ bool VkContext::pick_physical_device() {
         if (c.discrete) score += 1000;
         else if (c.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 500;
         else score += 100;
+        if (surface_enabled_ && c.supports_swapchain) score += 200;
         if (c.supports_descriptor_buffer) score += 100;
         if (c.supports_memory_budget) score += 50;
         score += static_cast<int>(std::min<std::uint32_t>(c.props.deviceID % 100, 99));
@@ -284,16 +315,14 @@ bool VkContext::pick_physical_device() {
     discrete_gpu_ = best->discrete;
     api_major_ = VK_API_VERSION_MAJOR(best->props.apiVersion);
     api_minor_ = VK_API_VERSION_MINOR(best->props.apiVersion);
+    swapchain_enabled_ = surface_enabled_ && best->supports_swapchain;
     descriptor_buffer_enabled_ = best->supports_descriptor_buffer;
     memory_budget_enabled_ = best->supports_memory_budget;
 
-    // Si la extension VK_EXT_memory_budget no existe, no se puede consultar
-    // presupuesto real: se usara el fallback del 85% de la VRAM local.
     return true;
 }
 
 bool VkContext::create_device_and_queues() {
-    // Consulta familias de cola.
     std::uint32_t family_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &family_count, nullptr);
     if (family_count == 0) {
@@ -377,8 +406,11 @@ bool VkContext::create_device_and_queues() {
         queue_cis.push_back(qci);
     }
 
-    // Extensiones de dispositivo: dynamicamente segun soporte.
+    // Extensiones de dispositivo: habilitadas dinamicamente segun soporte.
     std::vector<const char*> device_extensions;
+    if (swapchain_enabled_) {
+        device_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    }
     if (descriptor_buffer_enabled_) {
         device_extensions.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
     }
@@ -402,7 +434,6 @@ bool VkContext::create_device_and_queues() {
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f12;
 
-    // Features de extensiones habilitadas.
     VkPhysicalDeviceDescriptorBufferFeaturesEXT db_features{};
     db_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
     db_features.descriptorBuffer = VK_TRUE;
@@ -419,11 +450,14 @@ bool VkContext::create_device_and_queues() {
     dci.enabledExtensionCount = static_cast<std::uint32_t>(device_extensions.size());
     dci.ppEnabledExtensionNames = device_extensions.empty() ? nullptr : device_extensions.data();
 
-    VkResult r = vkCreateDevice(physical_device_, &dci, nullptr, &device_);
+    const VkResult r = vkCreateDevice(physical_device_, &dci, nullptr, &device_);
     if (r != VK_SUCCESS) {
         last_error_ = "vkCreateDevice fallo: " + vk_result_name(r);
         return false;
     }
+
+    // volkLoadDevice() enlaza los punteros de funcion directamente sobre el VkDevice.
+    volkLoadDevice(device_);
 
     dynamic_rendering_enabled_ = true;
     synchronization2_enabled_ = true;
@@ -444,11 +478,18 @@ bool VkContext::create_device_and_queues() {
 }
 
 bool VkContext::create_allocator() {
+    // VMA con VMA_STATIC_VULKAN_FUNCTIONS=0 y VMA_DYNAMIC_VULKAN_FUNCTIONS=1:
+    // recibe los resolutores dinamicos cargados por volk.
+    VmaVulkanFunctions vma_funcs{};
+    vma_funcs.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+    vma_funcs.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+
     VmaAllocatorCreateInfo aci{};
     aci.vulkanApiVersion = VK_API_VERSION_1_3;
     aci.physicalDevice = physical_device_;
     aci.device = device_;
     aci.instance = instance_;
+    aci.pVulkanFunctions = &vma_funcs;
     aci.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
     if (memory_budget_enabled_) {
         aci.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
@@ -464,8 +505,6 @@ bool VkContext::create_allocator() {
 }
 
 bool VkContext::query_memory_budget() {
-    // Suma VRAM local (DEVICE_LOCAL) de todos los heaps; fallback 85% si no hay
-    // VK_EXT_memory_budget.
     VkPhysicalDeviceMemoryProperties mem_props{};
     vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props);
 
@@ -504,11 +543,41 @@ bool VkContext::query_memory_budget() {
     }
 
     if (!got_budget) {
-        // Fallback conservador: 85% de la VRAM local para no agotar el heap.
         vram_budget_mb_ = (vram_total_mb_ * 85ULL) / 100ULL;
         vram_usage_mb_ = 0;
     }
     return true;
+}
+
+void VkContext::wait_idle() const noexcept {
+    if (device_ != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(device_);
+    }
+}
+
+std::optional<std::uint32_t> VkContext::find_present_queue_family(VkSurfaceKHR surface) const noexcept {
+    if (physical_device_ == VK_NULL_HANDLE || surface == VK_NULL_HANDLE || !surface_enabled_) {
+        return std::nullopt;
+    }
+
+    // Prioriza la cola Graphics si ya soporta presentacion sobre la superficie.
+    VkBool32 supported = VK_FALSE;
+    if (vkGetPhysicalDeviceSurfaceSupportKHR(physical_device_, families_.graphics, surface, &supported) == VK_SUCCESS &&
+        supported == VK_TRUE) {
+        return families_.graphics;
+    }
+
+    std::uint32_t family_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &family_count, nullptr);
+    for (std::uint32_t i = 0; i < family_count; ++i) {
+        if (i == families_.graphics) continue;
+        supported = VK_FALSE;
+        if (vkGetPhysicalDeviceSurfaceSupportKHR(physical_device_, i, surface, &supported) == VK_SUCCESS &&
+            supported == VK_TRUE) {
+            return i;
+        }
+    }
+    return std::nullopt;
 }
 
 void VkContext::shutdown() noexcept {
@@ -538,6 +607,8 @@ void VkContext::shutdown() noexcept {
     api_major_ = 1;
     api_minor_ = 0;
     validation_enabled_ = false;
+    surface_enabled_ = false;
+    swapchain_enabled_ = false;
     descriptor_buffer_enabled_ = false;
     memory_budget_enabled_ = false;
     dynamic_rendering_enabled_ = false;

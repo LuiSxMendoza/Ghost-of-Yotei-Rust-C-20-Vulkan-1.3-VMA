@@ -1,40 +1,16 @@
-# SESION_ACTUAL — pizarra viva (máx. 60 líneas)
+# SESION_ACTUAL — punto de partida limpio (inicio de Fase 3)
 
-> Pizarra limpia de la sesión/fase actualn en el cierre limpio de Fase 1 (`pre-v0.02`). **Nunca debe inflarse.** Los hechos permanentes viven en `ESTADO_PROYECTO.md`, no aquí.
+> Memoria viva acotada (**máx. 60 líneas**). La Fase 2 cerró limpia con todas las puertas en verde (`23` tests Rust, build limpio, `3` frames presentados, `0` warnings de validación Vulkan y `SMOKE TEST OK`).
 
-## Propósito de la sesión actual
+## Estado actual al iniciar Fase 3
 
-Iniciar **Fase 2** tras el cierre limpio de Fase 1 (`pre-v0.02`): HLE inicial (`libSceAgc` primero), swapchain y `volk` (plan en `SIGUIENTE_PASO.md`).
-
-## Mapa de fases activas
-
-| Fase | Nombre | Estado |
-| --- | --- | --- |
-| **Fase 0** | Reconocimiento (solo lectura del árbol del juego) | **Completada** (`docs/phase0_recon.md`) |
-| **Fase 1** | Loader SELF/ELF + tabla dinámica SCE | **Completada** (`docs/phase1_loader_report.md`) |
-| **Fase 2** | HLE inicial + swapchain + volk | **Activa / siguiente** (`SIGUIENTE_PASO.md`) |
-| **Fase 3** | Shader lifter RDNA2 -> SPIR-V + pipeline cache en 3 etapas | Pendiente |
-| **Fase 4** | ABI SysV/Win64 + TLS + VEH | Pendiente |
-
-## Qué está activo en este momento
-
-- Esperando arranque de Fase 2 en nueva sesión (sin tareas cerradas de Fase 0 ni Fase 1).
-- Pizarra reseteada desde cero en el cierre limpio §1.5; contador `Compactaciones: 0/4 | Ciclo: 1`.
-
-## Datos clave vigentes para Fase 2
-
-- `eboot.bin`: 116,6 MiB virtuales (span `0x74A4268`), 5 `PT_LOAD`, RELA 209.790, JMPREL 715, `PT_TLS` 392 B.
-- `PT_SCE_PROC_PARAM`: entry_count 5 (`+0x0C`), **SDK 9.04** (`0x09040001` en `+0x10`).
-- Top imports: libc 138 · libkernel 109 · libSceAgc 71 · libSceAmpr 60.
-
-## Probado y visto
-
-- (Limpio: pendiente de iniciar Fase 2.)
-
-## Descartado (con motivo)
-
-- **No cargar `libc.prx` en LLE todavía:** pospuesto a Fase 4 hasta cubrir `libkernel` en HLE y el ABI SysV/Win64 (requiere aplicar 2.888 RELA y proveer 117 imports).
-
-## Regla de mantenimiento
-
-Al **cerrar fase** (cierre limpio §1.5): migrar hechos permanentes a `ESTADO_PROYECTO.md`, reescribir esta pizarra desde cero, generar `Reporte fin de Fase.MD` (ignorado) y dejar el contador en `0/4`. Máximo 60 líneas siempre.
+- **Rama:** `master` · **Versión base etiquetada:** `pre-v0.02` (Fase 2 commiteada en local; push/tag pendientes de aprobación explícita).
+- **Lo que ya funciona end-to-end:**
+  - Backend Vulkan 1.3 + VMA + `volk` (`vulkan-sdk-1.4.363.0`, sin `vulkan-1.lib`), ventana Win32 `1280x720` (`--window` opcional) y swapchain Vulkan 1.3 Dynamic Rendering + `synchronization2`.
+  - Mapeo virtual en Windows (`rust/loader/src/memory_map.rs`) de `eboot.bin`: reserva `122.355.712 B` (`64 KiB` aligned), copia los `5 PT_LOAD` y limpia BSS, aplica `209.666` `R_X86_64_RELATIVE`, `121` `R_X86_64_64`, `3` `R_X86_64_GLOB_DAT` y `715` `JMPREL`, aplica `VirtualProtect` por segmento y libera con `VirtualFree` en `Drop`.
+  - Catálogo completo de 721 NIDs en `docs/phase2_nid_catalog.md` y despachador HLE (`rust/hle/src/dispatcher.rs`) con `244` NIDs registrados (`70` handlers implementados) en `libSceAgc`, `libSceAgcDriver`, `libScePsml`, `libSceVideoOut` y `libkernel`.
+- **Lo que NO está hecho todavía (objetivo de Fase 3):**
+  - Trampolines individuales por entrada `JMPREL` que conviertan la convención de llamada System V AMD64 (PS5: `rdi, rsi, rdx, rcx, r8, r9`) a Windows x64 (`rcx, rdx, r8, r9` + shadow space) e invoquen `HleDispatcher::dispatch_nid` con el `(módulo, nid)` real de cada slot.
+  - Inicialización de `PT_TLS` (`392 B`) y salto controlado o ejecución inicial de `.init_array` / `e_entry` (`0x70`) en entorno acotado.
+  - Expansión de `rust/shader-lifter` con más instrucciones RDNA2 y primer envío real de command buffers `libSceAgc`/`libSceAgcDriver` hacia Vulkan 1.3.
+- **Plan detallado:** ver `SIGUIENTE_PASO.md`.
