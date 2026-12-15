@@ -140,13 +140,35 @@ popd
 exit /b 1
 
 :vulkan_ok
+rem ---------------------------------------------------------------------------
+rem 2.5) Redireccion de caches y temporales a disco H: (protege disco C:)
+rem ---------------------------------------------------------------------------
+rem Si existe la unidad H:\, creamos la carpeta aislada _yotei_vk_cache con
+rem runtime/ (pipelines.vkcache), build_tmp/ (TEMP/TMP para MSVC/Cargo) y
+rem cargo_target/ (CARGO_TARGET_DIR) sin tocar Data\, SHA-256.txt ni el .pkg.
+rem Nota: usamos goto en vez de bloque (...) para expandir %YOTEI_CACHE_ROOT%
+rem correctamente sin requerir DelayedExpansion.
+if not exist "H:\." goto :after_h_redirect
+set "YOTEI_CACHE_ROOT=H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache"
+if not exist "%YOTEI_CACHE_ROOT%" mkdir "%YOTEI_CACHE_ROOT%"
+if not exist "%YOTEI_CACHE_ROOT%\runtime" mkdir "%YOTEI_CACHE_ROOT%\runtime"
+if not exist "%YOTEI_CACHE_ROOT%\build_tmp" mkdir "%YOTEI_CACHE_ROOT%\build_tmp"
+if not exist "%YOTEI_CACHE_ROOT%\cargo_target" mkdir "%YOTEI_CACHE_ROOT%\cargo_target"
+set "TEMP=%YOTEI_CACHE_ROOT%\build_tmp"
+set "TMP=%YOTEI_CACHE_ROOT%\build_tmp"
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%YOTEI_CACHE_ROOT%\cargo_target"
+if not defined YOTEI_CACHE_DIR set "YOTEI_CACHE_DIR=%YOTEI_CACHE_ROOT%\runtime"
+:after_h_redirect
+
 echo [build] cmake : %CMAKE%
 echo [build] ninja : %NINJA%
 echo [build] cargo : %CARGO%
 echo [build] VULKAN_SDK: %VULKAN_SDK%
+if defined CARGO_TARGET_DIR echo [build] CARGO_TARGET_DIR: %CARGO_TARGET_DIR%
+if defined TEMP echo [build] TEMP/TMP  : %TEMP%
 
 rem ---------------------------------------------------------------------------
-rem 3) Configurar CMake + Ninja si no existe build\build.ninja (o cambio de tipo)
+rem 3) Configurar CMake + Ninja si no existe build\build.ninja (o cambio de tipo/target)
 rem ---------------------------------------------------------------------------
 set "NEED_CONFIGURE=0"
 if not exist "build\build.ninja" set "NEED_CONFIGURE=1"
@@ -155,12 +177,20 @@ if "%NEED_CONFIGURE%"=="1" goto :configure_decision
 set "CACHED_TYPE="
 for /f "tokens=2 delims==" %%T in ('findstr /B /C:"CMAKE_BUILD_TYPE:STRING=" "build\CMakeCache.txt"') do set "CACHED_TYPE=%%T"
 if /I not "%CACHED_TYPE%"=="%CONFIG%" set "NEED_CONFIGURE=1"
+set "CACHED_CARGO_TARGET="
+if exist "build\.cargo_target_dir" set /p CACHED_CARGO_TARGET=<"build\.cargo_target_dir"
+if /I not "%CACHED_CARGO_TARGET%"=="%CARGO_TARGET_DIR%" set "NEED_CONFIGURE=1"
 
 :configure_decision
 if not "%NEED_CONFIGURE%"=="1" goto :build_step
 echo [build] Configurando CMake ^(Ninja, %CONFIG%^)...
 "%CMAKE%" -S "%ROOT%" -B "%ROOT%\build" -G Ninja -DCMAKE_BUILD_TYPE=%CONFIG% -DCMAKE_MAKE_PROGRAM="%NINJA%"
 if errorlevel 1 goto :fail
+if defined CARGO_TARGET_DIR (
+  > "build\.cargo_target_dir" <nul set /p="%CARGO_TARGET_DIR%"
+) else (
+  if exist "build\.cargo_target_dir" del /q "build\.cargo_target_dir"
+)
 
 rem ---------------------------------------------------------------------------
 rem 4) Compilar
@@ -182,7 +212,8 @@ rem 6) Smoke test opcional (--run)
 rem ---------------------------------------------------------------------------
 if not "%RUN_SMOKE%"=="1" goto :success
 if not exist "%ROOT%\build\yotei_vk.exe" goto :missing_exe
-echo [build] Ejecutando smoke test: build\yotei_vk.exe
+if not defined VK_LOADER_LAYERS_DISABLE set "VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS"
+echo [build] Ejecutando smoke test: build\yotei_vk.exe (VK_LOADER_LAYERS_DISABLE=%VK_LOADER_LAYERS_DISABLE%)
 "%ROOT%\build\yotei_vk.exe"
 if errorlevel 1 goto :fail
 goto :success

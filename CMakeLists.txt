@@ -61,8 +61,18 @@ find_program(CARGO_EXECUTABLE cargo
   REQUIRED
   HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{CARGO_HOME}/bin")
 
+# Redireccion de CARGO_TARGET_DIR: si existe la variable de entorno
+# CARGO_TARGET_DIR (por ejemplo en H:\...\_yotei_vk_cache\cargo_target),
+# enlazamos yotei_core.lib desde alli para evitar llenar el disco C:.
+if(DEFINED ENV{CARGO_TARGET_DIR} AND NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
+  file(TO_CMAKE_PATH "$ENV{CARGO_TARGET_DIR}" YOTEI_CARGO_TARGET_DIR)
+else()
+  set(YOTEI_CARGO_TARGET_DIR "${CMAKE_SOURCE_DIR}/target")
+endif()
+message(STATUS "yotei-vk CARGO_TARGET_DIR: ${YOTEI_CARGO_TARGET_DIR}")
+
 set(YOTEI_RUST_LIB
-  "$<IF:$<CONFIG:Debug>,${CMAKE_SOURCE_DIR}/target/debug/yotei_core.lib,${CMAKE_SOURCE_DIR}/target/release/yotei_core.lib>")
+  "$<IF:$<CONFIG:Debug>,${YOTEI_CARGO_TARGET_DIR}/debug/yotei_core.lib,${YOTEI_CARGO_TARGET_DIR}/release/yotei_core.lib>")
 set(YOTEI_RUST_HEADER "${CMAKE_SOURCE_DIR}/cpp/include/yotei_core.h")
 
 file(GLOB_RECURSE YOTEI_RUST_SOURCES CONFIGURE_DEPENDS

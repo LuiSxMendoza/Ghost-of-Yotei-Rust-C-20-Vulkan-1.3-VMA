@@ -7,7 +7,8 @@ Compactaciones: 0/4 | Ciclo: 1
 > **Proyecto:** runtime híbrido Rust + C++20 + Vulkan 1.3 + VMA (Windows x64).
 > **Versión actual:** `pre-v0.04` · **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
 > **Push:** solo gobernado con aprobación explícita (§5).
-> **Juego (SOLO LECTURA ESTRICTA):** `H:\PC Ports Rooms\PS5\Ghost of Yotei\`
+> **Juego (SOLO LECTURA ESTRICTA):** `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\` + `SHA-256.txt` + `.pkg` original.
+> **Cachés y temporales autorizados:** `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`runtime/`, `build_tmp/`, `cargo_target/`).
 
 ---
 
@@ -61,7 +62,9 @@ Antes de cerrar fase o publicar release:
 
 Estas reglas no son negociables y prevalecen sobre cualquier atajo:
 
-- **a) Solo lectura estricta sobre `H:\PC Ports Rooms\PS5\Ghost of Yotei\`.** Nunca crear, modificar, borrar, renombrar ni mover nada dentro de esa ruta (ni siquiera archivos temporales, caches o logs). Toda inspección se hace abriendo en lectura.
+- **a) Solo lectura estricta sobre los archivos del juego en `H:\PC Ports Rooms\PS5\Ghost of Yotei\`:**
+  - **PROHIBIDO** modificar, escribir, crear, borrar, renombrar o mover nada dentro de `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, ni tocar `SHA-256.txt` ni el archivo `.pkg` original. Toda inspección sobre el juego se realiza exclusivamente en modo de lectura.
+  - **Carpeta autorizada de escritura para cachés y temporales de `yotei-vk`:** únicamente `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (con subcarpetas aisladas `runtime/`, `build_tmp/` y `cargo_target/`).
 - **b) Ningún commit sin pasar las tres puertas:** `cargo test --workspace`, compilación limpia con `scripts/build.cmd` y smoke test de `yotei_vk.exe` con **código de salida 0** y **0 warnings/errores de `VK_LAYER_KHRONOS_validation`**.
 - **c) Toda sonda temporal de diagnóstico debe etiquetarse claramente** (p. ej. `// [SONDA TEMPORAL] ...`) y **limpiarse antes de cerrar la fase**. No debe quedar código de sondeo en el árbol.
 - **d) Push y tags gobernados:** ningún agente puede ejecutar `git push` ni crear tags por iniciativa propia; solo se permite tras aprobación explícita del usuario/coordinador y siguiendo el flujo de §5.

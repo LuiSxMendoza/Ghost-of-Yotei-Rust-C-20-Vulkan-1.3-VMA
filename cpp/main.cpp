@@ -22,6 +22,7 @@
 #include "yotei_core.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -33,7 +34,11 @@
 
 namespace {
 
-std::optional<std::string> read_game_data_dir_from_local_config(const std::filesystem::path& config_path) {
+// Lee una clave tipo TOML simple (`clave = "valor"`) desde local_config.toml.
+// Compartido entre game_data_dir y cache_dir para evitar duplicar el parser.
+std::optional<std::string> read_value_from_local_config(
+    const std::filesystem::path& config_path,
+    std::string_view target_key) {
     std::ifstream in(config_path);
     if (!in) return std::nullopt;
 
@@ -48,7 +53,7 @@ std::optional<std::string> read_game_data_dir_from_local_config(const std::files
 
         std::string key = line.substr(0, eq);
         while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
-        if (key != "game_data_dir") continue;
+        if (key != target_key) continue;
 
         std::string value = line.substr(eq + 1);
         const auto vfirst = value.find_first_not_of(" \t\r\n");
@@ -69,6 +74,32 @@ std::optional<std::string> read_game_data_dir_from_local_config(const std::files
         if (!value.empty()) return value;
     }
     return std::nullopt;
+}
+
+// Resuelve el directorio de cache en tiempo de ejecucion con prioridad:
+//   1) Variable de entorno YOTEI_CACHE_DIR (permite override en CI/scripts).
+//   2) Clave `cache_dir` en local_config.toml (ej. carpeta aislada en disco H:).
+//   3) Fallback local `"cache"`.
+std::filesystem::path resolve_cache_dir() {
+#if defined(_MSC_VER)
+    char* env_buf = nullptr;
+    std::size_t env_len = 0;
+    if (_dupenv_s(&env_buf, &env_len, "YOTEI_CACHE_DIR") == 0 && env_buf != nullptr) {
+        std::string env_val(env_buf);
+        std::free(env_buf);
+        if (!env_val.empty()) {
+            return std::filesystem::path(env_val);
+        }
+    }
+#else
+    if (const char* env_val = std::getenv("YOTEI_CACHE_DIR"); env_val != nullptr && env_val[0] != '\0') {
+        return std::filesystem::path(env_val);
+    }
+#endif
+    if (const auto from_cfg = read_value_from_local_config("local_config.toml", "cache_dir")) {
+        return std::filesystem::path(*from_cfg);
+    }
+    return std::filesystem::path("cache");
 }
 
 const char* vk_format_label(VkFormat format) noexcept {
@@ -118,14 +149,18 @@ int main(int argc, char** argv) {
     std::string game_root;
     if (cli_game_root.has_value()) {
         game_root = *cli_game_root;
-    } else if (const auto from_cfg = read_game_data_dir_from_local_config("local_config.toml")) {
+    } else if (const auto from_cfg = read_value_from_local_config("local_config.toml", "game_data_dir")) {
         game_root = *from_cfg;
     } else {
         game_root = ".";
     }
 
+    const std::filesystem::path cache_dir = resolve_cache_dir();
+    const std::filesystem::path pipeline_cache_path = (cache_dir / "pipelines.vkcache").lexically_normal();
+
     std::cout << "=== yotei_vk bootstrap smoke test ===\n";
     std::cout << "Game root: " << game_root << "\n";
+    std::cout << "Cache dir: " << cache_dir.lexically_normal().string() << "\n";
     std::cout << "Window mode: " << (keep_window_open ? "interactive (--window)" : "smoke (3 frames)") << "\n";
 
 #ifdef NDEBUG
@@ -174,19 +209,31 @@ int main(int argc, char** argv) {
 
     // 2) Pipeline cache versionada por ABI ("YVKC") y Etapa 1: ColdPrecompile
     //    ANTES de crear la ventana Win32 para maximizar hits de disco.
+    //    Garantizamos que existan los directorios padres antes de inicializar.
+    std::error_code cache_dir_ec;
+    if (!pipeline_cache_path.parent_path().empty()) {
+        std::filesystem::create_directories(pipeline_cache_path.parent_path(), cache_dir_ec);
+        if (cache_dir_ec) {
+            std::cerr << "[ERROR] No se pudo crear el directorio de cache ("
+                      << pipeline_cache_path.parent_path().string() << "): "
+                      << cache_dir_ec.message() << "\n";
+            vk.shutdown();
+            return 1;
+        }
+    }
     const std::uint64_t lifter_abi = yotei_lifter_abi_hash();
     yotei::vk_cache::PipelineCacheManager pipeline_cache;
     if (!pipeline_cache.initialize(
             vk.physical_device(),
             vk.device(),
-            std::filesystem::path("cache") / "pipelines.vkcache",
+            pipeline_cache_path,
             lifter_abi,
             4)) {
         std::cerr << "[ERROR] PipelineCacheManager::initialize: " << pipeline_cache.last_error() << "\n";
         vk.shutdown();
         return 1;
     }
-    std::cout << "Pipeline cache: cache/pipelines.vkcache"
+    std::cout << "Pipeline cache: " << pipeline_cache.cache_file().string()
               << (pipeline_cache.loaded_from_disk()
                       ? " (YVKC hit: " + std::to_string(pipeline_cache.loaded_bytes()) + " bytes)"
                       : (pipeline_cache.invalidated_by_abi() ? " (invalidated by ABI/GPU -> rebuilt)" : " (new)"))
@@ -449,7 +496,8 @@ int main(int argc, char** argv) {
     std::cout << "[Stage 3: AsyncBackground] completed=" << pipeline_cache.completed_async_jobs()
               << " pending=" << pipeline_cache.pending_async_jobs() << "\n";
     std::cout << "Pipeline cache saved: " << (cache_saved ? "yes" : "no")
-              << " (" << pipeline_cache.saved_bytes() << " bytes)\n";
+              << " (" << pipeline_cache.saved_bytes() << " bytes) -> "
+              << pipeline_cache.cache_file().string() << "\n";
     if (!cache_saved || pipeline_cache.saved_bytes() <= 36) {
         std::cerr << "[ERROR] PipelineCacheManager::save: " << pipeline_cache.last_error() << "\n";
         cleanup_all();
