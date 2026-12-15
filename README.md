@@ -1,10 +1,27 @@
 # yotei-vk
 
-**Versión actual:** `pre-v0.04` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
+**Versión actual:** `pre-v0.05` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
 
 Runtime de portabilidad híbrido de investigación técnica para ejecutar binarios y assets de **Ghost of Yotei** (PS5, `PPSA26344`) en PC Windows x64.
 
 > Proyecto independiente de ingeniería inversa y emulación, **sin afiliación** con Sony Interactive Entertainment ni Sucker Punch Productions. No incluye ni distribuye activos, claves ni binarios de juegos comerciales. Todo el trabajo se realiza en modo **solo lectura** sobre la copia del juego del usuario.
+
+---
+
+## Estado Actual y Progreso de Arranque
+
+| Área | Semáforo | Estado real (`pre-v0.05`) |
+| --- | --- | --- |
+| **¿Bootea el juego?** | Sonda controlada (`--boot-probe`) | No llega a intro/menús todavía; ejecuta salto real controlado en `e_entry` (`0x70`) bajo `VehGuard` y recorre `41` llamadas HLE antes de parar sin crash. |
+| **Ventana y Render** | Activo (`--window`) | Win32 `1280x720`, Vulkan 1.3 + `volk` + Dynamic Rendering + caché `YVKC` en 3 etapas (`ColdPrecompile`, `LoadingScreen`, `AsyncBackground`). |
+| **Shaders RDNA2 -> SPIR-V** | Prototipo validado | Traduce y dibuja geometría RDNA2 real validada con `spirv-val --target-env vulkan1.3` (pendiente conectar shaders de `all_shaders.xpps`). |
+| **Carga de `eboot.bin`** | En RAM y parcheado | `5` `PT_LOAD` (`116.6 MiB`), `209.666` `RELA`, permisos combinados por página y `715/715` `JMPREL` conectados a thunks W^X. |
+| **CPU / ABI / TLS / VEH** | Puente operativo | Trampolines Win64 <-> SysV, `PT_TLS` Variant II (`392 B`), emulación `FS:` con signo (TCB positivo y `PT_TLS` negativo) y recuperación determinista VEH. |
+| **HLE / LLE (`libc.prx`)** | En progreso | `246` NIDs / `72` handlers HLE (`6` módulos); `sce_module/libc.prx` diagnosticado para LLE (pendientes `3` `R_X86_64_DTPMOD64` y `70` NIDs). |
+
+**Qué hace hoy:** presenta frames reales en `--window` con shaders RDNA2 traducidos al vuelo y ejecuta en `--boot-probe` el prólogo CRT real de `eboot.bin` desde `0x70`, superando `41` llamadas HLE (incluyendo inicialización de mutexes `scePthreadMutexattrInit` / `scePthreadMutexInit` / `scePthreadMutexattrDestroy`).
+
+**Hasta dónde arranca y qué lo detiene:** se detiene de forma controlada en `rip_offset=0x167348c` (`mov [rax], rcx` con `RAX=0x0`) porque un fallback de `libc` devolvió puntero nulo. Siguiente hito (Fase 5): cubrir los NIDs faltantes de `libc`/`libkernel`, soportar `R_X86_64_DTPMOD64` para LLE de `libc.prx` y seguir avanzando el arranque.
 
 ---
 
@@ -92,7 +109,8 @@ scripts\build.cmd --run
 | Fase 1 | Completada | Loader SELF/ELF + tabla dinámica SCE (NIDs) en `rust/loader` (corte `pre-v0.02`). |
 | Fase 2 | Completada | HLE inicial (721 NIDs catalogados, `HleDispatcher` 244 NIDs / 70 handlers) + swapchain Vulkan 1.3 + `volk` + mapeo virtual `eboot.bin` (corte `pre-v0.03`). |
 | Fase 3 | Completada | Traductor RDNA2 -> SPIR-V 1.6 + pipeline cache `YVKC` en 3 etapas + primer draw real (corte `pre-v0.04`). |
-| Fase 4 | Siguiente | ABI SysV/Win64 + TLS `fs`/`gs` + VEH + puentes `JMPREL` -> HLE. |
+| Fase 4 | Completada | ABI SysV/Win64 + TLS `fs`/`gs` + VEH + puentes `JMPREL` -> HLE + primer salto controlado a `e_entry` (corte `pre-v0.05`). |
+| Fase 5 | Siguiente | Cobertura HLE de `libc`/`libkernel`, `R_X86_64_DTPMOD64` para LLE de `libc.prx` y continuidad desde `0x167348c`. |
 
 ---
 

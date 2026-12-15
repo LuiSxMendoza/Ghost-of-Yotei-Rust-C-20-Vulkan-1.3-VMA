@@ -2,6 +2,43 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.05] - 2026-12-15
+
+Quinto corte: almacenamiento en disco `H:`, capa ABI SysV AMD64 <-> Win64 + TLS + VEH, enlace vivo de `715` slots `JMPREL`, primer salto real controlado a `e_entry` (`0x70`) con `41` llamadas HLE, diagnóstico LLE de `sce_module/libc.prx` y nueva sección de estado de arranque en `README.md`.
+
+### Almacenamiento en disco `H:` (`ca9dd06`)
+
+- Redirección de `pipelines.vkcache` (`22.088` B), temporales `TEMP`/`TMP` y `CARGO_TARGET_DIR` hacia `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`runtime/`, `build_tmp/`, `cargo_target/`), manteniendo solo lectura estricta sobre `Data/`, `SHA-256.txt` y el `.pkg` original.
+
+### Capa ABI SysV AMD64 <-> Win64, TLS y VEH (`0d0f93e`, `9d0e8c8`)
+
+- `AbiTrampolinePool` con thunks W^X Win64 <-> SysV AMD64 (preserva `RDI`/`RSI`/`XMM6..15`, despachador común con *shadow space* y `call_sysv_on_stack` sobre pila invitada dedicada).
+- `TlsContext` Variante II desde `PT_TLS` real de `eboot.bin` (`filesz=92`, `memsz=392`, `fs:[0x28]=0x594F5445495F474F`) con validación de offsets `FS:` con signo (`[tls_start .. tcb+512)`).
+- `VehGuard` con emulación `FS:` con signo (offsets positivos TCB y negativos `PT_TLS`), detección determinista de `syscall` `0F 05` vía trampa `INT3` (en Windows x64 no genera excepción), parada controlada por límite HLE y recuperación sin crash vía `RtlRestoreContext`.
+
+### Enlace vivo `JMPREL`, HLE y primer salto real a `e_entry`
+
+- `715/715` GOT `JMPREL` parcheadas con thunks W^X; `libSceSysmodule` agregado (`246` NIDs registrados / `72` handlers implementados en `6` módulos).
+- `--boot-probe` ejecuta `e_entry` (`0x70`) bajo `VehGuard` + `TlsContext` + thunks con bloque `entryParams` alineado a 16 B y pila invitada de `256 KiB` + guarda: `41` llamadas HLE (incluyendo `scePthreadMutexattrInit`, `scePthreadMutexInit` y `scePthreadMutexattrDestroy`) hasta parada controlada en `rip_offset=0x167348c` (`mov [rax], rcx` con `RAX=0x0`) por un fallback de `libc` que devolvió puntero nulo.
+- `--boot-probe` imprime además los primeros `32` bytes de `DT_INIT` (`0x10`) y `e_entry` (`0x70`), traza HLE completa (`YoteiSlotTraceEntry`), contadores `FS:` TCB/`PT_TLS` y punto forense de detención.
+
+### Diagnóstico LLE de `sce_module/libc.prx` (`docs/phase4_abi_boot_report.md`)
+
+- `5` `PT_LOAD`, `e_entry=0x0`, `PT_TLS` `384/1128/16`, `2.882` `R_X86_64_RELATIVE`, `3` `GLOB_DAT`, `3` `R_X86_64_DTPMOD64` pendientes y `46/116` NIDs cubiertos (`70` faltantes).
+
+### Correcciones técnicas (`BLOQUEOS_SUPERADOS.md` `BLK-007`..`BLK-009`)
+
+- Fix ABI `{0x49, 0xB8}` en el despachador común SysV->Win64 (el literal decimal `{49, 0xB8}` emitía `xor`).
+- Combinación OR de permisos `PT_LOAD` por página en `rust/loader/src/memory_map.rs`, evitando la degradación de la página `0x6fc8000` compartida entre `PT_LOAD[7]` y `PT_LOAD[8]`.
+
+### Documentación y gobernanza
+
+- Nueva sección `"Estado Actual y Progreso de Arranque"` en `README.md` y obligación de actualizarla en cada release en `AGENTS.md` §5.
+
+### Verificación
+
+- **32/32 tests de Rust en verde**, autotests ABI/TLS/VEH deterministas OK, **3 frames Vulkan 1.3** con **0 warnings** de validación (`SMOKE TEST OK`, exit code `0`) y `--boot-probe` con `BOOT PROBE OK` (exit code `0`, `41` llamadas HLE, parada controlada en `0x167348c`).
+
 ## [pre-v0.04] - 2026-12-15
 
 Cuarto corte: traductor real RDNA2 (GFX10.3) -> IR SSA -> SPIR-V 1.6, caché de pipelines en 3 etapas con cabecera versionada `YVKC`, primer dibujo real en Vulkan 1.3 Dynamic Rendering y reporte de reconocimiento de shaders.
