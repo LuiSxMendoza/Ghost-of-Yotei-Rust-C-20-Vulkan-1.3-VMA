@@ -294,6 +294,9 @@ mod tests {
         assert_eq!(disp.state.slot_trace.len(), 1);
         assert_eq!(disp.state.slot_trace[0].0, 0);
         assert_eq!(disp.state.slot_trace[0].2, "g8cM39EUZ6o");
+        assert_eq!(disp.state.slot_trace_detailed.len(), 1);
+        assert_eq!(disp.state.slot_trace_detailed[0].symbol_name, "sceSysmoduleLoadModule");
+        assert_eq!(disp.state.slot_trace_detailed[0].args6[0], 1);
 
         // Limite de despachos HLE: al alcanzar max_hle_calls se bloquea el siguiente.
         let before = disp.total_dispatches();
@@ -304,5 +307,10 @@ mod tests {
         assert!(disp.state.hle_call_limit_reached);
         assert!(blocked.used_fallback);
         assert_eq!(blocked.value, 0);
+        // La llamada bloqueada queda registrada como ultima entrada de la traza.
+        assert_eq!(
+            disp.state.slot_trace_detailed.last().map(|e| e.slot_index),
+            Some(2)
+        );
     }
 }

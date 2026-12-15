@@ -123,6 +123,72 @@ std::size_t emit_win64_to_sysv_thunk(std::vector<std::uint8_t>& out) {
     return start;
 }
 
+// Emite el thunk Win64 -> SysV AMD64 sobre pila invitada dedicada:
+//   uint64_t call_sysv_on_stack(const void* rcx_target,
+//                               const SysvCallArgs* rdx_args,
+//                               uint64_t r8_guest_stack_top)
+// `r8_guest_stack_top` debe estar alineado a 16 B; el thunk empuja los dos
+// argumentos de pila SysV y ejecuta `call`, de modo que el invitado entra con
+// RSP % 16 == 8 (convencion SysV AMD64). Al retornar el invitado se recupera la
+// pila del host y los registros no volatiles de Win64 antes de volver al llamador.
+std::size_t emit_win64_to_sysv_stack_thunk(std::vector<std::uint8_t>& out) {
+    const std::size_t start = out.size();
+
+    emit_u8(out, 0x55);                         // push rbp (RSP%16 == 0)
+    out.insert(out.end(), {0x48, 0x89, 0xE5});  // mov rbp, rsp
+    emit_u8(out, 0x53);                         // push rbx
+    emit_u8(out, 0x56);                         // push rsi
+    emit_u8(out, 0x57);                         // push rdi
+    out.insert(out.end(), {0x41, 0x54});        // push r12
+    out.insert(out.end(), {0x41, 0x55});        // push r13
+    out.insert(out.end(), {0x41, 0x56});        // push r14
+    out.insert(out.end(), {0x41, 0x57});        // push r15 (7 pushes -> RSP%16 == 8)
+    out.insert(out.end(), {0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00}); // sub rsp, 168
+    for (int xmm = 6; xmm <= 15; ++xmm) {
+        emit_movdqu_rsp(out, xmm, static_cast<std::uint32_t>((xmm - 6) * 16), true);
+    }
+
+    // Guardamos la pila del host en R15 (callee-saved en SysV y Win64) para
+    // recuperarla cuando el invitado retorne. R10=target, R11=args, R8=stack_top.
+    out.insert(out.end(), {0x49, 0x89, 0xE7}); // mov r15, rsp
+    out.insert(out.end(), {0x49, 0x89, 0xCA}); // mov r10, rcx
+    out.insert(out.end(), {0x49, 0x89, 0xD3}); // mov r11, rdx
+    out.insert(out.end(), {0x4C, 0x89, 0xC4}); // mov rsp, r8 (pila invitada)
+
+    // Argumentos de pila SysV: arg7 ([r11+56]) y arg6 ([r11+48]).
+    out.insert(out.end(), {0x41, 0xFF, 0x73, 0x38}); // push qword ptr [r11 + 56]
+    out.insert(out.end(), {0x41, 0xFF, 0x73, 0x30}); // push qword ptr [r11 + 48]
+
+    // Registros de argumentos System V AMD64.
+    out.insert(out.end(), {0x49, 0x8B, 0x3B});       // mov rdi, [r11 + 0]
+    out.insert(out.end(), {0x49, 0x8B, 0x73, 0x08}); // mov rsi, [r11 + 8]
+    out.insert(out.end(), {0x49, 0x8B, 0x53, 0x10}); // mov rdx, [r11 + 16]
+    out.insert(out.end(), {0x49, 0x8B, 0x4B, 0x18}); // mov rcx, [r11 + 24]
+    out.insert(out.end(), {0x4D, 0x8B, 0x43, 0x20}); // mov r8,  [r11 + 32]
+    out.insert(out.end(), {0x4D, 0x8B, 0x4B, 0x28}); // mov r9,  [r11 + 40]
+
+    out.insert(out.end(), {0x31, 0xC0});       // xor eax, eax
+    out.insert(out.end(), {0x41, 0xFF, 0xD2}); // call r10
+
+    // Retorno del invitado: volvemos a la pila del host y restauramos Win64.
+    out.insert(out.end(), {0x4C, 0x89, 0xFC}); // mov rsp, r15
+    for (int xmm = 6; xmm <= 15; ++xmm) {
+        emit_movdqu_rsp(out, xmm, static_cast<std::uint32_t>((xmm - 6) * 16), false);
+    }
+    out.insert(out.end(), {0x48, 0x81, 0xC4, 0xA8, 0x00, 0x00, 0x00}); // add rsp, 168
+    out.insert(out.end(), {0x41, 0x5F}); // pop r15
+    out.insert(out.end(), {0x41, 0x5E}); // pop r14
+    out.insert(out.end(), {0x41, 0x5D}); // pop r13
+    out.insert(out.end(), {0x41, 0x5C}); // pop r12
+    emit_u8(out, 0x5F);                  // pop rdi
+    emit_u8(out, 0x5E);                  // pop rsi
+    emit_u8(out, 0x5B);                  // pop rbx
+    emit_u8(out, 0x5D);                  // pop rbp
+    emit_u8(out, 0xC3);                  // ret
+
+    return start;
+}
+
 // Emite el despachador comun SysV AMD64 -> Win64 para todos los slots JMPREL.
 // Al entrar desde el thunk del slot: EAX = slot_index, RSP % 16 == 8.
 // Reserva 88 bytes = 32B shadow space Win64 + 48B array args6 + 8B alineamiento -> RSP % 16 == 0.
@@ -146,8 +212,11 @@ std::size_t emit_common_sysv_to_win64_dispatcher(
     // [rsp + 0..31] queda intacto como shadow space obligatorio de 32 bytes de Win64.
     out.insert(out.end(), {0x89, 0xC1});                   // mov ecx, eax
     out.insert(out.end(), {0x48, 0x8D, 0x54, 0x24, 0x20}); // lea rdx, [rsp + 32]
-    out.insert(out.end(), {0x49, 0xB8});                   // mov r8, imm64
+    out.insert(out.end(), {0x49, 0xB8});                   // mov r8, imm64 (user_ctx)
     emit_u64(out, reinterpret_cast<std::uint64_t>(user_ctx));
+    // R9 = puntero a la ranura de la pila del invitado con su direccion de retorno.
+    // Tras `sub rsp, 88`, esa ranura esta en `[rsp + 88]` (0x58).
+    out.insert(out.end(), {0x4C, 0x8D, 0x4C, 0x24, 0x58}); // lea r9, [rsp + 0x58]
     out.insert(out.end(), {0x48, 0xB8});                   // mov rax, imm64
     emit_u64(out, reinterpret_cast<std::uint64_t>(bridge_fn));
     out.insert(out.end(), {0xFF, 0xD0});                   // call rax
@@ -181,6 +250,9 @@ bool AbiTrampolinePool::initialize(
     code.reserve(256 + static_cast<std::size_t>(slot_count) * kSlotThunkStride);
 
     const std::size_t win64_to_sysv_off = emit_win64_to_sysv_thunk(code);
+    while ((code.size() & 0xF) != 0) emit_u8(code, 0xCC);
+
+    const std::size_t win64_to_sysv_stack_off = emit_win64_to_sysv_stack_thunk(code);
     while ((code.size() & 0xF) != 0) emit_u8(code, 0xCC);
 
     const std::size_t common_off = emit_common_sysv_to_win64_dispatcher(code, bridge_fn, user_ctx);
@@ -226,6 +298,8 @@ bool AbiTrampolinePool::initialize(
     exec_size_ = alloc_bytes;
     slot_count_ = slot_count;
     win64_to_sysv_fn_ = reinterpret_cast<Win64ToSysvThunkFn>(mem + win64_to_sysv_off);
+    win64_to_sysv_stack_fn_ =
+        reinterpret_cast<Win64ToSysvStackThunkFn>(mem + win64_to_sysv_stack_off);
     slot_table_base_ = mem + slots_off;
     return true;
 }
@@ -238,6 +312,7 @@ void AbiTrampolinePool::shutdown() {
     exec_size_ = 0;
     slot_count_ = 0;
     win64_to_sysv_fn_ = nullptr;
+    win64_to_sysv_stack_fn_ = nullptr;
     slot_table_base_ = nullptr;
 }
 
@@ -248,6 +323,16 @@ std::uint64_t AbiTrampolinePool::call_sysv(
         return 0;
     }
     return win64_to_sysv_fn_(sysv_target, &args);
+}
+
+std::uint64_t AbiTrampolinePool::call_sysv_on_stack(
+    const void* sysv_target,
+    const SysvCallArgs& args,
+    std::uint64_t stack_top) const {
+    if (win64_to_sysv_stack_fn_ == nullptr || sysv_target == nullptr || stack_top == 0) {
+        return 0;
+    }
+    return win64_to_sysv_stack_fn_(sysv_target, &args, stack_top);
 }
 
 std::uint64_t AbiTrampolinePool::slot_trampoline_addr(std::uint32_t slot_index) const noexcept {

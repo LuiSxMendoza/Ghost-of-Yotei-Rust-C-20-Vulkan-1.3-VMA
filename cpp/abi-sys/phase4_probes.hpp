@@ -19,13 +19,19 @@ struct SlotBridgeContext {
     YoteiRuntime* runtime = nullptr;
     std::uint64_t dispatch_count = 0;
     std::uint64_t last_value = 0;
+    /// Si es true, al alcanzar `max_hle_calls` se solicita una parada controlada
+    /// de `VehGuard` (en lugar de devolver 0 y continuar en el invitado).
+    bool stop_on_hle_limit = false;
 };
 
 /// Callback Win64 invocado por el despachador comun SysV -> Win64 cuando el
 /// codigo invitado llama a un slot `JMPREL` (via thunk W^X del pool).
+/// `guest_rsp` es la direccion en la pila del invitado donde reside la direccion
+/// de retorno del `call` del invitado (`[guest_rsp]` = RIP de retorno).
 std::uint64_t __cdecl jmprel_slot_bridge(std::uint32_t slot_index,
                                          const std::uint64_t* args6,
-                                         void* user_ctx);
+                                         void* user_ctx,
+                                         std::uint64_t guest_rsp);
 
 /// Ejecuta las pruebas deterministas de ABI/TLS/VEH. Devuelve true si pasan todas.
 bool run_phase4_abi_self_tests();

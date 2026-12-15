@@ -80,11 +80,31 @@ std::uint64_t __cdecl live_thunk_callback(void* user_ctx) {
     return ctx->pool->call_sysv(reinterpret_cast<const void*>(addr), args);
 }
 
+struct EntryCallCtx {
+    const AbiTrampolinePool* pool = nullptr;
+    std::uint64_t entry_abs = 0;
+    std::uint64_t entry_params = 0;
+    std::uint64_t stack_top = 0;
+};
+
+std::uint64_t __cdecl entry_call_callback(void* user_ctx) {
+    auto* ec = static_cast<EntryCallCtx*>(user_ctx);
+    if (ec == nullptr || ec->pool == nullptr || ec->entry_abs == 0) {
+        return 0;
+    }
+    SysvCallArgs a{};
+    a.rdi = ec->entry_params; // RDI = puntero al bloque entryParams
+    a.rsi = 0;                // RSI = 0 (reservado/aux)
+    return ec->pool->call_sysv_on_stack(
+        reinterpret_cast<const void*>(ec->entry_abs), a, ec->stack_top);
+}
+
 } // namespace
 
 std::uint64_t __cdecl jmprel_slot_bridge(std::uint32_t slot_index,
                                          const std::uint64_t* args6,
-                                         void* user_ctx) {
+                                         void* user_ctx,
+                                         std::uint64_t guest_rsp) {
     auto* ctx = static_cast<SlotBridgeContext*>(user_ctx);
     if (ctx == nullptr) {
         return 0;
@@ -113,6 +133,27 @@ std::uint64_t __cdecl jmprel_slot_bridge(std::uint32_t slot_index,
     }
     ctx->dispatch_count += 1;
     ctx->last_value = value;
+
+    // Si el despacho fue bloqueado por alcanzar `max_hle_calls` durante el salto
+    // real a `e_entry`, solicitamos una parada controlada del VEH en el call-site
+    // del invitado (direccion de retorno en `[guest_rsp]`), conservando los
+    // registros SysV del invitado para el informe forense.
+    if (ctx->stop_on_hle_limit) {
+        bool limit_reached = false;
+        if (yotei_runtime_hle_limit_reached(ctx->runtime, &limit_reached) == YoteiStatus::Ok &&
+            limit_reached) {
+            VehGuard* guard = VehGuard::current();
+            if (guard != nullptr) {
+                guard->set_pending_guest_context(args6, guest_rsp);
+                std::uint64_t guest_return = 0;
+                if (guest_rsp != 0) {
+                    std::memcpy(&guest_return, reinterpret_cast<const void*>(guest_rsp),
+                                sizeof(guest_return));
+                }
+                guard->request_hle_limit_stop(guest_return);
+            }
+        }
+    }
     return value;
 }
 
@@ -246,6 +287,54 @@ bool run_phase4_abi_self_tests() {
         const std::uint64_t emulated_fs_count = guard.report().fs_emulated_count;
         const std::uint64_t emulated_fs_offset = guard.report().last_fs_offset;
 
+        // Desplazamiento negativo real de `FS:` (Variante II x86-64 ELF ABI):
+        // `mov rax, qword ptr fs:[rbx - 0x10]` con RBX=0 lee un slot dentro de
+        // `.tdata/.tbss`, situado inmediatamente por debajo del TCB. En Windows x64
+        // FS base = 0, por lo que el hardware provoca AV en 0xFFFFFFFFFFFFFFF0 y el
+        // VEH debe decodificar el disp8 con signo (int8_t) y validarlo contra
+        // `[tls_start .. TCB)`.
+        const std::vector<std::uint8_t> fs_neg_wrapper = {
+            0x53,                         // push rbx (RBX es callee-saved en Win64)
+            0x48, 0x31, 0xDB,             // xor rbx, rbx
+            0x64, 0x48, 0x8B, 0x43, 0xF0, // mov rax, qword ptr fs:[rbx - 0x10]
+            0x5B,                         // pop rbx
+            0xC3                          // ret
+        };
+        std::uint64_t neg_expected = 0xCAFEBABE11223344ULL;
+        if (!tls.write_fs_u64(-0x10, neg_expected) ||
+            !tls.read_fs_u64(-0x10, neg_expected)) {
+            std::cerr << "[ERROR] TlsContext: no se pudo preparar fs:[-0x10]\n";
+            ok = false;
+        }
+        void* fs_neg_page = emit_exec_page(fs_neg_wrapper, err);
+        if (fs_neg_page == nullptr) {
+            std::cerr << "[ERROR] emit_exec_page FS negativo: " << err << "\n";
+            guard.uninstall();
+            tls.shutdown();
+            return false;
+        }
+        guard.reset_report();
+        std::uint64_t fs_neg_result = 0;
+        const bool fs_neg_ok = guard.execute_guarded(&fs_canary_callback, fs_neg_page, fs_neg_result);
+        if (!fs_neg_ok || fs_neg_result != neg_expected ||
+            guard.report().fs_emulated_tls_count != 1 ||
+            guard.report().fs_emulated_tcb_count != 0 ||
+            guard.report().last_fs_signed_offset != -0x10 ||
+            guard.report().last_fs_offset != static_cast<std::uint64_t>(-0x10)) {
+            std::cerr << "[ERROR] VehGuard FS negativo: ok=" << fs_neg_ok
+                      << " result=0x" << std::hex << fs_neg_result << " esperado=0x" << neg_expected
+                      << std::dec << " tls=" << guard.report().fs_emulated_tls_count
+                      << " tcb=" << guard.report().fs_emulated_tcb_count
+                      << " last_signed=" << guard.report().last_fs_signed_offset << "\n";
+            ok = false;
+        } else {
+            std::cout << "FS:[-0x10] -> PT_TLS Variante II OK (tls_count="
+                      << guard.report().fs_emulated_tls_count << ", tcb_count="
+                      << guard.report().fs_emulated_tcb_count << ", valor=0x"
+                      << std::hex << fs_neg_result << std::dec << ")\n";
+        }
+        free_exec_page(fs_neg_page);
+
         // Fallo hardware no recuperable: ejecutar_guarded debe recuperar y retornar false.
         std::uint64_t fault_result = 0;
         guard.reset_report();
@@ -260,6 +349,47 @@ bool run_phase4_abi_self_tests() {
                       << "\n";
             ok = false;
         }
+
+        // `syscall` (0F 05) dentro de execute_guarded: en Windows x64 el opcode es
+        // valido en user-mode y NO genera excepcion, por lo que lo armamos como
+        // trampa `INT3` para detenernos de forma determinista justo antes de el.
+        // El VEH debe reconocerlo explicitamente como VehStopReason::Syscall.
+        const std::vector<std::uint8_t> syscall_code = {
+            0x0F, 0x05, // syscall
+            0xC3        // ret (no alcanzado)
+        };
+        void* syscall_page = emit_exec_page(syscall_code, err);
+        if (syscall_page == nullptr) {
+            std::cerr << "[ERROR] emit_exec_page syscall: " << err << "\n";
+            guard.uninstall();
+            tls.shutdown();
+            return false;
+        }
+        guard.reset_report();
+        std::string trap_err;
+        if (!guard.arm_syscall_trap(reinterpret_cast<std::uint64_t>(syscall_page), trap_err)) {
+            std::cerr << "[ERROR] arm_syscall_trap: " << trap_err << "\n";
+            free_exec_page(syscall_page);
+            guard.uninstall();
+            tls.shutdown();
+            return false;
+        }
+        std::uint64_t syscall_result = 0;
+        const bool syscall_normal =
+            guard.execute_guarded(&fs_canary_callback, syscall_page, syscall_result);
+        if (syscall_normal || !guard.report().fault_recovered ||
+            !guard.report().is_syscall ||
+            guard.report().stop_reason != VehStopReason::Syscall) {
+            std::cerr << "[ERROR] VehGuard syscall: normal=" << syscall_normal
+                      << " recovered=" << guard.report().fault_recovered
+                      << " is_syscall=" << guard.report().is_syscall
+                      << " reason=" << static_cast<int>(guard.report().stop_reason) << "\n";
+            ok = false;
+        } else {
+            std::cout << "VEH: syscall 0F 05 detectado y recuperado OK (rip_offset=0x"
+                      << std::hex << guard.report().fault_rip_offset << std::dec << ")\n";
+        }
+        free_exec_page(syscall_page);
 
         if (ok) {
             std::cout << "TLS: TCB=0x" << std::hex << tls.tcb_address()
@@ -460,7 +590,7 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
         return false;
     }
     std::cout << "  Entry point (e_entry): 0x" << std::hex << report.entry_point_absolute << std::dec
-              << " (sin salto nativo; ejecucion acotada via thunks HLE)\n";
+              << " (se ejecutara bajo VEH + TLS + thunks HLE)\n";
     std::cout << "  Despachos HLE vivos: " << report.hle_dispatches
               << " (traza=" << report.slot_trace_entries
               << ", limite_alcanzado=" << (report.hle_call_limit_reached ? "si" : "no")
@@ -488,6 +618,209 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
     } else {
         std::cout << "  libc.prx LLE: no disponible (status " << static_cast<int>(libc_st) << ")\n";
     }
+
+    // 5) Salto real controlado a `e_entry` (`base + 0x70`) bajo VEH + TLS + thunks.
+    //    Volcamos antes los primeros 32 bytes de `DT_INIT` (`0x10`) y `e_entry` (`0x70`).
+    const std::uint64_t base_abs = report.entry_point_absolute >= 0x70
+                                       ? report.entry_point_absolute - 0x70
+                                       : 0;
+    guard.set_guest_base(base_abs);
+    std::uint8_t init_bytes[32] = {};
+    std::uint8_t entry_bytes[32] = {};
+    std::size_t init_read = 0;
+    std::size_t entry_read = 0;
+    yotei_runtime_read_eboot_bytes(runtime, 0x10, init_bytes, sizeof(init_bytes), &init_read);
+    yotei_runtime_read_eboot_bytes(runtime, 0x70, entry_bytes, sizeof(entry_bytes), &entry_read);
+    auto hex_dump = [](const std::uint8_t* b, std::size_t n) {
+        std::string s;
+        static const char* kHex = "0123456789abcdef";
+        for (std::size_t i = 0; i < n; ++i) {
+            s.push_back(kHex[(b[i] >> 4) & 0xF]);
+            s.push_back(kHex[b[i] & 0xF]);
+            if (i + 1 < n) s.push_back(' ');
+        }
+        return s;
+    };
+    std::cout << "  DT_INIT (0x10) 32 B: " << hex_dump(init_bytes, init_read) << "\n";
+    std::cout << "  e_entry (0x70) 32 B: " << hex_dump(entry_bytes, entry_read) << "\n";
+
+    // Construimos el bloque `entryParams` que `_start` de PS5/FreeBSD espera en RDI:
+    // en FreeBSD/PS5 el punto de entrada no recibe `argc` en RSI como SysV clasico;
+    // recibe en RDI un puntero a un bloque `{ argc, argv, envp, auxv }` alineado a 16 B.
+    // Layout: [0]=argc (1), [8]=argv ptr, [16]=envp ptr, [24]=auxv ptr (par 0,0).
+    // Emitimos el bloque y las cadenas en una pagina RW; la pila invitada dedicada
+    // (256 KiB + pagina de guarda) se aloca con VirtualAlloc.
+    struct EntryParamsBlock {
+        std::uint64_t argc;
+        std::uint64_t argv;
+        std::uint64_t envp;
+        std::uint64_t auxv;
+        char argv0[16];
+        std::uint64_t argv_arr[2];
+        std::uint64_t envp_arr[1];
+        std::uint64_t auxv_arr[2];
+    };
+    auto* ep_page = static_cast<EntryParamsBlock*>(
+        VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (ep_page == nullptr) {
+        std::cerr << "[ERROR] boot-probe: VirtualAlloc entryParams fallo\n";
+        pool.shutdown();
+        guard.uninstall();
+        tls.shutdown();
+        return false;
+    }
+    std::memset(ep_page, 0, sizeof(EntryParamsBlock));
+    ep_page->argc = 1;
+    std::memcpy(ep_page->argv0, "eboot.bin", 10); // incluye terminador NUL
+    ep_page->argv_arr[0] = reinterpret_cast<std::uint64_t>(ep_page->argv0);
+    ep_page->argv_arr[1] = 0;
+    ep_page->envp_arr[0] = 0;
+    ep_page->auxv_arr[0] = 0;
+    ep_page->auxv_arr[1] = 0;
+    ep_page->argv = reinterpret_cast<std::uint64_t>(ep_page->argv_arr);
+    ep_page->envp = reinterpret_cast<std::uint64_t>(ep_page->envp_arr);
+    ep_page->auxv = reinterpret_cast<std::uint64_t>(ep_page->auxv_arr);
+
+    // Pila dedicada del invitado: 256 KiB (64 paginas) + 1 pagina de guarda inferior
+    // (PAGE_NOACCESS) para detectar desbordamientos de pila dentro del VEH.
+    constexpr std::size_t kGuestStackPages = 64;
+    constexpr std::size_t kPageSize = 4096;
+    const std::size_t stack_total = (kGuestStackPages + 1) * kPageSize;
+    auto* stack_raw = static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, stack_total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (stack_raw == nullptr) {
+        std::cerr << "[ERROR] boot-probe: VirtualAlloc pila invitada fallo\n";
+        VirtualFree(ep_page, 0, MEM_RELEASE);
+        pool.shutdown();
+        guard.uninstall();
+        tls.shutdown();
+        return false;
+    }
+    DWORD old_guard = 0;
+    VirtualProtect(stack_raw, kPageSize, PAGE_NOACCESS, &old_guard);
+    // Extremo alto de la pila invitada alineado a 16 B: el thunk empuja los dos
+    // argumentos de pila SysV (16 B) y ejecuta `call`, de modo que `e_entry` entra
+    // con RSP % 16 == 8 como exige la ABI System V AMD64.
+    std::uint64_t stack_top = reinterpret_cast<std::uint64_t>(stack_raw + stack_total);
+    stack_top &= ~static_cast<std::uint64_t>(0xF);
+
+    // Contexto para invocar `e_entry` con RDI=&entryParams, RSI=0 y pila dedicada.
+    EntryCallCtx entry_ctx{&pool, report.entry_point_absolute,
+                           reinterpret_cast<std::uint64_t>(ep_page), stack_top};
+    // Callback Win64 que cambia a la pila invitada y salta a `e_entry` con ABI SysV
+    // (RDI=&entryParams, RSI=0). Usamos el puente `call_sysv_on_stack` del pool para
+    // respetar la convencion SysV sobre la pila dedicada.
+    bridge_ctx.stop_on_hle_limit = true;
+    yotei_runtime_set_hle_call_limit(runtime, 64);
+    guard.reset_report();
+    guard.set_guest_base(base_abs);
+
+    std::uint64_t entry_ret = 0;
+    const bool entry_returned =
+        guard.execute_guarded(&entry_call_callback, &entry_ctx, entry_ret);
+
+    std::cout << "  Salto real a e_entry bajo VEH: "
+              << (entry_returned ? "retorno normal" : "parada recuperada") << "\n";
+
+    // Traza HLE completa en orden (indice, slot, modulo, NID, nombre, RDI/RSI, valor).
+    std::uint32_t trace_count = 0;
+    yotei_runtime_slot_trace_count(runtime, &trace_count);
+    std::cout << "  Traza HLE (" << trace_count << " entradas):\n";
+    for (std::uint32_t i = 0; i < trace_count; ++i) {
+        YoteiSlotTraceEntry te{};
+        if (yotei_runtime_slot_trace_entry(runtime, i, &te) == YoteiStatus::Ok) {
+            std::cout << "    [" << i << "] slot=" << te.slot_index
+                      << " " << te.module_utf8 << "::" << te.nid_utf8
+                      << " name=" << (te.symbol_utf8[0] ? te.symbol_utf8 : "(fallback)")
+                      << " rdi=0x" << std::hex << te.rdi << " rsi=0x" << te.rsi << std::dec
+                      << " -> 0x" << std::hex << te.value << std::dec
+                      << (te.used_fallback ? " [fallback]" : "") << "\n";
+        }
+    }
+
+    const VehFaultReport& fr = guard.report();
+    std::cout << "  FS: emuladas=" << fr.fs_emulated_count
+              << " (TCB positivos=" << fr.fs_emulated_tcb_count
+              << ", PT_TLS negativos=" << fr.fs_emulated_tls_count << ")\n";
+    std::cout << "  Punto de detencion: motivo=" << static_cast<int>(fr.stop_reason)
+              << " code=0x" << std::hex << fr.fault_code
+              << " rip=0x" << fr.fault_rip
+              << " offset=0x" << fr.fault_rip_offset
+              << " addr=0x" << fr.fault_address
+              << " is_syscall=" << (fr.is_syscall ? "si" : "no") << std::dec << "\n";
+    std::cout << "    bytes RIP: " << hex_dump(fr.instruction_bytes, fr.instruction_bytes_valid)
+              << "\n";
+    std::cout << "    RAX=0x" << std::hex << fr.rax << " RDI=0x" << fr.rdi
+              << " RSI=0x" << fr.rsi << " RDX=0x" << fr.rdx
+              << " RCX=0x" << fr.rcx << " R8=0x" << fr.r8
+              << " R9=0x" << fr.r9 << " RSP=0x" << fr.rsp << std::dec << "\n";
+
+    // Clasificacion forense del punto de parada respecto a la imagen mapeada:
+    // si el RIP cae en un `PT_LOAD` y que segmento es, y si la direccion fallida
+    // (en AV) cae dentro del span reservado o fuera de el.
+    std::uint32_t seg_count = 0;
+    std::uint64_t seg_span = 0;
+    if (yotei_runtime_load_segment_count(runtime, &seg_count, &seg_span) == YoteiStatus::Ok) {
+        const std::uint64_t rip_vaddr =
+            (base_abs != 0 && fr.fault_rip >= base_abs) ? (fr.fault_rip - base_abs) : 0;
+        const std::uint64_t addr_vaddr =
+            (base_abs != 0 && fr.fault_address >= base_abs) ? (fr.fault_address - base_abs) : 0;
+        std::cout << "    Imagen: base=0x" << std::hex << base_abs
+                  << " span_reservado=0x" << seg_span << std::dec
+                  << " segmentos=" << seg_count << "\n";
+        for (std::uint32_t i = 0; i < seg_count; ++i) {
+            YoteiLoadSegment seg{};
+            if (yotei_runtime_load_segment(runtime, i, &seg) != YoteiStatus::Ok) {
+                continue;
+            }
+            const bool rip_in = rip_vaddr >= seg.vaddr && rip_vaddr < seg.vaddr + seg.memsz;
+            const bool addr_in = fr.fault_address != 0 &&
+                                addr_vaddr >= seg.vaddr && addr_vaddr < seg.vaddr + seg.memsz;
+            std::cout << "      PT_LOAD[" << seg.index << "] vaddr=0x" << std::hex
+                      << seg.vaddr << " memsz=0x" << seg.memsz
+                      << " flags=R" << ((seg.flags & 4) ? "1" : "0")
+                      << "W" << ((seg.flags & 2) ? "1" : "0")
+                      << "X" << ((seg.flags & 1) ? "1" : "0")
+                      << std::dec << (rip_in ? "  <- RIP" : "")
+                      << (addr_in ? "  <- DIRECCION FALLIDA" : "") << "\n";
+        }
+        if (fr.fault_address != 0) {
+            const bool addr_in_image =
+                fr.fault_address >= base_abs && fr.fault_address < base_abs + seg_span;
+            std::cout << "    Direccion fallida " << (addr_in_image ? "DENTRO" : "FUERA")
+                      << " del span reservado de la imagen (offset=0x" << std::hex
+                      << addr_vaddr << ")" << std::dec << "\n";
+        }
+    }
+
+    // Diagnostico Fase 5 segun motivo de parada.
+    if (fr.is_syscall) {
+        std::cout << "  Fase 5: se requiere emulacion HLE de syscalls PS5/FreeBSD"
+                     " (tabla sysvec) para continuar desde el primer `syscall`.\n";
+    } else if (fr.stop_reason == VehStopReason::HleCallLimit) {
+        std::cout << "  Fase 5: ampliar cobertura HLE (70 NIDs pendientes de libc.prx) y"
+                     " ejecutar mas alla del limite de 64 llamadas HLE.\n";
+    } else if (fr.stop_reason == VehStopReason::Fault) {
+        if (fr.fault_address == 0) {
+            std::cout << "  Fase 5: el invitado desreferencia direccion nula en offset 0x" << std::hex
+                      << fr.fault_rip_offset << std::dec
+                      << " (RAX=0x" << std::hex << fr.rax << std::dec
+                      << "); causa probable: un fallback HLE sin implementar devolvio 0."
+                         " Ampliar cobertura HLE (70 NIDs pendientes de libc.prx) y"
+                         " emulacion de syscalls PS5/FreeBSD.\n";
+        } else {
+            std::cout << "  Fase 5: resolver el primer fallo en offset 0x" << std::hex
+                      << fr.fault_rip_offset << std::dec
+                      << " (direccion fallida 0x" << std::hex << fr.fault_address << std::dec
+                      << "; instruccion no soportada / acceso FS o GS fuera de rango).\n";
+        }
+    } else if (entry_returned) {
+        std::cout << "  Fase 5: e_entry retorno normalmente (retorno=0x" << std::hex
+                  << entry_ret << std::dec << "); continuar con DT_INIT y libc.prx.\n";
+    }
+
+    VirtualFree(stack_raw, 0, MEM_RELEASE);
+    VirtualFree(ep_page, 0, MEM_RELEASE);
 
     if (report.hle_dispatches < 2 || bridge_ctx.dispatch_count < 2) {
         std::cerr << "[ERROR] boot-probe: no se registraron despachos HLE vivos suficientes\n";

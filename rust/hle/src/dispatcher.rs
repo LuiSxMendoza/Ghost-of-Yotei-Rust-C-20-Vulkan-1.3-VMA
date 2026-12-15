@@ -8,6 +8,19 @@
 
 use std::collections::BTreeMap;
 
+/// Entrada detallada de la traza HLE por slot `JMPREL`.
+#[derive(Debug, Clone)]
+pub struct SlotTraceEntry {
+    pub slot_index: u32,
+    pub module: String,
+    pub nid: String,
+    pub symbol_name: String,
+    /// Argumentos SysV capturados (RDI, RSI, RDX, RCX, R8, R9).
+    pub args6: [u64; 6],
+    pub value: u64,
+    pub used_fallback: bool,
+}
+
 /// Estado ligero compartido entre los handlers HLE en Fase 2.
 #[derive(Debug, Clone)]
 pub struct HleRuntimeState {
@@ -26,6 +39,8 @@ pub struct HleRuntimeState {
     pub max_hle_calls: u64,
     /// Traza acotada de los ultimos despachos por slot (`(slot_index, modulo, nid, valor)`).
     pub slot_trace: Vec<(u32, String, String, u64)>,
+    /// Traza detallada en orden de llamada (nombre, argumentos RDI..R9, valor, fallback).
+    pub slot_trace_detailed: Vec<SlotTraceEntry>,
     /// Maximo de entradas retenidas en `slot_trace` (evita crecer sin limite).
     pub max_trace_entries: usize,
     /// `true` si se alcanzo `max_hle_calls` y se bloqueo un despacho adicional.
@@ -43,6 +58,7 @@ impl Default for HleRuntimeState {
             last_fallback: None,
             max_hle_calls: 0,
             slot_trace: Vec::new(),
+            slot_trace_detailed: Vec::new(),
             max_trace_entries: 64,
             hle_call_limit_reached: false,
         }
@@ -250,6 +266,27 @@ impl HleDispatcher {
     ) -> DispatchOutcome {
         if self.state.max_hle_calls > 0 && self.total_dispatches >= self.state.max_hle_calls {
             self.state.hle_call_limit_reached = true;
+            // Registra tambien la llamada bloqueada para conservar la traza forense
+            // completa hasta el punto exacto de parada (sin ejecutar el handler).
+            if self.state.slot_trace.len() < self.state.max_trace_entries {
+                let nid = normalize_nid(nid_or_full).to_owned();
+                self.state
+                    .slot_trace
+                    .push((slot_index, module.to_owned(), nid.clone(), 0));
+                let mut args6 = [0u64; 6];
+                for (i, slot) in args6.iter_mut().enumerate() {
+                    *slot = args.get(i).copied().unwrap_or(0);
+                }
+                self.state.slot_trace_detailed.push(SlotTraceEntry {
+                    slot_index,
+                    module: module.to_owned(),
+                    nid,
+                    symbol_name: String::new(),
+                    args6,
+                    value: 0,
+                    used_fallback: true,
+                });
+            }
             return DispatchOutcome {
                 value: 0,
                 used_fallback: true,
@@ -261,7 +298,20 @@ impl HleDispatcher {
             let nid = normalize_nid(nid_or_full).to_owned();
             self.state
                 .slot_trace
-                .push((slot_index, module.to_owned(), nid, outcome.value));
+                .push((slot_index, module.to_owned(), nid.clone(), outcome.value));
+            let mut args6 = [0u64; 6];
+            for (i, slot) in args6.iter_mut().enumerate() {
+                *slot = args.get(i).copied().unwrap_or(0);
+            }
+            self.state.slot_trace_detailed.push(SlotTraceEntry {
+                slot_index,
+                module: module.to_owned(),
+                nid,
+                symbol_name: outcome.symbol_name.to_owned(),
+                args6,
+                value: outcome.value,
+                used_fallback: outcome.used_fallback,
+            });
         }
         outcome
     }

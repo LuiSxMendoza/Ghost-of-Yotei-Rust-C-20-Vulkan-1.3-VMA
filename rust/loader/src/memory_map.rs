@@ -190,7 +190,24 @@ pub struct MappedImage {
     tls_align: u64,
     /// Tabla de slots `JMPREL` en el mismo orden en que se enlazaron (indice = slot_index).
     jmprel_slots: Vec<JmprelSlotInfo>,
+    /// Segmentos `PT_LOAD` mapeados (vaddr, memsz, flags) para diagnostico forense.
+    load_segments: Vec<LoadSegmentInfo>,
     pub stats: MemoryMapStats,
+}
+
+/// Segmento `PT_LOAD` mapeado en memoria virtual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadSegmentInfo {
+    /// Indice del segmento en la tabla de program headers.
+    pub index: u32,
+    /// Permisos ELF (R=4, W=2, X=1).
+    pub flags: u32,
+    /// Direccion virtual del segmento dentro del ELF.
+    pub vaddr: u64,
+    /// Tamano en memoria (`p_memsz`).
+    pub memsz: u64,
+    /// Tamano presente en el archivo (`p_filesz`).
+    pub filesz: u64,
 }
 
 impl MappedImage {
@@ -232,6 +249,11 @@ impl MappedImage {
     /// Tabla de slots `JMPREL` en orden de indice de slot.
     pub fn jmprel_slots(&self) -> &[JmprelSlotInfo] {
         &self.jmprel_slots
+    }
+
+    /// Segmentos `PT_LOAD` mapeados (vaddr, memsz, flags) para diagnostico forense.
+    pub fn load_segments(&self) -> &[LoadSegmentInfo] {
+        &self.load_segments
     }
 
     /// Direccion virtual absoluta del punto de entrada (`base_addr + e_entry`).
@@ -410,6 +432,7 @@ where
         tls_memsz: 0,
         tls_align: 0,
         jmprel_slots: Vec::new(),
+        load_segments: Vec::new(),
         stats: MemoryMapStats {
             mapped_base: base_ptr as usize as u64,
             reserved_bytes: reserved_u64,
@@ -567,31 +590,78 @@ where
     }
     mapped.jmprel_slots = jmprel_slots;
 
-    // 4) Aplicar permisos reales por segmento con `VirtualProtect`.
-    for (idx, ph) in analysis.elf.phdrs.iter().enumerate() {
+    // 4) Aplicar permisos reales por pagina combinando la union de flags de
+    //    todos los `PT_LOAD` que comparten pagina. Windows aplica proteccion a
+    //    granularidad de pagina: si dos segmentos comparten pagina (p.ej.
+    //    PT_LOAD[7] RW y PT_LOAD[8] metadatos con flags 0 en 0x6fc8000), el
+    //    ultimo `VirtualProtect` degradaba la pagina y rompia al primero.
+    const PAGE_SIZE: u64 = 0x1000;
+    let page_count = ((mapped.reserved_bytes as u64) / PAGE_SIZE) as usize;
+    let mut page_flags: Vec<Option<u32>> = vec![None; page_count];
+    for ph in analysis.elf.phdrs.iter() {
         if !ph.is_load() || ph.memsz == 0 {
             continue;
         }
-        let rel_start = (ph.vaddr - mapped.base_vaddr) as usize;
-        let protect = elf_flags_to_win32_protect(ph.flags);
+        let rel_start = ph.vaddr - mapped.base_vaddr;
+        let rel_end = rel_start + ph.memsz;
+        let first_page = (rel_start / PAGE_SIZE) as usize;
+        let last_page = (((rel_end + PAGE_SIZE - 1) / PAGE_SIZE) as usize).min(page_count);
+        for slot in page_flags
+            .iter_mut()
+            .take(last_page)
+            .skip(first_page)
+        {
+            *slot = Some(match *slot {
+                Some(existing) => existing | ph.flags,
+                None => ph.flags,
+            });
+        }
+    }
+    let mut idx_page = 0usize;
+    while idx_page < page_count {
+        let Some(flags) = page_flags[idx_page] else {
+            idx_page += 1;
+            continue;
+        };
+        let mut run_end = idx_page + 1;
+        while run_end < page_count && page_flags[run_end] == Some(flags) {
+            run_end += 1;
+        }
+        let protect = elf_flags_to_win32_protect(flags);
         #[cfg(windows)]
         unsafe {
             let mut old_protect: u32 = 0;
             let ok = VirtualProtect(
-                mapped.base_ptr.add(rel_start).cast::<c_void>(),
-                ph.memsz as usize,
+                mapped
+                    .base_ptr
+                    .add(idx_page * PAGE_SIZE as usize)
+                    .cast::<c_void>(),
+                (run_end - idx_page) * PAGE_SIZE as usize,
                 protect,
                 &mut old_protect,
             );
             if ok == 0 {
                 return Err(MemoryMapError::VirtualProtectFailed {
-                    load_index: idx,
-                    vaddr: ph.vaddr,
-                    size: ph.memsz,
+                    load_index: idx_page,
+                    vaddr: mapped.base_vaddr + idx_page as u64 * PAGE_SIZE,
+                    size: (run_end - idx_page) as u64 * PAGE_SIZE,
                 });
             }
         }
+        idx_page = run_end;
+    }
+    for (idx, ph) in analysis.elf.phdrs.iter().enumerate() {
+        if !ph.is_load() || ph.memsz == 0 {
+            continue;
+        }
         mapped.stats.protected_segments += 1;
+        mapped.load_segments.push(LoadSegmentInfo {
+            index: idx as u32,
+            flags: ph.flags,
+            vaddr: ph.vaddr,
+            memsz: ph.memsz,
+            filesz: ph.filesz,
+        });
     }
 
     Ok(mapped)

@@ -122,16 +122,42 @@ void* TlsContext::resolve_fs_offset(std::int64_t disp, std::size_t access_bytes)
         return nullptr;
     }
 
-    const auto base_addr = reinterpret_cast<std::uintptr_t>(block_base_);
-    const auto end_addr = base_addr + total_allocated_bytes_;
-    const auto tcb_addr = reinterpret_cast<std::int64_t>(tcb_ptr_);
+    // Variante II x86-64 ELF ABI: el registro FS apunta al TCB.
+    //   - disp < 0  -> variables `thread_local` en `.tdata`/`.tbss`, almacenadas
+    //                  inmediatamente antes del TCB: [tls_start .. TCB).
+    //   - disp >= 0 -> campos del TCB (self, DTV, canario fs:[0x28], errno).
+    // El desplazamiento se interpreta SIEMPRE con signo (int64_t) y se valida
+    // contra el rango completo [tls_start .. TCB + kTcbReserveBytes) para no salir
+    // nunca del bloque TLS reservado por VirtualAlloc.
+    const auto tls_start_addr = reinterpret_cast<std::uintptr_t>(tls_start_ptr_);
+    const auto block_end_addr = reinterpret_cast<std::uintptr_t>(block_base_) + total_allocated_bytes_;
 
-    if (disp < 0 && static_cast<std::uint64_t>(-disp) > static_cast<std::uint64_t>(tcb_addr)) {
-        return nullptr;
+    if (disp < 0) {
+        if (disp == INT64_MIN) {
+            return nullptr;
+        }
+        const auto back = static_cast<std::uint64_t>(-disp);
+        // Debe caber dentro de `.tdata + .tbss` sin cruzar el limite del TCB.
+        if (back < access_bytes || back > aligned_tls_bytes_) {
+            return nullptr;
+        }
+    } else {
+        const auto forward = static_cast<std::uint64_t>(disp);
+        if (forward > kTcbReserveBytes || access_bytes > kTcbReserveBytes - forward) {
+            return nullptr;
+        }
     }
 
-    const auto target_addr = static_cast<std::uintptr_t>(tcb_addr + disp);
-    if (target_addr < base_addr || target_addr > end_addr || access_bytes > (end_addr - target_addr)) {
+    const auto tcb_addr = reinterpret_cast<std::uintptr_t>(tcb_ptr_);
+    const std::uintptr_t target_addr =
+        (disp < 0)
+            ? (tcb_addr - static_cast<std::uintptr_t>(-disp))
+            : (tcb_addr + static_cast<std::uintptr_t>(disp));
+    const auto min_addr = tls_start_addr;
+    const auto max_addr = tcb_addr + kTcbReserveBytes;
+    if (target_addr < min_addr || target_addr > max_addr || target_addr > block_end_addr ||
+        access_bytes > block_end_addr - target_addr ||
+        target_addr > max_addr || access_bytes > max_addr - target_addr) {
         return nullptr;
     }
     return reinterpret_cast<void*>(target_addr);

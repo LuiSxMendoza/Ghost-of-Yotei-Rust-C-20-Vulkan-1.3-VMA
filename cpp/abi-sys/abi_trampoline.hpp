@@ -30,9 +30,12 @@ struct SysvCallArgs {
 
 /// Callback Win64 invocado cuando codigo PS5 (SysV) llama a un slot `JMPREL`.
 /// `args6` apunta a los 6 argumentos SysV capturados (RDI, RSI, RDX, RCX, R8, R9).
+/// `guest_rsp` es la direccion en la pila del invitado donde reside la direccion
+/// de retorno del `call` del invitado (`[guest_rsp]` = RIP de retorno en el invitado).
 using SlotBridgeFn = std::uint64_t (*)(std::uint32_t slot_index,
                                        const std::uint64_t* args6,
-                                       void* user_ctx);
+                                       void* user_ctx,
+                                       std::uint64_t guest_rsp);
 
 /// Pool ejecutable W^X (`PAGE_EXECUTE_READWRITE` durante emision -> `PAGE_EXECUTE_READ`)
 /// que aloja:
@@ -61,6 +64,12 @@ public:
     /// preservando RDI, RSI, RBX, RBP, R12..R15 y XMM6..XMM15 del llamador Win64.
     std::uint64_t call_sysv(const void* sysv_target, const SysvCallArgs& args) const;
 
+    /// Igual que `call_sysv`, pero ejecuta la llamada sobre una pila invitada
+    /// dedicada (`stack_top` alineado a 16 B) restaurando la pila del host al retornar.
+    std::uint64_t call_sysv_on_stack(const void* sysv_target,
+                                     const SysvCallArgs& args,
+                                     std::uint64_t stack_top) const;
+
     /// Devuelve la direccion ejecutable del trampolin correspondiente a `slot_index`.
     std::uint64_t slot_trampoline_addr(std::uint32_t slot_index) const noexcept;
 
@@ -76,11 +85,15 @@ public:
 
 private:
     using Win64ToSysvThunkFn = std::uint64_t (*)(const void* target, const SysvCallArgs* args);
+    using Win64ToSysvStackThunkFn = std::uint64_t (*)(const void* target,
+                                                      const SysvCallArgs* args,
+                                                      std::uint64_t stack_top);
 
     std::uint8_t* exec_page_ = nullptr;
     std::size_t exec_size_ = 0;
     std::uint32_t slot_count_ = 0;
     Win64ToSysvThunkFn win64_to_sysv_fn_ = nullptr;
+    Win64ToSysvStackThunkFn win64_to_sysv_stack_fn_ = nullptr;
     std::uint8_t* slot_table_base_ = nullptr;
 };
 

@@ -103,3 +103,27 @@
 - **Solución:** renombrado el campo a `VehFaultReport::fault_code` y añadido registro `build\.cargo_target_dir` en `scripts/build.cmd` más resolución `resolve_cache_dir()` (`YOTEI_CACHE_DIR` > `cache_dir` en `local_config.toml`) en `cpp/main.cpp`.
 - **Archivos afectados:** `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`, `scripts/build.cmd`, `CMakeLists.txt`, `cpp/main.cpp`.
 - **Verificación:** `cargo test --workspace` (32 tests), `scripts\build.cmd --run` y `build\yotei_vk.exe --boot-probe` completan con exit code 0 y 0 warnings de validación.
+
+### [BLK-008] `syscall` (`0F 05`) en Windows x64 no genera excepcion y `PT_LOAD[8]` degradaba pagina compartida de `PT_LOAD[7]`
+
+- **ID:** `BLK-008`
+- **Fecha:** 2026-12-15
+- **Categoria:** VEH / Windows x64 + Mapeador de segmentos (`VirtualProtect`)
+- **Commit:** (Fase 4)
+- **Sintoma:** (a) El autotest de `syscall` (`0F 05`) fallaba porque `execute_guarded` retornaba normal (`reason=4`, `is_syscall=0`): en Windows x64 el opcode `0F 05` es valido en user-mode y no lanza `ILLEGAL_INSTRUCTION`/`PRIV_INSTRUCTION`. (b) Tras corregirlo, el salto real a `e_entry` se detenia con AV falso en `offset 0x16b0b18` (`direccion fallida 0x6fc8b00`, dentro de `PT_LOAD[7]` RW).
+- **Causa raiz:** (a) `0F 05` ejecuta una llamada real al kernel de Windows sin excepcion. (b) `PT_LOAD[7]` (`vaddr=0x1dec000`, RW) y `PT_LOAD[8]` (`vaddr=0x6fc8d50`, flags `R0W0X0`) comparten la pagina `0x6fc8000`; el `VirtualProtect` de `PT_LOAD[8]` degradaba toda la pagina a `PAGE_READONLY` y rompia la escritura de `PT_LOAD[7]`.
+- **Solucion:** (a) `VehGuard::arm_syscall_trap` sobreescribe el byte `0x0F` con `0xCC` (`INT3`) y el VEH clasifica `EXCEPTION_BREAKPOINT` en direccion registrada como `VehStopReason::Syscall` publicando los bytes originales `0F 05`; el autotest arma la trampa antes de `execute_guarded`. (b) `memory_map.rs` combina los flags de todos los `PT_LOAD` que comparten pagina (OR) antes de aplicar `VirtualProtect` por rangos contiguos.
+- **Archivos afectados:** `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`, `rust/loader/src/memory_map.rs`, `rust/ffi/src/lib.rs`.
+- **Verificacion:** `scripts\build.cmd --run` (autotest `VEH: syscall 0F 05 detectado y recuperado OK`, 3 frames, 0 warnings, `SMOKE TEST OK`, exit 0) y `build\yotei_vk.exe --boot-probe` (`41` llamadas HLE, parada real en `offset 0x167348c`, `BOOT PROBE OK`, exit 0).
+
+### [BLK-009] `{49, 0xB8}` decimal en el despachador comun SysV->Win64 corrompia el stream (`xor` en vez de `REX.WB`)
+
+- **ID:** `BLK-009`
+- **Fecha:** 2026-12-15
+- **Categoria:** ABI Trampolines (`abi_trampoline.cpp`)
+- **Commit:** (Fase 4)
+- **Sintoma:** al invocar el thunk de un slot `JMPREL` se producia `EXCEPTION_ACCESS_VIOLATION` (`0xC0000005`).
+- **Causa raiz:** el literal `{49, 0xB8}` usaba 49 decimal (`0x31`, opcode `xor`) en lugar de `0x49` (`REX.WB`), corrompiendo la emision de `mov r8, imm64` del despachador comun.
+- **Solucion:** corregido a `{0x49, 0xB8}` en `emit_common_sysv_to_win64_dispatcher`.
+- **Archivos afectados:** `cpp/abi-sys/abi_trampoline.cpp`.
+- **Verificacion:** autotest `ABI: Win64<->SysV OK (sum8=36, slot_thunk=... -> 3000210, RDI/RSI/XMM6..15 preservados)` y `--boot-probe` con despacho HLE vivo por slot.

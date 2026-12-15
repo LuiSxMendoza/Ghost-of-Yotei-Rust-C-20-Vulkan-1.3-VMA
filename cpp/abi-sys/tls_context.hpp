@@ -58,6 +58,7 @@ public:
     std::uint64_t tls_start_address() const noexcept { return reinterpret_cast<std::uint64_t>(tls_start_ptr_); }
     std::uint64_t tls_memsz() const noexcept { return tls_memsz_; }
     std::uint64_t aligned_tls_bytes() const noexcept { return aligned_tls_bytes_; }
+    std::size_t tcb_reserve_bytes() const noexcept { return kTcbReserveBytes; }
     std::size_t total_allocated_bytes() const noexcept { return total_allocated_bytes_; }
 
 private:
@@ -67,6 +68,7 @@ private:
     std::uint8_t* tcb_ptr_ = nullptr;
     std::uint64_t tls_memsz_ = 0;
     std::uint64_t aligned_tls_bytes_ = 0;
+    static constexpr std::size_t kTcbReserveBytes = 512;
 };
 
 } // namespace yotei::abi

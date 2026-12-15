@@ -167,6 +167,22 @@ impl From<&ImageSummaryFlat> for YoteiImageSummary {
     }
 }
 
+/// Segmento `PT_LOAD` mapeado en memoria virtual (diagnostico forense de Fase 4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiLoadSegment {
+    /// Indice del segmento en la tabla de program headers.
+    pub index: u32,
+    /// Permisos ELF (R=4, W=2, X=1).
+    pub flags: u32,
+    /// Direccion virtual del segmento dentro del ELF.
+    pub vaddr: u64,
+    /// Tamano en memoria (`p_memsz`).
+    pub memsz: u64,
+    /// Tamano presente en el archivo (`p_filesz`).
+    pub filesz: u64,
+}
+
 /// Reporte plano (POD) del mapeo virtual y relocalizacion de `eboot.bin` en Fase 2.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -267,6 +283,34 @@ impl From<LleModuleDiagnostic> for YoteiLleDiagnostic {
             imports_implemented_nids: d.imports_implemented_nids,
             imports_missing_nids: d.imports_missing_nids,
         }
+    }
+}
+
+/// Entrada detallada de la traza HLE por slot `JMPREL` para C++.
+/// Las cadenas viven en buffers fijos NUL-terminados propiedad de esta struct.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct YoteiSlotTraceEntry {
+    pub slot_index: u32,
+    pub used_fallback: bool,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub value: u64,
+    pub module_utf8: [c_char; 32],
+    pub nid_utf8: [c_char; 32],
+    pub symbol_utf8: [c_char; 64],
+}
+
+fn copy_str_to_c_buf(dst: &mut [c_char], s: &str) {
+    let bytes = s.as_bytes();
+    let max = dst.len().saturating_sub(1);
+    let n = bytes.len().min(max);
+    for (i, &b) in bytes[..n].iter().enumerate() {
+        dst[i] = b as c_char;
     }
 }
 
@@ -723,6 +767,183 @@ pub unsafe extern "C" fn yotei_runtime_set_hle_call_limit(
     runtime.dispatcher.state.max_hle_calls = max_calls;
     runtime.dispatcher.state.hle_call_limit_reached = false;
     runtime.dispatcher.state.slot_trace.clear();
+    runtime.dispatcher.state.slot_trace_detailed.clear();
+    YoteiStatus::Ok
+}
+
+/// Fase 4: `true` si el ultimo despacho HLE fue bloqueado por alcanzar `max_hle_calls`.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_reached` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_hle_limit_reached(
+    runtime: *mut YoteiRuntime,
+    out_reached: *mut bool,
+) -> YoteiStatus {
+    if runtime.is_null() || out_reached.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    *out_reached = runtime.dispatcher.state.hle_call_limit_reached;
+    YoteiStatus::Ok
+}
+
+/// Fase 4: numero de entradas en la traza HLE detallada (en orden de llamada).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_count` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_slot_trace_count(
+    runtime: *mut YoteiRuntime,
+    out_count: *mut u32,
+) -> YoteiStatus {
+    if runtime.is_null() || out_count.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    *out_count = runtime.dispatcher.state.slot_trace_detailed.len() as u32;
+    YoteiStatus::Ok
+}
+
+/// Fase 4: copia una entrada de la traza HLE detallada por indice (0..count-1).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_entry` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_slot_trace_entry(
+    runtime: *mut YoteiRuntime,
+    index: u32,
+    out_entry: *mut YoteiSlotTraceEntry,
+) -> YoteiStatus {
+    if runtime.is_null() || out_entry.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let Some(entry) = runtime.dispatcher.state.slot_trace_detailed.get(index as usize) else {
+        return YoteiStatus::InvalidArg;
+    };
+    let mut out = YoteiSlotTraceEntry {
+        slot_index: entry.slot_index,
+        used_fallback: entry.used_fallback,
+        rdi: entry.args6[0],
+        rsi: entry.args6[1],
+        rdx: entry.args6[2],
+        rcx: entry.args6[3],
+        r8: entry.args6[4],
+        r9: entry.args6[5],
+        value: entry.value,
+        module_utf8: [0; 32],
+        nid_utf8: [0; 32],
+        symbol_utf8: [0; 64],
+    };
+    copy_str_to_c_buf(&mut out.module_utf8, &entry.module);
+    copy_str_to_c_buf(&mut out.nid_utf8, &entry.nid);
+    copy_str_to_c_buf(&mut out.symbol_utf8, &entry.symbol_name);
+    *out_entry = out;
+    YoteiStatus::Ok
+}
+
+/// Fase 4: lee bytes de la imagen `eboot.bin` mapeada en memoria virtual
+/// (`vaddr` relativo al ELF, `0x10` = DT_INIT, `0x70` = e_entry).
+///
+/// # Safety
+/// `out_buf` debe apuntar a `buf_len` bytes escribibles y `out_read` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_read_eboot_bytes(
+    runtime: *mut YoteiRuntime,
+    vaddr: u64,
+    out_buf: *mut u8,
+    buf_len: usize,
+    out_read: *mut usize,
+) -> YoteiStatus {
+    if runtime.is_null() || out_buf.is_null() || out_read.is_null() || buf_len == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let Some(img) = runtime.mapped_image.as_ref() else {
+        *out_read = 0;
+        return YoteiStatus::NotFound;
+    };
+    let Some(slice) = img.read_bytes_at_vaddr(vaddr, buf_len) else {
+        *out_read = 0;
+        return YoteiStatus::InvalidArg;
+    };
+    ptr::copy_nonoverlapping(slice.as_ptr(), out_buf, buf_len);
+    *out_read = buf_len;
+    YoteiStatus::Ok
+}
+
+/// Fase 4: numero de segmentos `PT_LOAD` mapeados y rango virtual cubierto.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido; `out_count` y `out_span` escribibles.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_load_segment_count(
+    runtime: *mut YoteiRuntime,
+    out_count: *mut u32,
+    out_span: *mut u64,
+) -> YoteiStatus {
+    if runtime.is_null() || out_count.is_null() || out_span.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let Some(img) = runtime.mapped_image.as_ref() else {
+        *out_count = 0;
+        *out_span = 0;
+        return YoteiStatus::NotFound;
+    };
+    *out_count = img.load_segments().len() as u32;
+    *out_span = img.reserved_bytes() as u64;
+    YoteiStatus::Ok
+}
+
+/// Fase 4: copia un segmento `PT_LOAD` mapeado por indice (0..count-1).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_segment` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_load_segment(
+    runtime: *mut YoteiRuntime,
+    index: u32,
+    out_segment: *mut YoteiLoadSegment,
+) -> YoteiStatus {
+    if runtime.is_null() || out_segment.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let Some(img) = runtime.mapped_image.as_ref() else {
+        return YoteiStatus::NotFound;
+    };
+    let Some(seg) = img.load_segments().get(index as usize) else {
+        return YoteiStatus::InvalidArg;
+    };
+    *out_segment = YoteiLoadSegment {
+        index: seg.index,
+        flags: seg.flags,
+        vaddr: seg.vaddr,
+        memsz: seg.memsz,
+        filesz: seg.filesz,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 4: devuelve la direccion base absoluta de `eboot.bin` mapeado.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_base` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_get_eboot_base_abs(
+    runtime: *mut YoteiRuntime,
+    out_base: *mut u64,
+) -> YoteiStatus {
+    if runtime.is_null() || out_base.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let Some(img) = runtime.mapped_image.as_ref() else {
+        return YoteiStatus::NotFound;
+    };
+    *out_base = img.base_addr();
     YoteiStatus::Ok
 }
 
