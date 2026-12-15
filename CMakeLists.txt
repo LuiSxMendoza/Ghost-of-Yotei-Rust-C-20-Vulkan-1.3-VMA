@@ -91,6 +91,7 @@ add_custom_target(yotei_rust_core ALL
 add_executable(yotei_vk
   cpp/main.cpp
   cpp/gpu-vk/vk_context.cpp
+  cpp/gpu-vk/vk_lifted_pipeline.cpp
   cpp/gpu-vk/vk_swapchain.cpp
   cpp/gpu-vk/win32_window.cpp
   cpp/gpu-vk/vma_impl.cpp

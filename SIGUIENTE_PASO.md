@@ -1,24 +1,24 @@
-# SIGUIENTE_PASO — Fase 3: Shader lifter RDNA2 -> SPIR-V 1.6 y pipeline cache en 3 etapas
+# SIGUIENTE_PASO — Fase 4: ABI SysV/Win64, TLS, VEH y ejecución controlada
 
 ## Objetivo
 
-Ampliar `rust/shader-lifter` para traducir subconjuntos reales de ISA RDNA2 (PS5) a módulos SPIR-V 1.6 válidos y conectar la compilación de pipelines Vulkan 1.3 con el `PipelineCacheManager` en sus 3 etapas (`ColdPrecompile`, `LoadingScreen`, `AsyncBackground`), apoyándose en `VK_EXT_descriptor_buffer` y los stubs HLE gráficos (`libSceAgc` / `libSceAgcDriver`).
+Preparar el entorno de ejecución controlada en Windows x64 para los stubs HLE y el código PS5 mapeado en memoria virtual (`eboot.bin`): puentes de convención de llamada **System V AMD64 <-> Microsoft x64 (Win64)**, bloque **TLS** compatible con `PT_TLS` (`392 B`), manejador **VEH** (*Vectored Exception Handler*) para diagnosticar instrucciones/accesos no soportados y resolución de imports clave de `libkernel` / `libc` / `libSceAgc`.
 
 ## Pasos concretos
 
-1. **Decodificador e IR de instrucciones RDNA2 (`rust/shader-lifter`):**
-   - Ampliar la decodificación de instrucciones RDNA2 de 32 y 64 bits (SOP1/SOP2/SOPC/SOPK, VOP1/VOP2/VOP3, SMRD/MUBUF/IMG, `s_waitcnt`, `exp` y `s_endpgm`) hacia una representación intermedia tipada.
-   - Emitir módulos SPIR-V 1.6 completos (capacidades `Shader`, `PhysicalStorageBufferAddresses`, entradas/salidas de etapa, bindings descriptor buffer y cuerpo de instrucciones) validando encabezados, IDs y flujo de control.
+1. **Trampolines ABI SysV AMD64 <-> Win64 y despacho dinámico (`rust/hle` + `rust/loader`):**
+   - Generar thunks ejecutables en páginas `VirtualAlloc` (`PAGE_EXECUTE_READWRITE` -> `PAGE_EXECUTE_READ`) para convertir registros de argumentos (`RDI, RSI, RDX, RCX, R8, R9` -> `RCX, RDX, R8, R9` + pila) y preservar callee-saved según SysV/Win64 al invocar handlers Rust/HLE desde código invitado.
+   - Conectar las entradas `JMPREL` (`715`) del `eboot.bin` mapeado a thunks reales de `HleDispatcher` (y registro de stubs faltantes con traza ordenada de NID no resuelto).
 
-2. **Compilación y caché de pipelines en 3 etapas (`cpp/vk-cache/` + `cpp/gpu-vk/`):**
-   - Conectar `PipelineCacheManager` con la creación real de `VkShaderModule` y pipelines gráficos/compute Vulkan 1.3 (Dynamic Rendering).
-   - Implementar la planificación por etapas `ColdPrecompile` (precarga offline/arranque), `LoadingScreen` (lotes prioritarios en pantallas de carga) y `AsyncBackground` (compilación asíncrona sin tartamudeo) persistiendo en `cache/pipelines.vkcache`.
+2. **Inicialización de `PT_TLS` y manejador VEH (`rust/loader` + `cpp/`):**
+   - Reservar y poblar el bloque TLS inicial desde `PT_TLS` (`memsz=392 B`) e investigar el manejo de `%fs`/`%gs` en Windows x64 (incluyendo trampas VEH ante accesos a `FS:` o `syscall` Linux/Orbis).
+   - Instalar un *Vectored Exception Handler* acotado que capture `ACCESS_VIOLATION` / `ILLEGAL_INSTRUCTION` / `PRIV_INSTRUCTION` dentro del rango `[mapped_base, mapped_base + reserved_bytes)` para volcar RIP relativo, registro y causa sin colgar el proceso.
 
-3. **Puente gráfico `libSceAgc` / `libSceAgcDriver` -> Vulkan 1.3 (`rust/hle` + `rust/ffi`):**
-   - Exponer métricas de shaders traducidos y pipelines cacheados en el reporte FFI hacia `cpp/main.cpp`, manteniendo la barandilla de solo lectura sobre el juego y sin ejecutar `e_entry` hasta Fase 4.
+3. **Consolidación de `libkernel` / `libSceVideoOut` / `libSceAgc` y pruebas:**
+   - Ampliar handlers HLE necesarios para arranque temprano (hilos básicos, memoria, relojes, flip/queue de vídeo) y verificar con tests unitarios + smoke controlado sin romper el ciclo Vulkan 1.3.
 
-## Criterios de salida de Fase 3
+## Criterios de salida de Fase 4
 
-- `rust/shader-lifter` traduce programas RDNA2 representativos (compute y vertex/fragment mínimos) a SPIR-V 1.6 válido aceptado por `vkCreateShaderModule` bajo `VK_LAYER_KHRONOS_validation`.
-- `PipelineCacheManager` ejercita las 3 etapas (`ColdPrecompile`, `LoadingScreen`, `AsyncBackground`) creando y persistiendo pipelines reales en `cache/pipelines.vkcache`.
-- `cargo test --workspace` y `scripts\build.cmd --run` en verde con código de salida `0`, `0` warnings de `VK_LAYER_KHRONOS_validation` y `SMOKE TEST OK`.
+- Thunks SysV <-> Win64 probados con tests unitarios verificando paso de 6+ argumentos enteros y retorno correcto.
+- `PT_TLS` inicializado y VEH validado ante un fallo controlado dentro de una página de prueba mapeada.
+- `cargo test --workspace` y `scripts\build.cmd --run` en verde con código de salida `0`, `SMOKE TEST OK` y 0 warnings/errores de `VK_LAYER_KHRONOS_validation`.

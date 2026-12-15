@@ -14,6 +14,7 @@
 #include <volk.h>
 
 #include "gpu-vk/vk_context.hpp"
+#include "gpu-vk/vk_lifted_pipeline.hpp"
 #include "gpu-vk/win32_window.hpp"
 
 #include <array>
@@ -42,9 +43,9 @@ public:
     /// Inicializa superficie Win32, swapchain, image views, command pools y sync.
     bool initialize(const VkContext& ctx, const Win32Window& window, const VkSwapchainConfig& config = {});
 
-    /// Ejecuta un frame completo (acquire -> Dynamic Rendering clear -> barrier2 -> submit2 -> present).
+    /// Ejecuta un frame completo (acquire -> Dynamic Rendering clear + draw opcional -> barrier2 -> submit2 -> present).
     /// Recrea el swapchain automaticamente ante OUT_OF_DATE, SUBOPTIMAL o resize.
-    bool render_frame(Win32Window& window);
+    bool render_frame(Win32Window& window, const VkLiftedPipeline* lifted_pipeline = nullptr);
 
     /// Recrea swapchain e image views preservando la superficie.
     bool recreate(const Win32Window& window);

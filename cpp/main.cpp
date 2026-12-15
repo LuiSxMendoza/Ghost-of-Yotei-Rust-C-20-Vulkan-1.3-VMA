@@ -15,6 +15,7 @@
 //      en orden inverso estricto.
 
 #include "gpu-vk/vk_context.hpp"
+#include "gpu-vk/vk_lifted_pipeline.hpp"
 #include "gpu-vk/vk_swapchain.hpp"
 #include "gpu-vk/win32_window.hpp"
 #include "vk-cache/pipeline_cache.hpp"
@@ -138,7 +139,7 @@ int main(int argc, char** argv) {
     yotei::gpu::VkContextConfig vk_cfg{};
     vk_cfg.enable_validation = kEnableValidation;
     vk_cfg.application_name = "yotei_vk";
-    vk_cfg.application_version = 2;
+    vk_cfg.application_version = 3;
 
     if (!vk.initialize(vk_cfg)) {
         std::cerr << "[ERROR] VkContext::initialize: " << vk.last_error() << "\n";
@@ -171,16 +172,61 @@ int main(int argc, char** argv) {
     std::cout << "VMA: initialized (BUFFER_DEVICE_ADDRESS"
               << (vk.memory_budget_enabled() ? " + EXT_MEMORY_BUDGET" : "") << ")\n";
 
-    // 2) Ventana Win32 + Swapchain Vulkan 1.3 (Dynamic Rendering + synchronization2).
+    // 2) Pipeline cache versionada por ABI ("YVKC") y Etapa 1: ColdPrecompile
+    //    ANTES de crear la ventana Win32 para maximizar hits de disco.
+    const std::uint64_t lifter_abi = yotei_lifter_abi_hash();
+    yotei::vk_cache::PipelineCacheManager pipeline_cache;
+    if (!pipeline_cache.initialize(
+            vk.physical_device(),
+            vk.device(),
+            std::filesystem::path("cache") / "pipelines.vkcache",
+            lifter_abi,
+            4)) {
+        std::cerr << "[ERROR] PipelineCacheManager::initialize: " << pipeline_cache.last_error() << "\n";
+        vk.shutdown();
+        return 1;
+    }
+    std::cout << "Pipeline cache: cache/pipelines.vkcache"
+              << (pipeline_cache.loaded_from_disk()
+                      ? " (YVKC hit: " + std::to_string(pipeline_cache.loaded_bytes()) + " bytes)"
+                      : (pipeline_cache.invalidated_by_abi() ? " (invalidated by ABI/GPU -> rebuilt)" : " (new)"))
+              << " abi=0x" << std::hex << lifter_abi << std::dec
+              << " workers=" << pipeline_cache.worker_count() << "\n";
+    std::cout << "Compile stages: "
+              << yotei::vk_cache::compile_stage_name(yotei::vk_cache::CompileStage::ColdPrecompile) << ", "
+              << yotei::vk_cache::compile_stage_name(yotei::vk_cache::CompileStage::LoadingScreen) << ", "
+              << yotei::vk_cache::compile_stage_name(yotei::vk_cache::CompileStage::AsyncBackground) << "\n";
+
+    YoteiLiftStats cold_cs_stats{};
+    {
+        std::vector<yotei::vk_cache::PipelineCacheManager::CompileTask> cold_tasks;
+        cold_tasks.emplace_back([&](VkPipelineCache worker_cache, std::string& err) {
+            return yotei::gpu::VkLiftedPipeline::precompile_sample_compute(
+                vk.device(), worker_cache, &cold_cs_stats, err);
+        });
+        if (!pipeline_cache.run_cold_precompile(std::move(cold_tasks))) {
+            std::cerr << "[ERROR] Etapa ColdPrecompile fallo: " << pipeline_cache.last_error() << "\n";
+            pipeline_cache.shutdown();
+            vk.shutdown();
+            return 1;
+        }
+        std::cout << "[Stage 1: ColdPrecompile] Compute RDNA2 -> SPIR-V 1.6 ok"
+                  << " (insts=" << cold_cs_stats.decoded_instructions << "/" << cold_cs_stats.total_instructions
+                  << " unknown=" << cold_cs_stats.unknown_opcodes
+                  << " key=0x" << std::hex << cold_cs_stats.shader_key << std::dec << ")\n";
+    }
+
+    // 3) Ventana Win32 + Swapchain Vulkan 1.3 (Dynamic Rendering + synchronization2).
     yotei::gpu::Win32Window window;
     yotei::gpu::Win32WindowConfig win_cfg{};
     win_cfg.width = 1280;
     win_cfg.height = 720;
-    win_cfg.title = "yotei-vk | Ghost of Yotei (PPSA26344)";
+    win_cfg.title = "yotei-vk | Ghost of Yotei (PPSA26344) - Phase 3 RDNA2->SPIR-V";
     win_cfg.visible = true;
 
     if (!window.create(win_cfg)) {
         std::cerr << "[ERROR] Win32Window::create: " << window.last_error() << "\n";
+        pipeline_cache.shutdown();
         vk.shutdown();
         return 1;
     }
@@ -192,6 +238,7 @@ int main(int argc, char** argv) {
     if (!swapchain.initialize(vk, window, sc_cfg)) {
         std::cerr << "[ERROR] VkSwapchain::initialize: " << swapchain.last_error() << "\n";
         window.destroy();
+        pipeline_cache.shutdown();
         vk.shutdown();
         return 1;
     }
@@ -202,36 +249,65 @@ int main(int argc, char** argv) {
               << " (" << static_cast<int>(swapchain.color_format()) << ")"
               << " present_mode=" << vk_present_mode_label(swapchain.present_mode()) << "\n";
 
-    // 3) Pipeline cache en disco.
-    yotei::vk_cache::PipelineCacheManager pipeline_cache;
-    if (!pipeline_cache.initialize(vk.device(), std::filesystem::path("cache") / "pipelines.vkcache")) {
-        std::cerr << "[ERROR] PipelineCacheManager::initialize: " << pipeline_cache.last_error() << "\n";
-        swapchain.shutdown();
-        window.destroy();
-        vk.shutdown();
-        return 1;
+    // 4) Etapa 2: LoadingScreen (compilacion sincronizada del pipeline grafico RDNA2
+    //    con seguimiento atomico de progreso completed/total).
+    yotei::gpu::VkLiftedPipeline lifted_pipeline;
+    YoteiLiftStats vs_stats{};
+    YoteiLiftStats fs_stats{};
+    {
+        pipeline_cache.begin_loading_screen(1);
+        auto fut = pipeline_cache.submit_loading_job([&](VkPipelineCache worker_cache, std::string& err) {
+            if (!lifted_pipeline.initialize_triangle_from_rdna2(
+                    vk.device(), swapchain.color_format(), worker_cache, &vs_stats, &fs_stats)) {
+                err = lifted_pipeline.last_error();
+                return false;
+            }
+            return true;
+        });
+        if (!fut.get()) {
+            std::cerr << "[ERROR] Etapa LoadingScreen fallo: " << lifted_pipeline.last_error() << "\n";
+            lifted_pipeline.shutdown();
+            swapchain.shutdown();
+            window.destroy();
+            pipeline_cache.shutdown();
+            vk.shutdown();
+            return 1;
+        }
+        std::cout << "[Stage 2: LoadingScreen] progress="
+                  << pipeline_cache.loading_completed() << "/" << pipeline_cache.loading_total()
+                  << " | VS words=" << lifted_pipeline.vs_spirv_words()
+                  << " (insts=" << vs_stats.decoded_instructions << "/" << vs_stats.total_instructions
+                  << " exp=" << vs_stats.export_count << " pc=" << (vs_stats.uses_push_constants ? "16B" : "0")
+                  << " unk=" << vs_stats.unknown_opcodes << ")"
+                  << " | FS words=" << lifted_pipeline.fs_spirv_words()
+                  << " (insts=" << fs_stats.decoded_instructions << "/" << fs_stats.total_instructions
+                  << " exp=" << fs_stats.export_count << " pc=" << (fs_stats.uses_push_constants ? "16B" : "0")
+                  << " unk=" << fs_stats.unknown_opcodes << ")\n";
     }
-    std::cout << "Pipeline cache: cache/pipelines.vkcache"
-              << (pipeline_cache.loaded_from_disk() ? " (loaded " + std::to_string(pipeline_cache.loaded_bytes()) + " bytes)" : " (new)")
-              << "\n";
-    std::cout << "Compile stages: "
-              << yotei::vk_cache::compile_stage_name(yotei::vk_cache::CompileStage::ColdPrecompile) << ", "
-              << yotei::vk_cache::compile_stage_name(yotei::vk_cache::CompileStage::LoadingScreen) << ", "
-              << yotei::vk_cache::compile_stage_name(yotei::vk_cache::CompileStage::AsyncBackground) << "\n";
 
-    // 4) Runtime Rust FFI.
+    // 5) Runtime Rust FFI.
     YoteiConfig cfg{};
     cfg.game_root_utf8 = game_root.c_str();
     cfg.vram_budget_mb = vk.vram_budget_mb();
     cfg.enable_async_shader_compile = true;
 
     YoteiRuntime* runtime = yotei_runtime_create(&cfg);
-    if (runtime == nullptr) {
-        std::cerr << "[ERROR] yotei_runtime_create devolvio NULL\n";
+    auto cleanup_all = [&]() {
+        vk.wait_idle();
+        lifted_pipeline.shutdown();
+        if (runtime != nullptr) {
+            yotei_runtime_destroy(runtime);
+            runtime = nullptr;
+        }
         pipeline_cache.shutdown();
         swapchain.shutdown();
         window.destroy();
         vk.shutdown();
+    };
+
+    if (runtime == nullptr) {
+        std::cerr << "[ERROR] yotei_runtime_create devolvio NULL\n";
+        cleanup_all();
         return 1;
     }
 
@@ -299,35 +375,23 @@ int main(int argc, char** argv) {
 
     if (probe_status != YoteiStatus::Ok || !probe.root_exists) {
         std::cerr << "[ERROR] yotei_runtime_probe_data no pudo leer la carpeta de datos del juego\n";
-        yotei_runtime_destroy(runtime);
-        pipeline_cache.shutdown();
-        swapchain.shutdown();
-        window.destroy();
-        vk.shutdown();
+        cleanup_all();
         return 1;
     }
 
-    // 5) Smoke test FFI: s_endpgm (0x00, 0x00, 0x81, 0xBF) -> SPIR-V 1.6.
+    // 6) Smoke test FFI: s_endpgm (0x00, 0x00, 0x81, 0xBF) -> SPIR-V 1.6 completo (> 5 words).
     constexpr std::uint8_t kSEndpgm[4] = {0x00, 0x00, 0x81, 0xBF};
     YoteiSpirvBlob blob{};
     const YoteiStatus lift_status = yotei_lift_shader(kSEndpgm, sizeof(kSEndpgm), &blob);
     if (lift_status != YoteiStatus::Ok) {
         std::cerr << "[ERROR] yotei_lift_shader devolvio estado " << static_cast<int>(lift_status) << "\n";
-        yotei_runtime_destroy(runtime);
-        pipeline_cache.shutdown();
-        swapchain.shutdown();
-        window.destroy();
-        vk.shutdown();
+        cleanup_all();
         return 1;
     }
-    if (blob.words == nullptr || blob.word_count < 2) {
-        std::cerr << "[ERROR] yotei_lift_shader devolvio un blob invalido\n";
+    if (blob.words == nullptr || blob.word_count <= 5) {
+        std::cerr << "[ERROR] yotei_lift_shader devolvio un blob invalido (words=" << blob.word_count << ")\n";
         yotei_free_spirv_blob(&blob);
-        yotei_runtime_destroy(runtime);
-        pipeline_cache.shutdown();
-        swapchain.shutdown();
-        window.destroy();
-        vk.shutdown();
+        cleanup_all();
         return 1;
     }
     const std::uint32_t magic = blob.words[0];
@@ -341,38 +405,33 @@ int main(int argc, char** argv) {
     if (!magic_ok || !version_ok) {
         std::cerr << "[ERROR] SPIR-V invalido: magic=0x" << std::hex << magic
                   << " version=0x" << version << std::dec << "\n";
-        yotei_runtime_destroy(runtime);
-        pipeline_cache.shutdown();
-        swapchain.shutdown();
-        window.destroy();
-        vk.shutdown();
+        cleanup_all();
         return 1;
     }
 
-    // 6) Bucle de presentacion Vulkan 1.3 + paso del runtime HLE.
+    // 7) Etapa 3: AsyncBackground (cola no bloqueante en segundo plano mientras se renderiza).
+    YoteiLiftStats async_cs_stats{};
+    pipeline_cache.submit_async_background([&](VkPipelineCache worker_cache, std::string& err) {
+        return yotei::gpu::VkLiftedPipeline::precompile_sample_compute(
+            vk.device(), worker_cache, &async_cs_stats, err);
+    });
+
+    // 8) Bucle de presentacion Vulkan 1.3 (Dynamic Rendering + triangulo RDNA2) + paso HLE.
     constexpr std::uint64_t kSmokeTargetFrames = 3;
     while (!window.should_close()) {
         window.poll_events();
         if (window.should_close()) break;
 
-        if (!swapchain.render_frame(window)) {
+        if (!swapchain.render_frame(window, &lifted_pipeline)) {
             std::cerr << "[ERROR] VkSwapchain::render_frame: " << swapchain.last_error() << "\n";
-            yotei_runtime_destroy(runtime);
-            pipeline_cache.shutdown();
-            swapchain.shutdown();
-            window.destroy();
-            vk.shutdown();
+            cleanup_all();
             return 1;
         }
 
         const YoteiStatus step_status = yotei_runtime_step(runtime);
         if (step_status != YoteiStatus::Ok) {
             std::cerr << "[ERROR] yotei_runtime_step fallo\n";
-            yotei_runtime_destroy(runtime);
-            pipeline_cache.shutdown();
-            swapchain.shutdown();
-            window.destroy();
-            vk.shutdown();
+            cleanup_all();
             return 1;
         }
 
@@ -381,30 +440,25 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "Frames presented (Vulkan 1.3 Dynamic Rendering): " << swapchain.frames_presented() << "\n";
+    std::cout << "Frames presented (Vulkan 1.3 Dynamic Rendering + RDNA2 draw): "
+              << swapchain.frames_presented() << "\n";
     std::cout << "Runtime step: Ok\n";
 
-    // 7) Guarda la cache de pipelines y cierra en orden estricto.
+    // 9) Sincroniza trabajos asincronos, guarda cache YVKC (> 36 bytes) y cierra en orden estricto.
     const bool cache_saved = pipeline_cache.save();
+    std::cout << "[Stage 3: AsyncBackground] completed=" << pipeline_cache.completed_async_jobs()
+              << " pending=" << pipeline_cache.pending_async_jobs() << "\n";
     std::cout << "Pipeline cache saved: " << (cache_saved ? "yes" : "no")
               << " (" << pipeline_cache.saved_bytes() << " bytes)\n";
-    if (!cache_saved) {
+    if (!cache_saved || pipeline_cache.saved_bytes() <= 36) {
         std::cerr << "[ERROR] PipelineCacheManager::save: " << pipeline_cache.last_error() << "\n";
-        yotei_runtime_destroy(runtime);
-        pipeline_cache.shutdown();
-        swapchain.shutdown();
-        window.destroy();
-        vk.shutdown();
+        cleanup_all();
         return 1;
     }
 
-    yotei_runtime_destroy(runtime);
-    pipeline_cache.shutdown();
-    swapchain.shutdown();
-    window.destroy();
-    vk.shutdown();
+    cleanup_all();
 
-    std::cout << "Shutdown: clean (VirtualFree -> swapchain -> window -> VMA -> VkDevice -> VkInstance)\n";
+    std::cout << "Shutdown: clean (lifted_pipeline -> VirtualFree -> pipeline_cache -> swapchain -> window -> VMA -> VkDevice -> VkInstance)\n";
     std::cout << "SMOKE TEST OK\n";
     return 0;
 }

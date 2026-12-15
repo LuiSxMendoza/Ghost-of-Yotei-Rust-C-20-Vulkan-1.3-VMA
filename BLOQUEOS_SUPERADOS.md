@@ -13,6 +13,7 @@
 | [BLK-003] | 2026-12-14 | Loader/ELF (`PT_SCE_PROC_PARAM`, endianness) | SDK leído como `0x05000000` en vez de `5` | (Fase 1) |
 | [BLK-004] | 2026-12-14 | Loader/ELF (`PT_SCE_PROC_PARAM`, layout) | `+0x0C` es `entry_count`, no `sdk_version` (SDK 9.04 en `+0x10`) | `pre-v0.02` |
 | [BLK-005](#blk-005) | 2026-12-15 | Vulkan WSI / Swapchain (`volk` + Dynamic Rendering) | Semáforo `render_finished` reutilizado por frame-in-flight y orden de destrucción `VkSurfaceKHR` vs `HWND` | (Fase 2) |
+| [BLK-006](#blk-006) | 2026-12-15 | Vulkan WSI / Capas implícitas (`VK_LAYER_RTSS`) | Capa implícita externa `VK_LAYER_RTSS` inyecta `STORAGE_BIT` en swapchain `B8G8R8A8_SRGB` | (Fase 3) |
 
 ---
 
@@ -77,3 +78,15 @@
 - **Solución:** dimensionar `render_finished_semaphores_` al número de imágenes del swapchain (indexado por `image_index`) y diferir `DestroyWindow` a `Win32Window::destroy()` tras `VkSwapchain::shutdown()`.
 - **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/gpu-vk/win32_window.cpp`.
 - **Verificación:** `scripts\build.cmd --run` presenta 3 frames con `VK_FORMAT_B8G8R8A8_SRGB` y `MAILBOX` con **0 warnings/errores de `VK_LAYER_KHRONOS_validation`**, exit code 0.
+
+### [BLK-006] Capa implícita externa `VK_LAYER_RTSS` inyecta `VK_IMAGE_USAGE_STORAGE_BIT` sobre swapchain `B8G8R8A8_SRGB`
+
+- **ID:** `BLK-006`
+- **Fecha:** 2026-12-15
+- **Categoría:** Vulkan WSI / Capas implícitas (`VK_LAYER_RTSS`)
+- **Commit:** (Fase 3)
+- **Síntoma:** al ejecutar `build\yotei_vk.exe` con `VK_LAYER_KHRONOS_validation`, aparecen errores `VUID-VkSwapchainCreateInfoKHR-imageFormat-01778` y `VUID-VkImageViewCreateInfo-usage-02275` indicando que `VK_FORMAT_B8G8R8A8_SRGB` no soporta `VK_IMAGE_USAGE_STORAGE_BIT`, pese a que `VkSwapchain` solo solicita `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`.
+- **Causa raíz:** la capa implícita global de RivaTuner Statistics Server (`VK_LAYER_RTSS`, `RTSSVkLayer64.dll`, registrada en `HKLM\SOFTWARE\Khronos\Vulkan\ImplicitLayers`) intercepta `vkCreateSwapchainKHR` y añade `VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT` al `imageUsage`, combinación no soportada por `VK_FORMAT_B8G8R8A8_SRGB` en NVIDIA.
+- **Solución:** aislado el origen mediante `VK_LOADER_DEBUG=layer` y `VK_LOADER_LAYERS_DISABLE`; se conserva `VK_FORMAT_B8G8R8A8_SRGB` limpio sin hacks ni bypass en código y se documenta el diagnóstico en `docs/phase3_shader_report.md`.
+- **Archivos afectados:** `docs/phase3_shader_report.md` (análisis de entorno).
+- **Verificación:** con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`, tanto `scripts\build.cmd --run` (3 frames smoke) como `yotei_vk.exe --window` (2,160 frames) pasan con exit code 0, `SMOKE TEST OK` y **0 warnings/errores de `VK_LAYER_KHRONOS_validation`**.

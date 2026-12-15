@@ -1,0 +1,273 @@
+#include "gpu-vk/vk_lifted_pipeline.hpp"
+
+#include <array>
+
+namespace yotei::gpu {
+
+namespace {
+
+bool lift_sample_module(
+    VkDevice device,
+    YoteiShaderStage stage,
+    VkShaderModule& out_module,
+    YoteiLiftStats& out_stats,
+    std::size_t& out_word_count,
+    std::string& out_error) {
+    out_module = VK_NULL_HANDLE;
+    out_word_count = 0;
+
+    const std::uint8_t* isa_ptr = nullptr;
+    std::size_t isa_len = 0;
+    if (yotei_sample_rdna2_shader(stage, &isa_ptr, &isa_len) != YoteiStatus::Ok ||
+        isa_ptr == nullptr || isa_len == 0) {
+        out_error = "yotei_sample_rdna2_shader fallo";
+        return false;
+    }
+
+    YoteiSpirvBlob blob{};
+    const YoteiStatus st = yotei_lift_shader_stage(stage, isa_ptr, isa_len, &blob, &out_stats);
+    if (st != YoteiStatus::Ok || blob.words == nullptr || blob.word_count <= 5) {
+        yotei_free_spirv_blob(&blob);
+        out_error = "yotei_lift_shader_stage fallo con codigo " + std::to_string(static_cast<int>(st));
+        return false;
+    }
+
+    out_word_count = blob.word_count;
+
+    VkShaderModuleCreateInfo sm_ci{};
+    sm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    sm_ci.codeSize = blob.word_count * sizeof(std::uint32_t);
+    sm_ci.pCode = blob.words;
+
+    const VkResult r = vkCreateShaderModule(device, &sm_ci, nullptr, &out_module);
+    yotei_free_spirv_blob(&blob);
+    if (r != VK_SUCCESS) {
+        out_error = "vkCreateShaderModule fallo con codigo " + std::to_string(static_cast<int>(r));
+        out_module = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+VkLiftedPipeline::~VkLiftedPipeline() {
+    shutdown();
+}
+
+bool VkLiftedPipeline::initialize_triangle_from_rdna2(
+    VkDevice device,
+    VkFormat color_format,
+    VkPipelineCache cache,
+    YoteiLiftStats* out_vs_stats,
+    YoteiLiftStats* out_fs_stats) {
+    shutdown();
+    last_error_.clear();
+
+    if (device == VK_NULL_HANDLE) {
+        last_error_ = "VkDevice nulo al crear VkLiftedPipeline";
+        return false;
+    }
+    device_ = device;
+
+    VkShaderModule vs_mod = VK_NULL_HANDLE;
+    VkShaderModule fs_mod = VK_NULL_HANDLE;
+
+    if (!lift_sample_module(device_, YoteiShaderStage::Vertex, vs_mod, vs_stats_, vs_spirv_words_, last_error_)) {
+        shutdown();
+        return false;
+    }
+    if (!lift_sample_module(device_, YoteiShaderStage::Fragment, fs_mod, fs_stats_, fs_spirv_words_, last_error_)) {
+        vkDestroyShaderModule(device_, vs_mod, nullptr);
+        shutdown();
+        return false;
+    }
+
+    if (out_vs_stats != nullptr) {
+        *out_vs_stats = vs_stats_;
+    }
+    if (out_fs_stats != nullptr) {
+        *out_fs_stats = fs_stats_;
+    }
+
+    // PushConstants de 16 bytes visibles tanto en Vertex como en Fragment.
+    VkPushConstantRange pc_range{};
+    pc_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    pc_range.offset = 0;
+    pc_range.size = sizeof(LiftedPushConstants);
+
+    VkPipelineLayoutCreateInfo layout_ci{};
+    layout_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout_ci.pushConstantRangeCount = 1;
+    layout_ci.pPushConstantRanges = &pc_range;
+
+    if (vkCreatePipelineLayout(device_, &layout_ci, nullptr, &layout_) != VK_SUCCESS) {
+        last_error_ = "vkCreatePipelineLayout fallo";
+        vkDestroyShaderModule(device_, fs_mod, nullptr);
+        vkDestroyShaderModule(device_, vs_mod, nullptr);
+        shutdown();
+        return false;
+    }
+
+    std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs_mod;
+    stages[0].pName = "main";
+
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs_mod;
+    stages[1].pName = "main";
+
+    // Entrada de vertices vacia: el Vertex Shader genera la geometria desde VertexIndex (v0).
+    VkPipelineVertexInputStateCreateInfo vertex_input{};
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+    VkPipelineInputAssemblyStateCreateInfo input_assembly{};
+    input_assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    input_assembly.primitiveRestartEnable = VK_FALSE;
+
+    VkPipelineViewportStateCreateInfo viewport_state{};
+    viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport_state.viewportCount = 1;
+    viewport_state.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.depthClampEnable = VK_FALSE;
+    raster.rasterizerDiscardEnable = VK_FALSE;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.depthBiasEnable = VK_FALSE;
+    raster.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo msaa{};
+    msaa.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    msaa.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineColorBlendAttachmentState blend_att{};
+    blend_att.blendEnable = VK_FALSE;
+    blend_att.colorWriteMask =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &blend_att;
+
+    const std::array<VkDynamicState, 2> dyn_states = {
+        VK_DYNAMIC_STATE_VIEWPORT,
+        VK_DYNAMIC_STATE_SCISSOR,
+    };
+    VkPipelineDynamicStateCreateInfo dyn_ci{};
+    dyn_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn_ci.dynamicStateCount = static_cast<std::uint32_t>(dyn_states.size());
+    dyn_ci.pDynamicStates = dyn_states.data();
+
+    // Dynamic Rendering Vulkan 1.3: sin VkRenderPass legacy.
+    VkPipelineRenderingCreateInfo rendering_ci{};
+    rendering_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rendering_ci.colorAttachmentCount = 1;
+    rendering_ci.pColorAttachmentFormats = &color_format;
+
+    VkGraphicsPipelineCreateInfo gp_ci{};
+    gp_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp_ci.pNext = &rendering_ci;
+    gp_ci.stageCount = static_cast<std::uint32_t>(stages.size());
+    gp_ci.pStages = stages.data();
+    gp_ci.pVertexInputState = &vertex_input;
+    gp_ci.pInputAssemblyState = &input_assembly;
+    gp_ci.pViewportState = &viewport_state;
+    gp_ci.pRasterizationState = &raster;
+    gp_ci.pMultisampleState = &msaa;
+    gp_ci.pColorBlendState = &blend;
+    gp_ci.pDynamicState = &dyn_ci;
+    gp_ci.layout = layout_;
+    gp_ci.renderPass = VK_NULL_HANDLE;
+    gp_ci.subpass = 0;
+
+    const VkResult pr = vkCreateGraphicsPipelines(device_, cache, 1, &gp_ci, nullptr, &pipeline_);
+    vkDestroyShaderModule(device_, fs_mod, nullptr);
+    vkDestroyShaderModule(device_, vs_mod, nullptr);
+
+    if (pr != VK_SUCCESS) {
+        last_error_ = "vkCreateGraphicsPipelines fallo con codigo " + std::to_string(static_cast<int>(pr));
+        pipeline_ = VK_NULL_HANDLE;
+        shutdown();
+        return false;
+    }
+    return true;
+}
+
+bool VkLiftedPipeline::precompile_sample_compute(
+    VkDevice device,
+    VkPipelineCache cache,
+    YoteiLiftStats* out_stats,
+    std::string& out_error) {
+    if (device == VK_NULL_HANDLE) {
+        out_error = "VkDevice nulo en precompile_sample_compute";
+        return false;
+    }
+
+    VkShaderModule cs_mod = VK_NULL_HANDLE;
+    YoteiLiftStats stats{};
+    std::size_t words = 0;
+    if (!lift_sample_module(device, YoteiShaderStage::Compute, cs_mod, stats, words, out_error)) {
+        return false;
+    }
+    if (out_stats != nullptr) {
+        *out_stats = stats;
+    }
+
+    VkPipelineLayoutCreateInfo layout_ci{};
+    layout_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (vkCreatePipelineLayout(device, &layout_ci, nullptr, &layout) != VK_SUCCESS) {
+        vkDestroyShaderModule(device, cs_mod, nullptr);
+        out_error = "vkCreatePipelineLayout (compute) fallo";
+        return false;
+    }
+
+    VkComputePipelineCreateInfo cp_ci{};
+    cp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp_ci.stage.module = cs_mod;
+    cp_ci.stage.pName = "main";
+    cp_ci.layout = layout;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    const VkResult r = vkCreateComputePipelines(device, cache, 1, &cp_ci, nullptr, &pipe);
+
+    if (pipe != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device, pipe, nullptr);
+    }
+    vkDestroyPipelineLayout(device, layout, nullptr);
+    vkDestroyShaderModule(device, cs_mod, nullptr);
+
+    if (r != VK_SUCCESS) {
+        out_error = "vkCreateComputePipelines fallo con codigo " + std::to_string(static_cast<int>(r));
+        return false;
+    }
+    return true;
+}
+
+void VkLiftedPipeline::shutdown() noexcept {
+    if (device_ != VK_NULL_HANDLE) {
+        if (pipeline_ != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device_, pipeline_, nullptr);
+        }
+        if (layout_ != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device_, layout_, nullptr);
+        }
+    }
+    pipeline_ = VK_NULL_HANDLE;
+    layout_ = VK_NULL_HANDLE;
+    device_ = VK_NULL_HANDLE;
+}
+
+} // namespace yotei::gpu

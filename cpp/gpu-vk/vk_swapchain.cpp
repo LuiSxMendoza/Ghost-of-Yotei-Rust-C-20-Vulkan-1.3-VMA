@@ -342,7 +342,7 @@ bool VkSwapchain::recreate(const Win32Window& window) {
     return ok;
 }
 
-bool VkSwapchain::render_frame(Win32Window& window) {
+bool VkSwapchain::render_frame(Win32Window& window, const VkLiftedPipeline* lifted_pipeline) {
     if (ctx_ == nullptr || surface_ == VK_NULL_HANDLE) {
         last_error_ = "VkSwapchain no esta inicializado";
         return false;
@@ -452,6 +452,41 @@ bool VkSwapchain::render_frame(Win32Window& window) {
     rendering_info.pColorAttachments = &color_att;
 
     vkCmdBeginRendering(cmd, &rendering_info);
+    if (lifted_pipeline != nullptr && lifted_pipeline->is_initialized()) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lifted_pipeline->handle());
+
+        VkViewport viewport{};
+        viewport.x = 0.0f;
+        viewport.y = 0.0f;
+        viewport.width = static_cast<float>(extent_.width);
+        viewport.height = static_cast<float>(extent_.height);
+        viewport.minDepth = 0.0f;
+        viewport.maxDepth = 1.0f;
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+
+        VkRect2D scissor{};
+        scissor.offset = {0, 0};
+        scissor.extent = extent_;
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+        const float aspect = (extent_.height > 0)
+            ? (static_cast<float>(extent_.width) / static_cast<float>(extent_.height))
+            : 1.0f;
+        LiftedPushConstants pc{};
+        pc.pulse = pulse;
+        pc.scale_x = (aspect > 1.0f) ? (1.0f / aspect) : 1.0f;
+        pc.offset_x = 0.06f * std::cos(static_cast<float>(frame_counter_) * 0.04f);
+        pc.scale_y = 1.0f;
+        vkCmdPushConstants(
+            cmd,
+            lifted_pipeline->layout(),
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            0,
+            sizeof(LiftedPushConstants),
+            &pc);
+
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+    }
     vkCmdEndRendering(cmd);
 
     // Barrera 2 (synchronization2): COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC_KHR.

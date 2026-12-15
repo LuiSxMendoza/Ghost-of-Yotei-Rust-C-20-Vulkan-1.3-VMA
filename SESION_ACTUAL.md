@@ -1,10 +1,10 @@
-# SESION_ACTUAL — punto de partida limpio (inicio de Fase 3)
+# SESION_ACTUAL — punto de partida limpio (inicio de Fase 4)
 
-> Memoria viva acotada (**máx. 60 líneas**). Fase 2 cerrada y publicada como `pre-v0.03`; sesión reiniciada desde cero para Fase 3 (`Compactaciones: 0/4 | Ciclo: 1`).
+> Memoria viva acotada (**máx. 60 líneas**). Fase 3 cerrada en local (pendiente revisión para corte `pre-v0.04`); sesión reiniciada desde cero para Fase 4 (`Compactaciones: 0/4 | Ciclo: 1`).
 
 ## Propósito de la sesión actual
 
-Iniciar **Fase 3**: ampliación del **Shader lifter RDNA2 -> SPIR-V 1.6** (`rust/shader-lifter`) y conexión del **pipeline cache en 3 etapas** (`ColdPrecompile`, `LoadingScreen`, `AsyncBackground`) con pipelines Vulkan 1.3 reales.
+Iniciar **Fase 4**: trampolines **ABI SysV AMD64 <-> Win64**, inicialización de **`PT_TLS` (`%fs:0` / `GS`/`FS` según PS5)**, manejo de excepciones **VEH** y primeros pasos hacia la **ejecución controlada** del binario mapeado, manteniendo la barandilla de solo lectura sobre `H:\PC Ports Rooms\PS5\Ghost of Yotei\`.
 
 ## Mapa de fases
 
@@ -13,24 +13,24 @@ Iniciar **Fase 3**: ampliación del **Shader lifter RDNA2 -> SPIR-V 1.6** (`rust
 | **Fase 0** | Reconocimiento (solo lectura del árbol del juego) | Completada (`pre-v0.01`) |
 | **Fase 1** | Loader SELF/ELF64 + tabla dinámica SCE/NID | Completada (`pre-v0.02`) |
 | **Fase 2** | HLE inicial + swapchain Vulkan 1.3 + `volk` + mapeo virtual `eboot.bin` | Completada (`pre-v0.03`) |
-| **Fase 3** | Shader lifter RDNA2 -> SPIR-V 1.6 + pipeline cache en 3 etapas | **Activa / Siguiente** (`SIGUIENTE_PASO.md`) |
-| **Fase 4** | ABI SysV/Win64 + TLS + VEH + ejecución controlada | Pendiente |
+| **Fase 3** | Shader lifter RDNA2 -> SPIR-V 1.6 + pipeline cache 3 etapas + primer draw | Completada (local) |
+| **Fase 4** | ABI SysV/Win64 + TLS + VEH + ejecución controlada | **Activa / Siguiente** (`SIGUIENTE_PASO.md`) |
 
 ## Activo en este momento
 
-- Esperando arranque de **Fase 3** en nueva sesión limpia (`Compactaciones: 0/4 | Ciclo: 1`).
+- Esperando aprobación de usuario para corte `pre-v0.04` (si aplica) y arranque de **Fase 4** en sesión limpia (`Compactaciones: 0/4 | Ciclo: 1`).
 
-## Datos clave vigentes para Fase 3
+## Datos clave vigentes para Fase 4
 
-- **GPU / Vulkan 1.3:** NVIDIA GeForce RTX 3070 Ti (`7458 MiB` budget), `volk` (`vulkan-sdk-1.4.363.0`), Dynamic Rendering, `synchronization2`, `VK_EXT_descriptor_buffer` y swapchain Win32 `1280x720` (`MAILBOX`, `VK_FORMAT_B8G8R8A8_SRGB`) operativos con `0` warnings de validación.
-- **Loader / Memoria virtual:** `eboot.bin` mapeable y relocalizable en RAM (`122.355.712 B`, `5 PT_LOAD`, `209.666` `R_X86_64_RELATIVE`, `121` `R_X86_64_64`, `3` `R_X86_64_GLOB_DAT`, `715` `JMPREL`).
-- **HLE y Pipeline Cache:** `HleDispatcher` con `244` NIDs registrados y `70` handlers activos; `PipelineCacheManager` (`cache/pipelines.vkcache`) inicializado con las etapas `ColdPrecompile`, `LoadingScreen` y `AsyncBackground`.
+- **Loader / Memoria virtual:** `eboot.bin` mapeable y relocalizable en Windows (`122.355.712 B`, `5 PT_LOAD`, `PT_TLS memsz=392 B`, `209.666` `R_X86_64_RELATIVE`, `715` `JMPREL`, `e_entry=0x70`).
+- **HLE:** `HleDispatcher` con `244` NIDs registrados (`70` handlers activos) en `libSceAgc`, `libSceAgcDriver`, `libScePsml`, `libSceVideoOut` y `libkernel`.
+- **Shaders y GPU:** lifter RDNA2 -> SPIR-V 1.6 (`yotei-shader-lifter`) + `VkLiftedPipeline` + `PipelineCacheManager` `"YVKC"` (`22.088 B`, 3 etapas) operativos.
 
 ## Probado y visto
 
-- Limpio (pendiente de iniciar Fase 3).
+- Limpio (Fase 3 verificada con 30 tests Rust y smoke/window en verde; ver `Reporte fin de Fase.MD`).
 
 ## Descartado vigente
 
-- **No saltar a `e_entry` todavía:** pospuesto a Fase 4 (requiere trampolines ABI SysV/Win64, inicialización de `PT_TLS` y manejo VEH).
-- **No cargar `libc.prx` en LLE todavía:** pospuesto a Fase 4 por las mismas dependencias de ABI y relocalización.
+- **No modificar nada en `H:\PC Ports Rooms\PS5\Ghost of Yotei\`:** barandilla estricta de solo lectura.
+- **Nota de validación local:** deshabilitar `VK_LAYER_RTSS` (`VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`) si RivaTuner está activo en el sistema para obtener 0 errores en `VK_LAYER_KHRONOS_validation`.

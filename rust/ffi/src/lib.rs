@@ -12,12 +12,16 @@
 use std::ffi::{c_char, CStr};
 use std::path::Path;
 use std::ptr;
+use std::sync::OnceLock;
 
 use yotei_hle::dispatcher::HleDispatcher;
 use yotei_hle::HleContext;
 use yotei_loader::memory_map::{map_and_relocate_image_path, MappedImage};
 use yotei_loader::{analyze_image_path, probe_game_root, GameRootSummary, ImageSummaryFlat};
-use yotei_shader_lifter::lift_rdna2_to_spirv;
+use yotei_shader_lifter::rdna2_asm::{
+    sample_compute_rdna2, sample_triangle_fragment_rdna2, sample_triangle_vertex_rdna2,
+};
+use yotei_shader_lifter::{lift_rdna2_stage, lift_rdna2_to_spirv, ShaderStage, LIFTER_ABI_HASH};
 
 /// Codigo de estado plano devuelto por la API FFI.
 #[repr(C)]
@@ -43,6 +47,38 @@ pub struct YoteiConfig {
     pub vram_budget_mb: u64,
     /// Habilita compilacion asincrona de shaders en segundo plano.
     pub enable_async_shader_compile: bool,
+}
+
+/// Etapa de shader soportada por el traductor RDNA2 -> SPIR-V 1.6.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YoteiShaderStage {
+    Vertex = 0,
+    Fragment = 1,
+    Compute = 2,
+}
+
+impl From<YoteiShaderStage> for ShaderStage {
+    fn from(s: YoteiShaderStage) -> Self {
+        match s {
+            YoteiShaderStage::Vertex => ShaderStage::Vertex,
+            YoteiShaderStage::Fragment => ShaderStage::Fragment,
+            YoteiShaderStage::Compute => ShaderStage::Compute,
+        }
+    }
+}
+
+/// Estadisticas del lifting RDNA2 -> IR -> SPIR-V 1.6 para C++.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiLiftStats {
+    pub total_instructions: u32,
+    pub decoded_instructions: u32,
+    pub unknown_opcodes: u32,
+    pub export_count: u32,
+    pub ir_ops: u32,
+    pub uses_push_constants: bool,
+    pub shader_key: u64,
 }
 
 /// Bloque de palabras SPIR-V propiedad de Rust.
@@ -394,6 +430,102 @@ pub unsafe extern "C" fn yotei_runtime_step(runtime: *mut YoteiRuntime) -> Yotei
     YoteiStatus::Ok
 }
 
+/// Devuelve el hash determinista de ABI del shader lifter (`LIFTER_ABI_HASH`).
+///
+/// La cache de pipelines (`YVKC`) usa este valor para invalidar automaticamente
+/// los blobs compilados cuando cambia el traductor RDNA2 -> SPIR-V 1.6.
+#[no_mangle]
+pub extern "C" fn yotei_lifter_abi_hash() -> u64 {
+    LIFTER_ABI_HASH
+}
+
+/// Traduce bytes de ISA RDNA2 a un blob SPIR-V 1.6 para la etapa dada y rellena
+/// opcionalmente las estadisticas de analisis (`out_stats`).
+///
+/// # Safety
+/// `isa_bytes` debe apuntar a `isa_len` bytes legibles; `out_blob` debe ser
+/// escribible; `out_stats` puede ser nulo o apuntar a un `YoteiLiftStats` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_lift_shader_stage(
+    stage: YoteiShaderStage,
+    isa_bytes: *const u8,
+    isa_len: usize,
+    out_blob: *mut YoteiSpirvBlob,
+    out_stats: *mut YoteiLiftStats,
+) -> YoteiStatus {
+    if out_blob.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let out = &mut *out_blob;
+    out.words = ptr::null_mut();
+    out.word_count = 0;
+    out.word_capacity = 0;
+    if !out_stats.is_null() {
+        *out_stats = YoteiLiftStats::default();
+    }
+
+    if isa_bytes.is_null() || isa_len == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+
+    let input = std::slice::from_raw_parts(isa_bytes, isa_len);
+    match lift_rdna2_stage(stage.into(), input) {
+        Ok(lifted) => {
+            if !out_stats.is_null() {
+                *out_stats = YoteiLiftStats {
+                    total_instructions: lifted.stats.total_instructions,
+                    decoded_instructions: lifted.stats.decoded_instructions,
+                    unknown_opcodes: lifted.stats.unknown_opcodes,
+                    export_count: lifted.stats.export_count,
+                    ir_ops: lifted.stats.ir_ops,
+                    uses_push_constants: lifted.stats.uses_push_constants,
+                    shader_key: lifted.shader_key,
+                };
+            }
+            let mut words = lifted.spirv_words;
+            let word_count = words.len();
+            let word_capacity = words.capacity();
+            let ptr = words.as_mut_ptr();
+            std::mem::forget(words);
+            out.words = ptr;
+            out.word_count = word_count;
+            out.word_capacity = word_capacity;
+            YoteiStatus::Ok
+        }
+        Err(_) => YoteiStatus::LiftFailed,
+    }
+}
+
+/// Entrega un programa RDNA2 real ensamblado para pruebas de integracion por etapa
+/// (`Vertex` / `Fragment` del triangulo inicial, o `Compute`).
+///
+/// El buffer devuelto tiene vida estatica (`'static`) y no debe liberarse.
+///
+/// # Safety
+/// `out_ptr` y `out_len` deben ser punteros escribibles no nulos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_sample_rdna2_shader(
+    stage: YoteiShaderStage,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> YoteiStatus {
+    if out_ptr.is_null() || out_len.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    static SAMPLE_VS: OnceLock<Vec<u8>> = OnceLock::new();
+    static SAMPLE_FS: OnceLock<Vec<u8>> = OnceLock::new();
+    static SAMPLE_CS: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let buf: &'static Vec<u8> = match stage {
+        YoteiShaderStage::Vertex => SAMPLE_VS.get_or_init(sample_triangle_vertex_rdna2),
+        YoteiShaderStage::Fragment => SAMPLE_FS.get_or_init(sample_triangle_fragment_rdna2),
+        YoteiShaderStage::Compute => SAMPLE_CS.get_or_init(sample_compute_rdna2),
+    };
+    *out_ptr = buf.as_ptr();
+    *out_len = buf.len();
+    YoteiStatus::Ok
+}
+
 /// Traduce bytes de ISA RDNA2 a un blob SPIR-V propiedad de Rust.
 ///
 /// `isa_bytes` puede ser nulo solo si `isa_len == 0` (se devuelve `InvalidArg`).
@@ -474,13 +606,51 @@ mod tests {
         let isa = [0x00u8, 0x00, 0x81, 0xBF];
         let status = unsafe { yotei_lift_shader(isa.as_ptr(), isa.len(), &mut blob) };
         assert_eq!(status, YoteiStatus::Ok);
-        assert_eq!(blob.word_count, 5);
+        assert!(blob.word_count > 5);
         let words = unsafe { std::slice::from_raw_parts(blob.words, blob.word_count) };
         assert_eq!(words[0], 0x0723_0203);
         assert_eq!(words[1], 0x0001_0600);
         unsafe { yotei_free_spirv_blob(&mut blob) };
         assert!(blob.words.is_null());
         assert_eq!(blob.word_count, 0);
+    }
+
+    #[test]
+    fn lift_stage_y_sample_rdna2_roundtrip() {
+        assert_ne!(yotei_lifter_abi_hash(), 0);
+
+        for stage in [
+            YoteiShaderStage::Vertex,
+            YoteiShaderStage::Fragment,
+            YoteiShaderStage::Compute,
+        ] {
+            let mut ptr: *const u8 = ptr::null();
+            let mut len: usize = 0;
+            let st_sample = unsafe { yotei_sample_rdna2_shader(stage, &mut ptr, &mut len) };
+            assert_eq!(st_sample, YoteiStatus::Ok);
+            assert!(!ptr.is_null() && len >= 4);
+
+            let mut blob = YoteiSpirvBlob {
+                words: ptr::null_mut(),
+                word_count: 0,
+                word_capacity: 0,
+            };
+            let mut stats = YoteiLiftStats::default();
+            let st_lift = unsafe {
+                yotei_lift_shader_stage(stage, ptr, len, &mut blob, &mut stats)
+            };
+            assert_eq!(st_lift, YoteiStatus::Ok);
+            assert!(blob.word_count > 10);
+            assert_eq!(stats.unknown_opcodes, 0);
+            assert_ne!(stats.shader_key, 0);
+
+            let words = unsafe { std::slice::from_raw_parts(blob.words, blob.word_count) };
+            assert_eq!(words[0], 0x0723_0203);
+            assert_eq!(words[1], 0x0001_0600);
+
+            unsafe { yotei_free_spirv_blob(&mut blob) };
+            assert!(blob.words.is_null());
+        }
     }
 
     #[test]
