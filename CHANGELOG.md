@@ -2,6 +2,43 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.04] - 2026-12-15
+
+Cuarto corte: traductor real RDNA2 (GFX10.3) -> IR SSA -> SPIR-V 1.6, caché de pipelines en 3 etapas con cabecera versionada `YVKC`, primer dibujo real en Vulkan 1.3 Dynamic Rendering y reporte de reconocimiento de shaders.
+
+### Traductor RDNA2 a SPIR-V 1.6 (`rust/shader-lifter`)
+
+- Decodificador binario GFX10.3 de 32 y 64 bits (`rdna2_decode.rs`: `SOPP`, `SOPK`, `SOP2`, `SOP1`, `SOPC`, `VOP1`, `VOP2`, `VOP3A/B`, `EXP` y palabras literales `0xFF`), seguro ante opcodes desconocidos o truncados.
+- Representación intermedia SSA tipada (`ir.rs`) modelando `SGPR`/`VGPR`, `PushConstant` de 16 bytes, `VertexIndex`, `FragCoord` y exportaciones `EXP`.
+- Emisor binario SPIR-V 1.6 (`spirv_emit.rs`) validado formalmente con `spirv-val.exe --target-env vulkan1.3`.
+- Ensamblador de muestras RDNA2 (`rdna2_asm.rs`) para `Vertex`, `Fragment` y `Compute` y clave determinista FNV-1a 64-bit con `LIFTER_ABI_HASH` (`cache_key.rs`).
+
+### Frontera FFI (`rust/ffi/` -> `cpp/include/yotei_core.h`)
+
+- Nuevos tipos C planos `YoteiShaderStage` y `YoteiLiftStats` y nuevas funciones exportadas `yotei_lifter_abi_hash`, `yotei_lift_shader_stage` y `yotei_sample_rdna2_shader`, conservando `yotei_lift_shader` con emisión de módulo SPIR-V 1.6 completo.
+
+### Pipeline Cache en 3 etapas (`cpp/vk-cache/`)
+
+- Cabecera binaria `YvkcHeader` (`"YVKC"`, 48 bytes) con `LIFTER_ABI_HASH`, `vendorID`, `deviceID` y `pipelineCacheUUID`.
+- Pool acotado de 4 workers compilando contra `VkPipelineCache` temporales y fusionando vía `vkMergePipelineCaches` bajo `std::mutex`.
+- Etapas `ColdPrecompile`, `LoadingScreen` (con progreso atómico) y `AsyncBackground` operativas, con persistencia en `cache/pipelines.vkcache` (`22.088` bytes y cache hit `YVKC` verificado).
+
+### Primer dibujo real levantado desde RDNA2 (`cpp/gpu-vk/`, `cpp/main.cpp`)
+
+- Nuevo `VkLiftedPipeline` sobre Vulkan 1.3 Dynamic Rendering (`VK_FORMAT_B8G8R8A8_SRGB` sin `VkRenderPass`), push constants de 16 bytes compartidos y `vkCmdDraw(3, 1, 0, 0)` verificado en modo smoke (3 frames) y `--window` (2.160 frames).
+
+### Reconocimiento de shaders en solo lectura (`docs/phase3_shader_report.md`)
+
+- Hallazgos documentados en solo lectura sobre `eboot.bin` (`libSceAgc`, estructuras de shader y mesh/compute), `fakelib/libSceAgc.sprx`, `cache_ps5/all_shaders.xpps` (cabecera `KCAP` y tabla de 647 entradas) y `all_shaders.texmeshman` (`FNMS`), además del conteo de `8.956` archivos `.xpps`.
+
+### Correcciones y bloqueos superados (`BLOQUEOS_SUPERADOS.md`)
+
+- Registro `BLK-006`: diagnóstico y aislamiento de la capa implícita externa `VK_LAYER_RTSS` vía `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS` para mantener 0 warnings/errores en `VK_LAYER_KHRONOS_validation` sobre swapchain `VK_FORMAT_B8G8R8A8_SRGB`.
+
+### Verificación
+
+- **30/30 tests de Rust en verde** (`cargo test --workspace`) y ejecución limpia en NVIDIA GeForce RTX 3070 Ti tanto en smoke test (`SMOKE TEST OK`, exit code 0) como en `--window` (2.160 frames, 0 warnings/errores de validación).
+
 ## [pre-v0.03] - 2026-12-14
 
 Tercer corte: despacho dinámico Vulkan con `volk`, ventana Win32 + swapchain Vulkan 1.3 Dynamic Rendering, mapeo virtual y relocalización `RELA`/`JMPREL` de `eboot.bin`, catálogo real de 721 NIDs y despachador HLE por `(módulo, nid)`.
