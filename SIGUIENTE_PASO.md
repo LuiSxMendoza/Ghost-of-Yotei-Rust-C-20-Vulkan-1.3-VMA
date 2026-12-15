@@ -1,26 +1,23 @@
-# SIGUIENTE_PASO — Fase 4: ABI SysV/Win64, TLS, VEH y ejecución controlada
+# SIGUIENTE_PASO — Fase 5: Cobertura HLE base, relocalización DTPMOD64 y ejecución temprana de `eboot.bin`
 
 ## Objetivo
 
-Preparar el entorno de ejecución controlada en Windows x64 para los stubs HLE y el código PS5 mapeado en memoria virtual (`eboot.bin`): puentes de convención de llamada **System V AMD64 <-> Microsoft x64 (Win64)**, bloque **TLS** (`fs`/`gs`) compatible con `PT_TLS` (`392 B`), manejador **VEH** (*Vectored Exception Handler*) para diagnosticar fallos de forma controlada, enlace de slots `JMPREL` a trampolines ejecutables y preparación del primer bootstrap controlado de `eboot.bin` junto con la evaluación LLE de `libc.prx`.
+Expandir los handlers HLE prioritarios de `libkernel` y `libSceLibcInternal`, soportar relocalizaciones TLS dinámicas (`R_X86_64_DTPMOD64`) para evaluar el mapeo LLE de `sce_module/libc.prx` y ejecutar de forma controlada el bloque de inicialización temprano desde `e_entry` (`base + 0x70`) de `eboot.bin` bajo `TlsContext` + `VehGuard` + `AbiTrampolinePool`.
 
 ## Pasos concretos
 
-1. **Trampolines ABI SysV AMD64 <-> Win64 y enlace `JMPREL` -> HLE (`rust/hle` + `rust/loader`):**
-   - Generar thunks ejecutables en páginas `VirtualAlloc` (`PAGE_EXECUTE_READWRITE` -> `PAGE_EXECUTE_READ`) para convertir registros de argumentos (`RDI, RSI, RDX, RCX, R8, R9` -> `RCX, RDX, R8, R9` + pila) y preservar registros callee-saved según SysV/Win64 al invocar handlers Rust/HLE desde código invitado.
-   - Conectar los `715` slots `JMPREL` del `eboot.bin` mapeado a trampolines ejecutables reales respaldados por `HleDispatcher` (con registro ordenado de cualquier NID aún no implementado).
+1. **Cobertura HLE para el arranque temprano (`rust/hle/`):**
+   - Priorizar los `70` imports sin cobertura de `sce_module/libc.prx` y los primeros slots `JMPREL` llamados desde `e_entry` (`libc::bzQExy189ZI#2#x`, `libc::8G2LB+A3rzg#2#x`, primitivas de memoria virtual, mutex/semáforos y TLS runtime de `libkernel`).
+   - Registrar stubs/handlers deterministas para `libSceLibcInternal` y ampliar `libkernel` manteniendo compatibilidad con las pruebas existentes.
+2. **Soporte `R_X86_64_DTPMOD64` y mapeo LLE de `sce_module/libc.prx` (`rust/loader/src/memory_map.rs`):**
+   - Implementar la resolución de `R_X86_64_DTPMOD64` (tipo `16`, 3 entradas en `libc.prx`) y el encadenamiento de módulos PRX mapeados en memoria virtual Windows.
+   - Verificar la relocalización completa de `sce_module/libc.prx` (`2,882` `RELATIVE` + `3` `GLOB_DAT` + `3` `DTPMOD64` + `114` `JMPREL`) sin modificar ningún archivo en `Data\`.
+3. **Ejecución controlada del arranque temprano (`cpp/abi-sys/` + `--boot-probe`):**
+   - Ejecutar el prólogo real de `e_entry` (`base + 0x70`) dentro de `VehGuard::execute_guarded(...)` con traza de instrucciones/fallos (`syscall`, accesos `FS:`/`GS:`, llamadas `JMPREL` resueltas) y parada determinista al alcanzar el límite configurado o la primera frontera de sistema.
 
-2. **Inicialización de `PT_TLS` (`fs`/`gs`) y manejador VEH (`rust/loader` + `cpp/`):**
-   - Reservar y poblar el bloque TLS inicial desde `PT_TLS` (`memsz=392 B`) y resolver el acceso de registros de segmento `fs`/`gs` en Windows x64 (incluyendo captura/emulación vía VEH de accesos a `FS:` o instrucciones `syscall` de Orbis/PS5).
-   - Instalar un *Vectored Exception Handler* acotado al rango `[mapped_base, mapped_base + reserved_bytes)` para capturar `ACCESS_VIOLATION` / `ILLEGAL_INSTRUCTION` / `PRIV_INSTRUCTION`, reportar RIP relativo y contexto sin colgar el proceso.
+## Criterios de salida de Fase 5
 
-3. **Consolidación base, primer bootstrap controlado de `eboot.bin` y evaluación LLE de `libc.prx`:**
-   - Ampliar handlers HLE clave de `libkernel`, `libSceVideoOut` y `libSceAgc` requeridos por el arranque temprano.
-   - Preparar el primer bootstrap controlado hacia `e_entry` (`0x70`) solo tras verificar thunks ABI, contexto TLS y VEH activos; evaluar la carga LLE de `sce_module/libc.prx` una vez cubierta la capa base de `libkernel`.
-
-## Criterios de salida de Fase 4
-
-- Thunks SysV <-> Win64 probados con tests unitarios verificando paso de 6+ argumentos enteros y retorno correcto.
-- `PT_TLS` (`392 B`) inicializado y VEH validado ante un fallo controlado dentro de una página de prueba mapeada.
-- Slots `JMPREL` enlazados a trampolines ejecutables y trazabilidad limpia del arranque controlado / evaluación LLE de `libc.prx`.
-- `cargo test --workspace` y `scripts\build.cmd --run` en verde con código de salida `0`, `SMOKE TEST OK` y 0 warnings/errores de `VK_LAYER_KHRONOS_validation`.
+- Cobertura HLE ampliada con tests unitarios para `libkernel` y `libSceLibcInternal`.
+- `sce_module/libc.prx` mapeado y relocalizado en modo LLE (incluyendo `R_X86_64_DTPMOD64`) con tests dedicados.
+- Sonda `--boot-probe` ejecutando el arranque temprano desde `e_entry` bajo `VehGuard` con trazabilidad limpia y retorno controlado (exit code `0`).
+- `cargo test --workspace` y `scripts\build.cmd --run` en verde con código `0`, `SMOKE TEST OK` y 0 warnings/errores de `VK_LAYER_KHRONOS_validation`.

@@ -10,6 +10,7 @@ pub mod agc_driver;
 pub mod dispatcher;
 pub mod kernel;
 pub mod psml;
+pub mod sysmodule;
 pub mod video_out;
 
 use std::collections::BTreeMap;
@@ -250,13 +251,14 @@ mod tests {
     #[test]
     fn dispatcher_fase2_carga_tablas_y_despacha_nids_reales() {
         let mut disp = dispatcher::HleDispatcher::with_default_tables();
-        assert_eq!(disp.module_count(), 5);
+        assert_eq!(disp.module_count(), 6);
         assert_eq!(disp.module_nid_count("libSceAgc"), 71);
         assert_eq!(disp.module_nid_count("libSceAgcDriver"), 36);
         assert_eq!(disp.module_nid_count("libScePsml"), 13);
         assert_eq!(disp.module_nid_count("libSceVideoOut"), 15);
         assert_eq!(disp.module_nid_count("libkernel"), 109);
-        assert_eq!(disp.registered_nid_count(), 244);
+        assert_eq!(disp.module_nid_count("libSceSysmodule"), 2);
+        assert_eq!(disp.registered_nid_count(), 246);
 
         let dm = disp.dispatch_nid("libkernel", "pO96TwzOm5E#1#J", &[]);
         assert!(!dm.used_fallback);
@@ -281,5 +283,26 @@ mod tests {
         assert_eq!(fb.value, 0);
         assert_eq!(disp.state.fallback_dispatches, 1);
         assert_eq!(disp.total_dispatches(), 6);
+
+        // Fase 4: libSceSysmodule registrado + despacho por slot con limite.
+        assert!(disp.is_known_nid("libSceSysmodule", "g8cM39EUZ6o#q#o"));
+        assert!(disp.is_implemented_nid("libSceSysmodule", "eR2bZFAAU0Q"));
+        let load = disp.dispatch_slot(0, "libSceSysmodule", "g8cM39EUZ6o#q#o", &[1]);
+        assert!(!load.used_fallback);
+        assert_eq!(load.symbol_name, "sceSysmoduleLoadModule");
+        assert_eq!(load.value, 0);
+        assert_eq!(disp.state.slot_trace.len(), 1);
+        assert_eq!(disp.state.slot_trace[0].0, 0);
+        assert_eq!(disp.state.slot_trace[0].2, "g8cM39EUZ6o");
+
+        // Limite de despachos HLE: al alcanzar max_hle_calls se bloquea el siguiente.
+        let before = disp.total_dispatches();
+        disp.state.max_hle_calls = before + 1;
+        let _ = disp.dispatch_slot(1, "libkernel", "pO96TwzOm5E", &[]);
+        assert!(!disp.state.hle_call_limit_reached);
+        let blocked = disp.dispatch_slot(2, "libkernel", "pO96TwzOm5E", &[]);
+        assert!(disp.state.hle_call_limit_reached);
+        assert!(blocked.used_fallback);
+        assert_eq!(blocked.value, 0);
     }
 }

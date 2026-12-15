@@ -14,6 +14,7 @@
 //   6. Presenta 3 frames (o bucle continuo con --window), guarda cache y cierra
 //      en orden inverso estricto.
 
+#include "abi-sys/phase4_probes.hpp"
 #include "gpu-vk/vk_context.hpp"
 #include "gpu-vk/vk_lifted_pipeline.hpp"
 #include "gpu-vk/vk_swapchain.hpp"
@@ -135,12 +136,15 @@ const char* vk_present_mode_label(VkPresentModeKHR mode) noexcept {
 int main(int argc, char** argv) {
     std::optional<std::string> cli_game_root;
     bool keep_window_open = false;
+    bool boot_probe_mode = false;
 
     for (int i = 1; i < argc; ++i) {
         if (argv[i] == nullptr || argv[i][0] == '\0') continue;
         const std::string_view arg(argv[i]);
         if (arg == "--window") {
             keep_window_open = true;
+        } else if (arg == "--boot-probe") {
+            boot_probe_mode = true;
         } else if (!cli_game_root.has_value()) {
             cli_game_root = std::string(arg);
         }
@@ -158,9 +162,43 @@ int main(int argc, char** argv) {
     const std::filesystem::path cache_dir = resolve_cache_dir();
     const std::filesystem::path pipeline_cache_path = (cache_dir / "pipelines.vkcache").lexically_normal();
 
-    std::cout << "=== yotei_vk bootstrap smoke test ===\n";
+    std::cout << "=== yotei_vk bootstrap " << (boot_probe_mode ? "boot-probe" : "smoke test") << " ===\n";
     std::cout << "Game root: " << game_root << "\n";
     std::cout << "Cache dir: " << cache_dir.lexically_normal().string() << "\n";
+
+    // Verificacion determinista de la capa ABI/TLS/VEH de Fase 4 antes de inicializar GPU/runtime.
+    if (!yotei::abi::run_phase4_abi_self_tests()) {
+        std::cerr << "[ERROR] Autotests ABI/TLS/VEH de Fase 4 fallaron\n";
+        return 1;
+    }
+
+    // Modo --boot-probe: mapea eboot.bin, instala TLS+VEH, enlaza los 715 slots JMPREL
+    // a thunks W^X vivos y ejecuta la sonda controlada HLE + diagnostico libc.prx.
+    if (boot_probe_mode) {
+        YoteiConfig cfg{};
+        cfg.game_root_utf8 = game_root.c_str();
+        cfg.vram_budget_mb = 4096;
+        cfg.enable_async_shader_compile = false;
+
+        YoteiRuntime* runtime = yotei_runtime_create(&cfg);
+        if (runtime == nullptr) {
+            std::cerr << "[ERROR] yotei_runtime_create devolvio NULL en --boot-probe\n";
+            return 1;
+        }
+
+        YoteiProbeResult probe{};
+        const YoteiStatus probe_st = yotei_runtime_probe_data(runtime, &probe);
+        if (probe_st != YoteiStatus::Ok || !probe.root_exists || !probe.eboot_found) {
+            std::cerr << "[ERROR] --boot-probe no encontro eboot.bin en " << game_root << "\n";
+            yotei_runtime_destroy(runtime);
+            return 1;
+        }
+
+        const bool ok = yotei::abi::run_boot_probe(runtime, true);
+        yotei_runtime_destroy(runtime);
+        return ok ? 0 : 1;
+    }
+
     std::cout << "Window mode: " << (keep_window_open ? "interactive (--window)" : "smoke (3 frames)") << "\n";
 
 #ifdef NDEBUG
@@ -414,6 +452,22 @@ int main(int argc, char** argv) {
             std::cout << "  HLE dispatcher: " << map_report.hle_registered_nids
                       << " NIDs registered (" << map_report.hle_implemented_nids
                       << " implemented handlers)\n";
+            // Fase 4: diagnostico LLE resumido de sce_module/libc.prx.
+            YoteiLleDiagnostic libc_diag{};
+            if (yotei_runtime_diagnose_module(runtime, "sce_module/libc.prx", &libc_diag) == YoteiStatus::Ok) {
+                std::cout << "--- Fase 4: sce_module/libc.prx LLE diagnostic ---\n";
+                std::cout << "  PT_LOAD=" << libc_diag.pt_load_count
+                          << " e_entry=0x" << std::hex << libc_diag.entry_point << std::dec
+                          << " PT_TLS(filesz=" << libc_diag.tls_filesz << ",memsz=" << libc_diag.tls_memsz
+                          << ",align=" << libc_diag.tls_align << ")\n";
+                std::cout << "  RELA=" << libc_diag.rela_count
+                          << " (rel=" << libc_diag.rela_relative
+                          << ", glob=" << libc_diag.rela_glob_dat
+                          << ", dtpmod64=" << libc_diag.rela_tls_dtpmod << ")"
+                          << " | imports=" << libc_diag.undefined_symbols
+                          << " (HLE conocidos=" << libc_diag.imports_known_nids
+                          << ", impl=" << libc_diag.imports_implemented_nids << ")\n";
+            }
         } else {
             std::cout << "--- Fase 2: eboot.bin virtual map: no disponible (status "
                       << static_cast<int>(map_status) << ") ---\n";

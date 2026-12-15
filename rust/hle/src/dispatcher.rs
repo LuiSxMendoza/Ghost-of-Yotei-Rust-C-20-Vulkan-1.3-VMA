@@ -21,6 +21,15 @@ pub struct HleRuntimeState {
     pub fallback_dispatches: u64,
     /// Ultimo `(modulo, nid)` que cayo en fallback.
     pub last_fallback: Option<(String, String)>,
+    /// Limite maximo de despachos HLE permitidos durante una sonda de arranque
+    /// (0 = sin limite, comportamiento Fase 2/3). Se aplica en `dispatch_slot`.
+    pub max_hle_calls: u64,
+    /// Traza acotada de los ultimos despachos por slot (`(slot_index, modulo, nid, valor)`).
+    pub slot_trace: Vec<(u32, String, String, u64)>,
+    /// Maximo de entradas retenidas en `slot_trace` (evita crecer sin limite).
+    pub max_trace_entries: usize,
+    /// `true` si se alcanzo `max_hle_calls` y se bloqueo un despacho adicional.
+    pub hle_call_limit_reached: bool,
 }
 
 impl Default for HleRuntimeState {
@@ -32,6 +41,10 @@ impl Default for HleRuntimeState {
             flip_count: 0,
             fallback_dispatches: 0,
             last_fallback: None,
+            max_hle_calls: 0,
+            slot_trace: Vec::new(),
+            max_trace_entries: 64,
+            hle_call_limit_reached: false,
         }
     }
 }
@@ -106,7 +119,7 @@ impl HleDispatcher {
         Self::default()
     }
 
-    /// Crea un despachador precargado con las tablas prioritarias de Fase 2.
+    /// Crea un despachador precargado con las tablas prioritarias de Fase 2 y 4.
     pub fn with_default_tables() -> Self {
         let mut d = Self::new();
         crate::agc::register(&mut d);
@@ -114,6 +127,7 @@ impl HleDispatcher {
         crate::psml::register(&mut d);
         crate::video_out::register(&mut d);
         crate::kernel::register(&mut d);
+        crate::sysmodule::register(&mut d);
         d
     }
 
@@ -137,6 +151,18 @@ impl HleDispatcher {
     pub fn lookup(&self, module: &str, nid_or_full: &str) -> Option<&HleStubEntry> {
         let nid = normalize_nid(nid_or_full);
         self.tables.get(module)?.get(nid)
+    }
+
+    /// `true` si `(modulo, nid)` existe en la tabla HLE.
+    pub fn is_known_nid(&self, module: &str, nid_or_full: &str) -> bool {
+        self.lookup(module, nid_or_full).is_some()
+    }
+
+    /// `true` si `(modulo, nid)` existe y tiene handler HLE especifico (`implemented`).
+    pub fn is_implemented_nid(&self, module: &str, nid_or_full: &str) -> bool {
+        self.lookup(module, nid_or_full)
+            .map(|e| e.implemented)
+            .unwrap_or(false)
     }
 
     /// Numero total de `(modulo, nid)` registrados en las tablas HLE.
@@ -208,5 +234,35 @@ impl HleDispatcher {
                 symbol_name: "",
             }
         }
+    }
+
+    /// Despacha una llamada HLE identificada por indice de slot `JMPREL`.
+    ///
+    /// Aplica el limite `state.max_hle_calls` (0 = sin limite): si se alcanzo,
+    /// bloquea el despacho y devuelve `0` con `hle_call_limit_reached = true`.
+    /// Registra una entrada en la traza acotada `state.slot_trace`.
+    pub fn dispatch_slot(
+        &mut self,
+        slot_index: u32,
+        module: &str,
+        nid_or_full: &str,
+        args: &[u64],
+    ) -> DispatchOutcome {
+        if self.state.max_hle_calls > 0 && self.total_dispatches >= self.state.max_hle_calls {
+            self.state.hle_call_limit_reached = true;
+            return DispatchOutcome {
+                value: 0,
+                used_fallback: true,
+                symbol_name: "",
+            };
+        }
+        let outcome = self.dispatch_nid(module, nid_or_full, args);
+        if self.state.slot_trace.len() < self.state.max_trace_entries {
+            let nid = normalize_nid(nid_or_full).to_owned();
+            self.state
+                .slot_trace
+                .push((slot_index, module.to_owned(), nid, outcome.value));
+        }
+        outcome
     }
 }

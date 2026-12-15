@@ -14,6 +14,7 @@
 | [BLK-004] | 2026-12-14 | Loader/ELF (`PT_SCE_PROC_PARAM`, layout) | `+0x0C` es `entry_count`, no `sdk_version` (SDK 9.04 en `+0x10`) | `pre-v0.02` |
 | [BLK-005](#blk-005) | 2026-12-15 | Vulkan WSI / Swapchain (`volk` + Dynamic Rendering) | Semáforo `render_finished` reutilizado por frame-in-flight y orden de destrucción `VkSurfaceKHR` vs `HWND` | (Fase 2) |
 | [BLK-006](#blk-006) | 2026-12-15 | Vulkan WSI / Capas implícitas (`VK_LAYER_RTSS`) | Capa implícita externa `VK_LAYER_RTSS` inyecta `STORAGE_BIT` en swapchain `B8G8R8A8_SRGB` | (Fase 3) |
+| [BLK-007](#blk-007) | 2026-12-15 | ABI/VEH & Build (`<excpt.h>` macro + `CARGO_TARGET_DIR`) | Colisión de macro `exception_code` en Windows SDK y aislamiento de cachés de compilación en disco `H:` | (Fase 4) |
 
 ---
 
@@ -90,3 +91,15 @@
 - **Solución:** aislado el origen mediante `VK_LOADER_DEBUG=layer` y `VK_LOADER_LAYERS_DISABLE`; se conserva `VK_FORMAT_B8G8R8A8_SRGB` limpio sin hacks ni bypass en código y se documenta el diagnóstico en `docs/phase3_shader_report.md`.
 - **Archivos afectados:** `docs/phase3_shader_report.md` (análisis de entorno).
 - **Verificación:** con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`, tanto `scripts\build.cmd --run` (3 frames smoke) como `yotei_vk.exe --window` (2,160 frames) pasan con exit code 0, `SMOKE TEST OK` y **0 warnings/errores de `VK_LAYER_KHRONOS_validation`**.
+
+### [BLK-007] Colisión de macro `exception_code` en Windows SDK y aislamiento de cachés en disco `H:`
+
+- **ID:** `BLK-007`
+- **Fecha:** 2026-12-15
+- **Categoría:** ABI/VEH & Build (`<excpt.h>` macro + `CARGO_TARGET_DIR`)
+- **Commit:** (Fase 4)
+- **Síntoma:** al incluir `<windows.h>` en `veh_guard.cpp` y `phase4_probes.cpp`, `<excpt.h>` define `#define exception_code _exception_code`, provocando error C2039 sobre el campo `VehFaultReport::exception_code`; adicionalmente, el cambio de `CARGO_TARGET_DIR` hacia `H:\...\_yotei_vk_cache\cargo_target` requería invalidar la caché de CMake cuando cambiaba la ruta.
+- **Causa raíz:** expansión de macro del preprocesador de Windows SDK sobre nombres de miembro en structs C++ y persistencia del directorio Cargo en `build/`.
+- **Solución:** renombrado el campo a `VehFaultReport::fault_code` y añadido registro `build\.cargo_target_dir` en `scripts/build.cmd` más resolución `resolve_cache_dir()` (`YOTEI_CACHE_DIR` > `cache_dir` en `local_config.toml`) en `cpp/main.cpp`.
+- **Archivos afectados:** `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`, `scripts/build.cmd`, `CMakeLists.txt`, `cpp/main.cpp`.
+- **Verificación:** `cargo test --workspace` (32 tests), `scripts\build.cmd --run` y `build\yotei_vk.exe --boot-probe` completan con exit code 0 y 0 warnings de validación.

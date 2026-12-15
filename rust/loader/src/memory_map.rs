@@ -130,6 +130,23 @@ impl From<AnalyzeError> for MemoryMapError {
     }
 }
 
+/// Descripcion de un slot `DT_JMPREL` (`R_X86_64_JUMP_SLOT`) de una imagen mapeada.
+/// Permite a C++ enlazar el indice de slot al thunk ejecutable del `AbiTrampolinePool`
+/// y escribir su direccion en la GOT correspondiente (`got_vaddr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JmprelSlotInfo {
+    /// Indice secuencial dentro de la tabla `DT_JMPREL` (0..N-1).
+    pub slot_index: u32,
+    /// Direccion virtual de la entrada GOT a parchear (relocalizacion `r_offset`).
+    pub got_vaddr: u64,
+    /// Modulo importado resuelto via sufijo NID (`export_libs`), si se pudo resolver.
+    pub module: String,
+    /// NID normalizado de 11 caracteres base64 (`<hash>#X#Y` sin sufijo).
+    pub nid: String,
+    /// Nombre completo del simbolo/NID tal cual en STRTAB (ej. `bzQExy189ZI#2#x`).
+    pub symbol: String,
+}
+
 /// Estadisticas del mapeo y relocalizacion de una imagen en memoria virtual.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryMapStats {
@@ -163,6 +180,16 @@ pub struct MappedImage {
     /// (como `__stack_chk_guard`) referenciados por `R_X86_64_GLOB_DAT` o `R_X86_64_64`.
     #[allow(dead_code)]
     synthetic_globals: Box<[u64; 16]>,
+    /// Punto de entrada ELF (`e_entry`).
+    entry_point: u64,
+    /// Plantilla `PT_TLS` leida de solo lectura en el archivo fuente (`.tdata`).
+    tls_init_data: Vec<u8>,
+    /// Tamano TLS en memoria (`PT_TLS.memsz`).
+    tls_memsz: u64,
+    /// Alineacion TLS (`PT_TLS.align`).
+    tls_align: u64,
+    /// Tabla de slots `JMPREL` en el mismo orden en que se enlazaron (indice = slot_index).
+    jmprel_slots: Vec<JmprelSlotInfo>,
     pub stats: MemoryMapStats,
 }
 
@@ -180,6 +207,67 @@ impl MappedImage {
     /// Bytes totales reservados y comprometidos en Windows.
     pub fn reserved_bytes(&self) -> usize {
         self.reserved_bytes
+    }
+
+    /// Punto de entrada ELF (`e_entry`).
+    pub fn entry_point(&self) -> u64 {
+        self.entry_point
+    }
+
+    /// Datos iniciales de `PT_TLS` (`.tdata`) copiados del archivo fuente.
+    pub fn tls_init_data(&self) -> &[u8] {
+        &self.tls_init_data
+    }
+
+    /// Tamano TLS en memoria (`PT_TLS.memsz`).
+    pub fn tls_memsz(&self) -> u64 {
+        self.tls_memsz
+    }
+
+    /// Alineacion TLS (`PT_TLS.align`).
+    pub fn tls_align(&self) -> u64 {
+        self.tls_align
+    }
+
+    /// Tabla de slots `JMPREL` en orden de indice de slot.
+    pub fn jmprel_slots(&self) -> &[JmprelSlotInfo] {
+        &self.jmprel_slots
+    }
+
+    /// Direccion virtual absoluta del punto de entrada (`base_addr + e_entry`).
+    pub fn entry_point_absolute(&self) -> u64 {
+        self.base_addr().wrapping_add(self.entry_point)
+    }
+
+    /// Escribe un `u64` en una direccion virtual del ejecutable mapeado.
+    /// Cambia temporalmente la pagina a `PAGE_READWRITE` y restaura la proteccion
+    /// anterior; necesario para parchear en vivo GOT `JMPREL` tras `VirtualProtect`.
+    pub fn write_u64_at_vaddr(&self, vaddr: u64, value: u64) -> bool {
+        let Some(rel) = vaddr.checked_sub(self.base_vaddr) else {
+            return false;
+        };
+        let rel = rel as usize;
+        if rel.checked_add(8).map_or(true, |end| end > self.reserved_bytes) {
+            return false;
+        }
+        // Safety: el rango esta dentro de la asignacion comprometida por VirtualAlloc.
+        unsafe {
+            let page = (self.base_ptr as usize + rel) & !0xFFFusize;
+            let page_addr = page as *mut c_void;
+            let mut old_protect: u32 = 0;
+            #[cfg(windows)]
+            let ok = VirtualProtect(page_addr, 0x1000, PAGE_READWRITE, &mut old_protect);
+            #[cfg(not(windows))]
+            let ok = 0i32;
+            if ok == 0 {
+                return false;
+            }
+            ptr::write_unaligned(self.base_ptr.add(rel).cast::<u64>(), value);
+            let mut restored: u32 = 0;
+            #[cfg(windows)]
+            let _ = VirtualProtect(page_addr, 0x1000, old_protect, &mut restored);
+            true
+        }
     }
 
     /// Lee un `u64` little-endian desde una direccion virtual del ejecutable mapeado.
@@ -317,6 +405,11 @@ where
         base_vaddr: analysis.plan.base_vaddr,
         reserved_bytes,
         synthetic_globals,
+        entry_point: analysis.elf.entry,
+        tls_init_data: Vec::new(),
+        tls_memsz: 0,
+        tls_align: 0,
+        jmprel_slots: Vec::new(),
         stats: MemoryMapStats {
             mapped_base: base_ptr as usize as u64,
             reserved_bytes: reserved_u64,
@@ -329,6 +422,18 @@ where
         .as_ref()
         .map(|h| h.entries.as_slice())
         .unwrap_or(&[]);
+
+    // Leer la plantilla PT_TLS (.tdata) en solo lectura desde el buffer fuente para
+    // inicializar el TlsContext de PS5 (Variante II) sin tocar el archivo del juego.
+    if let Some(tls_ph) = analysis.elf.tls() {
+        mapped.tls_memsz = tls_ph.memsz;
+        mapped.tls_align = tls_ph.align;
+        if tls_ph.filesz > 0 {
+            if let Some(src) = slice_segment_bytes(bytes, &analysis, self_entries, tls_ph) {
+                mapped.tls_init_data = src.to_vec();
+            }
+        }
+    }
 
     // 1) Copiar cada segmento PT_LOAD y dejar a cero la cola BSS (`filesz..memsz`).
     for (idx, ph) in analysis.elf.phdrs.iter().enumerate() {
@@ -426,24 +531,41 @@ where
     }
 
     // 3) Enlazar tabla PLT `DT_JMPREL` (`R_X86_64_JUMP_SLOT`) al trampolin HLE.
-    for jmp in &analysis.dynamic.jmprel {
+    //    Ademas registramos cada slot (indice, GOT vaddr, modulo, NID, simbolo) para
+    //    que C++ pueda parchear la GOT con el thunk ejecutable del AbiTrampolinePool.
+    let mut jmprel_slots = Vec::with_capacity(analysis.dynamic.jmprel.len());
+    for (slot_index, jmp) in analysis.dynamic.jmprel.iter().enumerate() {
         if jmp.rel_type != R_X86_64_JUMP_SLOT {
             return Err(MemoryMapError::UnsupportedRelocation {
                 rel_type: jmp.rel_type,
                 offset: jmp.offset,
             });
         }
+        let mut module_name = String::new();
+        let mut nid = String::new();
+        let mut symbol = String::new();
         if let Some(sym) = analysis.dynamic.symbols.get(jmp.sym_index as usize) {
-            if let Some(module_name) = module_for_symbol(&analysis.dynamic, sym) {
-                if is_known_nid(&module_name, sym.nid_hash()) {
+            nid = sym.nid_hash().to_owned();
+            symbol = sym.name.clone();
+            if let Some(m) = module_for_symbol(&analysis.dynamic, sym) {
+                if is_known_nid(&m, sym.nid_hash()) {
                     mapped.stats.jmprel_known_nids += 1;
                 }
+                module_name = m;
             }
         }
+        jmprel_slots.push(JmprelSlotInfo {
+            slot_index: slot_index as u32,
+            got_vaddr: jmp.offset,
+            module: module_name,
+            nid,
+            symbol,
+        });
         let patched = trampoline_addr.wrapping_add_signed(jmp.addend);
         write_u64(jmp.offset, jmp.rel_type, patched)?;
         mapped.stats.jmprel_bound += 1;
     }
+    mapped.jmprel_slots = jmprel_slots;
 
     // 4) Aplicar permisos reales por segmento con `VirtualProtect`.
     for (idx, ph) in analysis.elf.phdrs.iter().enumerate() {
@@ -473,6 +595,112 @@ where
     }
 
     Ok(mapped)
+}
+
+/// Diagnostico LLE de un modulo PS5 (PRX/SPRX o `eboot.bin`) en solo lectura:
+/// cuenta relocalizaciones por tipo, `PT_TLS`, simbolos definidos/indefinidos y
+/// cobertura de imports frente a las tablas HLE (`conocido` vs `implementado`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LleModuleDiagnostic {
+    /// `true` si la imagen venia envuelta en contenedor SELF.
+    pub is_self: bool,
+    /// Numero de segmentos `PT_LOAD`.
+    pub pt_load_count: u32,
+    /// Punto de entrada ELF (`e_entry`; 0 en bibliotecas PRX).
+    pub entry_point: u64,
+    /// `PT_TLS.filesz` (`.tdata` presente en archivo).
+    pub tls_filesz: u64,
+    /// `PT_TLS.memsz` (`.tdata + .tbss`).
+    pub tls_memsz: u64,
+    /// `PT_TLS.align`.
+    pub tls_align: u64,
+    /// Total de entradas `DT_RELA`.
+    pub rela_count: u32,
+    /// Entradas `R_X86_64_RELATIVE` (tipo 8).
+    pub rela_relative: u32,
+    /// Entradas `R_X86_64_64` (tipo 1).
+    pub rela_64: u32,
+    /// Entradas `R_X86_64_GLOB_DAT` (tipo 6).
+    pub rela_glob_dat: u32,
+    /// Entradas `R_X86_64_DTPMOD64` (tipo 16, relocalizacion TLS dinamica).
+    pub rela_tls_dtpmod: u32,
+    /// Entradas `DT_RELA` de otro tipo no soportado.
+    pub rela_other: u32,
+    /// Entradas `DT_JMPREL` (`R_X86_64_JUMP_SLOT`).
+    pub jmprel_count: u32,
+    /// Simbolos definidos (exports del modulo).
+    pub defined_symbols: u32,
+    /// Simbolos indefinidos (imports reales).
+    pub undefined_symbols: u32,
+    /// Librerias importadas (`DT_SCE_IMPORT_LIB`).
+    pub import_libs: u32,
+    /// Librerias exportadas (`DT_SCE_EXPORT_LIB`).
+    pub export_libs: u32,
+    /// Imports cuyo `(modulo, nid)` existe en la tabla HLE.
+    pub imports_known_nids: u32,
+    /// Imports cuyo `(modulo, nid)` tiene handler HLE especifico (`implemented`).
+    pub imports_implemented_nids: u32,
+    /// Imports cuyo `(modulo, nid)` no existe en la tabla HLE.
+    pub imports_missing_nids: u32,
+}
+
+/// Analiza un modulo PS5 en solo lectura y devuelve su diagnostico LLE frente a
+/// los predicados HLE `is_known_nid(module, nid)` e `is_implemented_nid(module, nid)`.
+pub fn diagnose_lle_module_path<F, G>(
+    path: &Path,
+    mut is_known_nid: F,
+    mut is_implemented_nid: G,
+) -> Result<LleModuleDiagnostic, AnalyzeError>
+where
+    F: FnMut(&str, &str) -> bool,
+    G: FnMut(&str, &str) -> bool,
+{
+    let bytes = fs::read(path).map_err(|e| AnalyzeError::Io(format!("{}: {e}", path.display())))?;
+    let analysis = analyze_image_bytes(&bytes)?;
+
+    let mut diag = LleModuleDiagnostic {
+        is_self: analysis.is_self,
+        pt_load_count: analysis.plan.ranges.len() as u32,
+        entry_point: analysis.elf.entry,
+        tls_filesz: analysis.elf.tls().map(|t| t.filesz).unwrap_or(0),
+        tls_memsz: analysis.elf.tls().map(|t| t.memsz).unwrap_or(0),
+        tls_align: analysis.elf.tls().map(|t| t.align).unwrap_or(0),
+        rela_count: analysis.dynamic.rela.len() as u32,
+        jmprel_count: analysis.dynamic.jmprel.len() as u32,
+        import_libs: analysis.dynamic.import_libs.len() as u32,
+        export_libs: analysis.dynamic.export_libs.len() as u32,
+        ..LleModuleDiagnostic::default()
+    };
+
+    for rela in &analysis.dynamic.rela {
+        match rela.rel_type {
+            R_X86_64_RELATIVE => diag.rela_relative += 1,
+            R_X86_64_64 => diag.rela_64 += 1,
+            R_X86_64_GLOB_DAT => diag.rela_glob_dat += 1,
+            16 => diag.rela_tls_dtpmod += 1, // R_X86_64_DTPMOD64
+            _ => diag.rela_other += 1,
+        }
+    }
+
+    for sym in &analysis.dynamic.symbols {
+        if sym.is_defined() {
+            diag.defined_symbols += 1;
+        } else if sym.is_undefined() {
+            diag.undefined_symbols += 1;
+            let module = module_for_symbol(&analysis.dynamic, sym).unwrap_or_default();
+            let nid = sym.nid_hash();
+            if is_known_nid(&module, nid) {
+                diag.imports_known_nids += 1;
+                if is_implemented_nid(&module, nid) {
+                    diag.imports_implemented_nids += 1;
+                }
+            } else {
+                diag.imports_missing_nids += 1;
+            }
+        }
+    }
+
+    Ok(diag)
 }
 
 #[cfg(test)]
@@ -599,6 +827,43 @@ mod tests {
         // Verifica que la cola BSS (0x1400..0x1800) este a cero.
         let bss = mapped.read_bytes_at_vaddr(0x1400, 32).expect("lectura BSS");
         assert!(bss.iter().all(|&b| b == 0));
+
+        // Verifica la tabla de slots JMPREL y el parcheo en vivo de la GOT.
+        let slots = mapped.jmprel_slots();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].slot_index, 0);
+        assert_eq!(slots[0].got_vaddr, 0x1008);
+        assert_eq!(slots[0].module, "libkernel");
+        assert_eq!(slots[0].nid, "pO96TwzOm5E");
+        assert_eq!(slots[0].symbol, "pO96TwzOm5E#A#B");
+        assert!(mapped.write_u64_at_vaddr(0x1008, 0x1234_5678_9ABC_DEF0));
+        assert_eq!(mapped.read_u64_at_vaddr(0x1008), Some(0x1234_5678_9ABC_DEF0));
+    }
+
+    #[test]
+    fn diagnostico_lle_libc_prx_real() {
+        let libc = Path::new(r"H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\sce_module\libc.prx");
+        if !libc.exists() {
+            return;
+        }
+        let diag = diagnose_lle_module_path(libc, |_, _| true, |_, _| false)
+            .expect("diagnostico LLE de libc.prx");
+        assert_eq!(diag.pt_load_count, 5);
+        assert_eq!(diag.entry_point, 0);
+        assert_eq!(diag.tls_filesz, 384);
+        assert_eq!(diag.tls_memsz, 1128);
+        assert_eq!(diag.tls_align, 16);
+        assert_eq!(diag.rela_relative, 2882);
+        assert_eq!(diag.rela_64, 0);
+        assert_eq!(diag.rela_glob_dat, 3);
+        assert_eq!(diag.rela_tls_dtpmod, 3);
+        assert_eq!(diag.rela_other, 0);
+        assert_eq!(diag.import_libs, 3);
+        assert_eq!(diag.export_libs, 3);
+        assert_eq!(diag.undefined_symbols, 116);
+        assert_eq!(diag.imports_known_nids, 116);
+        assert_eq!(diag.imports_implemented_nids, 0);
+        assert_eq!(diag.imports_missing_nids, 0);
     }
 
     #[test]
