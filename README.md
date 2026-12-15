@@ -1,6 +1,6 @@
 # yotei-vk
 
-**Versión actual:** `pre-v0.02` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
+**Versión actual:** `pre-v0.03` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
 
 Runtime de portabilidad híbrido de investigación técnica para ejecutar binarios y assets de **Ghost of Yotei** (PS5, `PPSA26344`) en PC Windows x64.
 
@@ -90,8 +90,8 @@ scripts\build.cmd --run
 | --- | --- | --- |
 | Fase 0 | Completada | Reconocimiento en solo lectura del árbol de datos y `eboot.bin`. |
 | Fase 1 | Completada | Loader SELF/ELF + tabla dinámica SCE (NIDs) en `rust/loader` (corte `pre-v0.02`). |
-| Fase 2 | Activa | HLE inicial + swapchain + `volk`. |
-| Fase 3 | Planificada | Shader lifter RDNA2 -> SPIR-V + pipeline cache en 3 etapas. |
+| Fase 2 | Completada | HLE inicial (721 NIDs catalogados, `HleDispatcher` 244 NIDs / 70 handlers) + swapchain Vulkan 1.3 + `volk` + mapeo virtual `eboot.bin` (corte `pre-v0.03`). |
+| Fase 3 | Siguiente | Shader lifter RDNA2 -> SPIR-V 1.6 + pipeline cache en 3 etapas. |
 | Fase 4 | Planificada | ABI SysV/Win64 + TLS + VEH. |
 
 ---

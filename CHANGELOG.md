@@ -2,6 +2,33 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.03] - 2026-12-14
+
+Tercer corte: despacho dinámico Vulkan con `volk`, ventana Win32 + swapchain Vulkan 1.3 Dynamic Rendering, mapeo virtual y relocalización `RELA`/`JMPREL` de `eboot.bin`, catálogo real de 721 NIDs y despachador HLE por `(módulo, nid)`.
+
+### Despacho Vulkan y gráficos (`cpp/gpu-vk/`, `CMakeLists.txt`, `README.md`)
+
+- Integración de `volk` (`vulkan-sdk-1.4.363.0`, MIT) vía CMake `FetchContent` con `VK_NO_PROTOTYPES` y `VmaVulkanFunctions` dinámicos, desacoplando `yotei_vk.exe` del enlace estático con `vulkan-1.lib`.
+- Ventana Win32 nativa `1280x720` (`cpp/gpu-vk/win32_window.{hpp,cpp}`) y swapchain Vulkan 1.3 (`cpp/gpu-vk/vk_swapchain.{hpp,cpp}`) con Dynamic Rendering (`vkCmdBeginRendering`/`vkCmdEndRendering`) y `synchronization2` (`vkCmdPipelineBarrier2`/`vkQueueSubmit2`), 2 frames in flight, recreación automática ante resize/`OUT_OF_DATE`/`SUBOPTIMAL`, modo smoke por defecto (3 frames) y modo interactivo `--window`.
+
+### Memoria virtual y relocalización (`rust/loader/src/memory_map.rs`)
+
+- Reserva y compromiso virtual en Windows vía `VirtualAlloc` alineado a 64 KiB (`122.355.712` bytes para `eboot.bin`), copia de los 5 `PT_LOAD` desde bloques SELF `0x800` y puesta a cero de `.bss`.
+- Parcheo de `209.666` relocalizaciones `R_X86_64_RELATIVE`, `121` `R_X86_64_64` y `3` `R_X86_64_GLOB_DAT`, enlace de `715` entradas `JMPREL` (`R_X86_64_JUMP_SLOT`), aplicación de permisos finales por segmento con `VirtualProtect` y liberación RAII con `VirtualFree(..., MEM_RELEASE)` sin saltar a `e_entry`.
+
+### Catálogo de NIDs y HLE base (`rust/hle/`, `docs/phase2_nid_catalog.md`)
+
+- Catálogo completo de 721 NIDs importados en 51 módulos (`136` resueltos por SHA-1 más `29` NIDs propios de `libSceAgcDriver` en `libSceAgc.sprx`).
+- Despachador `HleDispatcher` por `(módulo, nid)` con `244` NIDs registrados y `70` handlers activos en `libSceAgc` (`71`), `libSceAgcDriver` (`36`), `libScePsml` (`13`), `libSceVideoOut` (`15`) y `libkernel` (`109`), más fallback seguro `0` (`SCE_OK`).
+
+### FFI (`rust/ffi/`, `cpp/include/yotei_core.h`, `cpp/main.cpp`)
+
+- Exposición de `yotei_runtime_map_and_relocate_eboot` y `YoteiMapReport` en la frontera C plana y reporte completo en el smoke test de `cpp/main.cpp`.
+
+### Verificación
+
+- **23 tests de Rust en verde** (`cargo test --workspace`), compilación limpia y **3 frames presentados** en NVIDIA GeForce RTX 3070 Ti con `VK_LAYER_KHRONOS_validation` **ON** y **0 warnings/errores** (`SMOKE TEST OK`, exit code 0).
+
 ## [pre-v0.02] - 2026-12-14
 
 Segundo corte: loader SELF/ELF64 completo + tabla dinámica SCE/NID, corrección de `PT_SCE_PROC_PARAM` y cierre limpio de Fase 1.

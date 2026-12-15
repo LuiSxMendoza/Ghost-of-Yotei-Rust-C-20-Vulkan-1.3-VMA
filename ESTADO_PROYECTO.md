@@ -7,7 +7,7 @@
 ## Identidad y corte actual
 
 - **Proyecto:** `yotei-vk` — runtime híbrido **Rust + C++20 + Vulkan 1.3 + VMA** (Windows x64) para investigación de compatibilidad.
-- **Versión base etiquetada:** `pre-v0.02` (Fase 2 cerrada en local, pendiente de autorización de corte `pre-v0.03` según `AGENTS.md` §5).
+- **Versión actual:** `pre-v0.03` (Fase 2 completada y publicada; Fase 3 siguiente: shader lifter RDNA2 -> SPIR-V 1.6 y pipeline cache en 3 etapas).
 - **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`.
 - **Juego de prueba (SOLO LECTURA ESTRICTA):** `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\` (`eboot.bin` = 39.322.368 B + 4 módulos `.prx`/`.sprx` locales; nunca se modifica).
 
@@ -42,7 +42,7 @@
 | --- | --- | --- |
 | **Fase 0** | Completada (`pre-v0.01`) | Scaffold C++20 + Vulkan 1.3 + VMA + Rust FFI, `scripts/build.cmd`, sondeo de solo lectura de datos del juego, `PipelineCacheManager` y lifting `s_endpgm` -> SPIR-V 1.6. |
 | **Fase 1** | Completada (`pre-v0.02`) | Loader SELF/ELF64 + tabla dinámica SCE/NID completa (`12` entradas SELF, `5 PT_LOAD`, `239` `PT_DYNAMIC`, `50` `DT_NEEDED`, `721` imports NID, `209.790` `RELA`, `715` `JMPREL`, `PT_SCE_PROC_PARAM` SDK 9.04) y `yotei_runtime_inspect_eboot`. |
-| **Fase 2** | Completada (local) | `volk` (`vulkan-sdk-1.4.363.0`) + `Win32Window` + `VkSwapchain` Vulkan 1.3 Dynamic Rendering/`synchronization2` (3 frames smoke + `--window`); mapeo virtual `VirtualAlloc`/`VirtualProtect` de `eboot.bin` (`122.355.712 B`, `5 PT_LOAD`, `209.666` `R_X86_64_RELATIVE`, `121` `R_X86_64_64`, `3` `R_X86_64_GLOB_DAT`, `715` `JMPREL`); catálogo de 721 NIDs (`docs/phase2_nid_catalog.md`) y `HleDispatcher` con 244 NIDs / 70 handlers. |
+| **Fase 2** | Completada (`pre-v0.03`) | `volk` (`vulkan-sdk-1.4.363.0`) + `Win32Window` + `VkSwapchain` Vulkan 1.3 Dynamic Rendering/`synchronization2` (3 frames smoke + `--window`); mapeo virtual `VirtualAlloc`/`VirtualProtect` de `eboot.bin` (`122.355.712 B`, `5 PT_LOAD`, `209.666` `R_X86_64_RELATIVE`, `121` `R_X86_64_64`, `3` `R_X86_64_GLOB_DAT`, `715` `JMPREL`); catálogo de 721 NIDs (`docs/phase2_nid_catalog.md`) y `HleDispatcher` con 244 NIDs / 70 handlers. |
 
 ---
 

@@ -1,11 +1,11 @@
-Compactaciones: 0/4 | Ciclo: 2
+Compactaciones: 0/4 | Ciclo: 1
 
 # AGENTS.md — Constitución operativa compartida (OpenCode + Antigravity)
 
 > **Única fuente de verdad operativa de `yotei-vk`.** Toda sesión de agente (OpenCode, Antigravity o cualquier otro) debe leer este archivo al inicio y obedecerlo por encima de cualquier hábito o instrucción puntual que lo contradiga.
 >
 > **Proyecto:** runtime híbrido Rust + C++20 + Vulkan 1.3 + VMA (Windows x64).
-> **Versión actual:** `pre-v0.02` · **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
+> **Versión actual:** `pre-v0.03` · **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
 > **Push:** solo gobernado con aprobación explícita (§5).
 > **Juego (SOLO LECTURA ESTRICTA):** `H:\PC Ports Rooms\PS5\Ghost of Yotei\`
 
