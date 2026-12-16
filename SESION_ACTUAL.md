@@ -2,25 +2,34 @@
 
 > Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 7`.
 
-## Punto de partida (cierre limpio de Fase 8)
+## Propósito
 
-- **Commit local de Fase 8:** `feat(phase8): implement stateful libSceVideoOut, AudioOut2, Rtc, Net and Agc submit telemetry` (sin push ni tags; versión publicada vigente `pre-v0.08`, lista para corte `pre-v0.09` tras aprobación explícita).
-- **Puertas en verde:** `47/47` tests en `cargo test --workspace`, `scripts\build.cmd --run` (`SMOKE TEST OK`, exit 0, 0 warnings `VK_LAYER_KHRONOS_validation`), `--boot-probe` (`BOOT PROBE OK`, exit 0) y `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000` (`BOOT PROBE OK`, exit 0).
-- **Hito alcanzado en `--boot-probe --lle-libc --threads`:**
-  - **34 hilos activos** (`main` + 33 workers Win32, `fallos=0`, `0` en spin-wait).
-  - **`31.330` despachos HLE**, **`221` NIDs únicos**, **`0` fallbacks genéricos** (`823` NIDs / `709` handlers).
-  - **`VideoOut`:** `ports=1`, `reg_calls=4`, `buffers=8`, **`flips=1`**, `last_fb=3840x2160`.
-  - **`AGC/AgcDriver`:** `config_entries=51`, `shaders=1.482`, **`dcb_submits=1`**, **`acb_submits=2`**, `cmd_bytes=448`, **`pm4_pkts=606`**, `suspend_pts=5`.
-  - **`AudioOut2`:** `contexts=1`, `ports=1`.
-  - **`VFS/APR` (`/app0/` solo lectura):** `15` opens (`12` únicos), `26.906.034 B` leídos, `writes_rejected=0`.
-  - **Frontera actual:** parada cooperativa limpia (`--timeout-ms`) en `offset=0xe245b2` (`caller_offset=0xec76fa`) tras completar el primer frame GPU y el primer flip.
+Iniciar la **Fase 9** (decodificación de paquetes PM4 reales en `SubmitDcb`/`SubmitAcb`, conexión de `libSceVideoOut` `3840x2160` y `setFlip` hacia el swapchain Vulkan 1.3 para renderizar los primeros píxeles reales del juego en ventana) tras el cierre y publicación de Fase 8 (`pre-v0.09`).
 
-## Restricciones vigentes
+## Mapa de fases
 
-- Solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg`; cachés solo en `_yotei_vk_cache\`.
-- Nunca sostener `Mutex<HleDispatcher>` durante esperas bloqueantes (`PendingBlockingOp` fuera de lock) ni desreferenciar punteros invitados sin `ensure_guest_range_writable`/`readable`.
-- Preservar `libkernel::tU5e3f9gSiU` sin marcar implementado para mantener `rust/hle/src/lib.rs:403`.
+- **Completadas:** Fases 0 a 8 (`pre-v0.01` .. `pre-v0.09`).
+- **Activa / siguiente:** Fase 9 (plan detallado en `SIGUIENTE_PASO.md`).
 
-## Próximo foco (Fase 9)
+## Activo en este momento
 
-Ver `SIGUIENTE_PASO.md`: analizar `caller_offset=0xec76fa` y las esperas posteriores al primer flip para sostener múltiples frames consecutivos, despertar carga de video/UI/audio (`MovieDecoder`, `AudioOut2` push/advance) e iniciar la decodificación PM4 -> Vulkan 1.3.
+Esperando arranque de Fase 9 en nueva sesión limpia.
+
+## Datos clave vigentes
+
+- **HLE:** `823` NIDs registrados / `709` handlers implementados (`0` fallbacks genéricos).
+- **Ejecución `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000`:** `34` hilos reales activos (`main` + `33` workers, `0` fallos, `0` spin-wait), `31.330` despachos (`221` NIDs únicos).
+- **Gráficos y presentación:** `1` puerto `libSceVideoOut` con `8` buffers `3840x2160`, `1.482` shaders AGC (cabecera `"1234"`, `m_stage`/`m_codeSize`), `1 DCB + 2 ACB` con `606` paquetes PM4 reales y `flips=1` completado antes del timeout cooperativo limpio en `offset=0xe245b2` (`caller_offset=0xec76fa`).
+- **Audio y VFS/APR:** `libSceAudioOut2` (`contexts=1`, `ports=1`), `15` opens (`12` únicos) y `26.906.034 B` leídos en solo lectura (`writes_rejected=0`).
+- **Tests y Vulkan:** `47/47` tests en `cargo test --workspace`; smoke test Vulkan 1.3 con `0` warnings de `VK_LAYER_KHRONOS_validation`.
+
+## Probado y visto
+
+Limpio (pendiente de iniciar Fase 9).
+
+## Descartado vigente (barandillas)
+
+- Mantener **solo lectura estricta** en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\` (`/app0/`), `SHA-256.txt` y `.pkg` (cachés únicamente en `_yotei_vk_cache\`).
+- Nunca sostener `Mutex<HleDispatcher>` durante esperas bloqueantes (`PendingBlockingOp` fuera de lock).
+- Validar siempre memoria invitada con `ensure_guest_range_writable` / `ensure_guest_range_readable` antes de acceder desde Rust.
+- Mantener `libkernel::tU5e3f9gSiU` sin marcar implementado (aserción en `rust/hle/src/lib.rs`).

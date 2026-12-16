@@ -2,6 +2,35 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.09] - 2026-12-16
+
+Noveno corte: resolución de `offset=0x16c2884` y construcción real de AGC/PM4 (`51` hashes reales, `sce::Agc::Shader` de `512 B` con cabecera `"1234"`, emisión `RELEASE_MEM`/`INDIRECT_BUFFER`/`NOP` y recorrido recursivo en `SubmitDcb`/`SubmitAcb`), subsistemas PS5 con estado real (`823` NIDs / `709` handlers, `0` fallbacks genéricos), pila principal invitada de `4 MiB` + blindaje de `VehGuard`, y consecución del **primer frame GPU completo y primer flip 4K (`3840x2160`)** en `--boot-probe --lle-libc --threads` (`606` paquetes PM4, `34` hilos con `0` fallos, `31.330` despachos hasta parada cooperativa limpia en `offset=0xe245b2`).
+
+### Resolución de `offset=0x16c2884` y AGC/PM4 real (`rust/hle/src/agc.rs`, `agc_driver.rs`)
+
+- Poblados los **51 hashes reales** (`AGC_CONFIG_HASHES`) y bloques de `8`/`16`/`32`/`136 B` en `libSceAgc::2JtWUUiYBXs`, eliminando los centinelas `-1` (`0xffffffff`) en `StateBuffer::setState` (`0x16c2884`).
+- Ampliado `sce::Agc::Shader` (`f3dg2CSgRKY`) a **512 B** con sub-bloques `m_specials`/`m_stage_info`/`m_specials_meta=0xff` y validación de cabecera real `"1234"` (`m_codeSize` y `m_stage`), junto con constructores seguros de `sce::Agc::Register` (`dbOlWdppb4o`, `D9sr1xGUriE`).
+- Implementada emisión real de paquetes PM4 Type-3 sobre `CommandBuffer`: `RELEASE_MEM` (`0x49` en `eZ4+17OQz4Q`/`wr23dPKyWc0`/`i1jyy49AjXU`), `INDIRECT_BUFFER` (`0x3F` en `e1DFTg+Sd8U`/`xSAR0LTcRKM` con `VEGu4dixjUg = 16 B`) y `NOP` (`0x10`).
+- Recorrido recursivo anti-ciclos de `INDIRECT_BUFFER` (profundidad hasta `128`) en `libSceAgcDriver::SubmitDcb`/`SubmitAcb`, completando GPU labels (32 y 64 bits) y señalando `EVFILT_GRAPHICS_CORE` (`-14`) fuera de lock; `sce::Agc::Core::setFlip` (`YUeqkyT7mEQ`) conectado a `VideoOutState::record_flip` disparando `EVFILT_DISPLAY` (`-15`).
+
+### Subsistemas PS5 con estado real (`823` NIDs registrados / `709` handlers implementados)
+
+- `libSceVideoOut` (15 NIDs) + `libSceVideoOutVrrStatus` (2 NIDs): `VideoOutState` con registro real de sets de framebuffers (`3840x2160`), `GetFlipStatus` (64 B), `IsFlipPending == 0`, `SubmitFlip` y eventos `EVFILT_DISPLAY` (`-15`) en `GuestEqueue`.
+- `libSceAudioOut2` (18 NIDs): firmas PS5 verificadas (handles `u64` en `args[3]`/`args[1]`/`args[2]`, `SceAudioOut2PortState` y `ContextGetQueueLevel`), desbloqueando el hilo de audio `ScreamWorker`.
+- `libSceRtc` (8 NIDs con ticks UTC reales desde `0001-01-01`), `libSceNet` (25 NIDs en modo offline determinista con `sceNetErrnoLoc` en `GuestAllocator`), `libSceGameUpdate` (4), `libSceAcm` (5), `libSceAjm` (17), `Http`/`Http2`/`Ssl`, `NpManager`/`NpSessionSignaling`, `VoiceQoS` y filtros `EVFILT_GRAPHICS_CORE`/`EVFILT_DISPLAY` en `GuestEqueue` (`rust/hle/src/sync.rs`).
+
+### Estabilidad ABI/VEH y telemetría (`cpp/abi-sys/`, `rust/ffi/`)
+
+- Pila principal invitada ampliada de `256 KiB` a **4 MiB** (`kGuestStackPages=1024`) para soportar el marco de `384 KiB` en `offset=0xb50714`.
+- Blindaje `is_range_readable(ctx->Rip)` en `VehGuard::try_emulate_fs_instruction` y captura de `RBP` / `Caller [RBP+8]`.
+- Telemetría FFI y CLI extendida (`YoteiBootProbeReport` + `--boot-probe`) con métricas de `VideoOut`, `AGC/AgcDriver`, `AudioOut2` y rutas únicas etiquetadas en `/app0/`.
+
+### Hito de arranque, bloqueos y verificación
+
+- **Hito (`docs/phase8_videoout_subsystems_report.md`):** en `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000`, `34` hilos reales (`0` fallos), `31.330` despachos (`0` fallbacks genéricos), `8` framebuffers `3840x2160` en `libSceVideoOut`, `1 DCB + 2 ACB` (`606` paquetes PM4), `1.er` flip completado (`flips=1`), `26.906.034 B` leídos en solo lectura (`writes_rejected=0`) y parada cooperativa limpia en `offset=0xe245b2` (`caller_offset=0xec76fa`).
+- **Bloqueos superados:** `BLK-016`, `BLK-017`, `BLK-018` y `BLK-019` en `BLOQUEOS_SUPERADOS.md`.
+- **Verificación:** `47/47` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 con `0` warnings/errores de `VK_LAYER_KHRONOS_validation` (`scripts\build.cmd --run`), y sondas `--boot-probe` / `--boot-probe --lle-libc --threads` en exit code `0`.
+
 ## [pre-v0.08] - 2026-12-16
 
 Octavo corte: multihilo real Win32 para `scePthreadCreate` con `TlsContext`/DTV/`VehGuard` por hilo, motor de sincronización real sin lock global (`SyncEngine`), lectura SSD nativa PS5 APR (`14` `sceKernelApr*`) + `libSceAmpr` (`10` NIDs) en modo solo lectura (`26.905.706 B` leídos, `1.482` shaders AGC, `33` workers Win32 con `0` fallos) y avance hasta la nueva frontera limpia `offset=0x16c2884` alcanzando `libSceVideoOut` y `libSceAudioOut2`.

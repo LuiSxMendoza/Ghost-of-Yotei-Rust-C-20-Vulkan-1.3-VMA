@@ -1,6 +1,6 @@
 # yotei-vk
 
-**Versión actual:** `pre-v0.08` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
+**Versión actual:** `pre-v0.09` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
 
 Runtime de portabilidad híbrido de investigación técnica para ejecutar binarios y assets de **Ghost of Yotei** (PS5, `PPSA26344`) en PC Windows x64.
 
@@ -10,18 +10,18 @@ Runtime de portabilidad híbrido de investigación técnica para ejecutar binari
 
 ## Estado Actual y Progreso de Arranque
 
-| Área | Semáforo | Estado real (`pre-v0.08`) |
+| Área | Semáforo | Estado real (`pre-v0.09`) |
 | --- | --- | --- |
-| **¿Bootea el juego?** | Multihilo real + carga de shaders/audio (`--boot-probe --lle-libc`) | 34 hilos reales activos (`main` + 33 workers Win32, 0 fallos), 12.014 despachos, 1.482 shaders AGC, 25,7 MiB leídos de `/app0/` (`all_shaders.xpps`, `all_shaders.texmeshman`, audio Scream) y contacto inicial con `libSceVideoOut` y `libSceAudioOut2`. Todavía no muestra video/menús. |
-| **Ventana y Render** | Activo (`--window`) | Win32 `1280x720`, Vulkan 1.3 + `volk` + Dynamic Rendering + caché `YVKC` en 3 etapas en `H:\...\_yotei_vk_cache\`. |
-| **Shaders RDNA2 -> SPIR-V** | Prototipo validado + 1.482 capturados | Lifter validado con `spirv-val`; en arranque real el motor ya procesa `all_shaders.xpps` y crea 1.482 shaders AGC listos para conectar al lifter. |
-| **Carga de `eboot.bin`, PRX y VFS/APR** | Multimódulo + PS5 APR solo lectura | `eboot.bin` (`id=1`) + `libc.prx` LLE (`id=2`) + VFS solo lectura `/app0/` y API SSD nativa `sceKernelApr*` / `libSceAmpr` (14 archivos, 26.905.706 B leídos, `writes_rejected=0`). |
-| **CPU / ABI / TLS / Multihilo** | 34 hilos Win32 reales (841 `FS:`) | Puente SysV de 8 argumentos, `VehGuard` `thread_local` reentrante, `TlsContext`/DTV por hilo, 841 accesos `FS:`, 1.368 `demand_commits`, watchdog cooperativo y `SyncEngine` real sin lock global. |
-| **HLE / LLE (subsistemas PS5)** | Cobertura ampliada + `libSceAmpr` | 727 NIDs registrados / 577 handlers implementados en 26 módulos (incluyendo 14 `sceKernelApr*` y 10 `libSceAmpr`); alcanzados `libSceVideoOut`, `libSceAudioOut2`, `libSceNet`, `libSceRtc` y `libSceGameUpdate`. |
+| **¿Bootea el juego?** | Primer frame GPU + 1.er flip 4K (`--boot-probe --lle-libc --threads`) | 34 hilos reales activos (0 fallos, 0 spin-wait), 31.330 despachos, 0 fallbacks genéricos, 8 framebuffers `3840x2160` registrados en `libSceVideoOut`, 606 paquetes PM4 (1 DCB + 2 ACB) y 1.er `setFlip` completado. Todavía no pinta esos paquetes PM4 en la ventana Vulkan (objetivo de Fase 9). |
+| **Ventana y Render** | Activo (`--window`) | Win32 `1280x720`, Vulkan 1.3 + `volk` + Dynamic Rendering + caché `YVKC` en 3 etapas en `H:\...\_yotei_vk_cache\` (listo para acoplar ejecución PM4 + blit de framebuffer en Fase 9). |
+| **Shaders RDNA2 -> SPIR-V** | Lifter validado + 1.482 shaders AGC reales | Lifter validado con `spirv-val`; `libSceAgc` ya valida cabeceras reales (`"1234"`), `m_codeSize` y `m_stage` de 1.482 shaders del juego. |
+| **Carga de `eboot.bin`, PRX y VFS/APR** | Multimódulo + PS5 APR solo lectura | `eboot.bin` (`id=1`) + `libc.prx` LLE (`id=2`) + VFS/APR solo lectura (15 opens / 12 archivos únicos, 26.906.034 B leídos: `all_shaders.xpps`, `pulse.sprig.*`, bitmaps `.sps` y audio Scream; `writes_rejected=0`). |
+| **CPU / ABI / TLS / Multihilo** | 34 hilos Win32 reales (pila 4 MiB) | Puente SysV de 8 argumentos, pila principal de 4 MiB, `VehGuard` `thread_local` con validación previa de RIP, `TlsContext`/DTV por hilo, `GuestEqueue` con `EVFILT_GRAPHICS_CORE` (`-14`) y `EVFILT_DISPLAY` (`-15`). |
+| **HLE / LLE (subsistemas PS5)** | 823 NIDs / 709 handlers (0 fallbacks) | Cobertura stateful de `libSceVideoOut` + `VrrStatus`, `libSceAgc` + `AgcDriver` (PM4 `INDIRECT_BUFFER` / `RELEASE_MEM` / `setFlip`), `libSceAudioOut2`, `libSceRtc`, `libSceNet`, `libSceGameUpdate`, `libSceAcm` y `libSceAjm`. |
 
-**Qué hace hoy:** presenta frames reales en `--window` con shaders RDNA2 traducidos al vuelo; en `--boot-probe --lle-libc --threads` lanza 33 hilos trabajadores Win32 reales con 0 fallos, supera la espera en `0x109c3ba`, lee 26.905.706 B (~25,7 MiB) en solo lectura mediante PS5 APR / `libSceAmpr` (`all_shaders.xpps`, `all_shaders.texmeshman`, `lang_english_audio.xpps`, `pulse.sprig.*`, `buss_config.bus`), crea 1.482 shaders AGC, ejecuta 12.014 despachos con 4.294 locks / 47 conds / 133 semas reales, 841 accesos `FS:` y 1.368 `demand_commits` (330,5 MB en `GuestAllocator`) cerrando limpiamente con exit code 0.
+**Qué hace hoy:** presenta frames reales en `--window` con shaders RDNA2 traducidos al vuelo; en `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000` ejecuta 34 hilos reales (`main` + 33 workers) con 0 fallos y 0 fallbacks genéricos a lo largo de 31.330 despachos (221 NIDs únicos), abre 1 puerto VideoOut registrando 8 framebuffers 4K (`3840x2160`), desbloquea `libSceAudioOut2`, construye y envía 1 DCB + 2 ACB con 606 paquetes PM4 reales y completa el primer flip AGC (`flips=1`) antes de detenerse limpiamente por timeout cooperativo.
 
-**Hasta dónde arranca y qué lo detiene:** alcanza nuevos subsistemas (`libSceVideoOut`, `libSceAudioOut2`, `libSceNet`, `libSceRtc`, `libSceGameUpdate` y nuevos NIDs de `libSceAgc`) con 39 fallbacks nuevos y se detiene de forma limpia en `offset=0x16c2884` (lectura `RDI+R9*4` con `R9=0xffffffff`, `addr=0x1edc25f21a4`). Siguiente hito (Fase 8): implementar los fallbacks reales de `libSceVideoOut`, `libSceAudioOut2`, `libSceRtc`, `libSceNet` y `libSceAgc` previos a `0x16c2884` para registrar framebuffers reales y avanzar hacia el primer flip de pantalla.
+**Hasta dónde arranca y qué lo detiene:** ya no se detiene por crash ni por falta de stubs — completa el primer frame y el primer flip deteniéndose limpiamente por `--timeout-ms` en `offset=0xe245b2` (`caller_offset=0xec76fa`). Siguiente hito (Fase 9): decodificar e inspeccionar los 606 paquetes PM4 capturados en `SubmitDcb`/`SubmitAcb`, enlazar los buffers registrados de `libSceVideoOut` (`3840x2160`) y el evento `setFlip` con la ventana Vulkan 1.3 para ejecutar los primeros clears/draws reales del juego en pantalla.
 
 ---
 
@@ -113,7 +113,8 @@ scripts\build.cmd --run
 | Fase 5 | Completada | Cobertura HLE de `libc`/`libkernel` (641 NIDs / 442 handlers), `GuestAllocator`, `R_X86_64_DTPMOD64` + DTV multimódulo, LLE real de `sce_module/libc.prx`, `sysvec` y cruce de `0x167348c` hasta `0x16cbf19` (corte `pre-v0.06`). |
 | Fase 6 | Completada | Búfer circular forense (64 entradas), resolución de `0x16cbf19` (`libSceAgc::2JtWUUiYBXs`) y `0x16b4e19` (`libSceAgc::f3dg2CSgRKY`, 577 shaders), VFS solo lectura `/app0/` (`5.736.808 B` leídos), 25 módulos HLE (`698` NIDs / `531` handlers, 0 fallbacks) y entrada a `main()` hasta `sceKernelUsleep(1000)` en `0x109c3ba` (corte `pre-v0.07`). |
 | Fase 7 | Completada | Multihilo real Win32 (`GuestThreadManager`) con `TlsContext`/DTV/`VehGuard` por hilo, `SyncEngine` real sin lock global, API SSD nativa PS5 APR (`14` `sceKernelApr*`) + `libSceAmpr` (`10` NIDs) solo lectura (`26.905.706 B` leídos, `1.482` shaders AGC, `34` hilos activos, `12.014` despachos) y nueva frontera limpia en `offset=0x16c2884` (corte `pre-v0.08`). |
-| Fase 8 | Siguiente | Implementar los 39 fallbacks nuevos de `libSceVideoOut`, `libSceAudioOut2`, `libSceRtc`, `libSceNet`, `libSceGameUpdate` y `libSceAgc` previos a `offset=0x16c2884` (`R9=0xffffffff`), registrar framebuffers reales en `libSceVideoOut` y capturar comandos/flips iniciales. |
+| Fase 8 | Completada | Resolución de `offset=0x16c2884` (`2JtWUUiYBXs` 51 hashes), `sce::Agc::Shader` 512 B con validación de cabecera `"1234"` (`m_codeSize`/`m_stage`), pila principal de 4 MiB, `libSceVideoOut`/`VrrStatus`, `libSceAudioOut2`, `libSceRtc`, `libSceNet`, `GameUpdate`/`Acm`/`Ajm` (`823` NIDs / `709` handlers, 0 fallbacks), emisión y recorrido recursivo PM4 (`RELEASE_MEM`/`INDIRECT_BUFFER`/`setFlip`) y primer frame GPU + 1.er flip 4K (`3840x2160`, `606` paquetes PM4, `34` hilos, `31.330` despachos, corte `pre-v0.09`). |
+| Fase 9 | Siguiente | Decodificar e inspeccionar los 606 paquetes PM4 capturados en `SubmitDcb`/`SubmitAcb`, identificar render targets/shaders/draws del frame 1 y conectar `libSceVideoOut` (`3840x2160` + `setFlip`) con el swapchain Vulkan 1.3 para renderizar los primeros píxeles reales del juego en pantalla. |
 
 ---
 
