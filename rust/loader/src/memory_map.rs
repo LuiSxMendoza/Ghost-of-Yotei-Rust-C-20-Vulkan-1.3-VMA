@@ -1,21 +1,23 @@
 //! Mapeo virtual en Windows (`VirtualAlloc`/`VirtualProtect`) y relocalizacion
-//! de imagenes ELF64/SELF de PS5 (`eboot.bin`).
+//! de imagenes ELF64/SELF de PS5 (`eboot.bin` y modulos PRX como `libc.prx`).
 //!
-//! Flujo de Fase 2 (sin saltar nunca a `e_entry`):
+//! Flujo completo (Fases 2-5):
 //! 1. Calcula el span virtual continuo de los segmentos `PT_LOAD` alineado a
 //!    la granularidad de asignacion de Windows (64 KiB = `0x10000`).
 //! 2. Reserva y compromete la region con `VirtualAlloc` (`PAGE_READWRITE`).
 //! 3. Copia el contenido de cada `PT_LOAD` desde su entrada de datos SELF
 //!    (`flags & 0x800`) y garantiza que la region `.bss` (`filesz..memsz`)
 //!    quede inicializada a cero.
-//! 4. Parchea las entradas `DT_RELA` (`R_X86_64_RELATIVE`, `R_X86_64_64` y
-//!    `R_X86_64_GLOB_DAT`) y enlaza cada entrada `DT_JMPREL` (`R_X86_64_JUMP_SLOT`)
-//!    a un trampolin HLE seguro consultando `(modulo, nid)`.
-//! 5. Aplica permisos finales por segmento con `VirtualProtect`
-//!    (`PAGE_EXECUTE_READ`, `PAGE_READONLY`, `PAGE_READWRITE`).
-//! 6. Libera automaticamente la region mediante `VirtualFree(..., MEM_RELEASE)`
-//!    al soltar [`MappedImage`].
+//! 4. Parchea `DT_RELA` (`R_X86_64_RELATIVE`, `R_X86_64_64`, `R_X86_64_GLOB_DAT`,
+//!    `R_X86_64_DTPMOD64` y `R_X86_64_DTPOFF64`) y enlaza `DT_JMPREL`
+//!    (`R_X86_64_JUMP_SLOT`) al trampolin HLE.
+//! 5. Indexa todos los simbolos exportados (`DT_SYMTAB` con `st_shndx != 0` y
+//!    `st_value != 0`) por NID normalizado para permitir enlace dinamico LLE
+//!    desde `libc.prx` hacia la GOT y relocalizaciones de datos de `eboot.bin`.
+//! 6. Aplica permisos finales por pagina combinando la union de flags `PT_LOAD`
+//!    con `VirtualProtect`, y libera todo mediante RAII (`VirtualFree`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
@@ -42,6 +44,15 @@ const R_X86_64_64: u32 = 1;
 const R_X86_64_GLOB_DAT: u32 = 6;
 const R_X86_64_JUMP_SLOT: u32 = 7;
 const R_X86_64_RELATIVE: u32 = 8;
+/// Relocalizacion TLS dinamica: escribe el `module_id` (u64) en la entrada GOT
+/// que luego consume `__tls_get_addr({module_id, offset})` -> `dtv[module_id] + offset`.
+const R_X86_64_DTPMOD64: u32 = 16;
+/// Offset dentro del bloque TLS del modulo para acceso General Dynamic.
+const R_X86_64_DTPOFF64: u32 = 17;
+
+/// Tags ELF estandar para constructores/destructores de modulo.
+const DT_INIT: u64 = 12;
+const DT_FINI: u64 = 13;
 
 /// Tipo de simbolo ELF `STT_OBJECT` (datos globales como `__stack_chk_guard`).
 const STT_OBJECT: u8 = 1;
@@ -147,9 +158,56 @@ pub struct JmprelSlotInfo {
     pub symbol: String,
 }
 
+/// Simbolo exportado desde `DT_SYMTAB` (`st_shndx != 0 && st_value != 0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedSymbol {
+    /// NID normalizado de 11 caracteres base64 (sin sufijo `#X#Y`).
+    pub nid: String,
+    /// Nombre completo tal cual figura en `DT_STRTAB`.
+    pub full_name: String,
+    /// Direccion virtual relativa al modulo (`st_value`).
+    pub vaddr: u64,
+    /// Direccion absoluta en el proceso Windows (`mapped_base + st_value`).
+    pub abs_addr: u64,
+    /// Tamano del simbolo (`st_size`).
+    pub size: u64,
+    /// `st_info` (binding y tipo ELF).
+    pub info: u8,
+}
+
+/// Relocalizacion de datos (`R_X86_64_64` o `R_X86_64_GLOB_DAT`) sobre un simbolo
+/// externo indefinido; se conserva para poder re-enlazarla dinamicamente cuando
+/// se carga un modulo LLE proveedor (p. ej. `libc.prx` -> `_Stdout`/`_Stderr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalDataReloc {
+    pub offset: u64,
+    pub rel_type: u32,
+    pub addend: i64,
+    pub module: String,
+    pub nid: String,
+    pub is_object: bool,
+}
+
+/// Resultado de enlazar dinamicamente las importaciones de una imagen cliente
+/// (`eboot.bin`) contra los exports reales de un modulo LLE (`libc.prx`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LleLinkReport {
+    /// Entradas `JMPREL` (GOT) parcheadas con exports LLE reales.
+    pub jmprel_linked: u32,
+    /// Entradas `JMPREL` del modulo destino que no se encontraron en los exports.
+    pub jmprel_missing: u32,
+    /// Relocalizaciones `R_X86_64_64` / `R_X86_64_GLOB_DAT` parcheadas con exports LLE.
+    pub data_relocs_linked: u32,
+    /// Indices `slot_index` de `JMPREL` ya enlazados directamente a codigo LLE
+    /// (no deben sobrescribirse con thunks HLE).
+    pub linked_slot_indices: BTreeSet<u32>,
+}
+
 /// Estadisticas del mapeo y relocalizacion de una imagen en memoria virtual.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryMapStats {
+    /// Identificador de modulo asignado para DTV/TLS (`eboot.bin = 1`, `libc.prx = 2`, ...).
+    pub module_id: u64,
     /// Direccion base real devuelta por `VirtualAlloc`.
     pub mapped_base: u64,
     /// Bytes reservados y comprometidos (alineados a 64 KiB).
@@ -162,10 +220,16 @@ pub struct MemoryMapStats {
     pub rela_64_applied: u32,
     /// Entradas `R_X86_64_GLOB_DAT` (tipo 6) aplicadas.
     pub rela_glob_dat_applied: u32,
+    /// Entradas `R_X86_64_DTPMOD64` (tipo 16) aplicadas con `module_id`.
+    pub rela_tls_dtpmod_applied: u32,
+    /// Entradas `R_X86_64_DTPOFF64` (tipo 17) aplicadas.
+    pub rela_tls_dtpoff_applied: u32,
     /// Entradas `R_X86_64_JUMP_SLOT` (`JMPREL`, tipo 7) enlazadas.
     pub jmprel_bound: u32,
     /// Entradas `JMPREL` cuyo `(modulo, nid)` coincide con el despachador HLE.
     pub jmprel_known_nids: u32,
+    /// Numero de simbolos exportados indexados desde `DT_SYMTAB`.
+    pub exported_symbols: u32,
     /// Segmentos protegidos con `VirtualProtect`.
     pub protected_segments: u32,
 }
@@ -173,15 +237,21 @@ pub struct MemoryMapStats {
 /// Imagen ELF64/SELF mapeada en memoria virtual Windows con limpieza RAII.
 #[derive(Debug)]
 pub struct MappedImage {
+    /// Identificador unico de modulo para la DTV multimodulo (`eboot.bin = 1`, `libc.prx = 2`).
+    module_id: u64,
     base_ptr: *mut u8,
     base_vaddr: u64,
     reserved_bytes: usize,
     /// Bloque estable de datos sinteticos para simbolos `STT_OBJECT` externos
     /// (como `__stack_chk_guard`) referenciados por `R_X86_64_GLOB_DAT` o `R_X86_64_64`.
     #[allow(dead_code)]
-    synthetic_globals: Box<[u64; 16]>,
+    synthetic_globals: Box<[u64; 32]>,
     /// Punto de entrada ELF (`e_entry`).
     entry_point: u64,
+    /// Direccion virtual de `DT_INIT` (si el modulo lo define, p. ej. `0x10` en `libc.prx`).
+    dt_init_vaddr: Option<u64>,
+    /// Direccion virtual de `DT_FINI` (si el modulo lo define).
+    dt_fini_vaddr: Option<u64>,
     /// Plantilla `PT_TLS` leida de solo lectura en el archivo fuente (`.tdata`).
     tls_init_data: Vec<u8>,
     /// Tamano TLS en memoria (`PT_TLS.memsz`).
@@ -190,6 +260,10 @@ pub struct MappedImage {
     tls_align: u64,
     /// Tabla de slots `JMPREL` en el mismo orden en que se enlazaron (indice = slot_index).
     jmprel_slots: Vec<JmprelSlotInfo>,
+    /// Relocalizaciones `R_X86_64_64`/`GLOB_DAT` sobre simbolos externos indefinidos.
+    external_data_relocs: Vec<ExternalDataReloc>,
+    /// Mapa de simbolos exportados (`DT_SYMTAB` con `st_shndx != 0 && st_value != 0`) por NID.
+    exports_by_nid: BTreeMap<String, ExportedSymbol>,
     /// Segmentos `PT_LOAD` mapeados (vaddr, memsz, flags) para diagnostico forense.
     load_segments: Vec<LoadSegmentInfo>,
     pub stats: MemoryMapStats,
@@ -211,6 +285,11 @@ pub struct LoadSegmentInfo {
 }
 
 impl MappedImage {
+    /// Identificador de modulo asignado para la DTV (`eboot.bin = 1`, `libc.prx = 2`, ...).
+    pub fn module_id(&self) -> u64 {
+        self.module_id
+    }
+
     /// Direccion base asignada por `VirtualAlloc`.
     pub fn base_addr(&self) -> u64 {
         self.base_ptr as usize as u64
@@ -229,6 +308,21 @@ impl MappedImage {
     /// Punto de entrada ELF (`e_entry`).
     pub fn entry_point(&self) -> u64 {
         self.entry_point
+    }
+
+    /// Direccion virtual relativa de `DT_INIT` si esta definida y no es cero.
+    pub fn dt_init_vaddr(&self) -> Option<u64> {
+        self.dt_init_vaddr
+    }
+
+    /// Direccion absoluta de `DT_INIT` (`mapped_base + dt_init_vaddr`).
+    pub fn dt_init_absolute(&self) -> Option<u64> {
+        self.dt_init_vaddr.map(|va| self.base_addr().wrapping_add(va))
+    }
+
+    /// Direccion virtual relativa de `DT_FINI` si esta definida y no es cero.
+    pub fn dt_fini_vaddr(&self) -> Option<u64> {
+        self.dt_fini_vaddr
     }
 
     /// Datos iniciales de `PT_TLS` (`.tdata`) copiados del archivo fuente.
@@ -251,6 +345,27 @@ impl MappedImage {
         &self.jmprel_slots
     }
 
+    /// Relocalizaciones de datos externas (`R_X86_64_64` / `R_X86_64_GLOB_DAT`).
+    pub fn external_data_relocs(&self) -> &[ExternalDataReloc] {
+        &self.external_data_relocs
+    }
+
+    /// Numero de simbolos exportados indexados desde `DT_SYMTAB`.
+    pub fn export_count(&self) -> usize {
+        self.exports_by_nid.len()
+    }
+
+    /// Busca un simbolo exportado por NID (acepta NID normalizado de 11 chars o con `#X#Y`).
+    pub fn lookup_export(&self, nid_or_full: &str) -> Option<&ExportedSymbol> {
+        let key = nid_or_full.split('#').next().unwrap_or(nid_or_full);
+        self.exports_by_nid.get(key)
+    }
+
+    /// Mapa completo de exports indexados por NID normalizado.
+    pub fn exports(&self) -> &BTreeMap<String, ExportedSymbol> {
+        &self.exports_by_nid
+    }
+
     /// Segmentos `PT_LOAD` mapeados (vaddr, memsz, flags) para diagnostico forense.
     pub fn load_segments(&self) -> &[LoadSegmentInfo] {
         &self.load_segments
@@ -259,6 +374,49 @@ impl MappedImage {
     /// Direccion virtual absoluta del punto de entrada (`base_addr + e_entry`).
     pub fn entry_point_absolute(&self) -> u64 {
         self.base_addr().wrapping_add(self.entry_point)
+    }
+
+    /// Enlace dinamico LLE: parchea en la GOT (`DT_JMPREL`) y en las
+    /// relocalizaciones de datos (`R_X86_64_64` / `R_X86_64_GLOB_DAT`) de esta
+    /// imagen cliente (`eboot.bin`) todos los imports que pertenecen a
+    /// `target_module_name` (ej. `"libc"`) apuntandolos directamente a los
+    /// exports reales de `provider` (`libc.prx`).
+    pub fn bind_imports_from_module(
+        &self,
+        target_module_name: &str,
+        provider: &MappedImage,
+    ) -> LleLinkReport {
+        let mut report = LleLinkReport::default();
+
+        for slot in &self.jmprel_slots {
+            if slot.module != target_module_name {
+                continue;
+            }
+            if let Some(exp) = provider.lookup_export(&slot.nid) {
+                if self.write_u64_at_vaddr(slot.got_vaddr, exp.abs_addr) {
+                    report.jmprel_linked += 1;
+                    report.linked_slot_indices.insert(slot.slot_index);
+                } else {
+                    report.jmprel_missing += 1;
+                }
+            } else {
+                report.jmprel_missing += 1;
+            }
+        }
+
+        for rel in &self.external_data_relocs {
+            if rel.module != target_module_name {
+                continue;
+            }
+            if let Some(exp) = provider.lookup_export(&rel.nid) {
+                let patched = exp.abs_addr.wrapping_add_signed(rel.addend);
+                if self.write_u64_at_vaddr(rel.offset, patched) {
+                    report.data_relocs_linked += 1;
+                }
+            }
+        }
+
+        report
     }
 
     /// Escribe un `u64` en una direccion virtual del ejecutable mapeado.
@@ -369,7 +527,7 @@ fn slice_segment_bytes<'a>(
 }
 
 /// Mapea en memoria virtual Windows una imagen SELF/ELF64 desde ruta en disco
-/// (solo lectura sobre el archivo fuente) y aplica sus relocalizaciones.
+/// con `module_id = 1` (`eboot.bin`), en modo estrictamente de solo lectura.
 pub fn map_and_relocate_image_path<F>(
     path: &Path,
     is_known_nid: F,
@@ -377,19 +535,48 @@ pub fn map_and_relocate_image_path<F>(
 where
     F: FnMut(&str, &str) -> bool,
 {
-    let bytes = fs::read(path).map_err(|e| AnalyzeError::Io(format!("{}: {e}", path.display())))?;
-    map_and_relocate_image_bytes(&bytes, is_known_nid)
+    map_and_relocate_image_path_with_id(path, 1, is_known_nid)
 }
 
-/// Mapea en memoria virtual Windows una imagen SELF/ELF64 desde un buffer en memoria,
-/// aplica `DT_RELA` + `DT_JMPREL` y establece los permisos finales con `VirtualProtect`.
+/// Mapea en memoria virtual Windows una imagen SELF/ELF64 desde ruta en disco
+/// asignandole un `module_id` explicito para la DTV multimodulo
+/// (`1 = eboot.bin`, `2 = libc.prx`, ...).
+pub fn map_and_relocate_image_path_with_id<F>(
+    path: &Path,
+    module_id: u64,
+    is_known_nid: F,
+) -> Result<MappedImage, MemoryMapError>
+where
+    F: FnMut(&str, &str) -> bool,
+{
+    let bytes = fs::read(path).map_err(|e| AnalyzeError::Io(format!("{}: {e}", path.display())))?;
+    map_and_relocate_image_bytes_with_id(&bytes, module_id, is_known_nid)
+}
+
+/// Mapea en memoria virtual Windows una imagen SELF/ELF64 desde un buffer en memoria
+/// con `module_id = 1`.
 pub fn map_and_relocate_image_bytes<F>(
     bytes: &[u8],
+    is_known_nid: F,
+) -> Result<MappedImage, MemoryMapError>
+where
+    F: FnMut(&str, &str) -> bool,
+{
+    map_and_relocate_image_bytes_with_id(bytes, 1, is_known_nid)
+}
+
+/// Mapea en memoria virtual Windows una imagen SELF/ELF64 desde un buffer en memoria
+/// con `module_id` explicito, aplica `DT_RELA` (incluido `R_X86_64_DTPMOD64`) +
+/// `DT_JMPREL`, indexa sus exports `DT_SYMTAB` y establece `VirtualProtect`.
+pub fn map_and_relocate_image_bytes_with_id<F>(
+    bytes: &[u8],
+    module_id: u64,
     mut is_known_nid: F,
 ) -> Result<MappedImage, MemoryMapError>
 where
     F: FnMut(&str, &str) -> bool,
 {
+    let effective_module_id = module_id.max(1);
     let analysis = analyze_image_bytes(bytes)?;
     if analysis.plan.total_span_bytes == 0 {
         return Err(MemoryMapError::InvalidSpan);
@@ -417,23 +604,43 @@ where
         return Err(MemoryMapError::VirtualAllocFailed);
     }
 
-    let mut synthetic_globals = Box::new([0u64; 16]);
-    // Canary de stack inicial no nulo para simbolos `__stack_chk_guard` (`f7uOxY9mM1U`).
+    let mut synthetic_globals = Box::new([0u64; 32]);
+    // Slot 0: canary de stack inicial no nulo para `__stack_chk_guard` (`f7uOxY9mM1U`).
     synthetic_globals[0] = 0x594F_5445_495F_474F;
-    let synthetic_global_addr = synthetic_globals.as_ptr() as usize as u64;
+    let synthetic_global_base = synthetic_globals.as_ptr() as usize as u64;
+    let mut next_synthetic_slot = 1usize;
+
+    let dt_init_vaddr = analysis
+        .dynamic
+        .by_tag
+        .get(&DT_INIT)
+        .and_then(|v| v.first().copied())
+        .filter(|&va| va != 0);
+    let dt_fini_vaddr = analysis
+        .dynamic
+        .by_tag
+        .get(&DT_FINI)
+        .and_then(|v| v.first().copied())
+        .filter(|&va| va != 0);
 
     let mut mapped = MappedImage {
+        module_id: effective_module_id,
         base_ptr,
         base_vaddr: analysis.plan.base_vaddr,
         reserved_bytes,
         synthetic_globals,
         entry_point: analysis.elf.entry,
+        dt_init_vaddr,
+        dt_fini_vaddr,
         tls_init_data: Vec::new(),
         tls_memsz: 0,
         tls_align: 0,
         jmprel_slots: Vec::new(),
+        external_data_relocs: Vec::new(),
+        exports_by_nid: BTreeMap::new(),
         load_segments: Vec::new(),
         stats: MemoryMapStats {
+            module_id: effective_module_id,
             mapped_base: base_ptr as usize as u64,
             reserved_bytes: reserved_u64,
             ..MemoryMapStats::default()
@@ -447,7 +654,7 @@ where
         .unwrap_or(&[]);
 
     // Leer la plantilla PT_TLS (.tdata) en solo lectura desde el buffer fuente para
-    // inicializar el TlsContext de PS5 (Variante II) sin tocar el archivo del juego.
+    // inicializar el TlsContext de PS5 (Variante II + DTV multimodulo).
     if let Some(tls_ph) = analysis.elf.tls() {
         mapped.tls_memsz = tls_ph.memsz;
         mapped.tls_align = tls_ph.align;
@@ -499,6 +706,25 @@ where
     let mapped_base = mapped.base_addr();
     let trampoline_addr = hle_unimplemented_trampoline as *const () as usize as u64;
 
+    // Indexar todos los exports definidos (`st_shndx != 0 && st_value != 0`) de DT_SYMTAB.
+    for sym in &analysis.dynamic.symbols {
+        if sym.is_defined() && sym.value != 0 && !sym.name.is_empty() {
+            let nid = sym.nid_hash().to_owned();
+            if !nid.is_empty() {
+                let abs_addr = mapped_base.wrapping_add(sym.value);
+                mapped.exports_by_nid.entry(nid.clone()).or_insert(ExportedSymbol {
+                    nid,
+                    full_name: sym.name.clone(),
+                    vaddr: sym.value,
+                    abs_addr,
+                    size: sym.size,
+                    info: sym.info,
+                });
+            }
+        }
+    }
+    mapped.stats.exported_symbols = mapped.exports_by_nid.len() as u32;
+
     // Helper local para escribir un u64 en `vaddr` verificando limites del span.
     let write_u64 = |vaddr: u64, rel_type: u32, value: u64| -> Result<(), MemoryMapError> {
         let rel = vaddr
@@ -514,7 +740,19 @@ where
         Ok(())
     };
 
-    // 2) Aplicar relocalizaciones de datos `DT_RELA`.
+    let mut alloc_synthetic_obj = |nid: &str| -> u64 {
+        // `__stack_chk_guard` (`f7uOxY9mM1U`) siempre usa el slot 0 con canary no nulo.
+        if nid == "f7uOxY9mM1U" {
+            return synthetic_global_base;
+        }
+        let slot = next_synthetic_slot.min(31);
+        if next_synthetic_slot < 31 {
+            next_synthetic_slot += 1;
+        }
+        synthetic_global_base + (slot as u64) * 8
+    };
+
+    // 2) Aplicar relocalizaciones de datos `DT_RELA` (incluyendo `R_X86_64_DTPMOD64`).
     for rela in &analysis.dynamic.rela {
         match rela.rel_type {
             R_X86_64_RELATIVE => {
@@ -522,27 +760,57 @@ where
                 write_u64(rela.offset, rela.rel_type, patched)?;
                 mapped.stats.rela_relative_applied += 1;
             }
-            R_X86_64_64 => {
+            R_X86_64_64 | R_X86_64_GLOB_DAT => {
                 let sym = analysis.dynamic.symbols.get(rela.sym_index as usize);
                 let target_base = match sym {
                     Some(s) if s.is_defined() => mapped_base.wrapping_add(s.value),
-                    Some(s) if (s.info & 0x0F) == STT_OBJECT => synthetic_global_addr,
-                    _ => trampoline_addr,
+                    Some(s) => {
+                        let is_object = (s.info & 0x0F) == STT_OBJECT;
+                        let mod_name = module_for_symbol(&analysis.dynamic, s).unwrap_or_default();
+                        let nid = s.nid_hash().to_owned();
+                        mapped.external_data_relocs.push(ExternalDataReloc {
+                            offset: rela.offset,
+                            rel_type: rela.rel_type,
+                            addend: rela.addend,
+                            module: mod_name,
+                            nid: nid.clone(),
+                            is_object,
+                        });
+                        if is_object {
+                            alloc_synthetic_obj(&nid)
+                        } else {
+                            trampoline_addr
+                        }
+                    }
+                    None => trampoline_addr,
                 };
                 let patched = target_base.wrapping_add_signed(rela.addend);
                 write_u64(rela.offset, rela.rel_type, patched)?;
-                mapped.stats.rela_64_applied += 1;
+                if rela.rel_type == R_X86_64_64 {
+                    mapped.stats.rela_64_applied += 1;
+                } else {
+                    mapped.stats.rela_glob_dat_applied += 1;
+                }
             }
-            R_X86_64_GLOB_DAT => {
-                let sym = analysis.dynamic.symbols.get(rela.sym_index as usize);
-                let target_base = match sym {
-                    Some(s) if s.is_defined() => mapped_base.wrapping_add(s.value),
-                    Some(s) if (s.info & 0x0F) == STT_OBJECT => synthetic_global_addr,
-                    _ => trampoline_addr,
-                };
-                let patched = target_base.wrapping_add_signed(rela.addend);
+            R_X86_64_DTPMOD64 => {
+                // En x86-64 TLS General Dynamic, `R_X86_64_DTPMOD64` deposita el
+                // identificador de modulo (`module_id`) en la entrada GOT que
+                // `__tls_get_addr` leera como primer campo de `TlsIndex{mod, off}`.
+                // Cuando `sym_index == 0` o el simbolo es local/definido, apunta
+                // al propio modulo (`effective_module_id`).
+                write_u64(rela.offset, rela.rel_type, effective_module_id)?;
+                mapped.stats.rela_tls_dtpmod_applied += 1;
+            }
+            R_X86_64_DTPOFF64 => {
+                let sym_val = analysis
+                    .dynamic
+                    .symbols
+                    .get(rela.sym_index as usize)
+                    .map(|s| s.value)
+                    .unwrap_or(0);
+                let patched = sym_val.wrapping_add_signed(rela.addend);
                 write_u64(rela.offset, rela.rel_type, patched)?;
-                mapped.stats.rela_glob_dat_applied += 1;
+                mapped.stats.rela_tls_dtpoff_applied += 1;
             }
             other => {
                 return Err(MemoryMapError::UnsupportedRelocation {
@@ -555,7 +823,8 @@ where
 
     // 3) Enlazar tabla PLT `DT_JMPREL` (`R_X86_64_JUMP_SLOT`) al trampolin HLE.
     //    Ademas registramos cada slot (indice, GOT vaddr, modulo, NID, simbolo) para
-    //    que C++ pueda parchear la GOT con el thunk ejecutable del AbiTrampolinePool.
+    //    que C++ pueda parchear la GOT con el thunk ejecutable del AbiTrampolinePool
+    //    o enlazarla directamente a un export LLE (ej. `libc.prx`).
     let mut jmprel_slots = Vec::with_capacity(analysis.dynamic.jmprel.len());
     for (slot_index, jmp) in analysis.dynamic.jmprel.iter().enumerate() {
         if jmp.rel_type != R_X86_64_JUMP_SLOT {
@@ -591,10 +860,7 @@ where
     mapped.jmprel_slots = jmprel_slots;
 
     // 4) Aplicar permisos reales por pagina combinando la union de flags de
-    //    todos los `PT_LOAD` que comparten pagina. Windows aplica proteccion a
-    //    granularidad de pagina: si dos segmentos comparten pagina (p.ej.
-    //    PT_LOAD[7] RW y PT_LOAD[8] metadatos con flags 0 en 0x6fc8000), el
-    //    ultimo `VirtualProtect` degradaba la pagina y rompia al primero.
+    //    todos los `PT_LOAD` que comparten pagina.
     const PAGE_SIZE: u64 = 0x1000;
     let page_count = ((mapped.reserved_bytes as u64) / PAGE_SIZE) as usize;
     let mut page_flags: Vec<Option<u32>> = vec![None; page_count];
@@ -747,7 +1013,7 @@ where
             R_X86_64_RELATIVE => diag.rela_relative += 1,
             R_X86_64_64 => diag.rela_64 += 1,
             R_X86_64_GLOB_DAT => diag.rela_glob_dat += 1,
-            16 => diag.rela_tls_dtpmod += 1, // R_X86_64_DTPMOD64
+            R_X86_64_DTPMOD64 => diag.rela_tls_dtpmod += 1,
             _ => diag.rela_other += 1,
         }
     }
@@ -807,43 +1073,55 @@ mod tests {
             b[o + 48..o + 56].copy_from_slice(&0x1000u64.to_le_bytes());
         };
 
-        // Segmento 0: codigo en vaddr 0x0, file offset 0x0
         write_phdr(&mut buf, 0, PT_LOAD, 5, 0x0, 0x0, 0x400, 0x400);
-        // Segmento 1: datos + BSS en vaddr 0x1000, file offset 0x1000
         write_phdr(&mut buf, 1, PT_LOAD, 6, 0x1000, 0x1000, 0x400, 0x800);
-        // PT_DYNAMIC dentro del segmento 1 (vaddr 0x1020, size 0x100)
         write_phdr(&mut buf, 2, PT_DYNAMIC, 6, 0x1020, 0x1020, 0x100, 0x100);
 
-        // Codigo dummy en 0x100
+        // Codigo dummy en 0x100 y funcion exportada en 0x200
         buf[0x100..0x104].copy_from_slice(&[0x90, 0x90, 0x90, 0xC3]);
+        buf[0x200..0x204].copy_from_slice(&[0x48, 0x31, 0xC0, 0xC3]);
 
-        // STRTAB en vaddr 0x1120 (file 0x1120)
+        // STRTAB en vaddr 0x1120
         let strtab_off = 0x1120usize;
         buf[strtab_off] = 0;
         let mod_off = 1usize;
         buf[strtab_off + mod_off..strtab_off + mod_off + 11].copy_from_slice(b"libkernel\0\0");
         let nid_off = 12usize;
         buf[strtab_off + nid_off..strtab_off + nid_off + 16].copy_from_slice(b"pO96TwzOm5E#A#B\0");
+        let exp_off = 28usize;
+        buf[strtab_off + exp_off..strtab_off + exp_off + 16].copy_from_slice(b"gQX+4GDQjpM#A#B\0");
 
-        // HASH en vaddr 0x1160: nbucket=1, nchain=2
+        // HASH en vaddr 0x1160: nbucket=1, nchain=3
         let hash_off = 0x1160usize;
         buf[hash_off..hash_off + 4].copy_from_slice(&1u32.to_le_bytes());
-        buf[hash_off + 4..hash_off + 8].copy_from_slice(&2u32.to_le_bytes());
+        buf[hash_off + 4..hash_off + 8].copy_from_slice(&3u32.to_le_bytes());
 
-        // SYMTAB en vaddr 0x1180: sym[0] null, sym[1] import NID
+        // SYMTAB en vaddr 0x1180: sym[0] null, sym[1] import NID, sym[2] export definido en 0x200
         let sym_off = 0x1180usize;
         let s1 = sym_off + 24;
         buf[s1..s1 + 4].copy_from_slice(&(nid_off as u32).to_le_bytes());
         buf[s1 + 4] = 0x12; // STB_GLOBAL | STT_FUNC
 
-        // RELA en vaddr 0x11C0: 1 entrada R_X86_64_RELATIVE apuntando a vaddr 0x1000 con addend 0x100
-        let rela_off = 0x11C0usize;
+        let s2 = sym_off + 48;
+        buf[s2..s2 + 4].copy_from_slice(&(exp_off as u32).to_le_bytes());
+        buf[s2 + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+        buf[s2 + 6..s2 + 8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx = 1 (definido)
+        buf[s2 + 8..s2 + 16].copy_from_slice(&0x200u64.to_le_bytes()); // st_value = 0x200
+        buf[s2 + 16..s2 + 24].copy_from_slice(&4u64.to_le_bytes()); // st_size = 4
+
+        // RELA en vaddr 0x11D0: 2 entradas (RELATIVE en 0x1000 y DTPMOD64 en 0x1010)
+        let rela_off = 0x11D0usize;
         buf[rela_off..rela_off + 8].copy_from_slice(&0x1000u64.to_le_bytes());
         buf[rela_off + 8..rela_off + 16].copy_from_slice(&(R_X86_64_RELATIVE as u64).to_le_bytes());
         buf[rela_off + 16..rela_off + 24].copy_from_slice(&0x100i64.to_le_bytes());
 
-        // JMPREL en vaddr 0x11E0: 1 entrada R_X86_64_JUMP_SLOT para sym[1] en vaddr 0x1008
-        let jmprel_off = 0x11E0usize;
+        let rela2 = rela_off + 24;
+        buf[rela2..rela2 + 8].copy_from_slice(&0x1010u64.to_le_bytes());
+        buf[rela2 + 8..rela2 + 16].copy_from_slice(&(R_X86_64_DTPMOD64 as u64).to_le_bytes());
+        buf[rela2 + 16..rela2 + 24].copy_from_slice(&0i64.to_le_bytes());
+
+        // JMPREL en vaddr 0x1210: 1 entrada R_X86_64_JUMP_SLOT para sym[1] en vaddr 0x1008
+        let jmprel_off = 0x1210usize;
         buf[jmprel_off..jmprel_off + 8].copy_from_slice(&0x1008u64.to_le_bytes());
         buf[jmprel_off + 8..jmprel_off + 16]
             .copy_from_slice(&((1u64 << 32) | (R_X86_64_JUMP_SLOT as u64)).to_le_bytes());
@@ -860,10 +1138,11 @@ mod tests {
         push_dyn(0x0A, 0x40); // DT_STRSZ
         push_dyn(4, 0x1160); // DT_HASH
         push_dyn(6, 0x1180); // DT_SYMTAB
-        push_dyn(7, 0x11C0); // DT_RELA
-        push_dyn(8, 24); // DT_RELASZ
-        push_dyn(0x17, 0x11E0); // DT_JMPREL
+        push_dyn(7, 0x11D0); // DT_RELA
+        push_dyn(8, 48); // DT_RELASZ (2 entradas)
+        push_dyn(0x17, 0x1210); // DT_JMPREL
         push_dyn(2, 24); // DT_PLTRELSZ
+        push_dyn(DT_INIT, 0x100);
         push_dyn(DT_SCE_IMPORT_LIB, mod_off as u64);
         push_dyn(DT_SCE_EXPORT_LIB, mod_off as u64);
         push_dyn(0, 0);
@@ -874,21 +1153,34 @@ mod tests {
     #[test]
     fn mapea_y_relocaliza_elf_sintetico_en_memoria_virtual() {
         let elf_bytes = build_synthetic_relocatable_elf();
-        let mapped = map_and_relocate_image_bytes(&elf_bytes, |m, nid| {
+        let mapped = map_and_relocate_image_bytes_with_id(&elf_bytes, 2, |m, nid| {
             m == "libkernel" && nid == "pO96TwzOm5E"
         })
         .expect("mapeo sintetico exitoso");
 
+        assert_eq!(mapped.module_id(), 2);
         assert_eq!(mapped.stats.pt_load_copied, 2);
         assert_eq!(mapped.stats.rela_relative_applied, 1);
+        assert_eq!(mapped.stats.rela_tls_dtpmod_applied, 1);
         assert_eq!(mapped.stats.jmprel_bound, 1);
         assert_eq!(mapped.stats.jmprel_known_nids, 1);
+        assert_eq!(mapped.stats.exported_symbols, 1);
         assert_eq!(mapped.stats.protected_segments, 2);
+        assert_eq!(mapped.dt_init_vaddr(), Some(0x100));
         assert_eq!(mapped.reserved_bytes(), WINDOWS_ALLOC_GRANULARITY as usize);
 
         // Verifica que R_X86_64_RELATIVE haya escrito `mapped_base + 0x100` en 0x1000.
         let patched_rel = mapped.read_u64_at_vaddr(0x1000).expect("lectura 0x1000");
         assert_eq!(patched_rel, mapped.base_addr() + 0x100);
+
+        // Verifica que R_X86_64_DTPMOD64 haya escrito `module_id = 2` en 0x1010.
+        let patched_dtpmod = mapped.read_u64_at_vaddr(0x1010).expect("lectura 0x1010");
+        assert_eq!(patched_dtpmod, 2);
+
+        // Verifica lookup de export por NID normalizado y con sufijo `#X#Y`.
+        let exp = mapped.lookup_export("gQX+4GDQjpM#A#B").expect("export malloc");
+        assert_eq!(exp.vaddr, 0x200);
+        assert_eq!(exp.abs_addr, mapped.base_addr() + 0x200);
 
         // Verifica que JMPREL haya enlazado el slot 0x1008 al trampolin HLE.
         let patched_jmp = mapped.read_u64_at_vaddr(0x1008).expect("lectura 0x1008");
@@ -934,6 +1226,40 @@ mod tests {
         assert_eq!(diag.imports_known_nids, 116);
         assert_eq!(diag.imports_implemented_nids, 0);
         assert_eq!(diag.imports_missing_nids, 0);
+    }
+
+    #[test]
+    fn integracion_condicional_mapeo_y_enlace_lle_libc_prx_real() {
+        let libc_path = Path::new(r"H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\sce_module\libc.prx");
+        let eboot_path = Path::new(r"H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\eboot.bin");
+        if !libc_path.exists() || !eboot_path.exists() {
+            return;
+        }
+
+        // 1) Mapear y relocalizar `libc.prx` con module_id = 2 (0 errores en 2.888 RELA + 114 JMPREL).
+        let libc = map_and_relocate_image_path_with_id(libc_path, 2, |_, _| true)
+            .expect("mapeo LLE real de libc.prx");
+        assert_eq!(libc.module_id(), 2);
+        assert_eq!(libc.stats.pt_load_copied, 5);
+        assert_eq!(libc.stats.rela_relative_applied, 2882);
+        assert_eq!(libc.stats.rela_glob_dat_applied, 3);
+        assert_eq!(libc.stats.rela_tls_dtpmod_applied, 3);
+        assert_eq!(libc.stats.jmprel_bound, 114);
+        assert_eq!(libc.tls_memsz(), 1128);
+        assert_eq!(libc.tls_init_data().len(), 384);
+        assert!(libc.export_count() >= 2900);
+
+        // Verificar que las 3 entradas R_X86_64_DTPMOD64 recibieron module_id = 2.
+        for off in [0x1921e0u64, 0x192220u64, 0x192230u64] {
+            assert_eq!(libc.read_u64_at_vaddr(off), Some(2));
+        }
+
+        // 2) Enlazar las importaciones `libc` de `eboot.bin` hacia los exports reales de `libc.prx`.
+        let eboot = map_and_relocate_image_path_with_id(eboot_path, 1, |_, _| true)
+            .expect("mapeo real de eboot.bin");
+        let link = eboot.bind_imports_from_module("libc", &libc);
+        assert!(link.jmprel_linked > 0);
+        assert_eq!(link.jmprel_missing, 0);
     }
 
     #[test]

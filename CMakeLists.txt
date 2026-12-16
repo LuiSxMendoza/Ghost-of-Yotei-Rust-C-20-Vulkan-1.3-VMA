@@ -102,6 +102,7 @@ add_executable(yotei_vk
   cpp/main.cpp
   cpp/abi-sys/abi_trampoline.cpp
   cpp/abi-sys/phase4_probes.cpp
+  cpp/abi-sys/sysvec.cpp
   cpp/abi-sys/tls_context.cpp
   cpp/abi-sys/veh_guard.cpp
   cpp/gpu-vk/vk_context.cpp

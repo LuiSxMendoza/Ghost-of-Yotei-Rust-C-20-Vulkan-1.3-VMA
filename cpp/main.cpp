@@ -137,6 +137,8 @@ int main(int argc, char** argv) {
     std::optional<std::string> cli_game_root;
     bool keep_window_open = false;
     bool boot_probe_mode = false;
+    bool lle_libc_mode = false;
+    std::uint64_t max_hle_calls = 1024;
 
     for (int i = 1; i < argc; ++i) {
         if (argv[i] == nullptr || argv[i][0] == '\0') continue;
@@ -145,6 +147,20 @@ int main(int argc, char** argv) {
             keep_window_open = true;
         } else if (arg == "--boot-probe") {
             boot_probe_mode = true;
+        } else if (arg == "--lle-libc") {
+            lle_libc_mode = true;
+        } else if (arg == "--max-hle-calls" && i + 1 < argc) {
+            try {
+                max_hle_calls = std::stoull(argv[++i]);
+            } catch (...) {
+                std::cerr << "[WARN] --max-hle-calls invalido, usando " << max_hle_calls << "\n";
+            }
+        } else if (arg.starts_with("--max-hle-calls=")) {
+            try {
+                max_hle_calls = std::stoull(std::string(arg.substr(16)));
+            } catch (...) {
+                std::cerr << "[WARN] --max-hle-calls invalido, usando " << max_hle_calls << "\n";
+            }
         } else if (!cli_game_root.has_value()) {
             cli_game_root = std::string(arg);
         }
@@ -194,7 +210,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        const bool ok = yotei::abi::run_boot_probe(runtime, true);
+        const bool ok = yotei::abi::run_boot_probe(runtime, true, lle_libc_mode, max_hle_calls);
         yotei_runtime_destroy(runtime);
         return ok ? 0 : 1;
     }

@@ -14,9 +14,6 @@
 namespace yotei::abi {
 namespace {
 
-constexpr std::size_t kTcbReserveBytes = 512;
-constexpr std::size_t kDtvReserveBytes = 64;
-
 std::uint64_t align_up_u64(std::uint64_t value, std::uint64_t align) noexcept {
     if (align <= 1) {
         return value;
@@ -48,10 +45,10 @@ bool TlsContext::initialize(
     std::string& out_error) {
     shutdown();
 
-    // Variante II x86-64 ELF ABI:
-    //   [tls_start = TCB - aligned_tls_bytes .. TCB) -> plantilla .tdata + .tbss
-    //   [TCB .. TCB + kTcbReserveBytes)             -> TCB (self, dtv, canary fs:[0x28], errno)
-    //   [DTV .. DTV + kDtvReserveBytes)             -> tabla DTV minima
+    // Variante II x86-64 ELF ABI con DTV multimodulo:
+    //   [tls_start = TCB - aligned_tls_bytes .. TCB) -> .tdata + .tbss de eboot.bin (module_id = 1)
+    //   [TCB .. TCB + kTcbReserveBytes)             -> TCB (self, dtv en fs:[0x08], canary fs:[0x28], errno)
+    //   [DTV .. DTV + kDtvReserveBytes)             -> tabla DTV (dtv[0]=gen, dtv[1]=eboot, dtv[2..31]=PRX)
     const std::uint64_t effective_align = std::clamp<std::uint64_t>(
         (tls_align != 0 && (tls_align & (tls_align - 1)) == 0) ? tls_align : 16,
         16,
@@ -63,7 +60,7 @@ bool TlsContext::initialize(
         static_cast<std::size_t>(aligned_tls) + kTcbReserveBytes + kDtvReserveBytes;
     const std::size_t alloc_bytes = (raw_total + 0xFFF) & ~std::size_t(0xFFF);
 
-    // VirtualAlloc entrega memoria inicializada a cero, cubriendo .tbss automaticamente.
+    // VirtualAlloc entrega memoria inicializada a cero, cubriendo .tbss y entradas DTV libres.
     auto* mem = static_cast<std::uint8_t*>(
         VirtualAlloc(nullptr, alloc_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (mem == nullptr) {
@@ -79,14 +76,17 @@ bool TlsContext::initialize(
         std::memcpy(tls_start, init_data, init_len);
     }
 
-    // DTV minima de PS5/FreeBSD: gen=1, modulo 1 apunta al bloque TLS estatico.
+    // Tabla DTV multimodulo en `fs:[0x08]`:
+    //   dtv[0] = generacion (1 tras cargar eboot.bin)
+    //   dtv[1] = base TLS de eboot.bin (`module_id = 1`)
+    //   dtv[2..] = 0 hasta que se registre un modulo LLE (p. ej. libc.prx con `module_id = 2`)
     write_u64(dtv + 0x00, 1);
     write_u64(dtv + 0x08, reinterpret_cast<std::uint64_t>(tls_start));
-    write_u64(dtv + 0x10, reinterpret_cast<std::uint64_t>(tls_start));
+    write_u64(dtv + 0x10, 0);
 
     // Campos estandar del TCB PS5/FreeBSD relativos a `fs:`:
     //   fs:[0x00] = self_ptr (TCB)
-    //   fs:[0x08] = dtv_ptr
+    //   fs:[0x08] = dtv_ptr (puntero a la tabla DTV multimodulo)
     //   fs:[0x10] = pthread_self sintetico
     //   fs:[0x28] = __stack_chk_guard (canario de pila)
     //   fs:[0x30] = errno por hilo (0)
@@ -100,12 +100,86 @@ bool TlsContext::initialize(
     total_allocated_bytes_ = alloc_bytes;
     tls_start_ptr_ = tls_start;
     tcb_ptr_ = tcb;
+    dtv_ptr_ = dtv;
     tls_memsz_ = effective_memsz;
     aligned_tls_bytes_ = aligned_tls;
     return true;
 }
 
+bool TlsContext::add_tls_module(
+    std::uint64_t module_id,
+    const std::uint8_t* init_data,
+    std::size_t init_len,
+    std::uint64_t tls_memsz,
+    std::uint64_t tls_align,
+    std::string& out_error) {
+    if (block_base_ == nullptr || dtv_ptr_ == nullptr) {
+        out_error = "TlsContext::add_tls_module: TlsContext no inicializado";
+        return false;
+    }
+    if (module_id < 2 || module_id > kMaxDtvModules) {
+        out_error = "TlsContext::add_tls_module: module_id fuera de rango [2..31]";
+        return false;
+    }
+
+    // Si el mismo module_id ya existia (re-carga), liberamos el bloque anterior.
+    for (auto it = dynamic_modules_.begin(); it != dynamic_modules_.end(); ++it) {
+        if (it->module_id == module_id) {
+            if (it->raw_base != nullptr) {
+                VirtualFree(it->raw_base, 0, MEM_RELEASE);
+            }
+            dynamic_modules_.erase(it);
+            break;
+        }
+    }
+
+    const std::uint64_t effective_align = std::clamp<std::uint64_t>(
+        (tls_align != 0 && (tls_align & (tls_align - 1)) == 0) ? tls_align : 16,
+        16,
+        4096);
+    const std::uint64_t effective_memsz = std::max<std::uint64_t>(std::max<std::uint64_t>(tls_memsz, init_len), 16);
+    const std::uint64_t aligned_memsz = align_up_u64(effective_memsz, effective_align);
+    const std::size_t alloc_bytes =
+        static_cast<std::size_t>((aligned_memsz + 0xFFF) & ~std::uint64_t(0xFFF));
+
+    // VirtualAlloc garantiza alineacion a 64 KiB y relleno inicial a cero (.tbss).
+    auto* mem = static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, alloc_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (mem == nullptr) {
+        out_error = "TlsContext::add_tls_module: VirtualAlloc fallo";
+        return false;
+    }
+
+    if (init_data != nullptr && init_len > 0) {
+        std::memcpy(mem, init_data, init_len);
+    }
+
+    // Actualiza la entrada `dtv[module_id]` usada por `R_X86_64_DTPMOD64` +
+    // `__tls_get_addr({module_id, offset})` e incrementa la generacion `dtv[0]`.
+    const std::uint64_t new_gen = read_u64(dtv_ptr_) + 1;
+    write_u64(dtv_ptr_, new_gen);
+    write_u64(dtv_ptr_ + module_id * sizeof(std::uint64_t), reinterpret_cast<std::uint64_t>(mem));
+
+    dynamic_modules_.push_back(DynamicTlsModule{
+        module_id,
+        mem,
+        mem,
+        alloc_bytes,
+        effective_memsz,
+    });
+    return true;
+}
+
 void TlsContext::shutdown() {
+    for (auto& mod : dynamic_modules_) {
+        if (mod.raw_base != nullptr) {
+            VirtualFree(mod.raw_base, 0, MEM_RELEASE);
+            mod.raw_base = nullptr;
+            mod.tls_start = nullptr;
+        }
+    }
+    dynamic_modules_.clear();
+
     if (block_base_ != nullptr) {
         VirtualFree(block_base_, 0, MEM_RELEASE);
         block_base_ = nullptr;
@@ -113,8 +187,40 @@ void TlsContext::shutdown() {
     total_allocated_bytes_ = 0;
     tls_start_ptr_ = nullptr;
     tcb_ptr_ = nullptr;
+    dtv_ptr_ = nullptr;
     tls_memsz_ = 0;
     aligned_tls_bytes_ = 0;
+}
+
+std::uint64_t TlsContext::dtv_generation() const noexcept {
+    if (dtv_ptr_ == nullptr) {
+        return 0;
+    }
+    return read_u64(dtv_ptr_);
+}
+
+std::uint64_t TlsContext::dtv_entry(std::uint64_t module_id) const noexcept {
+    if (dtv_ptr_ == nullptr || module_id > kMaxDtvModules) {
+        return 0;
+    }
+    return read_u64(dtv_ptr_ + module_id * sizeof(std::uint64_t));
+}
+
+std::uint64_t TlsContext::module_tls_start(std::uint64_t module_id) const noexcept {
+    if (module_id == 0 || module_id > kMaxDtvModules) {
+        return 0;
+    }
+    if (module_id == 1) {
+        return tls_start_address();
+    }
+    return dtv_entry(module_id);
+}
+
+std::size_t TlsContext::module_count() const noexcept {
+    if (block_base_ == nullptr) {
+        return 0;
+    }
+    return 1 + dynamic_modules_.size();
 }
 
 void* TlsContext::resolve_fs_offset(std::int64_t disp, std::size_t access_bytes) const noexcept {
@@ -126,9 +232,6 @@ void* TlsContext::resolve_fs_offset(std::int64_t disp, std::size_t access_bytes)
     //   - disp < 0  -> variables `thread_local` en `.tdata`/`.tbss`, almacenadas
     //                  inmediatamente antes del TCB: [tls_start .. TCB).
     //   - disp >= 0 -> campos del TCB (self, DTV, canario fs:[0x28], errno).
-    // El desplazamiento se interpreta SIEMPRE con signo (int64_t) y se valida
-    // contra el rango completo [tls_start .. TCB + kTcbReserveBytes) para no salir
-    // nunca del bloque TLS reservado por VirtualAlloc.
     const auto tls_start_addr = reinterpret_cast<std::uintptr_t>(tls_start_ptr_);
     const auto block_end_addr = reinterpret_cast<std::uintptr_t>(block_base_) + total_allocated_bytes_;
 
@@ -137,7 +240,6 @@ void* TlsContext::resolve_fs_offset(std::int64_t disp, std::size_t access_bytes)
             return nullptr;
         }
         const auto back = static_cast<std::uint64_t>(-disp);
-        // Debe caber dentro de `.tdata + .tbss` sin cruzar el limite del TCB.
         if (back < access_bytes || back > aligned_tls_bytes_) {
             return nullptr;
         }
@@ -157,7 +259,7 @@ void* TlsContext::resolve_fs_offset(std::int64_t disp, std::size_t access_bytes)
     const auto max_addr = tcb_addr + kTcbReserveBytes;
     if (target_addr < min_addr || target_addr > max_addr || target_addr > block_end_addr ||
         access_bytes > block_end_addr - target_addr ||
-        target_addr > max_addr || access_bytes > max_addr - target_addr) {
+        access_bytes > max_addr - target_addr) {
         return nullptr;
     }
     return reinterpret_cast<void*>(target_addr);

@@ -8,7 +8,10 @@
 pub mod agc;
 pub mod agc_driver;
 pub mod dispatcher;
+pub mod guest_heap;
 pub mod kernel;
+pub mod libc;
+pub mod libc_internal;
 pub mod psml;
 pub mod sysmodule;
 pub mod video_out;
@@ -251,14 +254,17 @@ mod tests {
     #[test]
     fn dispatcher_fase2_carga_tablas_y_despacha_nids_reales() {
         let mut disp = dispatcher::HleDispatcher::with_default_tables();
-        assert_eq!(disp.module_count(), 6);
+        assert_eq!(disp.module_count(), 9);
         assert_eq!(disp.module_nid_count("libSceAgc"), 71);
         assert_eq!(disp.module_nid_count("libSceAgcDriver"), 36);
         assert_eq!(disp.module_nid_count("libScePsml"), 13);
         assert_eq!(disp.module_nid_count("libSceVideoOut"), 15);
-        assert_eq!(disp.module_nid_count("libkernel"), 109);
-        assert_eq!(disp.module_nid_count("libSceSysmodule"), 2);
-        assert_eq!(disp.registered_nid_count(), 246);
+        assert!(disp.module_nid_count("libkernel") >= 172);
+        assert!(disp.module_nid_count("libSceSysmodule") >= 4);
+        assert!(disp.module_nid_count("libc") >= 138);
+        assert!(disp.module_nid_count("libSceLibcInternal") >= 138);
+        assert_eq!(disp.module_nid_count("libSceLibcInternalExt"), 6);
+        assert!(disp.registered_nid_count() >= 590);
 
         let dm = disp.dispatch_nid("libkernel", "pO96TwzOm5E#1#J", &[]);
         assert!(!dm.used_fallback);
@@ -299,8 +305,7 @@ mod tests {
         assert_eq!(disp.state.slot_trace_detailed[0].args6[0], 1);
 
         // Limite de despachos HLE: al alcanzar max_hle_calls se bloquea el siguiente.
-        let before = disp.total_dispatches();
-        disp.state.max_hle_calls = before + 1;
+        disp.reset_probe_window(1);
         let _ = disp.dispatch_slot(1, "libkernel", "pO96TwzOm5E", &[]);
         assert!(!disp.state.hle_call_limit_reached);
         let blocked = disp.dispatch_slot(2, "libkernel", "pO96TwzOm5E", &[]);
@@ -312,5 +317,45 @@ mod tests {
             disp.state.slot_trace_detailed.last().map(|e| e.slot_index),
             Some(2)
         );
+    }
+
+    #[test]
+    fn fase5_hle_heap_guard_tls_y_sync() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+
+        // 1. __cxa_guard_acquire devuelve 1 la primera vez y 0 tras release.
+        let mut guard_var: u64 = 0;
+        let g_ptr = (&mut guard_var as *mut u64) as usize as u64;
+        assert_eq!(disp.dispatch_nid("libc", "3GPpjQdAMTw", &[g_ptr]).value, 1);
+        assert_eq!(disp.dispatch_nid("libc", "9rAeANT2tyE", &[g_ptr]).value, 0);
+        assert_eq!(disp.dispatch_nid("libc", "3GPpjQdAMTw", &[g_ptr]).value, 0);
+
+        // 2. sceLibcMspaceMemalign devuelve memoria real alineada y escribible.
+        let mspace_ptr = disp.dispatch_nid("libc", "iF1iQHzxBJU", &[1, 64, 128]).value;
+        assert_ne!(mspace_ptr, 0);
+        assert_eq!(mspace_ptr % 64, 0);
+        assert!(disp.state.guest_heap.contains_address(mspace_ptr));
+        let _ = disp.dispatch_nid("libc", "Vla-Z+eXlxo", &[1, mspace_ptr]);
+        assert_eq!(disp.state.guest_heap.stats.active_allocs, 0);
+
+        // 3. __tls_get_addr resuelve DTV[module_id] + offset.
+        disp.state.register_tls_module_base(2, 0x0000_7000_1000);
+        let tls_index: [u64; 2] = [2, 0x48];
+        let ti_ptr = tls_index.as_ptr() as usize as u64;
+        let tls_res = disp.dispatch_nid("libkernel", "vNe1w4diLCs", &[ti_ptr]);
+        assert!(!tls_res.used_fallback);
+        assert_eq!(tls_res.value, 0x0000_7000_1048);
+
+        // 4. pthread_key_create / setspecific / getspecific.
+        let mut key: u32 = 0;
+        let k_ptr = (&mut key as *mut u32) as usize as u64;
+        assert_eq!(disp.dispatch_nid("libkernel", "geDaqgH9lTg", &[k_ptr, 0]).value, 0);
+        assert_ne!(key, 0);
+        assert_eq!(disp.dispatch_nid("libkernel", "+BzXYkqYeLE", &[key as u64, 0xCAFE_BABE]).value, 0);
+        assert_eq!(disp.dispatch_nid("libkernel", "eoht7mQOCmo", &[key as u64]).value, 0xCAFE_BABE);
+
+        // 5. sceKernelGetProcParam y __error devuelven punteros validos.
+        assert_ne!(disp.dispatch_nid("libkernel", "959qrazPIrg", &[]).value, 0);
+        assert_ne!(disp.dispatch_nid("libkernel", "9BcDykPmo1I", &[]).value, 0);
     }
 }

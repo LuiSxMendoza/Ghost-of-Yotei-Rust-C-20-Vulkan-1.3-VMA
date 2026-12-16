@@ -9,6 +9,7 @@
 //! - Todas las entradas `*const c_char` deben ser UTF-8 validas y terminadas
 //!   en NUL; si no, se devuelve `YoteiStatus::InvalidArg`.
 
+use std::collections::BTreeSet;
 use std::ffi::{c_char, CStr};
 use std::path::Path;
 use std::ptr;
@@ -17,7 +18,8 @@ use std::sync::OnceLock;
 use yotei_hle::dispatcher::HleDispatcher;
 use yotei_hle::HleContext;
 use yotei_loader::memory_map::{
-    diagnose_lle_module_path, map_and_relocate_image_path, LleModuleDiagnostic, MappedImage,
+    diagnose_lle_module_path, map_and_relocate_image_path,
+    map_and_relocate_image_path_with_id, LleModuleDiagnostic, MappedImage,
 };
 use yotei_loader::{analyze_image_path, probe_game_root, GameRootSummary, ImageSummaryFlat};
 use yotei_shader_lifter::rdna2_asm::{
@@ -286,6 +288,51 @@ impl From<LleModuleDiagnostic> for YoteiLleDiagnostic {
     }
 }
 
+/// Reporte plano (POD) de la carga LLE real de `sce_module/libc.prx`
+/// (`module_id = 2`) y del enlace dinamico de sus exports hacia la GOT y
+/// relocalizaciones de datos de `eboot.bin`.
+///
+/// Refleja el soporte de `R_X86_64_DTPMOD64` (3 entradas en `libc.prx` con
+/// `module_id = 2`), la indexacion de exports desde `DT_SYMTAB` (`st_shndx != 0
+/// && st_value != 0`) y el numero de imports `libc` de `eboot.bin` enlazados
+/// directamente a codigo/objetos reales de `libc.prx`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiLleLoadReport {
+    pub module_id: u64,
+    pub mapped_base: u64,
+    pub reserved_bytes: u64,
+    pub pt_load_copied: u32,
+    pub rela_relative_applied: u32,
+    pub rela_64_applied: u32,
+    pub rela_glob_dat_applied: u32,
+    pub rela_tls_dtpmod_applied: u32,
+    pub jmprel_bound: u32,
+    pub exported_symbols: u32,
+    pub tls_init_bytes: u32,
+    pub tls_memsz: u64,
+    pub tls_align: u64,
+    pub dt_init_absolute: u64,
+    pub jmprel_linked_eboot: u32,
+    pub jmprel_missing_eboot: u32,
+    pub data_relocs_linked_eboot: u32,
+    pub libc_jmprel_count: u32,
+}
+
+/// Estadisticas planas del asignador de memoria invitada (`GuestAllocator`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiGuestHeapStats {
+    pub alloc_count: u64,
+    pub free_count: u64,
+    pub active_allocs: u64,
+    pub bytes_allocated_total: u64,
+    pub bytes_in_use: u64,
+    pub peak_bytes_in_use: u64,
+    pub mmap_count: u64,
+    pub arenas: u32,
+}
+
 /// Entrada detallada de la traza HLE por slot `JMPREL` para C++.
 /// Las cadenas viven en buffers fijos NUL-terminados propiedad de esta struct.
 #[repr(C)]
@@ -326,6 +373,22 @@ pub struct YoteiBootProbeReport {
     pub hle_dispatches: u64,
     pub slot_trace_entries: u32,
     pub hle_call_limit_reached: bool,
+    /// `true` si la parada HLE fue causada por el detector de bucle sin progreso
+    /// (misma firma `(slot, rdi, rsi)` repetida >= 64 veces consecutivas).
+    pub hle_loop_detected: bool,
+    /// Numero de despachos atendidos por el fallback generico (NID no registrado).
+    pub hle_fallbacks: u64,
+    /// Estadisticas de `GuestAllocator` al momento del reporte.
+    pub guest_heap_active_allocs: u64,
+    pub guest_heap_bytes_in_use: u64,
+    pub guest_heap_arenas: u32,
+    pub guest_heap_mmap_count: u64,
+    /// `true` si `sce_module/libc.prx` esta mapeado y enlazado en modo LLE.
+    pub libc_lle_loaded: bool,
+    /// Tamano TLS (`PT_TLS.memsz`) de `libc.prx` (0 si no se cargo LLE).
+    pub libc_tls_memsz: u64,
+    /// `module_id` asignado a `libc.prx` en la DTV (`2` cuando esta cargado).
+    pub libc_module_id: u64,
 }
 
 /// Handle opaco del runtime Rust.
@@ -337,8 +400,15 @@ pub struct YoteiRuntime {
     dispatcher: HleDispatcher,
     probe: Option<GameRootSummary>,
     mapped_image: Option<MappedImage>,
+    /// Modulo LLE `sce_module/libc.prx` mapeado con `module_id = 2` (Fase 5).
+    libc_module: Option<MappedImage>,
     /// Cadenas C estables para los punteros de `YoteiJmprelSlot` (misma longitud/orden que `jmprel_slots`).
     jmprel_slot_strings: Vec<(std::ffi::CString, std::ffi::CString, std::ffi::CString)>,
+    /// Cadenas C estables para los slots `JMPREL` de `libc.prx`.
+    libc_jmprel_slot_strings: Vec<(std::ffi::CString, std::ffi::CString, std::ffi::CString)>,
+    /// Indices de slots `eboot.bin` enlazados directamente a exports reales de `libc.prx`
+    /// (no deben sobrescribirse con thunks HLE).
+    libc_linked_eboot_slots: BTreeSet<u32>,
     step_count: u64,
 }
 
@@ -396,7 +466,10 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
         dispatcher,
         probe: None,
         mapped_image: None,
+        libc_module: None,
         jmprel_slot_strings: Vec::new(),
+        libc_jmprel_slot_strings: Vec::new(),
+        libc_linked_eboot_slots: BTreeSet::new(),
         step_count: 0,
     });
     Box::into_raw(runtime)
@@ -541,6 +614,10 @@ pub unsafe extern "C" fn yotei_runtime_map_and_relocate_eboot(
                 protected_segments: stats.protected_segments,
             };
             runtime.mapped_image = Some(mapped);
+            // Un nuevo mapeo de eboot invalida cualquier enlace LLE previo de libc.prx.
+            runtime.libc_module = None;
+            runtime.libc_jmprel_slot_strings.clear();
+            runtime.libc_linked_eboot_slots.clear();
             // Fase 4: exponer tabla de slots JMPREL + TLS al puente C++ (thunks vivos).
             runtime.jmprel_slot_strings.clear();
             if let Some(img) = runtime.mapped_image.as_ref() {
@@ -764,10 +841,9 @@ pub unsafe extern "C" fn yotei_runtime_set_hle_call_limit(
         return YoteiStatus::InvalidArg;
     }
     let runtime = &mut *runtime;
-    runtime.dispatcher.state.max_hle_calls = max_calls;
-    runtime.dispatcher.state.hle_call_limit_reached = false;
-    runtime.dispatcher.state.slot_trace.clear();
-    runtime.dispatcher.state.slot_trace_detailed.clear();
+    // Fase 5: reinicia la ventana de sonda (contador de despachos de sonda,
+    // limite, traza y flag de bucle) conservando heap y DTV.
+    runtime.dispatcher.reset_probe_window(max_calls);
     YoteiStatus::Ok
 }
 
@@ -1000,6 +1076,7 @@ pub unsafe extern "C" fn yotei_runtime_boot_probe_stats(
         *out_report = YoteiBootProbeReport::default();
         return YoteiStatus::NotFound;
     };
+    let heap_stats = runtime.dispatcher.state.guest_heap.stats;
     *out_report = YoteiBootProbeReport {
         entry_point_absolute: img.entry_point_absolute(),
         tls_init_bytes: img.tls_init_data().len() as u32,
@@ -1009,7 +1086,467 @@ pub unsafe extern "C" fn yotei_runtime_boot_probe_stats(
         hle_dispatches: runtime.dispatcher.total_dispatches(),
         slot_trace_entries: runtime.dispatcher.state.slot_trace.len() as u32,
         hle_call_limit_reached: runtime.dispatcher.state.hle_call_limit_reached,
+        hle_loop_detected: runtime.dispatcher.state.loop_detected,
+        hle_fallbacks: runtime.dispatcher.state.fallback_dispatches,
+        guest_heap_active_allocs: heap_stats.active_allocs,
+        guest_heap_bytes_in_use: heap_stats.bytes_in_use,
+        guest_heap_arenas: heap_stats.arena_count,
+        guest_heap_mmap_count: heap_stats.mmap_count,
+        libc_lle_loaded: runtime.libc_module.is_some(),
+        libc_tls_memsz: runtime
+            .libc_module
+            .as_ref()
+            .map(|m| m.tls_memsz())
+            .unwrap_or(0),
+        libc_module_id: runtime
+            .libc_module
+            .as_ref()
+            .map(|m| m.module_id())
+            .unwrap_or(0),
     };
+    YoteiStatus::Ok
+}
+
+/// Fase 5: carga LLE real de `sce_module/libc.prx` con `module_id = 2` y enlaza
+/// sus exports (`DT_SYMTAB`) contra la GOT y las relocalizaciones de datos de
+/// `eboot.bin` (`bind_imports_from_module("libc", ...)`).
+///
+/// Las relocalizaciones `R_X86_64_DTPMOD64` de `libc.prx` reciben
+/// `module_id = 2` para que `__tls_get_addr` resuelva su bloque TLS en la DTV
+/// multimodulo (`dtv[2]`, 1128 B).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_report` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_load_lle_libc(
+    runtime: *mut YoteiRuntime,
+    out_report: *mut YoteiLleLoadReport,
+) -> YoteiStatus {
+    if runtime.is_null() || out_report.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let Some(root) = runtime.game_root.clone() else {
+        *out_report = YoteiLleLoadReport::default();
+        return YoteiStatus::NotFound;
+    };
+    if runtime.mapped_image.is_none() {
+        *out_report = YoteiLleLoadReport::default();
+        return YoteiStatus::NotFound;
+    }
+    let libc_path = Path::new(&root).join("sce_module").join("libc.prx");
+    let mapped = {
+        let dispatcher = &runtime.dispatcher;
+        map_and_relocate_image_path_with_id(&libc_path, 2, |module, nid| {
+            dispatcher.is_known_nid(module, nid)
+        })
+    };
+    let mapped = match mapped {
+        Ok(m) => m,
+        Err(_) => {
+            *out_report = YoteiLleLoadReport::default();
+            return YoteiStatus::NotFound;
+        }
+    };
+
+    // Enlaza los imports `libc` de eboot.bin (GOT + relocs de datos) hacia los
+    // exports reales de libc.prx; los slots resultantes no se sobrescriben con
+    // thunks HLE.
+    let link = {
+        let Some(eboot) = runtime.mapped_image.as_ref() else {
+            *out_report = YoteiLleLoadReport::default();
+            return YoteiStatus::NotFound;
+        };
+        eboot.bind_imports_from_module("libc", &mapped)
+    };
+
+    let strings: Vec<(std::ffi::CString, std::ffi::CString, std::ffi::CString)> = mapped
+        .jmprel_slots()
+        .iter()
+        .map(|slot| {
+            let c = |s: &str| std::ffi::CString::new(s).unwrap_or_default();
+            (c(&slot.module), c(&slot.nid), c(&slot.symbol))
+        })
+        .collect();
+    let libc_jmprel_count = mapped.jmprel_slots().len() as u32;
+    let tls_init_bytes = mapped.tls_init_data().len() as u32;
+    let report = YoteiLleLoadReport {
+        module_id: mapped.module_id(),
+        mapped_base: mapped.base_addr(),
+        reserved_bytes: mapped.reserved_bytes() as u64,
+        pt_load_copied: mapped.stats.pt_load_copied,
+        rela_relative_applied: mapped.stats.rela_relative_applied,
+        rela_64_applied: mapped.stats.rela_64_applied,
+        rela_glob_dat_applied: mapped.stats.rela_glob_dat_applied,
+        rela_tls_dtpmod_applied: mapped.stats.rela_tls_dtpmod_applied,
+        jmprel_bound: mapped.stats.jmprel_bound,
+        exported_symbols: mapped.stats.exported_symbols,
+        tls_init_bytes,
+        tls_memsz: mapped.tls_memsz(),
+        tls_align: mapped.tls_align(),
+        dt_init_absolute: mapped.dt_init_absolute().unwrap_or(0),
+        jmprel_linked_eboot: link.jmprel_linked,
+        jmprel_missing_eboot: link.jmprel_missing,
+        data_relocs_linked_eboot: link.data_relocs_linked,
+        libc_jmprel_count,
+    };
+    runtime.libc_linked_eboot_slots = link.linked_slot_indices;
+    runtime.libc_jmprel_slot_strings = strings;
+    runtime.libc_module = Some(mapped);
+    *out_report = report;
+    YoteiStatus::Ok
+}
+
+/// Fase 5: lee la plantilla `PT_TLS` de `libc.prx` cargado en modo LLE
+/// (esperado: 384 B de datos iniciales, `memsz = 1128`, `align = 16`).
+///
+/// # Safety
+/// Todos los punteros de salida deben ser no nulos y escribibles.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_get_libc_tls(
+    runtime: *mut YoteiRuntime,
+    out_init_ptr: *mut *const u8,
+    out_init_len: *mut usize,
+    out_memsz: *mut u64,
+    out_align: *mut u64,
+) -> YoteiStatus {
+    if runtime.is_null()
+        || out_init_ptr.is_null()
+        || out_init_len.is_null()
+        || out_memsz.is_null()
+        || out_align.is_null()
+    {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let Some(img) = runtime.libc_module.as_ref() else {
+        return YoteiStatus::NotFound;
+    };
+    let data = img.tls_init_data();
+    *out_init_ptr = if data.is_empty() {
+        ptr::null()
+    } else {
+        data.as_ptr()
+    };
+    *out_init_len = data.len();
+    *out_memsz = img.tls_memsz();
+    *out_align = img.tls_align();
+    YoteiStatus::Ok
+}
+
+/// Fase 5: numero de slots `JMPREL` propios de `libc.prx` (114).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_count` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_libc_jmprel_slot_count(
+    runtime: *mut YoteiRuntime,
+    out_count: *mut u32,
+) -> YoteiStatus {
+    if runtime.is_null() || out_count.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let Some(img) = runtime.libc_module.as_ref() else {
+        *out_count = 0;
+        return YoteiStatus::NotFound;
+    };
+    *out_count = img.jmprel_slots().len() as u32;
+    YoteiStatus::Ok
+}
+
+/// Fase 5: devuelve los metadatos de un slot `JMPREL` de `libc.prx`
+/// (`got_absolute = base de libc.prx + got_vaddr`).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_slot` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_libc_jmprel_slot(
+    runtime: *mut YoteiRuntime,
+    slot_index: u32,
+    out_slot: *mut YoteiJmprelSlot,
+) -> YoteiStatus {
+    if runtime.is_null() || out_slot.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let Some(img) = runtime.libc_module.as_ref() else {
+        return YoteiStatus::NotFound;
+    };
+    let Some(slot) = img.jmprel_slots().get(slot_index as usize) else {
+        return YoteiStatus::InvalidArg;
+    };
+    let Some(strings) = runtime.libc_jmprel_slot_strings.get(slot_index as usize) else {
+        return YoteiStatus::NotFound;
+    };
+    *out_slot = YoteiJmprelSlot {
+        slot_index: slot.slot_index,
+        got_vaddr: slot.got_vaddr,
+        got_absolute: img.base_addr().wrapping_add(slot.got_vaddr),
+        module_utf8: strings.0.as_ptr(),
+        nid_utf8: strings.1.as_ptr(),
+        symbol_utf8: strings.2.as_ptr(),
+        known_in_hle: runtime.dispatcher.is_known_nid(&slot.module, &slot.nid),
+        implemented_in_hle: runtime.dispatcher.is_implemented_nid(&slot.module, &slot.nid),
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 5: parchea en vivo un slot `JMPREL` de `libc.prx` (GOT de la PRX) con un
+/// thunk del segundo `AbiTrampolinePool`. Devuelve el valor previo si `out_previous`
+/// no es nulo.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido; `out_previous` puede ser nulo o escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_patch_libc_jmprel_slot(
+    runtime: *mut YoteiRuntime,
+    slot_index: u32,
+    trampoline_addr: u64,
+    out_previous: *mut u64,
+) -> YoteiStatus {
+    if runtime.is_null() || trampoline_addr == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let Some(img) = runtime.libc_module.as_ref() else {
+        return YoteiStatus::NotFound;
+    };
+    let Some(slot) = img.jmprel_slots().get(slot_index as usize) else {
+        return YoteiStatus::InvalidArg;
+    };
+    let got = slot.got_vaddr;
+    let previous = img.read_u64_at_vaddr(got).unwrap_or(0);
+    if !img.write_u64_at_vaddr(got, trampoline_addr) {
+        return YoteiStatus::InvalidArg;
+    }
+    if !out_previous.is_null() {
+        *out_previous = previous;
+    }
+    YoteiStatus::Ok
+}
+
+/// Fase 5: despacha una llamada viva desde un thunk de un slot `JMPREL` de
+/// `libc.prx`. Usa un indice sintetico `slot_index + 1_000_000` para separar la
+/// traza HLE de eboot.bin y conservar el limite/detector de bucle globales.
+///
+/// # Safety
+/// `args6` puede ser nulo si `arg_count == 0`; `out_value` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_dispatch_libc_jmprel_slot(
+    runtime: *mut YoteiRuntime,
+    slot_index: u32,
+    args6: *const u64,
+    arg_count: usize,
+    out_value: *mut u64,
+) -> YoteiStatus {
+    if runtime.is_null() || out_value.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let (module, nid) = {
+        let Some(img) = runtime.libc_module.as_ref() else {
+            return YoteiStatus::NotFound;
+        };
+        let Some(slot) = img.jmprel_slots().get(slot_index as usize) else {
+            return YoteiStatus::InvalidArg;
+        };
+        (slot.module.clone(), slot.nid.clone())
+    };
+    let args: &[u64] = if args6.is_null() || arg_count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(args6, arg_count)
+    };
+    let outcome = runtime.dispatcher.dispatch_slot(
+        slot_index.saturating_add(1_000_000),
+        &module,
+        &nid,
+        args,
+    );
+    *out_value = outcome.value;
+    YoteiStatus::Ok
+}
+
+/// Fase 5: `true` si un slot `JMPREL` de `eboot.bin` fue enlazado directamente
+/// a un export LLE real de `libc.prx` (no debe sobrescribirse con thunk HLE).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_linked` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_is_slot_lle_linked(
+    runtime: *mut YoteiRuntime,
+    slot_index: u32,
+    out_linked: *mut bool,
+) -> YoteiStatus {
+    if runtime.is_null() || out_linked.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    *out_linked = runtime.libc_linked_eboot_slots.contains(&slot_index);
+    YoteiStatus::Ok
+}
+
+/// Fase 5: registra en la DTV HLE (`__tls_get_addr`) la direccion base del
+/// bloque TLS de un modulo (`1 = eboot.bin`, `2 = libc.prx`).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_register_tls_module(
+    runtime: *mut YoteiRuntime,
+    module_id: u64,
+    tls_base: u64,
+    tls_memsz: u64,
+) -> YoteiStatus {
+    if runtime.is_null() || module_id == 0 || tls_base == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    let _ = tls_memsz;
+    let runtime = &mut *runtime;
+    runtime
+        .dispatcher
+        .state
+        .register_tls_module_base(module_id, tls_base);
+    YoteiStatus::Ok
+}
+
+/// Fase 5: escanea los segmentos ejecutables (`PT_LOAD` con `flags & 1 != 0`) de
+/// `eboot.bin` o de `libc.prx` (`use_libc_module = true`) en busca de pares
+/// `0F 05` (`syscall`) y escribe sus direcciones absolutas en `out_addrs` (hasta
+/// `capacity`). `out_count` recibe siempre el total de sitios encontrados;
+/// `out_addrs` puede ser nulo para contar primero.
+///
+/// # Safety
+/// `runtime` y `out_count` no nulos; `out_addrs` nulo o apuntando a `capacity` u64 escribibles.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_collect_syscall_sites(
+    runtime: *mut YoteiRuntime,
+    use_libc_module: bool,
+    out_addrs: *mut u64,
+    capacity: u32,
+    out_count: *mut u32,
+) -> YoteiStatus {
+    if runtime.is_null() || out_count.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let img = if use_libc_module {
+        match runtime.libc_module.as_ref() {
+            Some(img) => img,
+            None => {
+                *out_count = 0;
+                return YoteiStatus::NotFound;
+            }
+        }
+    } else {
+        match runtime.mapped_image.as_ref() {
+            Some(img) => img,
+            None => {
+                *out_count = 0;
+                return YoteiStatus::NotFound;
+            }
+        }
+    };
+
+    const BLOCK_BYTES: u64 = 256 * 1024;
+    let mut total: u32 = 0;
+    let mut written: u32 = 0;
+    for seg in img.load_segments() {
+        if (seg.flags & 1) == 0 || seg.memsz == 0 {
+            continue;
+        }
+        let mut offset: u64 = 0;
+        while offset < seg.memsz {
+            let remaining = seg.memsz - offset;
+            let block = remaining.min(BLOCK_BYTES);
+            // Un byte extra de solape para detectar un par `0F 05` partido entre bloques.
+            let read_len = (block + 1).min(remaining) as usize;
+            if let Some(bytes) = img.read_bytes_at_vaddr(seg.vaddr + offset, read_len) {
+                let limit = block as usize;
+                for i in 0..limit {
+                    if i + 1 >= read_len {
+                        break;
+                    }
+                    if bytes[i] == 0x0F && bytes[i + 1] == 0x05 {
+                        let addr = img
+                            .base_addr()
+                            .wrapping_add(seg.vaddr)
+                            .wrapping_add(offset)
+                            .wrapping_add(i as u64);
+                        total = total.saturating_add(1);
+                        if !out_addrs.is_null() && written < capacity {
+                            *out_addrs.add(written as usize) = addr;
+                            written = written.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            offset += block;
+        }
+    }
+    *out_count = total;
+    YoteiStatus::Ok
+}
+
+/// Fase 5: estadisticas planas del asignador de memoria invitada (`GuestAllocator`).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_stats` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_get_guest_heap_stats(
+    runtime: *mut YoteiRuntime,
+    out_stats: *mut YoteiGuestHeapStats,
+) -> YoteiStatus {
+    if runtime.is_null() || out_stats.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let s = runtime.dispatcher.state.guest_heap.stats;
+    *out_stats = YoteiGuestHeapStats {
+        alloc_count: s.alloc_count,
+        free_count: s.free_count,
+        active_allocs: s.active_allocs,
+        bytes_allocated_total: s.bytes_allocated_total,
+        bytes_in_use: s.bytes_in_use,
+        peak_bytes_in_use: s.peak_bytes_in_use,
+        mmap_count: s.mmap_count,
+        arenas: s.arena_count,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 5: despacho HLE directo por `(modulo, nid)` para pruebas e integracion
+/// de `libkernel`/`libc`/`libSceLibcInternalExt`/`libSceSysmodule`.
+///
+/// # Safety
+/// `module_utf8`/`nid_utf8` cadenas C validas; `args6` nulo o `arg_count` u64; `out_value` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_dispatch_nid(
+    runtime: *mut YoteiRuntime,
+    module_utf8: *const c_char,
+    nid_utf8: *const c_char,
+    args6: *const u64,
+    arg_count: usize,
+    out_value: *mut u64,
+) -> YoteiStatus {
+    if runtime.is_null() || out_value.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let Some(module) = cstr_to_string(module_utf8) else {
+        return YoteiStatus::InvalidArg;
+    };
+    let Some(nid) = cstr_to_string(nid_utf8) else {
+        return YoteiStatus::InvalidArg;
+    };
+    let runtime = &mut *runtime;
+    let args: &[u64] = if args6.is_null() || arg_count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(args6, arg_count)
+    };
+    let outcome = runtime.dispatcher.dispatch_nid(&module, &nid, args);
+    *out_value = outcome.value;
     YoteiStatus::Ok
 }
 
@@ -1402,6 +1939,300 @@ mod tests {
         assert_eq!(report.hle_dispatches, 1);
         assert_eq!(report.slot_trace_entries, 1);
         assert!(!report.hle_call_limit_reached);
+
+        unsafe { yotei_runtime_destroy(rt) };
+    }
+
+    #[test]
+    fn fase5_ffi_sysvec_sites_y_heap() {
+        let real_root = Path::new(r"H:\PC Ports Rooms\PS5\Ghost of Yotei\Data");
+        if !real_root.join("eboot.bin").exists() {
+            return;
+        }
+        let root = std::ffi::CString::new(real_root.to_str().unwrap()).unwrap();
+        let cfg = YoteiConfig {
+            game_root_utf8: root.as_ptr(),
+            vram_budget_mb: 4096,
+            enable_async_shader_compile: false,
+        };
+        let rt = unsafe { yotei_runtime_create(&cfg) };
+        assert!(!rt.is_null());
+
+        let mut map = YoteiMapReport::default();
+        assert_eq!(
+            unsafe { yotei_runtime_map_and_relocate_eboot(rt, &mut map) },
+            YoteiStatus::Ok
+        );
+
+        // 1) Escaneo de sitios `syscall` (`0F 05`) en segmentos ejecutables de eboot.bin.
+        let mut site_count: u32 = 0;
+        assert_eq!(
+            unsafe { yotei_runtime_collect_syscall_sites(rt, false, ptr::null_mut(), 0, &mut site_count) },
+            YoteiStatus::Ok
+        );
+        assert!(site_count > 0);
+        let mut sites = vec![0u64; site_count as usize];
+        let mut site_count2: u32 = 0;
+        assert_eq!(
+            unsafe {
+                yotei_runtime_collect_syscall_sites(
+                    rt,
+                    false,
+                    sites.as_mut_ptr(),
+                    site_count,
+                    &mut site_count2,
+                )
+            },
+            YoteiStatus::Ok
+        );
+        assert_eq!(site_count2, site_count);
+        assert!(sites[0] > map.mapped_base);
+
+        // 2) Registro DTV de modulo 2 y resolucion via `__tls_get_addr` (`libkernel::vNe1w4diLCs`).
+        assert_eq!(
+            unsafe { yotei_runtime_register_tls_module(rt, 2, 0x2000_0000, 1128) },
+            YoteiStatus::Ok
+        );
+        let tls_index = [2u64, 0x10u64];
+        let mod_kern = std::ffi::CString::new("libkernel").unwrap();
+        let nid_tls = std::ffi::CString::new("vNe1w4diLCs").unwrap();
+        let tls_args = [tls_index.as_ptr() as usize as u64];
+        let mut tls_addr: u64 = 0;
+        assert_eq!(
+            unsafe {
+                yotei_runtime_dispatch_nid(
+                    rt,
+                    mod_kern.as_ptr(),
+                    nid_tls.as_ptr(),
+                    tls_args.as_ptr(),
+                    1,
+                    &mut tls_addr,
+                )
+            },
+            YoteiStatus::Ok
+        );
+        assert_eq!(tls_addr, 0x2000_0010);
+
+        // 3) Guardas C++ (`__cxa_guard_acquire` / `__cxa_guard_release`) via FFI.
+        let mod_libc = std::ffi::CString::new("libc").unwrap();
+        let nid_acq = std::ffi::CString::new("3GPpjQdAMTw").unwrap();
+        let nid_rel = std::ffi::CString::new("9rAeANT2tyE").unwrap();
+        let mut guard_var: u64 = 0;
+        let g_args = [&mut guard_var as *mut u64 as usize as u64];
+        let mut acq1: u64 = 0;
+        assert_eq!(
+            unsafe {
+                yotei_runtime_dispatch_nid(
+                    rt,
+                    mod_libc.as_ptr(),
+                    nid_acq.as_ptr(),
+                    g_args.as_ptr(),
+                    1,
+                    &mut acq1,
+                )
+            },
+            YoteiStatus::Ok
+        );
+        assert_eq!(acq1, 1);
+        let mut rel_ret: u64 = 99;
+        assert_eq!(
+            unsafe {
+                yotei_runtime_dispatch_nid(
+                    rt,
+                    mod_libc.as_ptr(),
+                    nid_rel.as_ptr(),
+                    g_args.as_ptr(),
+                    1,
+                    &mut rel_ret,
+                )
+            },
+            YoteiStatus::Ok
+        );
+        assert_eq!(rel_ret, 0);
+        let mut acq2: u64 = 99;
+        assert_eq!(
+            unsafe {
+                yotei_runtime_dispatch_nid(
+                    rt,
+                    mod_libc.as_ptr(),
+                    nid_acq.as_ptr(),
+                    g_args.as_ptr(),
+                    1,
+                    &mut acq2,
+                )
+            },
+            YoteiStatus::Ok
+        );
+        assert_eq!(acq2, 0);
+
+        // 4) `malloc` / `free` sobre GuestAllocator y estadisticas FFI.
+        let nid_malloc = std::ffi::CString::new("gQX+4GDQjpM").unwrap();
+        let nid_free = std::ffi::CString::new("tIhsqj0qsFE").unwrap();
+        let malloc_args = [256u64];
+        let mut ptr_guest: u64 = 0;
+        assert_eq!(
+            unsafe {
+                yotei_runtime_dispatch_nid(
+                    rt,
+                    mod_libc.as_ptr(),
+                    nid_malloc.as_ptr(),
+                    malloc_args.as_ptr(),
+                    1,
+                    &mut ptr_guest,
+                )
+            },
+            YoteiStatus::Ok
+        );
+        assert_ne!(ptr_guest, 0);
+        let mut stats = YoteiGuestHeapStats::default();
+        assert_eq!(
+            unsafe { yotei_runtime_get_guest_heap_stats(rt, &mut stats) },
+            YoteiStatus::Ok
+        );
+        assert!(stats.alloc_count >= 1);
+        assert!(stats.active_allocs >= 1);
+        assert!(stats.bytes_in_use >= 256);
+        assert!(stats.arenas >= 1);
+
+        let free_args = [ptr_guest];
+        let mut free_ret: u64 = 99;
+        assert_eq!(
+            unsafe {
+                yotei_runtime_dispatch_nid(
+                    rt,
+                    mod_libc.as_ptr(),
+                    nid_free.as_ptr(),
+                    free_args.as_ptr(),
+                    1,
+                    &mut free_ret,
+                )
+            },
+            YoteiStatus::Ok
+        );
+        assert_eq!(free_ret, 0);
+        assert_eq!(
+            unsafe { yotei_runtime_get_guest_heap_stats(rt, &mut stats) },
+            YoteiStatus::Ok
+        );
+        assert!(stats.free_count >= 1);
+        assert_eq!(stats.active_allocs, 0);
+
+        unsafe { yotei_runtime_destroy(rt) };
+    }
+
+    #[test]
+    fn fase5_ffi_lle_libc_y_dtv() {
+        let real_root = Path::new(r"H:\PC Ports Rooms\PS5\Ghost of Yotei\Data");
+        if !real_root.join("eboot.bin").exists()
+            || !real_root.join("sce_module").join("libc.prx").exists()
+        {
+            return;
+        }
+        let root = std::ffi::CString::new(real_root.to_str().unwrap()).unwrap();
+        let cfg = YoteiConfig {
+            game_root_utf8: root.as_ptr(),
+            vram_budget_mb: 4096,
+            enable_async_shader_compile: false,
+        };
+        let rt = unsafe { yotei_runtime_create(&cfg) };
+        assert!(!rt.is_null());
+
+        let mut map = YoteiMapReport::default();
+        assert_eq!(
+            unsafe { yotei_runtime_map_and_relocate_eboot(rt, &mut map) },
+            YoteiStatus::Ok
+        );
+
+        let mut lle = YoteiLleLoadReport::default();
+        assert_eq!(
+            unsafe { yotei_runtime_load_lle_libc(rt, &mut lle) },
+            YoteiStatus::Ok
+        );
+        assert_eq!(lle.module_id, 2);
+        assert_eq!(lle.rela_tls_dtpmod_applied, 3);
+        assert!(lle.exported_symbols >= 2900);
+        assert!(lle.jmprel_linked_eboot > 0);
+        assert_eq!(lle.jmprel_missing_eboot, 0);
+        assert_eq!(lle.libc_jmprel_count, 114);
+        assert_eq!(lle.tls_memsz, 1128);
+
+        let mut tls_ptr: *const u8 = ptr::null();
+        let mut tls_len: usize = 0;
+        let mut tls_memsz: u64 = 0;
+        let mut tls_align: u64 = 0;
+        assert_eq!(
+            unsafe {
+                yotei_runtime_get_libc_tls(
+                    rt,
+                    &mut tls_ptr,
+                    &mut tls_len,
+                    &mut tls_memsz,
+                    &mut tls_align,
+                )
+            },
+            YoteiStatus::Ok
+        );
+        assert!(!tls_ptr.is_null());
+        assert_eq!(tls_len, 384);
+        assert_eq!(tls_memsz, 1128);
+        assert_eq!(tls_align, 16);
+
+        let mut libc_slots: u32 = 0;
+        assert_eq!(
+            unsafe { yotei_runtime_libc_jmprel_slot_count(rt, &mut libc_slots) },
+            YoteiStatus::Ok
+        );
+        assert_eq!(libc_slots, 114);
+
+        let mut slot0 = YoteiJmprelSlot {
+            slot_index: 0,
+            got_vaddr: 0,
+            got_absolute: 0,
+            module_utf8: ptr::null(),
+            nid_utf8: ptr::null(),
+            symbol_utf8: ptr::null(),
+            known_in_hle: false,
+            implemented_in_hle: false,
+        };
+        assert_eq!(
+            unsafe { yotei_runtime_libc_jmprel_slot(rt, 0, &mut slot0) },
+            YoteiStatus::Ok
+        );
+        assert_ne!(slot0.got_absolute, 0);
+        let mut prev: u64 = 0;
+        assert_eq!(
+            unsafe { yotei_runtime_patch_libc_jmprel_slot(rt, 0, 0x0000_0001_0000_5678, &mut prev) },
+            YoteiStatus::Ok
+        );
+        assert_ne!(prev, 0);
+
+        // Comprobar que al menos un slot de eboot.bin figura como enlazado LLE.
+        let mut linked_count: u32 = 0;
+        let mut eboot_slots: u32 = 0;
+        assert_eq!(
+            unsafe { yotei_runtime_jmprel_slot_count(rt, &mut eboot_slots) },
+            YoteiStatus::Ok
+        );
+        for idx in 0..eboot_slots {
+            let mut linked = false;
+            assert_eq!(
+                unsafe { yotei_runtime_is_slot_lle_linked(rt, idx, &mut linked) },
+                YoteiStatus::Ok
+            );
+            if linked {
+                linked_count += 1;
+            }
+        }
+        assert_eq!(linked_count, lle.jmprel_linked_eboot);
+
+        let mut report = YoteiBootProbeReport::default();
+        assert_eq!(
+            unsafe { yotei_runtime_boot_probe_stats(rt, &mut report) },
+            YoteiStatus::Ok
+        );
+        assert!(report.libc_lle_loaded);
+        assert_eq!(report.libc_tls_memsz, 1128);
+        assert_eq!(report.libc_module_id, 2);
 
         unsafe { yotei_runtime_destroy(rt) };
     }

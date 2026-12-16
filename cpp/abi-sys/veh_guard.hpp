@@ -59,8 +59,31 @@ struct VehFaultReport {
     std::uint64_t last_fs_offset = 0;
     std::int64_t last_fs_signed_offset = 0;
     std::uint64_t recovered_count = 0;
+    // Estadisticas del despachador `sysvec` de Fase 5 (trampas `0F 05` emuladas).
+    std::uint64_t syscalls_emulated = 0;
+    std::uint64_t last_syscall_num = 0;
+    std::uint64_t last_syscall_ret = 0;
+    // Paginas comprometidas bajo demanda sobre rangos `MEM_RESERVE` (DirectMemory/BatchMap).
+    std::uint64_t demand_commits = 0;
     VehStopReason stop_reason = VehStopReason::None;
 };
+
+/// Registros capturados en la frontera de una instruccion `syscall` (`0F 05`)
+/// siguiendo la ABI FreeBSD/PS5 amd64 (`RAX = numero`, `RDI, RSI, RDX, R10, R8, R9`).
+struct SyscallRegs {
+    std::uint64_t num = 0;
+    std::uint64_t args[6] = {};
+    std::uint64_t rip = 0;
+    std::uint64_t rsp = 0;
+};
+
+/// Callback de tabla `sysvec`: devuelve `true` si la syscall fue emulada
+/// (`out_ret` se escribe en `RAX`, `out_carry_error` actualiza `CF` y `RIP` avanza +2)
+/// o `false` para detener el invitado con `VehStopReason::Syscall`.
+using SyscallDispatchFn = bool (*)(const SyscallRegs& regs,
+                                   std::uint64_t& out_ret,
+                                   bool& out_carry_error,
+                                   void* user_ctx);
 
 using GuardedCallbackFn = std::uint64_t (*)(void* user_ctx);
 
@@ -112,8 +135,15 @@ public:
     /// `out_error` describe el fallo si la pagina no es legible/escribible.
     bool arm_syscall_trap(std::uint64_t addr, std::string& out_error);
 
-    /// Numero de trampas `syscall` armeddas en el invitado.
+    /// Numero de trampas `syscall` armadas en el invitado.
     std::size_t syscall_trap_count() const noexcept { return syscall_traps_.size(); }
+
+    /// Configura el despachador `sysvec` de Fase 5 para emular trampas `syscall` (`0F 05`).
+    /// Si `fn == nullptr`, las trampas `INT3` conservan la parada controlada `VehStopReason::Syscall`.
+    void set_syscall_dispatcher(SyscallDispatchFn fn, void* user_ctx) noexcept {
+        syscall_dispatcher_ = fn;
+        syscall_user_ctx_ = user_ctx;
+    }
 
     void set_tls_context(TlsContext* tls) noexcept { tls_ = tls; }
     void reset_report() noexcept;
@@ -137,8 +167,10 @@ private:
     std::uint64_t pending_guest_rsp_ = 0;
     VehFaultReport report_{};
     RecoveryState* recovery_state_ = nullptr;
-    /// Trampas `INT3` armeddas sobre instrucciones `syscall` del invitado.
-    /// Cada entrada guarda la direccion y los 2 bytes originales (`0F 05`).
+    SyscallDispatchFn syscall_dispatcher_ = nullptr;
+    void* syscall_user_ctx_ = nullptr;
+    /// Trampas `INT3` armadas sobre instrucciones `syscall` del invitado.
+    /// Cada entrada guarda la direccion y el primer byte original (`0x0F`, seguido de `0x05`).
     std::vector<std::pair<std::uint64_t, std::uint8_t>> syscall_traps_;
 };
 

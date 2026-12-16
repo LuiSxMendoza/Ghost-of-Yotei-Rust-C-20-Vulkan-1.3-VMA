@@ -640,6 +640,30 @@ bool VehGuard::install(TlsContext* tls, std::string& out_error) {
 }
 
 void VehGuard::uninstall() {
+    // Restaura los bytes originales `0F 05` de las trampas `INT3` que sigan
+    // mapeadas en memoria comprometida para dejar la imagen invitada limpia.
+    for (const auto& trap : syscall_traps_) {
+        auto* code = reinterpret_cast<std::uint8_t*>(trap.first);
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(code, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT) {
+            const auto region_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (trap.first + 2 <= region_end && code[0] == 0xCC) {
+                DWORD old_protect = 0;
+                if (VirtualProtect(mbi.BaseAddress, mbi.RegionSize, PAGE_EXECUTE_READWRITE,
+                                   &old_protect) != 0) {
+                    code[0] = 0x0F;
+                    code[1] = 0x05;
+                    FlushInstructionCache(GetCurrentProcess(), code, 2);
+                    DWORD restored = 0;
+                    VirtualProtect(mbi.BaseAddress, mbi.RegionSize, old_protect, &restored);
+                }
+            }
+        }
+    }
+    syscall_traps_.clear();
+    syscall_dispatcher_ = nullptr;
+    syscall_user_ctx_ = nullptr;
+
     if (g_active_veh_guard == this) {
         g_active_veh_guard = nullptr;
     }
@@ -717,6 +741,12 @@ bool VehGuard::arm_syscall_trap(std::uint64_t addr, std::string& out_error) {
     if (addr == 0) {
         out_error = "arm_syscall_trap: direccion nula";
         return false;
+    }
+    // Idempotente: si la direccion ya estaba armada como trampa, aceptarla.
+    for (const auto& trap : syscall_traps_) {
+        if (trap.first == addr) {
+            return true;
+        }
     }
     // Localizamos la pagina que contiene la instruccion y verificamos que sea
     // legible y escribible (el invitado esta en PAGE_EXECUTE_READ normalmente).
@@ -814,12 +844,43 @@ long __stdcall VehGuard::vectored_handler(void* exception_pointers) {
          code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
          code == EXCEPTION_STACK_OVERFLOW);
 
-    // 0.b. Trampa `INT3` sobre una instruccion `syscall` del invitado: en Windows
-    //      x64 el opcode `0F 05` es valido en user-mode y no genera excepcion, por
-    //      lo que lo armamos con `INT3` para detenernos justo antes de el.
+    // 0.b. Trampa `INT3` sobre una instruccion `syscall` (`0F 05`) del invitado:
+    //      en Windows x64 `0F 05` no lanza excepcion en user-mode, por lo que
+    //      la sustituimos por `0xCC 0x90`. Si existe un despachador `sysvec`
+    //      registrado (Fase 5) y emula la llamada, actualizamos RAX/CF, avanzamos
+    //      RIP + 2 y reanudamos; si no, aplicamos la parada controlada `Syscall`.
     if (code == EXCEPTION_BREAKPOINT) {
         for (const auto& trap : guard->syscall_traps_) {
             if (trap.first == ep->ContextRecord->Rip) {
+                if (guard->syscall_dispatcher_ != nullptr) {
+                    SyscallRegs regs{};
+                    regs.num = ep->ContextRecord->Rax;
+                    // Convencion FreeBSD/PS5 amd64 para `syscall`: RDI, RSI, RDX, R10, R8, R9.
+                    regs.args[0] = ep->ContextRecord->Rdi;
+                    regs.args[1] = ep->ContextRecord->Rsi;
+                    regs.args[2] = ep->ContextRecord->Rdx;
+                    regs.args[3] = ep->ContextRecord->R10;
+                    regs.args[4] = ep->ContextRecord->R8;
+                    regs.args[5] = ep->ContextRecord->R9;
+                    regs.rip = ep->ContextRecord->Rip;
+                    regs.rsp = ep->ContextRecord->Rsp;
+
+                    std::uint64_t ret = 0;
+                    bool carry_error = false;
+                    if (guard->syscall_dispatcher_(regs, ret, carry_error, guard->syscall_user_ctx_)) {
+                        ep->ContextRecord->Rax = ret;
+                        if (carry_error) {
+                            ep->ContextRecord->EFlags |= 0x1u;  // CF = 1 (errno FreeBSD)
+                        } else {
+                            ep->ContextRecord->EFlags &= ~0x1u; // CF = 0 (exito)
+                        }
+                        ep->ContextRecord->Rip += 2; // salta la trampa `CC 90` (2 bytes de `0F 05`)
+                        guard->report_.syscalls_emulated += 1;
+                        guard->report_.last_syscall_num = regs.num;
+                        guard->report_.last_syscall_ret = ret;
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                }
                 if (guard->recovery_state_ != nullptr && guard->recovery_state_->active != 0) {
                     guard->recovery_state_->active = 0;
                     VehFaultReport& rep = guard->report_;
@@ -852,6 +913,38 @@ long __stdcall VehGuard::vectored_handler(void* exception_pointers) {
     if (code == EXCEPTION_ACCESS_VIOLATION &&
         try_emulate_fs_instruction(ep->ContextRecord, guard->tls_, guard->report_)) {
         return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    // 1.b. Paginado bajo demanda (demand-commit) sobre rangos `MEM_RESERVE` privados
+    //      con `AllocationProtect == PAGE_READWRITE` creados por `sceKernelBatchMap`
+    //      (p. ej. el espacio DirectMemory de 12 GiB en `0x10_0000_0000` usado por
+    //      `sceLibcMspaceCreate` en modo `--lle-libc`). No afecta a direcciones bajas
+    //      nulas (`MEM_FREE`) ni a paginas de guarda de pila (`MEM_COMMIT` + `PAGE_NOACCESS`).
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+        const std::uint64_t fault_addr = ep->ExceptionRecord->ExceptionInformation[1];
+        if (fault_addr >= 0x100000000ULL) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<const void*>(fault_addr), &mbi, sizeof(mbi)) != 0 &&
+                mbi.State == MEM_RESERVE && mbi.Type == MEM_PRIVATE &&
+                mbi.AllocationProtect == PAGE_READWRITE) {
+                const std::uintptr_t region_start = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+                const std::uintptr_t region_end = region_start + mbi.RegionSize;
+                std::uintptr_t chunk_base = static_cast<std::uintptr_t>(fault_addr) & ~std::uintptr_t(0xFFFF);
+                if (chunk_base < region_start) {
+                    chunk_base = region_start;
+                }
+                std::size_t commit_len = 64 * 1024;
+                if (chunk_base + commit_len > region_end) {
+                    commit_len = region_end - chunk_base;
+                }
+                if (commit_len > 0 &&
+                    VirtualAlloc(reinterpret_cast<void*>(chunk_base), commit_len, MEM_COMMIT,
+                                 PAGE_READWRITE) != nullptr) {
+                    guard->report_.demand_commits += 1;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+        }
     }
 
         // 2. Recuperacion determinista si estamos dentro de `execute_guarded(...)`.

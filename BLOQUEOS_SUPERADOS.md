@@ -15,6 +15,10 @@
 | [BLK-005](#blk-005) | 2026-12-15 | Vulkan WSI / Swapchain (`volk` + Dynamic Rendering) | Semáforo `render_finished` reutilizado por frame-in-flight y orden de destrucción `VkSurfaceKHR` vs `HWND` | (Fase 2) |
 | [BLK-006](#blk-006) | 2026-12-15 | Vulkan WSI / Capas implícitas (`VK_LAYER_RTSS`) | Capa implícita externa `VK_LAYER_RTSS` inyecta `STORAGE_BIT` en swapchain `B8G8R8A8_SRGB` | (Fase 3) |
 | [BLK-007](#blk-007) | 2026-12-15 | ABI/VEH & Build (`<excpt.h>` macro + `CARGO_TARGET_DIR`) | Colisión de macro `exception_code` en Windows SDK y aislamiento de cachés de compilación en disco `H:` | (Fase 4) |
+| [BLK-008](#blk-008) | 2026-12-15 | VEH / Windows x64 + Mapeador de segmentos | `syscall` (`0F 05`) sin excepción en Windows x64 y degradación de página compartida entre `PT_LOAD[7]` y `PT_LOAD[8]` | `pre-v0.05` |
+| [BLK-009](#blk-009) | 2026-12-15 | ABI Trampolines (`abi_trampoline.cpp`) | `{49, 0xB8}` decimal emitía `xor` en vez de `REX.WB` (`0x49`) | `pre-v0.05` |
+| [BLK-010](#blk-010) | 2026-12-16 | HLE / `GuestAllocator` + `VehGuard` (`--lle-libc`) | Falso positivo de detector de bucles sobre `sceLibcMspaceMemalign` y commit parcial de `sceKernelBatchMap` en `0x10_0000_0000` | (Fase 5) |
+| [BLK-011](#blk-011) | 2026-12-16 | HLE `libkernel` + ABI `libc.prx` LLE | `ScePthreadMutex*` devolvía handle entero (`0x1`) y `libc.prx` LLE accedía a `[mutex + 0x20]` | (Fase 5) |
 
 ---
 
@@ -127,3 +131,27 @@
 - **Solucion:** corregido a `{0x49, 0xB8}` en `emit_common_sysv_to_win64_dispatcher`.
 - **Archivos afectados:** `cpp/abi-sys/abi_trampoline.cpp`.
 - **Verificacion:** autotest `ABI: Win64<->SysV OK (sum8=36, slot_thunk=... -> 3000210, RDI/RSI/XMM6..15 preservados)` y `--boot-probe` con despacho HLE vivo por slot.
+
+### [BLK-010] Falso positivo de detector de bucles sobre `sceLibcMspaceMemalign` y commit del mspace LLE en `0x10_0000_0000`
+
+- **ID:** `BLK-010`
+- **Fecha:** 2026-12-16
+- **Categoría:** HLE / `GuestAllocator` + `VehGuard` (`--boot-probe` y `--lle-libc`)
+- **Commit:** (Fase 5)
+- **Síntoma:** (a) En `--boot-probe`, la sonda cortaba por `loop_detected` tras 64 llamadas consecutivas a `sceLibcMspaceMemalign(1, 0x10)` aunque cada llamada devolvía un puntero nuevo válido del heap. (b) En `--boot-probe --lle-libc`, `libc.prx` fallaba con AV en `0x1000000020` y luego en `0x1026bfffa8` (~620 MiB) al inicializar su `mspace` sobre la región mapeada por `sceKernelBatchMap` (`libkernel::2SKEx6bSq-4`).
+- **Causa raíz:** (a) La firma del detector de bucles solo comparaba `(slot_index, rdi, rsi)` sin incluir `rdx` ni el valor de retorno, confundiendo asignaciones sucesivas de tablas con un bucle sin progreso. (b) `sceKernelBatchMap` estaba como stub `return 0` y, al mapear regiones >64 MiB con `MEM_RESERVE`, las páginas del pie del mspace quedaban sin `MEM_COMMIT`.
+- **Solución:** (a) Extendida la firma del detector a `(slot_index, rdi, rsi, rdx, outcome.value)` en `rust/hle/src/dispatcher.rs`. (b) Implementado `hle_batch_map` + `GuestAllocator::map_fixed_region` (commit perezoso hasta 1 GiB) y paginado bajo demanda (`demand_commits`) en `VehGuard` para regiones `MEM_RESERVE` privadas `PAGE_READWRITE`.
+- **Archivos afectados:** `rust/hle/src/dispatcher.rs`, `rust/hle/src/guest_heap.rs`, `rust/hle/src/kernel.rs`, `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`.
+- **Verificación:** `--boot-probe` alcanza las 1.024 llamadas sin bucle (`offset 0x169062e`) y `--boot-probe --lle-libc` inicializa el mspace nativo de `libc.prx` en `0x10_0000_0000` sin AV.
+
+### [BLK-011] `ScePthreadMutex*` devolvía handle entero (`0x1`) y `libc.prx` LLE desreferenciaba `[mutex + 0x20]`
+
+- **ID:** `BLK-011`
+- **Fecha:** 2026-12-16
+- **Categoría:** HLE `libkernel` + ABI `libc.prx` LLE
+- **Commit:** (Fase 5)
+- **Síntoma:** en `--boot-probe --lle-libc`, tras `scePthreadMutexInit`, `libc.prx` se detenía en `offset_libc=0xc75e` ejecutando `81 48 20 00 01 00 00` (`or dword ptr [rax+0x20], 0x100`) con `RAX=0x1` (`addr=0x21`).
+- **Causa raíz:** en el ABI FreeBSD/PS5, `ScePthreadMutex`, `ScePthreadRwlock`, `ScePthreadCond` y sus `*attr` son punteros a estructuras en memoria; los handlers HLE anteriores escribían un entero secuencial (`1, 2, ...`) en `*out`.
+- **Solución:** añadida `hle_alloc_opaque_sync_obj` en `rust/hle/src/kernel.rs` que respalda cada objeto de sincronización y atributo con un bloque de 128 bytes alineado a 16 en `GuestAllocator`, liberándolo en los `*Destroy`.
+- **Archivos afectados:** `rust/hle/src/kernel.rs`.
+- **Verificación:** `--boot-probe --lle-libc` completa limpiamente 1.024 llamadas (`BOOT PROBE OK`, exit code 0) y con `--max-hle-calls 8192` converge con el modo HLE en la frontera `rip_offset=0x16cbf19`.

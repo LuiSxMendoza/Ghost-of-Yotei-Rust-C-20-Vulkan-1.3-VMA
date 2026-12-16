@@ -1,6 +1,7 @@
 #include "phase4_probes.hpp"
 
 #include "abi_trampoline.hpp"
+#include "sysvec.hpp"
 #include "tls_context.hpp"
 #include "veh_guard.hpp"
 
@@ -138,6 +139,42 @@ std::uint64_t __cdecl jmprel_slot_bridge(std::uint32_t slot_index,
     // real a `e_entry`, solicitamos una parada controlada del VEH en el call-site
     // del invitado (direccion de retorno en `[guest_rsp]`), conservando los
     // registros SysV del invitado para el informe forense.
+    if (ctx->stop_on_hle_limit) {
+        bool limit_reached = false;
+        if (yotei_runtime_hle_limit_reached(ctx->runtime, &limit_reached) == YoteiStatus::Ok &&
+            limit_reached) {
+            VehGuard* guard = VehGuard::current();
+            if (guard != nullptr) {
+                guard->set_pending_guest_context(args6, guest_rsp);
+                std::uint64_t guest_return = 0;
+                if (guest_rsp != 0) {
+                    std::memcpy(&guest_return, reinterpret_cast<const void*>(guest_rsp),
+                                sizeof(guest_return));
+                }
+                guard->request_hle_limit_stop(guest_return);
+            }
+        }
+    }
+    return value;
+}
+
+std::uint64_t __cdecl libc_jmprel_slot_bridge(std::uint32_t slot_index,
+                                              const std::uint64_t* args6,
+                                              void* user_ctx,
+                                              std::uint64_t guest_rsp) {
+    auto* ctx = static_cast<SlotBridgeContext*>(user_ctx);
+    if (ctx == nullptr || ctx->runtime == nullptr) {
+        return 0;
+    }
+    std::uint64_t value = 0;
+    const YoteiStatus st = yotei_runtime_dispatch_libc_jmprel_slot(
+        ctx->runtime, slot_index, args6, args6 != nullptr ? 6 : 0, &value);
+    if (st != YoteiStatus::Ok) {
+        return 0;
+    }
+    ctx->dispatch_count += 1;
+    ctx->last_value = value;
+
     if (ctx->stop_on_hle_limit) {
         bool limit_reached = false;
         if (yotei_runtime_hle_limit_reached(ctx->runtime, &limit_reached) == YoteiStatus::Ok &&
@@ -402,6 +439,116 @@ bool run_phase4_abi_self_tests() {
                       << " (rip=0x" << std::hex << guard.report().fault_rip << std::dec << ")\n";
         }
 
+        // 3) Fase 5: DTV multimodulo en fs:[0x08] (`dtv[0]=gen`, `dtv[1]=eboot`, `dtv[2]=libc.prx`).
+        {
+            std::uint8_t libc_tdata[16] = {};
+            constexpr std::uint64_t kLibcTlsMagic = 0x1122334455667788ULL;
+            std::memcpy(libc_tdata, &kLibcTlsMagic, sizeof(kLibcTlsMagic));
+            std::string dtv_err;
+            const bool mod_ok = tls.add_tls_module(2, libc_tdata, sizeof(libc_tdata), 1128, 16, dtv_err);
+            std::uint64_t fs_dtv_ptr = 0;
+            const bool read_dtv_ok = tls.read_fs_u64(0x08, fs_dtv_ptr);
+            const std::uint64_t dtv_gen = tls.dtv_generation();
+            const std::uint64_t dtv1 = tls.dtv_entry(1);
+            const std::uint64_t dtv2 = tls.dtv_entry(2);
+            std::uint64_t mod2_word = 0;
+            if (dtv2 != 0) {
+                std::memcpy(&mod2_word, reinterpret_cast<const void*>(dtv2), sizeof(mod2_word));
+            }
+            if (!mod_ok || !read_dtv_ok || fs_dtv_ptr != tls.dtv_address() ||
+                dtv_gen != 2 || dtv1 != tls.tls_start_address() ||
+                dtv2 == 0 || dtv2 != tls.module_tls_start(2) ||
+                mod2_word != kLibcTlsMagic || tls.module_count() != 2) {
+                std::cerr << "[ERROR] DTV multimodulo: mod_ok=" << mod_ok
+                          << " gen=" << dtv_gen << " dtv1=0x" << std::hex << dtv1
+                          << " dtv2=0x" << dtv2 << " word=0x" << mod2_word << std::dec << "\n";
+                ok = false;
+            } else {
+                std::cout << "DTV: multimodulo OK (gen=" << dtv_gen
+                          << ", dtv[1]=0x" << std::hex << dtv1
+                          << ", dtv[2]=0x" << dtv2 << std::dec << ", modulos=" << tls.module_count() << ")\n";
+            }
+        }
+
+        // 4) Fase 5: tabla `sysvec` sobre trampa `syscall` (`mov eax, 20; syscall; ret`).
+        {
+            const std::vector<std::uint8_t> getpid_code = {
+                0xB8, 0x14, 0x00, 0x00, 0x00, // mov eax, 20 (SYS_getpid)
+                0x0F, 0x05,                   // syscall
+                0xC3                          // ret
+            };
+            void* sysvec_page = emit_exec_page(getpid_code, err);
+            if (sysvec_page == nullptr) {
+                std::cerr << "[ERROR] emit_exec_page sysvec: " << err << "\n";
+                ok = false;
+            } else {
+                SysvecState sv;
+                sv.fs_base = tls.tcb_address();
+                std::string sv_trap_err;
+                const std::uint64_t sc_addr = reinterpret_cast<std::uint64_t>(sysvec_page) + 5;
+                if (!guard.arm_syscall_trap(sc_addr, sv_trap_err)) {
+                    std::cerr << "[ERROR] arm_syscall_trap sysvec: " << sv_trap_err << "\n";
+                    ok = false;
+                } else {
+                    guard.reset_report();
+                    guard.set_syscall_dispatcher(&dispatch_ps5_sysvec, &sv);
+                    std::uint64_t sv_ret = 0;
+                    const bool sv_ok = guard.execute_guarded(&fs_canary_callback, sysvec_page, sv_ret);
+                    guard.set_syscall_dispatcher(nullptr, nullptr);
+
+                    // Pruebas directas del resto de entradas clave de la tabla `sysvec`.
+                    std::uint64_t ret_v = 0;
+                    bool carry = false;
+                    std::int64_t ts[2] = {0, 0};
+                    SyscallRegs clk{};
+                    clk.num = ps5_syscall::kClockGettime;
+                    clk.args[0] = 1;
+                    clk.args[1] = reinterpret_cast<std::uint64_t>(ts);
+                    const bool clk_ok = dispatch_ps5_sysvec(clk, ret_v, carry, &sv) && !carry && ret_v == 0;
+
+                    std::uint64_t tid_out = 0;
+                    SyscallRegs thr{};
+                    thr.num = ps5_syscall::kThrSelf;
+                    thr.args[0] = reinterpret_cast<std::uint64_t>(&tid_out);
+                    const bool thr_ok = dispatch_ps5_sysvec(thr, ret_v, carry, &sv) && !carry && tid_out == sv.tid;
+
+                    std::uint64_t fs_out = 0;
+                    SyscallRegs sa{};
+                    sa.num = ps5_syscall::kSysarch;
+                    sa.args[0] = 128; // AMD64_GET_FSBASE
+                    sa.args[1] = reinterpret_cast<std::uint64_t>(&fs_out);
+                    const bool sa_ok = dispatch_ps5_sysvec(sa, ret_v, carry, &sv) && !carry && fs_out == tls.tcb_address();
+
+                    SyscallRegs mm{};
+                    mm.num = ps5_syscall::kMmap;
+                    mm.args[1] = 4096;
+                    mm.args[2] = 0x3; // PROT_READ | PROT_WRITE
+                    std::uint64_t mapped_ptr = 0;
+                    const bool mm_ok = dispatch_ps5_sysvec(mm, mapped_ptr, carry, &sv) && !carry && mapped_ptr != 0;
+                    SyscallRegs mu{};
+                    mu.num = ps5_syscall::kMunmap;
+                    mu.args[0] = mapped_ptr;
+                    mu.args[1] = 4096;
+                    const bool mu_ok = mm_ok && dispatch_ps5_sysvec(mu, ret_v, carry, &sv) && !carry && ret_v == 0;
+
+                    if (!sv_ok || sv_ret != sv.pid || guard.report().syscalls_emulated != 1 ||
+                        !clk_ok || !thr_ok || !sa_ok || !mm_ok || !mu_ok) {
+                        std::cerr << "[ERROR] sysvec autotest: sv_ok=" << sv_ok
+                                  << " pid=0x" << std::hex << sv_ret << std::dec
+                                  << " emul=" << guard.report().syscalls_emulated
+                                  << " clk=" << clk_ok << " thr=" << thr_ok
+                                  << " sa=" << sa_ok << " mmap=" << mm_ok << " munmap=" << mu_ok << "\n";
+                        ok = false;
+                    } else {
+                        std::cout << "SYSVEC: getpid=0x" << std::hex << sv_ret << std::dec
+                                  << " + clock_gettime/thr_self/sysarch/mmap/munmap OK (known="
+                                  << sv.known_syscalls << ")\n";
+                    }
+                }
+                free_exec_page(sysvec_page);
+            }
+        }
+
         free_exec_page(fs_page);
         guard.uninstall();
         tls.shutdown();
@@ -410,7 +557,10 @@ bool run_phase4_abi_self_tests() {
     return ok;
 }
 
-bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
+bool run_boot_probe(YoteiRuntime* runtime,
+                    bool verbose,
+                    bool lle_libc,
+                    std::uint64_t max_hle_calls) {
     if (runtime == nullptr) {
         std::cerr << "[ERROR] run_boot_probe: runtime nulo\n";
         return false;
@@ -430,10 +580,11 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
             return false;
         }
     }
-    std::cout << "--- Fase 4: sonda de arranque controlada (--boot-probe) ---\n";
-    std::cout << "  JMPREL slots: " << slot_count << "\n";
+    std::cout << "--- Fase 5: sonda de arranque controlada (--boot-probe"
+              << (lle_libc ? " --lle-libc" : "") << ", max_hle_calls=" << max_hle_calls << ") ---\n";
+    std::cout << "  JMPREL slots eboot.bin: " << slot_count << "\n";
 
-    // 1) PT_TLS real de eboot.bin (392 B) -> TlsContext PS5.
+    // 1) PT_TLS real de eboot.bin (392 B, module_id = 1) -> TlsContext PS5 + DTV multimodulo.
     const std::uint8_t* tls_init_ptr = nullptr;
     std::size_t tls_init_len = 0;
     std::uint64_t tls_memsz = 0;
@@ -450,16 +601,63 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
         std::cerr << "[ERROR] boot-probe: TlsContext::initialize: " << err << "\n";
         return false;
     }
+    // Sincronizamos el bloque TLS del modulo 1 (`eboot.bin`) en la DTV HLE de Rust.
+    yotei_runtime_register_tls_module(runtime, 1, tls.tls_start_address(), tls_memsz);
+
     std::uint64_t canary = 0;
     const bool canary_ok = tls.read_fs_u64(0x28, canary) &&
                            canary == TlsContext::kDefaultStackCanary;
-    std::cout << "  PT_TLS: filesz=" << tls_init_len << " memsz=" << tls_memsz
+    std::cout << "  PT_TLS eboot (mod=1): filesz=" << tls_init_len << " memsz=" << tls_memsz
               << " align=" << tls_align << " tcb=0x" << std::hex << tls.tcb_address()
+              << " dtv=0x" << tls.dtv_address()
               << " fs:[0x28]=0x" << canary << std::dec << "\n";
     if (!canary_ok || tls_memsz != 392 || tls_init_len != 92) {
         std::cerr << "[ERROR] boot-probe: PT_TLS de eboot.bin inesperado\n";
         tls.shutdown();
         return false;
+    }
+
+    // 1.b) Si `--lle-libc` esta activo: cargar y relocalizar `sce_module/libc.prx`
+    //      (module_id = 2, 3 entradas `R_X86_64_DTPMOD64`), enlazar sus exports hacia
+    //      la GOT/relocs de eboot.bin y registrar su PT_TLS (1128 B) en `dtv[2]`.
+    YoteiLleLoadReport lle_report{};
+    if (lle_libc) {
+        if (yotei_runtime_load_lle_libc(runtime, &lle_report) != YoteiStatus::Ok) {
+            std::cerr << "[ERROR] boot-probe --lle-libc: fallo carga LLE de sce_module/libc.prx\n";
+            tls.shutdown();
+            return false;
+        }
+        const std::uint8_t* libc_tls_ptr = nullptr;
+        std::size_t libc_tls_len = 0;
+        std::uint64_t libc_tls_memsz = 0;
+        std::uint64_t libc_tls_align = 0;
+        if (yotei_runtime_get_libc_tls(
+                runtime, &libc_tls_ptr, &libc_tls_len, &libc_tls_memsz, &libc_tls_align) != YoteiStatus::Ok) {
+            std::cerr << "[ERROR] boot-probe --lle-libc: PT_TLS de libc.prx no disponible\n";
+            tls.shutdown();
+            return false;
+        }
+        if (!tls.add_tls_module(lle_report.module_id, libc_tls_ptr, libc_tls_len,
+                                libc_tls_memsz, libc_tls_align, err)) {
+            std::cerr << "[ERROR] boot-probe --lle-libc: TlsContext::add_tls_module: " << err << "\n";
+            tls.shutdown();
+            return false;
+        }
+        yotei_runtime_register_tls_module(
+            runtime, lle_report.module_id, tls.module_tls_start(lle_report.module_id), libc_tls_memsz);
+
+        std::cout << "  LLE libc.prx (mod=" << lle_report.module_id << "): base=0x" << std::hex
+                  << lle_report.mapped_base << " dt_init=0x" << lle_report.dt_init_absolute
+                  << " dtv[2]=0x" << tls.dtv_entry(2) << std::dec
+                  << " PT_TLS(" << libc_tls_len << "/" << libc_tls_memsz << " B)\n";
+        std::cout << "    RELA: rel=" << lle_report.rela_relative_applied
+                  << " glob=" << lle_report.rela_glob_dat_applied
+                  << " dtpmod64=" << lle_report.rela_tls_dtpmod_applied
+                  << " | exports=" << lle_report.exported_symbols
+                  << " | eboot GOT enlazados=" << lle_report.jmprel_linked_eboot
+                  << " (faltantes=" << lle_report.jmprel_missing_eboot
+                  << ", data_relocs=" << lle_report.data_relocs_linked_eboot
+                  << ") | libc JMPREL=" << lle_report.libc_jmprel_count << "\n";
     }
 
     // 2) VEH acotado al hilo propietario.
@@ -470,7 +668,8 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
         return false;
     }
 
-    // 3) Pool W^X con un thunk por slot JMPREL y parcheo en vivo de las 715 GOT.
+    // 3) Pool W^X con un thunk por slot JMPREL de eboot.bin y parcheo vivo de las GOT
+    //    no enlazadas directamente a exports LLE de libc.prx.
     SlotBridgeContext bridge_ctx{};
     bridge_ctx.runtime = runtime;
     AbiTrampolinePool pool;
@@ -481,8 +680,27 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
         return false;
     }
 
+    SlotBridgeContext libc_bridge_ctx{};
+    libc_bridge_ctx.runtime = runtime;
+    AbiTrampolinePool libc_pool;
+    auto cleanup_pools = [&]() {
+        libc_pool.shutdown();
+        pool.shutdown();
+        guard.uninstall();
+        tls.shutdown();
+    };
+
     std::uint32_t patched = 0;
+    std::uint32_t lle_slots = 0;
     for (std::uint32_t i = 0; i < slot_count; ++i) {
+        bool is_lle = false;
+        if (lle_libc &&
+            yotei_runtime_is_slot_lle_linked(runtime, i, &is_lle) == YoteiStatus::Ok &&
+            is_lle) {
+            // Este slot de eboot.bin ya apunta directamente a un export real de libc.prx.
+            lle_slots += 1;
+            continue;
+        }
         const std::uint64_t thunk = pool.slot_trampoline_addr(i);
         if (thunk == 0) {
             continue;
@@ -492,8 +710,8 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
             patched += 1;
         }
     }
-    std::cout << "  AbiTrampolinePool: " << patched << "/" << slot_count
-              << " GOT JMPREL parcheadas con thunks W^X (";
+    std::cout << "  AbiTrampolinePool eboot: " << patched << " HLE + " << lle_slots
+              << " LLE = " << (patched + lle_slots) << "/" << slot_count << " GOT JMPREL (";
     {
         std::string probe_err;
         void* probe = AbiTrampolinePool::allocate_synthetic_sysv_sum8_probe(probe_err);
@@ -506,19 +724,49 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
             AbiTrampolinePool::free_executable_probe(probe);
         }
         std::cout << "sum8=" << abi_sum << ")\n";
-        if (patched != slot_count || abi_sum != 36) {
+        if ((patched + lle_slots) != slot_count || abi_sum != 36) {
             std::cerr << "[ERROR] boot-probe: parcheo vivo/ABI incompleto\n";
-            pool.shutdown();
-            guard.uninstall();
-            tls.shutdown();
+            cleanup_pools();
             return false;
         }
     }
 
-    // 4) Despacho HLE acotado (max 64) y llamada viva a traves de los thunks.
+    // 3.b) En modo `--lle-libc`, crear segundo pool W^X para los 114 slots JMPREL
+    //      propios de `libc.prx` (`libkernel`, `libSceLibcInternalExt`, `libSceSysmodule`).
+    if (lle_libc) {
+        std::uint32_t libc_slot_count = 0;
+        if (yotei_runtime_libc_jmprel_slot_count(runtime, &libc_slot_count) != YoteiStatus::Ok ||
+            libc_slot_count == 0) {
+            std::cerr << "[ERROR] boot-probe --lle-libc: tabla JMPREL de libc.prx vacia\n";
+            cleanup_pools();
+            return false;
+        }
+        if (!libc_pool.initialize(libc_slot_count, &libc_jmprel_slot_bridge, &libc_bridge_ctx, err)) {
+            std::cerr << "[ERROR] boot-probe --lle-libc: libc_pool.initialize: " << err << "\n";
+            cleanup_pools();
+            return false;
+        }
+        std::uint32_t libc_patched = 0;
+        for (std::uint32_t i = 0; i < libc_slot_count; ++i) {
+            const std::uint64_t thunk = libc_pool.slot_trampoline_addr(i);
+            std::uint64_t prev = 0;
+            if (thunk != 0 &&
+                yotei_runtime_patch_libc_jmprel_slot(runtime, i, thunk, &prev) == YoteiStatus::Ok) {
+                libc_patched += 1;
+            }
+        }
+        std::cout << "  AbiTrampolinePool libc.prx: " << libc_patched << "/" << libc_slot_count
+                  << " GOT JMPREL parcheadas con thunks W^X\n";
+        if (libc_patched != libc_slot_count) {
+            std::cerr << "[ERROR] boot-probe --lle-libc: parcheo JMPREL de libc.prx incompleto\n";
+            cleanup_pools();
+            return false;
+        }
+    }
+
+    // 4) Despacho HLE acotado y llamada viva de verificacion a traves de los thunks.
     yotei_runtime_set_hle_call_limit(runtime, 64);
 
-    // Slots 0 y 1 de eboot.bin: primeras llamadas a libc (`bzQExy189ZI#2#x`, `8G2LB+A3rzg#2#x`).
     auto call_slot = [&](std::uint32_t idx, std::uint64_t arg0) -> std::uint64_t {
         SysvCallArgs a{};
         a.rdi = arg0;
@@ -526,12 +774,23 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
         return pool.call_sysv(reinterpret_cast<const void*>(addr), a);
     };
 
+    // Elegimos el primer slot no-LLE para la verificacion rapida del thunk bajo VEH.
+    std::uint32_t first_hle_slot = 0;
+    if (lle_libc) {
+        for (std::uint32_t i = 0; i < slot_count; ++i) {
+            bool is_lle = false;
+            if (yotei_runtime_is_slot_lle_linked(runtime, i, &is_lle) == YoteiStatus::Ok && !is_lle) {
+                first_hle_slot = i;
+                break;
+            }
+        }
+    }
     std::uint64_t first_value = 0;
     {
-        LiveThunkCtx live{&pool, 0, 0};
+        LiveThunkCtx live{&pool, first_hle_slot, 0};
         const bool recovered_ok = guard.execute_guarded(&live_thunk_callback, &live, first_value);
-        std::cout << "  Primer slot JMPREL (slot 0) bajo VEH: ok=" << (recovered_ok ? "si" : "no")
-                  << " retorno=" << first_value << "\n";
+        std::cout << "  Primer slot JMPREL HLE (slot " << first_hle_slot << ") bajo VEH: ok="
+                  << (recovered_ok ? "si" : "no") << " retorno=" << first_value << "\n";
     }
 
     // Busca un slot conocido con handler HLE implementado (p. ej. libkernel) y despachalo.
@@ -571,9 +830,7 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
                   << "] sceKernelGetDirectMemorySize -> " << impl_value << " bytes\n";
         if (impl_value != 12ULL * 1024 * 1024 * 1024) {
             std::cerr << "[ERROR] boot-probe: despacho HLE por thunk devolvio valor inesperado\n";
-            pool.shutdown();
-            guard.uninstall();
-            tls.shutdown();
+            cleanup_pools();
             return false;
         }
     } else if (found_known) {
@@ -584,9 +841,7 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
     YoteiBootProbeReport report{};
     if (yotei_runtime_boot_probe_stats(runtime, &report) != YoteiStatus::Ok) {
         std::cerr << "[ERROR] boot-probe: estadisticas no disponibles\n";
-        pool.shutdown();
-        guard.uninstall();
-        tls.shutdown();
+        cleanup_pools();
         return false;
     }
     std::cout << "  Entry point (e_entry): 0x" << std::hex << report.entry_point_absolute << std::dec
@@ -664,9 +919,7 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
         VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (ep_page == nullptr) {
         std::cerr << "[ERROR] boot-probe: VirtualAlloc entryParams fallo\n";
-        pool.shutdown();
-        guard.uninstall();
-        tls.shutdown();
+        cleanup_pools();
         return false;
     }
     std::memset(ep_page, 0, sizeof(EntryParamsBlock));
@@ -691,9 +944,7 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
     if (stack_raw == nullptr) {
         std::cerr << "[ERROR] boot-probe: VirtualAlloc pila invitada fallo\n";
         VirtualFree(ep_page, 0, MEM_RELEASE);
-        pool.shutdown();
-        guard.uninstall();
-        tls.shutdown();
+        cleanup_pools();
         return false;
     }
     DWORD old_guard = 0;
@@ -707,11 +958,44 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
     // Contexto para invocar `e_entry` con RDI=&entryParams, RSI=0 y pila dedicada.
     EntryCallCtx entry_ctx{&pool, report.entry_point_absolute,
                            reinterpret_cast<std::uint64_t>(ep_page), stack_top};
+    // Fase 5: escanear todos los sitios `syscall` (`0F 05`) en segmentos ejecutables
+    // de eboot.bin (y de libc.prx si `--lle-libc`), armar trampas `INT3` y activar
+    // el despachador `sysvec` PS5/FreeBSD en `VehGuard`.
+    SysvecState sysvec_state{};
+    sysvec_state.fs_base = tls.tcb_address();
+    auto arm_module_syscalls = [&](bool use_libc, const char* label) {
+        std::uint32_t count = 0;
+        if (yotei_runtime_collect_syscall_sites(runtime, use_libc, nullptr, 0, &count) != YoteiStatus::Ok ||
+            count == 0) {
+            return;
+        }
+        std::vector<std::uint64_t> addrs(count, 0);
+        std::uint32_t actual = 0;
+        if (yotei_runtime_collect_syscall_sites(runtime, use_libc, addrs.data(), count, &actual) != YoteiStatus::Ok) {
+            return;
+        }
+        std::uint32_t armed = 0;
+        std::string trap_err;
+        for (std::uint32_t i = 0; i < actual && i < count; ++i) {
+            if (guard.arm_syscall_trap(addrs[i], trap_err)) {
+                armed += 1;
+            }
+        }
+        std::cout << "  Trampas `syscall` (0F 05) en " << label << ": " << armed << "/" << actual
+                  << " armadas (primera=0x" << std::hex << addrs[0] << std::dec << ")\n";
+    };
+    arm_module_syscalls(false, "eboot.bin");
+    if (lle_libc) {
+        arm_module_syscalls(true, "libc.prx");
+    }
+    guard.set_syscall_dispatcher(&dispatch_ps5_sysvec, &sysvec_state);
+
     // Callback Win64 que cambia a la pila invitada y salta a `e_entry` con ABI SysV
     // (RDI=&entryParams, RSI=0). Usamos el puente `call_sysv_on_stack` del pool para
     // respetar la convencion SysV sobre la pila dedicada.
     bridge_ctx.stop_on_hle_limit = true;
-    yotei_runtime_set_hle_call_limit(runtime, 64);
+    libc_bridge_ctx.stop_on_hle_limit = true;
+    yotei_runtime_set_hle_call_limit(runtime, max_hle_calls);
     guard.reset_report();
     guard.set_guest_base(base_abs);
 
@@ -722,32 +1006,79 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
     std::cout << "  Salto real a e_entry bajo VEH: "
               << (entry_returned ? "retorno normal" : "parada recuperada") << "\n";
 
-    // Traza HLE completa en orden (indice, slot, modulo, NID, nombre, RDI/RSI, valor).
+    // Estadisticas actualizadas tras el salto a `e_entry`.
+    YoteiBootProbeReport post_report{};
+    yotei_runtime_boot_probe_stats(runtime, &post_report);
+    YoteiGuestHeapStats heap_stats{};
+    yotei_runtime_get_guest_heap_stats(runtime, &heap_stats);
+
+    // Traza HLE en orden (si supera 96 entradas, muestra las 48 iniciales y las 48 finales).
     std::uint32_t trace_count = 0;
     yotei_runtime_slot_trace_count(runtime, &trace_count);
-    std::cout << "  Traza HLE (" << trace_count << " entradas):\n";
-    for (std::uint32_t i = 0; i < trace_count; ++i) {
+    std::cout << "  Traza HLE (" << trace_count << " entradas, fallbacks="
+              << post_report.hle_fallbacks
+              << ", limite=" << (post_report.hle_call_limit_reached ? "si" : "no")
+              << ", bucle=" << (post_report.hle_loop_detected ? "si" : "no") << "):\n";
+    auto print_trace_entry = [&](std::uint32_t idx) {
         YoteiSlotTraceEntry te{};
-        if (yotei_runtime_slot_trace_entry(runtime, i, &te) == YoteiStatus::Ok) {
-            std::cout << "    [" << i << "] slot=" << te.slot_index
+        if (yotei_runtime_slot_trace_entry(runtime, idx, &te) == YoteiStatus::Ok) {
+            const bool is_libc_slot = te.slot_index >= 1000000u;
+            std::cout << "    [" << idx << "] " << (is_libc_slot ? "libc_slot=" : "slot=")
+                      << (is_libc_slot ? (te.slot_index - 1000000u) : te.slot_index)
                       << " " << te.module_utf8 << "::" << te.nid_utf8
                       << " name=" << (te.symbol_utf8[0] ? te.symbol_utf8 : "(fallback)")
                       << " rdi=0x" << std::hex << te.rdi << " rsi=0x" << te.rsi << std::dec
                       << " -> 0x" << std::hex << te.value << std::dec
                       << (te.used_fallback ? " [fallback]" : "") << "\n";
         }
+    };
+    if (trace_count <= 96) {
+        for (std::uint32_t i = 0; i < trace_count; ++i) {
+            print_trace_entry(i);
+        }
+    } else {
+        for (std::uint32_t i = 0; i < 48; ++i) {
+            print_trace_entry(i);
+        }
+        std::cout << "    ... (" << (trace_count - 96) << " entradas intermedias omitidas) ...\n";
+        for (std::uint32_t i = trace_count - 48; i < trace_count; ++i) {
+            print_trace_entry(i);
+        }
     }
 
     const VehFaultReport& fr = guard.report();
+    std::cout << "  GuestAllocator: allocs=" << heap_stats.alloc_count
+              << " frees=" << heap_stats.free_count
+              << " activas=" << heap_stats.active_allocs
+              << " en_uso=" << heap_stats.bytes_in_use << " B"
+              << " pico=" << heap_stats.peak_bytes_in_use << " B"
+              << " arenas=" << heap_stats.arenas
+              << " mmaps=" << heap_stats.mmap_count << "\n";
+    std::cout << "  Sysvec (0F 05): emuladas=" << fr.syscalls_emulated
+              << " (conocidas=" << sysvec_state.known_syscalls
+              << ", desconocidas=" << sysvec_state.unknown_syscalls << ")";
+    if (fr.syscalls_emulated > 0) {
+        std::cout << " ultima=" << fr.last_syscall_num << " ("
+                  << ps5_syscall_name(fr.last_syscall_num) << ") -> 0x"
+                  << std::hex << fr.last_syscall_ret << std::dec;
+    }
+    std::cout << "\n";
     std::cout << "  FS: emuladas=" << fr.fs_emulated_count
               << " (TCB positivos=" << fr.fs_emulated_tcb_count
-              << ", PT_TLS negativos=" << fr.fs_emulated_tls_count << ")\n";
+              << ", PT_TLS negativos=" << fr.fs_emulated_tls_count
+              << ") | demand_commits=" << fr.demand_commits << "\n";
     std::cout << "  Punto de detencion: motivo=" << static_cast<int>(fr.stop_reason)
               << " code=0x" << std::hex << fr.fault_code
               << " rip=0x" << fr.fault_rip
               << " offset=0x" << fr.fault_rip_offset
               << " addr=0x" << fr.fault_address
               << " is_syscall=" << (fr.is_syscall ? "si" : "no") << std::dec << "\n";
+    if (lle_libc && lle_report.mapped_base != 0 &&
+        fr.fault_rip >= lle_report.mapped_base &&
+        fr.fault_rip < lle_report.mapped_base + lle_report.reserved_bytes) {
+        std::cout << "    RIP dentro de libc.prx LLE: offset_libc=0x" << std::hex
+                  << (fr.fault_rip - lle_report.mapped_base) << std::dec << "\n";
+    }
     std::cout << "    bytes RIP: " << hex_dump(fr.instruction_bytes, fr.instruction_bytes_valid)
               << "\n";
     std::cout << "    RAX=0x" << std::hex << fr.rax << " RDI=0x" << fr.rdi
@@ -755,9 +1086,7 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
               << " RCX=0x" << fr.rcx << " R8=0x" << fr.r8
               << " R9=0x" << fr.r9 << " RSP=0x" << fr.rsp << std::dec << "\n";
 
-    // Clasificacion forense del punto de parada respecto a la imagen mapeada:
-    // si el RIP cae en un `PT_LOAD` y que segmento es, y si la direccion fallida
-    // (en AV) cae dentro del span reservado o fuera de el.
+    // Clasificacion forense del punto de parada respecto a la imagen mapeada.
     std::uint32_t seg_count = 0;
     std::uint64_t seg_span = 0;
     if (yotei_runtime_load_segment_count(runtime, &seg_count, &seg_span) == YoteiStatus::Ok) {
@@ -793,46 +1122,34 @@ bool run_boot_probe(YoteiRuntime* runtime, bool verbose) {
         }
     }
 
-    // Diagnostico Fase 5 segun motivo de parada.
+    // Diagnostico Fase 5/6 segun motivo de parada.
     if (fr.is_syscall) {
-        std::cout << "  Fase 5: se requiere emulacion HLE de syscalls PS5/FreeBSD"
-                     " (tabla sysvec) para continuar desde el primer `syscall`.\n";
+        std::cout << "  Diagnostico: syscall PS5/FreeBSD detenido sin emulador en offset 0x"
+                  << std::hex << fr.fault_rip_offset << std::dec << ".\n";
     } else if (fr.stop_reason == VehStopReason::HleCallLimit) {
-        std::cout << "  Fase 5: ampliar cobertura HLE (70 NIDs pendientes de libc.prx) y"
-                     " ejecutar mas alla del limite de 64 llamadas HLE.\n";
+        std::cout << "  Diagnostico: parada controlada HLE ("
+                  << (post_report.hle_loop_detected ? "bucle sin progreso detectado" : "limite max_hle_calls alcanzado")
+                  << ") en offset 0x" << std::hex << fr.fault_rip_offset << std::dec << ".\n";
     } else if (fr.stop_reason == VehStopReason::Fault) {
-        if (fr.fault_address == 0) {
-            std::cout << "  Fase 5: el invitado desreferencia direccion nula en offset 0x" << std::hex
-                      << fr.fault_rip_offset << std::dec
-                      << " (RAX=0x" << std::hex << fr.rax << std::dec
-                      << "); causa probable: un fallback HLE sin implementar devolvio 0."
-                         " Ampliar cobertura HLE (70 NIDs pendientes de libc.prx) y"
-                         " emulacion de syscalls PS5/FreeBSD.\n";
-        } else {
-            std::cout << "  Fase 5: resolver el primer fallo en offset 0x" << std::hex
-                      << fr.fault_rip_offset << std::dec
-                      << " (direccion fallida 0x" << std::hex << fr.fault_address << std::dec
-                      << "; instruccion no soportada / acceso FS o GS fuera de rango).\n";
-        }
+        std::cout << "  Diagnostico: nueva frontera en offset 0x" << std::hex
+                  << fr.fault_rip_offset << " (addr=0x" << fr.fault_address
+                  << ", RAX=0x" << fr.rax << ")" << std::dec << ".\n";
     } else if (entry_returned) {
-        std::cout << "  Fase 5: e_entry retorno normalmente (retorno=0x" << std::hex
-                  << entry_ret << std::dec << "); continuar con DT_INIT y libc.prx.\n";
+        std::cout << "  Diagnostico: e_entry retorno normalmente (retorno=0x" << std::hex
+                  << entry_ret << std::dec << ").\n";
     }
 
     VirtualFree(stack_raw, 0, MEM_RELEASE);
     VirtualFree(ep_page, 0, MEM_RELEASE);
 
-    if (report.hle_dispatches < 2 || bridge_ctx.dispatch_count < 2) {
+    const std::uint64_t total_bridge = bridge_ctx.dispatch_count + libc_bridge_ctx.dispatch_count;
+    if (post_report.hle_dispatches < 2 || total_bridge < 2) {
         std::cerr << "[ERROR] boot-probe: no se registraron despachos HLE vivos suficientes\n";
-        pool.shutdown();
-        guard.uninstall();
-        tls.shutdown();
+        cleanup_pools();
         return false;
     }
 
-    pool.shutdown();
-    guard.uninstall();
-    tls.shutdown();
+    cleanup_pools();
 
     std::cout << "BOOT PROBE OK\n";
     return true;
