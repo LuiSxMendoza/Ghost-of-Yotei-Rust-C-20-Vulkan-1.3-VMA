@@ -2,6 +2,46 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.07] - 2026-12-16
+
+Séptimo corte: telemetría forense circular de 64 entradas, resolución de las fronteras convergentes de AGC (`0x16cbf19` y `0x16b4e19`), VFS estrictamente solo lectura `/app0/`, expansión a 25 módulos HLE (`0` fallbacks) y entrada de `eboot.bin` a `main()` con 577 shaders AGC registrados y espera cooperativa sin crashes en `sceKernelUsleep(1000)` (`offset 0x109c3ba`).
+
+### Telemetría forense circular (`rust/hle/`, `rust/ffi/`, `cpp/abi-sys/`)
+
+- Conversión de `slot_trace_detailed` a `VecDeque` circular de **64 entradas** (`DEFAULT_RING_TRACE_CAPACITY`) con secuencia global `call_seq`, resumen de fallbacks/stubs (`unimplemented_summary()`) e histograma global (`nid_histogram()`).
+- Captura de **`pre_rip_bytes[32]`** (`[RIP-32..RIP)`) en `VehFaultReport` y métricas de VFS `/app0/` y `scePthreadCreate` expuestas en `YoteiBootProbeReport`.
+
+### Resolución de fronteras AGC (`rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`)
+
+- `libSceAgc::2JtWUUiYBXs` (`hle_agc_get_property_table`): aloja la tabla de propiedades AGC en `GuestAllocator`, resolviendo la frontera convergente `rip_offset=0x16cbf19` (`RAX=0x0`).
+- `libSceAgc::f3dg2CSgRKY` (`hle_agc_create_shader`): aloja un descriptor `Shader` de `256 B` (`header` en `+0x00`, `code` en `+0x10`, tamaño en `+0x44`), resolviendo la frontera `rip_offset=0x16b4e19`.
+- `sceAgcDriverRegisterOwner` (`X-Nm5KLREeg`) y `sceAgcDriverRegisterResource` devolviendo handles válidos.
+
+### VFS estrictamente solo lectura `/app0/` (`rust/hle/src/vfs.rs`, `libc.rs`, `kernel.rs`)
+
+- Mapeo `/app0/...` -> `game_root_dir` bloqueando escapes `..` (`ENOENT`) y rechazando cualquier intento o flag de escritura con `EROFS` (`30` / `0x8002001E`).
+- Integración completa con `stdio` (`fopen`/`fclose`/`fread`/`fwrite`/`fseek`/`ftell`/`feof`, además de `snprintf`/`sprintf`) y `libkernel` (`sceKernelOpen`/`Close`/`Read`/`Write`/`Lseek`/`Stat`/`Fstat` y variantes POSIX `_open`/`_read`/`_close`/`_write`/`lseek`).
+- Lectura real verificada de **`5.736.808` bytes** (`cache_ps5/playgo.pgm` y `ui/vshell/content_ps5/save_icon.png`) con `writes_rejected=0`.
+
+### Subsistemas `libSce*` y `libkernel` (698 NIDs / 531 handlers en 25 módulos)
+
+- Tabla real `loaded_sysmodules` en `libSceSysmodule` (`SCE_SYSMODULE_ERROR_UNLOADED`).
+- 16 subsistemas en `rust/hle/src/subsystems.rs` (`CommonDialog`, `UserService`, `Pad`, `SystemService`, `PlayGo`, `AppContent`, `NetCtl`, `OpenPsId`, `NpEntitlementAccess`, `Coredump`, `GameLiveStreaming`, `SaveData_native`, `Share`, `NpGameIntent`, `NpTrophy2`, `NpUniversalDataSystem`).
+- `scePthreadCreate` (24 solicitudes rastreadas en arranque real) y primitivas adicionales de `pthread`/reloj/memoria (`sceKernelReadTsc`, `scePthreadCond*`, `scePthreadRwlock*`, `scePthreadGetthreadid`, `_nanosleep`, `sceKernelInternalMemoryGetModuleSegmentInfo`).
+
+### Hito de arranque (`docs/phase6_init_main_report.md`)
+
+- Fin de `.init_array`, entrada real a `main()`, **577 shaders AGC registrados**, **209 accesos `FS:` emulados**, **0 fallbacks genéricos** y espera cooperativa sin crashes en `sceKernelUsleep(1000)` (`offset 0x109c3ba`) bajo `--boot-probe --lle-libc --max-hle-calls 16384`.
+
+### Bloqueos superados (`BLOQUEOS_SUPERADOS.md`)
+
+- `BLK-012`: búfer circular HLE y resolución de `rip_offset=0x16cbf19` (`libSceAgc::2JtWUUiYBXs`).
+- `BLK-013`: resolución de `rip_offset=0x16b4e19` (`libSceAgc::f3dg2CSgRKY`), VFS solo lectura `/app0/` y subsistemas `libSce*`.
+
+### Verificación
+
+- **40/40 tests de Rust en verde** (`cargo test --workspace`), smoke test Vulkan 1.3 con **0 warnings** de `VK_LAYER_KHRONOS_validation` (`SMOKE TEST OK`, exit code 0) y sondas `--boot-probe` / `--boot-probe --lle-libc` (normal y `16384`) en exit code 0.
+
 ## [pre-v0.06] - 2026-12-16
 
 Sexto corte: cobertura HLE al 100% de los imports de `libc.prx` con `GuestAllocator`, loader multimódulo con LLE real de `sce_module/libc.prx`, DTV multimódulo + despachador `sysvec` + `demand_commit`, cruce de `rip_offset=0x167348c` y convergencia en la nueva frontera `rip_offset=0x16cbf19`.

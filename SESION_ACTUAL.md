@@ -1,35 +1,34 @@
-# SESION_ACTUAL — Inicio Fase 7 (tras cierre de Fase 6)
+# SESION_ACTUAL — Inicio Fase 7 (tras release `pre-v0.07`)
 
 > Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 4`.
 
 ## Propósito
 
-Iniciar **Fase 7** tras completar Fase 6 localmente: habilitar ejecución controlada/cooperativa de los hilos solicitados por `scePthreadCreate` para superar el bucle de espera `sceKernelUsleep(1000)` en `offset 0x109c3ba`, conectar la E/S interna de `libc.prx` al VFS solo lectura `/app0/` y resolver el `exit(1)` en modo HLE puro (`0x166360e`) y los 6 stubs `[stub0]` restantes.
+Iniciar **Fase 7** (multihilo real `scePthreadCreate` con TLS/DTV/VEH por hilo y sincronización real para cruzar la espera en `sceKernelUsleep(1000)` a `0x109c3ba`) tras el cierre y publicación de Fase 6 (`pre-v0.07`).
 
 ## Mapa de fases
 
-- **Completadas:** Fase 0 (`pre-v0.01`), Fase 1 (`pre-v0.02`), Fase 2 (`pre-v0.03`), Fase 3 (`pre-v0.04`), Fase 4 (`pre-v0.05`), Fase 5 (`pre-v0.06`), Fase 6 (local, pendiente de aprobación para `pre-v0.07`).
+- **Completadas:** Fase 0 (`pre-v0.01`), Fase 1 (`pre-v0.02`), Fase 2 (`pre-v0.03`), Fase 3 (`pre-v0.04`), Fase 4 (`pre-v0.05`), Fase 5 (`pre-v0.06`), Fase 6 (`pre-v0.07`).
 - **Activa / Siguiente:** **Fase 7** (ver `SIGUIENTE_PASO.md`).
 
 ## Activo en este momento
 
-Fase 6 cerrada limpiamente con `40/40` tests, smoke test limpio y `0` fallbacks genéricos en `--boot-probe` y `--boot-probe --lle-libc` (`--max-hle-calls 16384`). Esperando aprobación para release `pre-v0.07` o inicio de Fase 7.
+Esperando arranque de Fase 7 en nueva sesión limpia.
 
 ## Datos clave vigentes
 
-- **HLE:** `698` NIDs registrados / `531` handlers implementados en `25` módulos (`116/116` imports de `libc.prx` conocidos, `102` implementados, `0` fallbacks).
-- **VFS `/app0/` solo lectura (`rust/hle/src/vfs.rs`):** activo en `libc` y `libkernel`; leyó `5.736.808 B` reales (`cache_ps5/playgo.pgm` + `save_icon.png`) con `writes_rejected=0`.
-- **Frontera `--lle-libc --max-hle-calls 16384`:** `4.940` despachos, `577` shaders AGC creados, `24` `scePthreadCreate`, `209` `FS:` emulados y parada limpia por bucle `sceKernelUsleep(1000)` en `offset 0x109c3ba` (**0 crashes**).
-- **Frontera `--boot-probe --max-hle-calls 16384` (HLE puro):** `12.011` despachos, `577` shaders AGC, `570` `fread` reales, `24` `scePthreadCreate`, parada en `exit(1)` (`offset 0x166360e`).
-- **Stubs `[stub0]` restantes (6):** `libkernel::tU5e3f9gSiU`, `libSceAgc::BfBDZGbti7A`, `libSceAgc::wRbq6ZjNop4`, `libSceAgcDriver::MM4IZSEYytQ`, `libSceAgcDriver::XlNp7jzGiPo`, `libSceVideoOut::Nv8c-Kb+DUM`.
+- **HLE / LLE:** `698` NIDs registrados / `531` handlers implementados en `25` módulos (`0` fallbacks en arranque; `libc.prx` LLE `116/116` conocidos, `102` implementados).
+- **Arranque real (`eboot.bin`):** completa `.init_array`, entra a `main()`, registra `577` shaders AGC y solicita `24` hilos en `scePthreadCreate`.
+- **VFS solo lectura `/app0/`:** lee `5.736.808 B` reales (`playgo.pgm`, `save_icon.png`) con `writes_rejected=0`.
+- **Frontera vigente (`--lle-libc --max-hle-calls 16384`):** espera cooperativa sin crashes en `sceKernelUsleep(1000)` (`offset 0x109c3ba`, `209` accesos `FS:` emulados, `4.940` despachos).
 
 ## Probado y visto
 
-Limpio (hechos de Fase 6 migrados a `ESTADO_PROYECTO.md`, `BLOQUEOS_SUPERADOS.md` y `docs/phase6_init_main_report.md`).
+Limpio (pendiente de iniciar Fase 7).
 
 ## Descartado vigente
 
-- Mantener `VehGuard`, límite `--max-hle-calls` y el VFS estrictamente solo lectura activos en todas las sondas.
+- Mantener solo lectura estricta en `/app0/`, `VehGuard` y límites acotados durante pruebas multihilo iniciales.
 
 ## Barandillas
 

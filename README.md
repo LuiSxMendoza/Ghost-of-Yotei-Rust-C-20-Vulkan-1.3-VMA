@@ -1,6 +1,6 @@
 # yotei-vk
 
-**Versión actual:** `pre-v0.06` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
+**Versión actual:** `pre-v0.07` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
 
 Runtime de portabilidad híbrido de investigación técnica para ejecutar binarios y assets de **Ghost of Yotei** (PS5, `PPSA26344`) en PC Windows x64.
 
@@ -10,18 +10,18 @@ Runtime de portabilidad híbrido de investigación técnica para ejecutar binari
 
 ## Estado Actual y Progreso de Arranque
 
-| Área | Semáforo | Estado real (`pre-v0.06`) |
+| Área | Semáforo | Estado real (`pre-v0.07`) |
 | --- | --- | --- |
-| **¿Bootea el juego?** | Sonda profunda (`--boot-probe` / `--lle-libc`) | No llega a intro/menús todavía; cruza `0x167348c` y ejecuta >1.024 llamadas limpias (hasta 8.192 en sonda profunda) con 8 accesos `FS:` emulados en HLE y LLE sin crash. |
+| **¿Bootea el juego?** | En `main()` esperando hilos (`--boot-probe --lle-libc`) | Completa `.init_array`, entra a `main()`, crea 577 shaders AGC, lee 5.73 MiB reales de `/app0/`, solicita 24 hilos (`scePthreadCreate`) y alcanza espera cooperativa en `sceKernelUsleep(1000)` con 0 crashes y 0 fallbacks. Todavía no muestra video/menús. |
 | **Ventana y Render** | Activo (`--window`) | Win32 `1280x720`, Vulkan 1.3 + `volk` + Dynamic Rendering + caché `YVKC` en 3 etapas en `H:\...\_yotei_vk_cache\`. |
-| **Shaders RDNA2 -> SPIR-V** | Prototipo validado | Traduce y dibuja geometría RDNA2 real validada con `spirv-val --target-env vulkan1.3` (pendiente conectar shaders de `all_shaders.xpps`). |
-| **Carga de `eboot.bin` y PRX** | Multimódulo en RAM | `eboot.bin` (`id=1`) + `sce_module/libc.prx` LLE (`id=2`, 2.949 exports, 3/3 `R_X86_64_DTPMOD64`, 134 GOT + 123 datos enlazados a `libc` nativo). |
-| **CPU / ABI / TLS / Syscalls** | Puente operativo | Trampolines Win64 <-> SysV (doble pool W^X), DTV multimódulo en `fs:[0x08]` (`eboot` 392 B + `libc` 1.128 B), `demand_commit` VEH y despachador `sysvec` (36+4 trampas `0F 05`, 9 syscalls PS5/FreeBSD). |
-| **HLE / LLE (`libc.prx`)** | Cobertura 100% `libc.prx` | 641 NIDs registrados / 442 handlers implementados en 8 módulos (116/116 imports de `libc.prx` cubiertos, `GuestAllocator` con arenas de 4 MiB y objetos `pthread` de 128 B). |
+| **Shaders RDNA2 -> SPIR-V** | Prototipo validado + 577 capturados | Lifter validado con `spirv-val`; en arranque real `libSceAgc` ya registra 577 shaders internos del juego listos para futura conexión. |
+| **Carga de `eboot.bin`, PRX y VFS** | Multimódulo + VFS solo lectura | `eboot.bin` (`id=1`) + `sce_module/libc.prx` LLE (`id=2`, 2.949 exports) + VFS `/app0/` estrictamente solo lectura (5.736.808 B leídos: `playgo.pgm`, `save_icon.png`; escrituras rechazadas con `EROFS`). |
+| **CPU / ABI / TLS / Syscalls** | Puente operativo (209 `FS:`) | Trampolines Win64 <-> SysV W^X, DTV multimódulo, `demand_commit` VEH, 209 accesos `FS:` emulados en arranque real, `sysvec` con 9 syscalls y búfer circular forense de 64 entradas. |
+| **HLE / LLE (25 módulos)** | 0 fallbacks en arranque | 698 NIDs registrados / 531 handlers implementados en 25 módulos (`libSceAgc`, `libSceSysmodule`, 16 subsistemas `libSce*`, `libkernel` y `libc.prx` LLE `116/116`). |
 
-**Qué hace hoy:** presenta frames reales en `--window` con shaders RDNA2 traducidos al vuelo; en `--boot-probe` y `--boot-probe --lle-libc` ejecuta el arranque real de `eboot.bin` junto con `sce_module/libc.prx` nativo en RAM, supera el bloqueo anterior de `0x167348c`, gestiona asignaciones reales de memoria (~72.7 MiB en 466 allocs), emula 8 accesos `FS:` y supera 1.024 llamadas limpias con exit code 0.
+**Qué hace hoy:** presenta frames reales en `--window` con shaders RDNA2 traducidos al vuelo; en `--boot-probe --lle-libc --max-hle-calls 16384` completa `.init_array`, entra a `main()`, registra 577 shaders internos en `libSceAgc`, lee 5.736.808 B reales desde `/app0/` en solo lectura (`playgo.pgm` y `save_icon.png`), emula 209 accesos `FS:` y ejecuta 4.940 despachos con 0 fallbacks y 0 crashes.
 
-**Hasta dónde arranca y qué lo detiene:** en sonda profunda (`--max-hle-calls 8192`), tanto HLE como LLE convergen en la nueva frontera `rip_offset=0x16cbf19` (`mov ecx, [rax+0x38]` con `RAX=0x0`, `addr=0x38`). Siguiente hito (Fase 6): hacer circular `slot_trace_detailed` para identificar el stub exacto que devuelve `RAX=0x0` (y `libkernel::tU5e3f9gSiU`), completar `.init_array` y avanzar hacia `main` y subsistemas `libSce*`.
+**Hasta dónde arranca y qué lo detiene:** el hilo principal solicita 24 hilos trabajadores vía `scePthreadCreate` y entra en espera cooperativa en `sceKernelUsleep(1000)` (`rip_offset=0x109c3ba`) esperando a que esos hilos ejecuten sus tareas. Siguiente hito (Fase 7): implementar multihilo real Win32 para `scePthreadCreate` con `TlsContext` + DTV por hilo y sincronización real (mutex/condvar/rwlock) para despertar el motor hacia `libSceVideoOut` y el pipeline gráfico.
 
 ---
 
@@ -111,7 +111,8 @@ scripts\build.cmd --run
 | Fase 3 | Completada | Traductor RDNA2 -> SPIR-V 1.6 + pipeline cache `YVKC` en 3 etapas + primer draw real (corte `pre-v0.04`). |
 | Fase 4 | Completada | ABI SysV/Win64 + TLS `fs`/`gs` + VEH + puentes `JMPREL` -> HLE + primer salto controlado a `e_entry` (corte `pre-v0.05`). |
 | Fase 5 | Completada | Cobertura HLE de `libc`/`libkernel` (641 NIDs / 442 handlers), `GuestAllocator`, `R_X86_64_DTPMOD64` + DTV multimódulo, LLE real de `sce_module/libc.prx`, `sysvec` y cruce de `0x167348c` hasta `0x16cbf19` (corte `pre-v0.06`). |
-| Fase 6 | Siguiente | Traza circular `slot_trace_detailed`, resolución del stub nulo previo a `0x16cbf19` (y `libkernel::tU5e3f9gSiU`), cierre de `.init_array` y avance hacia `main` / subsistemas `libSce*`. |
+| Fase 6 | Completada | Búfer circular forense (64 entradas), resolución de `0x16cbf19` (`libSceAgc::2JtWUUiYBXs`) y `0x16b4e19` (`libSceAgc::f3dg2CSgRKY`, 577 shaders), VFS solo lectura `/app0/` (`5.736.808 B` leídos), 25 módulos HLE (`698` NIDs / `531` handlers, 0 fallbacks) y entrada a `main()` hasta `sceKernelUsleep(1000)` en `0x109c3ba` (corte `pre-v0.07`). |
+| Fase 7 | Siguiente | Multihilo real Win32 para `scePthreadCreate` con `TlsContext` + DTV + `VehGuard` por hilo, sincronización real (`mutex`/`condvar`/`rwlock`) para destrabar `0x109c3ba`, E/S interna de `libc.prx` en `/app0/` y avance hacia `libSceVideoOut` / pipeline gráfico. |
 
 ---
 
