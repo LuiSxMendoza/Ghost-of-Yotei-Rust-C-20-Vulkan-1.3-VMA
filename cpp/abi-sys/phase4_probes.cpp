@@ -1,6 +1,7 @@
 #include "phase4_probes.hpp"
 
 #include "abi_trampoline.hpp"
+#include "guest_threads.hpp"
 #include "sysvec.hpp"
 #include "tls_context.hpp"
 #include "veh_guard.hpp"
@@ -15,6 +16,7 @@
 
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <vector>
 
 namespace yotei::abi {
@@ -120,29 +122,46 @@ std::uint64_t __cdecl jmprel_slot_bridge(std::uint32_t slot_index,
                 sum += args6[i];
             }
         }
-        ctx->dispatch_count += 1;
-        ctx->last_value = sum;
+        ctx->dispatch_count.fetch_add(1, std::memory_order_relaxed);
+        ctx->last_value.store(sum, std::memory_order_relaxed);
         return sum;
     }
 
     // Modo real: despacha la llamada al HleDispatcher de Rust por indice de slot.
+    // Incluimos los 2 primeros argumentos de pila SysV (`[guest_rsp+8]` y `[guest_rsp+16]`)
+    // para llamadas con >6 argumentos como `sceAmprAprCommandBufferReadFile`.
+    std::uint64_t full_args[8] = {};
+    std::size_t arg_count = 0;
+    if (args6 != nullptr) {
+        for (int i = 0; i < 6; ++i) {
+            full_args[i] = args6[i];
+        }
+        arg_count = 6;
+        if (guest_rsp != 0) {
+            std::memcpy(&full_args[6], reinterpret_cast<const void*>(guest_rsp + 8), sizeof(std::uint64_t));
+            std::memcpy(&full_args[7], reinterpret_cast<const void*>(guest_rsp + 16), sizeof(std::uint64_t));
+            arg_count = 8;
+        }
+    }
     std::uint64_t value = 0;
     const YoteiStatus st = yotei_runtime_dispatch_jmprel_slot(
-        ctx->runtime, slot_index, args6, args6 != nullptr ? 6 : 0, &value);
+        ctx->runtime, slot_index, full_args, arg_count, &value);
     if (st != YoteiStatus::Ok) {
         return 0;
     }
-    ctx->dispatch_count += 1;
-    ctx->last_value = value;
+    ctx->dispatch_count.fetch_add(1, std::memory_order_relaxed);
+    ctx->last_value.store(value, std::memory_order_relaxed);
 
-    // Si el despacho fue bloqueado por alcanzar `max_hle_calls` durante el salto
-    // real a `e_entry`, solicitamos una parada controlada del VEH en el call-site
-    // del invitado (direccion de retorno en `[guest_rsp]`), conservando los
-    // registros SysV del invitado para el informe forense.
-    if (ctx->stop_on_hle_limit) {
+    // Si el despacho fue detenido por alcanzar `max_hle_calls`, bucle sin progreso
+    // o timeout cooperativo (`stop_requested`), propagamos la parada a todos los hilos
+    // y detenemos el hilo actual de forma controlada en su call-site invitado.
+    if (ctx->stop_on_hle_limit.load(std::memory_order_acquire)) {
         bool limit_reached = false;
         if (yotei_runtime_hle_limit_reached(ctx->runtime, &limit_reached) == YoteiStatus::Ok &&
             limit_reached) {
+            if (ctx->thread_manager != nullptr) {
+                ctx->thread_manager->request_stop();
+            }
             VehGuard* guard = VehGuard::current();
             if (guard != nullptr) {
                 guard->set_pending_guest_context(args6, guest_rsp);
@@ -172,13 +191,16 @@ std::uint64_t __cdecl libc_jmprel_slot_bridge(std::uint32_t slot_index,
     if (st != YoteiStatus::Ok) {
         return 0;
     }
-    ctx->dispatch_count += 1;
-    ctx->last_value = value;
+    ctx->dispatch_count.fetch_add(1, std::memory_order_relaxed);
+    ctx->last_value.store(value, std::memory_order_relaxed);
 
-    if (ctx->stop_on_hle_limit) {
+    if (ctx->stop_on_hle_limit.load(std::memory_order_acquire)) {
         bool limit_reached = false;
         if (yotei_runtime_hle_limit_reached(ctx->runtime, &limit_reached) == YoteiStatus::Ok &&
             limit_reached) {
+            if (ctx->thread_manager != nullptr) {
+                ctx->thread_manager->request_stop();
+            }
             VehGuard* guard = VehGuard::current();
             if (guard != nullptr) {
                 guard->set_pending_guest_context(args6, guest_rsp);
@@ -554,13 +576,203 @@ bool run_phase4_abi_self_tests() {
         tls.shutdown();
     }
 
+    // 4) Fase 7: Autotest determinista multihilo Win32 con >=2 hilos SysV invitados:
+    //    valida VEH unico por proceso con estado thread_local, aislamiento TLS/DTV
+    //    (`fs:[0x28]`, `fs:[-0x10]`, `dtv[2]`), exclusion mutua real via thunks y
+    //    apagado cooperativo con `join()` antes de liberar memoria (anti-UAF).
+    {
+        struct MtBridgeState {
+            std::mutex mtx;
+            std::atomic<std::uint64_t> locks{0};
+            std::atomic<std::uint64_t> unlocks{0};
+        };
+        auto mt_bridge = [](std::uint32_t slot_index,
+                            const std::uint64_t* /*args6*/,
+                            void* user_ctx,
+                            std::uint64_t /*guest_rsp*/) -> std::uint64_t {
+            auto* st = static_cast<MtBridgeState*>(user_ctx);
+            if (st == nullptr) return 0;
+            if (slot_index == 0) {
+                st->mtx.lock();
+                st->locks.fetch_add(1, std::memory_order_relaxed);
+            } else if (slot_index == 1) {
+                st->unlocks.fetch_add(1, std::memory_order_relaxed);
+                st->mtx.unlock();
+            }
+            return 0;
+        };
+
+        struct MtWorkerArg {
+            std::uint64_t worker_id = 0;
+            std::uint64_t shared_counter_ptr = 0;
+            std::uint64_t lock_thunk_addr = 0;
+            std::uint64_t unlock_thunk_addr = 0;
+            std::uint64_t iterations = 0;
+            std::uint64_t out_canary = 0;
+            std::uint64_t out_dtv_mod2 = 0;
+            std::uint64_t out_tls_neg10 = 0;
+        };
+
+        // Construye una rutina SysV AMD64 que ejercita FS: positivo, FS: negativo,
+        // DTV multimodulo y exclusion mutua real sobre un contador compartido.
+        std::vector<std::uint8_t> code;
+        auto emit = [&](std::initializer_list<std::uint8_t> bytes) {
+            code.insert(code.end(), bytes.begin(), bytes.end());
+        };
+        // Prologo (5 pushes => RSP alineado a 16 B antes de cada `call`)
+        emit({0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57}); // push rbx, r12..r15
+        emit({0x48, 0x89, 0xFB});                                     // mov rbx, rdi
+        emit({0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00}); // mov rax, fs:[0x28]
+        emit({0x48, 0x89, 0x43, 0x28});                               // mov [rbx+0x28], rax
+        emit({0x48, 0x8B, 0x03});                                     // mov rax, [rbx]
+        emit({0x64, 0x48, 0x89, 0x04, 0x25, 0xF0, 0xFF, 0xFF, 0xFF}); // mov fs:[-0x10], rax
+        emit({0x64, 0x48, 0x8B, 0x04, 0x25, 0x08, 0x00, 0x00, 0x00}); // mov rax, fs:[0x08]
+        emit({0x48, 0x8B, 0x40, 0x10});                               // mov rax, [rax+0x10] (dtv[2])
+        emit({0x48, 0x89, 0x43, 0x30});                               // mov [rbx+0x30], rax
+        emit({0x4C, 0x8B, 0x63, 0x08});                               // mov r12, [rbx+0x08]
+        emit({0x4C, 0x8B, 0x6B, 0x10});                               // mov r13, [rbx+0x10]
+        emit({0x4C, 0x8B, 0x73, 0x18});                               // mov r14, [rbx+0x18]
+        emit({0x4C, 0x8B, 0x7B, 0x20});                               // mov r15, [rbx+0x20]
+
+        const std::size_t loop_start = code.size();
+        emit({0x4D, 0x85, 0xFF});                                     // test r15, r15
+        emit({0x74, 0x00});                                           // jz loop_done (parcheado)
+        const std::size_t jz_disp_pos = code.size() - 1;
+        emit({0x48, 0x89, 0xDF});                                     // mov rdi, rbx
+        emit({0x41, 0xFF, 0xD5});                                     // call r13 (lock)
+        emit({0x49, 0x8B, 0x04, 0x24});                               // mov rax, [r12]
+        emit({0x48, 0xFF, 0xC0});                                     // inc rax
+        emit({0x49, 0x89, 0x04, 0x24});                               // mov [r12], rax
+        emit({0x48, 0x89, 0xDF});                                     // mov rdi, rbx
+        emit({0x41, 0xFF, 0xD6});                                     // call r14 (unlock)
+        emit({0x49, 0xFF, 0xCF});                                     // dec r15
+        const std::int8_t back_rel =
+            static_cast<std::int8_t>(static_cast<std::intptr_t>(loop_start) -
+                                     static_cast<std::intptr_t>(code.size() + 2));
+        emit({0xEB, static_cast<std::uint8_t>(back_rel)});            // jmp loop_start
+        const std::size_t loop_done = code.size();
+        code[jz_disp_pos] = static_cast<std::uint8_t>(loop_done - (jz_disp_pos + 1));
+
+        emit({0x64, 0x48, 0x8B, 0x04, 0x25, 0xF0, 0xFF, 0xFF, 0xFF}); // mov rax, fs:[-0x10]
+        emit({0x48, 0x89, 0x43, 0x38});                               // mov [rbx+0x38], rax
+        emit({0x48, 0x8B, 0x03});                                     // mov rax, [rbx]
+        emit({0x48, 0x69, 0xC0, 0xE8, 0x03, 0x00, 0x00});             // imul rax, rax, 1000
+        emit({0x48, 0x83, 0xC0, 0x2A});                               // add rax, 42
+        emit({0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B}); // pop r15..r12, rbx
+        emit({0xC3});                                                 // ret
+
+        std::string err;
+        void* worker_code = emit_exec_page(code, err);
+        if (worker_code == nullptr) {
+            std::cerr << "[ERROR] Autotest multihilo: " << err << "\n";
+            return false;
+        }
+
+        std::vector<std::uint8_t> mod1_init(92, 0x11);
+        std::vector<std::uint8_t> mod2_init(32, 0x22);
+        TlsContext master_tls;
+        if (!master_tls.initialize(mod1_init.data(), mod1_init.size(), 392, 16, err) ||
+            !master_tls.add_tls_module(2, mod2_init.data(), mod2_init.size(), 128, 16, err)) {
+            std::cerr << "[ERROR] Autotest multihilo TLS maestro: " << err << "\n";
+            free_exec_page(worker_code);
+            master_tls.shutdown();
+            return false;
+        }
+
+        VehGuard mt_guard;
+        if (!mt_guard.install(&master_tls, err)) {
+            std::cerr << "[ERROR] Autotest multihilo VehGuard: " << err << "\n";
+            free_exec_page(worker_code);
+            master_tls.shutdown();
+            return false;
+        }
+
+        MtBridgeState bridge_state{};
+        AbiTrampolinePool mt_pool;
+        if (!mt_pool.initialize(2, mt_bridge, &bridge_state, err)) {
+            std::cerr << "[ERROR] Autotest multihilo AbiTrampolinePool: " << err << "\n";
+            mt_guard.uninstall();
+            free_exec_page(worker_code);
+            master_tls.shutdown();
+            return false;
+        }
+
+        GuestThreadManager mgr;
+        if (!mgr.initialize(&master_tls, &mt_guard, &mt_pool, 8)) {
+            std::cerr << "[ERROR] Autotest multihilo GuestThreadManager::initialize\n";
+            mt_pool.shutdown();
+            mt_guard.uninstall();
+            free_exec_page(worker_code);
+            master_tls.shutdown();
+            return false;
+        }
+
+        constexpr std::uint64_t kItersPerThread = 200;
+        std::uint64_t shared_counter = 0;
+        MtWorkerArg arg1{};
+        arg1.worker_id = 1;
+        arg1.shared_counter_ptr = reinterpret_cast<std::uint64_t>(&shared_counter);
+        arg1.lock_thunk_addr = mt_pool.slot_trampoline_addr(0);
+        arg1.unlock_thunk_addr = mt_pool.slot_trampoline_addr(1);
+        arg1.iterations = kItersPerThread;
+
+        MtWorkerArg arg2 = arg1;
+        arg2.worker_id = 2;
+
+        const auto entry_addr = reinterpret_cast<std::uint64_t>(worker_code);
+        const bool s1 = mgr.spawn_thread(0x7001, entry_addr, reinterpret_cast<std::uint64_t>(&arg1),
+                                         0, "mt_self_1", err);
+        const bool s2 = mgr.spawn_thread(0x7002, entry_addr, reinterpret_cast<std::uint64_t>(&arg2),
+                                         0, "mt_self_2", err);
+        std::uint64_t ret1 = 0;
+        std::uint64_t ret2 = 0;
+        const bool j1 = s1 && mgr.join_thread(0x7001, ret1);
+        const bool j2 = s2 && mgr.join_thread(0x7002, ret2);
+
+        // Apagado cooperativo estricto antes de liberar pool/VEH/TLS/codigo.
+        mgr.shutdown_and_join_all(3000);
+        const GuestThreadStats mt_stats = mgr.stats();
+        const bool mt_ok =
+            s1 && s2 && j1 && j2 &&
+            ret1 == 1042 && ret2 == 2042 &&
+            arg1.out_canary == TlsContext::kDefaultStackCanary &&
+            arg2.out_canary == TlsContext::kDefaultStackCanary &&
+            arg1.out_tls_neg10 == 1 && arg2.out_tls_neg10 == 2 &&
+            arg1.out_dtv_mod2 != 0 && arg2.out_dtv_mod2 != 0 &&
+            arg1.out_dtv_mod2 != arg2.out_dtv_mod2 &&
+            arg1.out_dtv_mod2 != master_tls.dtv_entry(2) &&
+            shared_counter == (kItersPerThread * 2) &&
+            mt_stats.faulted == 0;
+        if (!mt_ok) {
+            std::cerr << "[ERROR] Autotest multihilo Fase 7 fallo: s=" << s1 << "/" << s2
+                      << " j=" << j1 << "/" << j2 << " ret=" << ret1 << "/" << ret2
+                      << " tls_neg10=" << arg1.out_tls_neg10 << "/" << arg2.out_tls_neg10
+                      << " dtv2=0x" << std::hex << arg1.out_dtv_mod2 << "/0x" << arg2.out_dtv_mod2
+                      << std::dec << " counter=" << shared_counter
+                      << " faulted=" << mt_stats.faulted << "\n";
+            ok = false;
+        } else {
+            std::cout << "MT: Win32 GuestThreads OK (2 hilos SysV, TLS/DTV aislados, mutex counter="
+                      << shared_counter << "/" << (kItersPerThread * 2)
+                      << ", fs_emul=" << mt_stats.total_fs_emulated
+                      << ", ret=" << ret1 << "/" << ret2 << ")\n";
+        }
+
+        mt_pool.shutdown();
+        mt_guard.uninstall();
+        free_exec_page(worker_code);
+        master_tls.shutdown();
+    }
+
     return ok;
 }
 
 bool run_boot_probe(YoteiRuntime* runtime,
                     bool verbose,
                     bool lle_libc,
-                    std::uint64_t max_hle_calls) {
+                    std::uint64_t max_hle_calls,
+                    bool enable_threads,
+                    std::uint64_t timeout_ms) {
     if (runtime == nullptr) {
         std::cerr << "[ERROR] run_boot_probe: runtime nulo\n";
         return false;
@@ -580,8 +792,11 @@ bool run_boot_probe(YoteiRuntime* runtime,
             return false;
         }
     }
-    std::cout << "--- Fase 5: sonda de arranque controlada (--boot-probe"
-              << (lle_libc ? " --lle-libc" : "") << ", max_hle_calls=" << max_hle_calls << ") ---\n";
+    std::cout << "--- Fase 7: sonda de arranque controlada (--boot-probe"
+              << (lle_libc ? " --lle-libc" : "")
+              << (enable_threads ? " --threads" : " --no-threads")
+              << ", max_hle_calls=" << max_hle_calls
+              << ", timeout_ms=" << timeout_ms << ") ---\n";
     std::cout << "  JMPREL slots eboot.bin: " << slot_count << "\n";
 
     // 1) PT_TLS real de eboot.bin (392 B, module_id = 1) -> TlsContext PS5 + DTV multimodulo.
@@ -849,7 +1064,7 @@ bool run_boot_probe(YoteiRuntime* runtime,
     std::cout << "  Despachos HLE vivos: " << report.hle_dispatches
               << " (traza=" << report.slot_trace_entries
               << ", limite_alcanzado=" << (report.hle_call_limit_reached ? "si" : "no")
-              << ", bridge_calls=" << bridge_ctx.dispatch_count << ")\n";
+              << ", bridge_calls=" << bridge_ctx.dispatch_count.load(std::memory_order_relaxed) << ")\n";
 
     // 6) Diagnostico LLE de sce_module/libc.prx.
     YoteiLleDiagnostic libc{};
@@ -991,17 +1206,156 @@ bool run_boot_probe(YoteiRuntime* runtime,
     guard.set_syscall_dispatcher(&dispatch_ps5_sysvec, &sysvec_state);
 
     // Callback Win64 que cambia a la pila invitada y salta a `e_entry` con ABI SysV
-    // (RDI=&entryParams, RSI=0). Usamos el puente `call_sysv_on_stack` del pool para
-    // respetar la convencion SysV sobre la pila dedicada.
-    bridge_ctx.stop_on_hle_limit = true;
-    libc_bridge_ctx.stop_on_hle_limit = true;
+    // (RDI=&entryParams, RSI=0). En Fase 7 conectamos GuestThreadManager y los hooks
+    // FFI por hilo (`current_tid`, `current_errno`, `current_dtv`, `spawn`, `join`,
+    // `detach`, `exit_thread`) y el apagado cooperativo anti-UAF.
+    auto stop_notify_rust = [](void* ctx) {
+        if (ctx != nullptr) {
+            yotei_runtime_request_stop(static_cast<YoteiRuntime*>(ctx));
+        }
+    };
+    auto stop_query_rust = [](void* ctx) -> bool {
+        if (ctx == nullptr) return false;
+        bool stopped = false;
+        return yotei_runtime_is_stop_requested(static_cast<YoteiRuntime*>(ctx), &stopped) ==
+                   YoteiStatus::Ok &&
+               stopped;
+    };
+    auto hook_current_tid = [](void* /*ctx*/) -> std::uint64_t {
+        return VehGuard::current_guest_tid();
+    };
+    auto hook_current_errno = [](void* /*ctx*/) -> std::uint64_t {
+        return VehGuard::current_errno_address();
+    };
+    auto hook_current_dtv = [](std::uint64_t module_id, void* /*ctx*/) -> std::uint64_t {
+        return VehGuard::current_dtv_entry(module_id);
+    };
+    auto hook_exit_thread = [](std::uint64_t retval, void* /*ctx*/) {
+        VehGuard* g = VehGuard::current();
+        if (g != nullptr) {
+            g->request_thread_exit(retval);
+        }
+    };
+
+    GuestThreadManager thread_mgr;
+    thread_mgr.initialize(&tls, &guard, &pool, GuestThreadManager::kDefaultMaxThreads,
+                          stop_notify_rust, stop_query_rust, runtime);
+
+    YoteiThreadHooks thread_hooks{};
+    thread_hooks.spawn_fn = &GuestThreadManager::ffi_spawn_callback;
+    thread_hooks.join_fn = &GuestThreadManager::ffi_join_callback;
+    thread_hooks.detach_fn = &GuestThreadManager::ffi_detach_callback;
+    thread_hooks.current_tid_fn = hook_current_tid;
+    thread_hooks.current_errno_fn = hook_current_errno;
+    thread_hooks.current_dtv_fn = hook_current_dtv;
+    thread_hooks.exit_thread_fn = hook_exit_thread;
+    thread_hooks.user_ctx = &thread_mgr;
+    yotei_runtime_set_thread_hooks(runtime, &thread_hooks, enable_threads);
+
+    bridge_ctx.thread_manager = &thread_mgr;
+    libc_bridge_ctx.thread_manager = &thread_mgr;
+    bridge_ctx.stop_on_hle_limit.store(true, std::memory_order_release);
+    libc_bridge_ctx.stop_on_hle_limit.store(true, std::memory_order_release);
     yotei_runtime_set_hle_call_limit(runtime, max_hle_calls);
+    yotei_runtime_set_timeout_ms(runtime, timeout_ms);
     guard.reset_report();
     guard.set_guest_base(base_abs);
+    guard.clear_guest_code_ranges();
+    // Registramos el rango ejecutable de eboot.bin y libc.prx para el watchdog de `--timeout-ms`.
+    if (base_abs != 0) {
+        std::uint32_t seg_count_w = 0;
+        std::uint64_t seg_span_w = 0;
+        if (yotei_runtime_load_segment_count(runtime, &seg_count_w, &seg_span_w) == YoteiStatus::Ok) {
+            for (std::uint32_t si = 0; si < seg_count_w; ++si) {
+                YoteiLoadSegment sinfo{};
+                if (yotei_runtime_load_segment(runtime, si, &sinfo) == YoteiStatus::Ok && (sinfo.flags & 1u) != 0) {
+                    guard.add_guest_code_range(base_abs + sinfo.vaddr, sinfo.memsz);
+                }
+            }
+        }
+    }
+    if (lle_libc && lle_report.mapped_base != 0 && lle_report.reserved_bytes != 0) {
+        guard.add_guest_code_range(lle_report.mapped_base, lle_report.reserved_bytes);
+    }
+
+    // Hilo watchdog cooperativo para `--timeout-ms`: despierta esperas en Rust y, si el
+    // hilo principal queda en un spinlock puro sin llamadas HLE, lo recupera limpiamente.
+    struct WatchdogCtx {
+        std::atomic<bool> done{false};
+        std::uint64_t timeout_ms = 0;
+        YoteiRuntime* runtime = nullptr;
+        GuestThreadManager* thread_mgr = nullptr;
+        VehGuard* guard = nullptr;
+        HANDLE main_thread_handle = nullptr;
+        DWORD main_win32_tid = 0;
+    };
+    WatchdogCtx wd{};
+    wd.timeout_ms = timeout_ms;
+    wd.runtime = runtime;
+    wd.thread_mgr = &thread_mgr;
+    wd.guard = &guard;
+    wd.main_win32_tid = GetCurrentThreadId();
+    HANDLE wd_thread = nullptr;
+    if (timeout_ms > 0) {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                        &wd.main_thread_handle, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
+                        FALSE, 0);
+        auto wd_proc = [](LPVOID param) -> DWORD {
+            auto* w = static_cast<WatchdogCtx*>(param);
+            const std::uint64_t deadline_slices = (w->timeout_ms + 9ULL) / 10ULL;
+            for (std::uint64_t i = 0; i < deadline_slices; ++i) {
+                if (w->done.load(std::memory_order_acquire)) {
+                    return 0;
+                }
+                Sleep(10);
+            }
+            if (w->done.load(std::memory_order_acquire)) {
+                return 0;
+            }
+            yotei_runtime_request_stop(w->runtime);
+            w->thread_mgr->request_stop();
+            // Margen breve para parada cooperativa normal en HLE antes de intervenir spinlocks puros.
+            for (int i = 0; i < 15; ++i) {
+                if (w->done.load(std::memory_order_acquire)) {
+                    return 0;
+                }
+                Sleep(10);
+            }
+            while (!w->done.load(std::memory_order_acquire)) {
+                if (w->main_thread_handle != nullptr) {
+                    if (w->guard->try_force_cooperative_stop_thread(w->main_thread_handle, w->main_win32_tid)) {
+                        break;
+                    }
+                }
+                Sleep(20);
+            }
+            return 0;
+        };
+        wd_thread = CreateThread(nullptr, 0, wd_proc, &wd, 0, nullptr);
+    }
 
     std::uint64_t entry_ret = 0;
     const bool entry_returned =
         guard.execute_guarded(&entry_call_callback, &entry_ctx, entry_ret);
+
+    wd.done.store(true, std::memory_order_release);
+    if (wd_thread != nullptr) {
+        WaitForSingleObject(wd_thread, 2000);
+        CloseHandle(wd_thread);
+    }
+    if (wd.main_thread_handle != nullptr) {
+        CloseHandle(wd.main_thread_handle);
+    }
+
+    // Fase 7 (anti-UAF): activamos `stop_requested` y hacemos `join()` de TODOS los
+    // hilos trabajadores Win32 ANTES de leer reportes finales o liberar pilas/VEH/TLS/runtime.
+    yotei_runtime_request_stop(runtime);
+    thread_mgr.shutdown_and_join_all(1000);
+    yotei_runtime_set_thread_hooks(runtime, nullptr, false);
+    bridge_ctx.thread_manager = nullptr;
+    libc_bridge_ctx.thread_manager = nullptr;
+    const GuestThreadStats thread_stats = thread_mgr.stats();
+    const auto thread_snaps = thread_mgr.snapshots();
 
     std::cout << "  Salto real a e_entry bajo VEH: "
               << (entry_returned ? "retorno normal" : "parada recuperada") << "\n";
@@ -1019,23 +1373,30 @@ bool run_boot_probe(YoteiRuntime* runtime,
     std::cout << "  Traza HLE circular (" << trace_count << " en ventana, total_global="
               << post_report.hle_dispatches << ", fallbacks=" << post_report.hle_fallbacks
               << ", limite=" << (post_report.hle_call_limit_reached ? "si" : "no")
-              << ", bucle=" << (post_report.hle_loop_detected ? "si" : "no") << "):\n";
+              << ", bucle=" << (post_report.hle_loop_detected ? "si" : "no")
+              << ", timeout=" << (post_report.hle_timeout_reached ? "si" : "no") << "):\n";
     auto print_trace_entry = [&](std::uint32_t idx) {
         YoteiSlotTraceEntry te{};
         if (yotei_runtime_slot_trace_entry(runtime, idx, &te) == YoteiStatus::Ok) {
             const bool is_libc_slot = te.slot_index >= 1000000u;
-            std::cout << "    [#" << te.call_seq << "] " << (is_libc_slot ? "libc_slot=" : "slot=")
+            std::cout << "    [#" << te.call_seq << " tid=0x" << std::hex << te.guest_tid
+                      << std::dec << "] " << (is_libc_slot ? "libc_slot=" : "slot=")
                       << (is_libc_slot ? (te.slot_index - 1000000u) : te.slot_index)
                       << " " << te.module_utf8 << "::" << te.nid_utf8
                       << " name=" << (te.symbol_utf8[0] ? te.symbol_utf8 : "(fallback)")
                       << " rdi=0x" << std::hex << te.rdi
                       << " rsi=0x" << te.rsi
-                      << " rdx=0x" << te.rdx
-                      << " -> 0x" << te.value << std::dec
+                      << " rdx=0x" << te.rdx;
+            if (verbose) {
+                std::cout << " rcx=0x" << te.rcx
+                          << " r8=0x" << te.r8
+                          << " r9=0x" << te.r9;
+            }
+            std::cout << " -> 0x" << te.value << std::dec
                       << (te.used_fallback ? " [fallback]" : (!te.is_implemented ? " [stub0]" : "")) << "\n";
         }
     };
-    const std::uint32_t show_tail = 32;
+    const std::uint32_t show_tail = verbose ? 64u : 32u;
     const std::uint32_t start_idx = (trace_count > show_tail) ? (trace_count - show_tail) : 0;
     if (start_idx > 0) {
         std::cout << "    ... (mostrando ultimas " << (trace_count - start_idx)
@@ -1086,8 +1447,63 @@ bool run_boot_probe(YoteiRuntime* runtime,
     std::cout << "  VFS (/app0/ solo lectura): opens_ok=" << post_report.vfs_opens_ok
               << " not_found=" << post_report.vfs_opens_not_found
               << " writes_rejected=" << post_report.vfs_writes_rejected
-              << " bytes_read=" << post_report.vfs_bytes_read
-              << " | scePthreadCreate=" << post_report.spawned_thread_requests << "\n";
+              << " bytes_read=" << post_report.vfs_bytes_read;
+    if (post_report.vfs_last_path_utf8[0] != '\0') {
+        std::cout << " last_path=\"" << post_report.vfs_last_path_utf8 << "\"";
+    }
+    std::cout << " | scePthreadCreate=" << post_report.spawned_thread_requests << "\n";
+    std::cout << "  Multihilo Win32: habilitado=" << (enable_threads ? "si" : "no")
+              << " creados=" << thread_stats.spawned
+              << " completados=" << thread_stats.completed
+              << " stop_coop=" << thread_stats.stopped_cooperatively
+              << " fallos=" << thread_stats.faulted
+              << " pico_activos=" << thread_stats.active_peak
+              << " joined_hle=" << post_report.real_threads_joined
+              << " | fs_workers=" << thread_stats.total_fs_emulated
+              << " syscalls_workers=" << thread_stats.total_syscalls_emulated << "\n";
+    std::cout << "  Sync real: mutex_locks=" << post_report.sync_mutex_locks
+              << " cond_waits=" << post_report.sync_cond_waits
+              << " eflag_waits=" << post_report.sync_eflag_waits
+              << " sema_waits=" << post_report.sync_sema_waits
+              << " sleeps=" << post_report.sync_sleeps << "\n";
+    std::uint32_t pt_count = 0;
+    if (yotei_runtime_per_thread_dispatch_count(runtime, &pt_count) == YoteiStatus::Ok && pt_count > 0) {
+        std::cout << "  Despachos HLE por hilo (" << pt_count << " hilos activos):";
+        for (std::uint32_t i = 0; i < pt_count && i < 16; ++i) {
+            std::uint64_t tid = 0;
+            std::uint64_t calls = 0;
+            if (yotei_runtime_per_thread_dispatch_entry(runtime, i, &tid, &calls) == YoteiStatus::Ok) {
+                std::cout << " [tid=0x" << std::hex << tid << std::dec << ":" << calls << "]";
+            }
+        }
+        if (pt_count > 16) {
+            std::cout << " ... (+" << (pt_count - 16) << ")";
+        }
+        std::cout << "\n";
+    }
+    if (!thread_snaps.empty()) {
+        std::cout << "  Resumen hilos secundarios (" << thread_snaps.size() << "):\n";
+        for (std::size_t i = 0; i < thread_snaps.size() && i < 16; ++i) {
+            const auto& ts = thread_snaps[i];
+            std::cout << "    - tid=0x" << std::hex << ts.guest_tid
+                      << " win32=" << std::dec << ts.win32_tid
+                      << " name=\"" << ts.name << "\""
+                      << " entry_off=0x" << std::hex
+                      << ((base_abs != 0 && ts.entry_rip >= base_abs) ? (ts.entry_rip - base_abs) : ts.entry_rip)
+                      << std::dec
+                      << " stop=" << static_cast<int>(ts.veh_report.stop_reason)
+                      << " fs=" << ts.veh_report.fs_emulated_count;
+            if (ts.veh_report.stop_reason == VehStopReason::Fault) {
+                std::cout << " FAULT(code=0x" << std::hex << ts.veh_report.fault_code
+                          << ", off=0x" << ts.veh_report.fault_rip_offset
+                          << ", addr=0x" << ts.veh_report.fault_address << ")" << std::dec;
+            }
+            std::cout << "\n";
+        }
+        if (thread_snaps.size() > 16) {
+            std::cout << "    ... (" << (thread_snaps.size() - 16) << " hilos mas)\n";
+        }
+    }
     std::cout << "  Sysvec (0F 05): emuladas=" << fr.syscalls_emulated
               << " (conocidas=" << sysvec_state.known_syscalls
               << ", desconocidas=" << sysvec_state.unknown_syscalls << ")";
@@ -1164,9 +1580,14 @@ bool run_boot_probe(YoteiRuntime* runtime,
     if (fr.is_syscall) {
         std::cout << "  Diagnostico: syscall PS5/FreeBSD detenido sin emulador en offset 0x"
                   << std::hex << fr.fault_rip_offset << std::dec << ".\n";
-    } else if (fr.stop_reason == VehStopReason::HleCallLimit) {
-        std::cout << "  Diagnostico: parada controlada HLE ("
-                  << (post_report.hle_loop_detected ? "bucle sin progreso detectado" : "limite max_hle_calls alcanzado")
+    } else if (fr.stop_reason == VehStopReason::HleCallLimit ||
+               fr.stop_reason == VehStopReason::StopRequested) {
+        const char* why = post_report.hle_timeout_reached
+                              ? "timeout cooperativo (--timeout-ms) alcanzado"
+                              : (post_report.hle_loop_detected
+                                     ? "bucle sin progreso detectado"
+                                     : "limite max_hle_calls alcanzado");
+        std::cout << "  Diagnostico: parada controlada HLE (" << why
                   << ") en offset 0x" << std::hex << fr.fault_rip_offset << std::dec << ".\n";
     } else if (fr.stop_reason == VehStopReason::Fault) {
         std::cout << "  Diagnostico: nueva frontera en offset 0x" << std::hex
@@ -1180,7 +1601,9 @@ bool run_boot_probe(YoteiRuntime* runtime,
     VirtualFree(stack_raw, 0, MEM_RELEASE);
     VirtualFree(ep_page, 0, MEM_RELEASE);
 
-    const std::uint64_t total_bridge = bridge_ctx.dispatch_count + libc_bridge_ctx.dispatch_count;
+    const std::uint64_t total_bridge =
+        bridge_ctx.dispatch_count.load(std::memory_order_relaxed) +
+        libc_bridge_ctx.dispatch_count.load(std::memory_order_relaxed);
     if (post_report.hle_dispatches < 2 || total_bridge < 2) {
         std::cerr << "[ERROR] boot-probe: no se registraron despachos HLE vivos suficientes\n";
         cleanup_pools();

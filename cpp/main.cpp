@@ -138,7 +138,10 @@ int main(int argc, char** argv) {
     bool keep_window_open = false;
     bool boot_probe_mode = false;
     bool lle_libc_mode = false;
+    bool enable_threads = true;
+    bool timeout_overridden = false;
     std::uint64_t max_hle_calls = 1024;
+    std::uint64_t timeout_ms = 3000;
 
     for (int i = 1; i < argc; ++i) {
         if (argv[i] == nullptr || argv[i][0] == '\0') continue;
@@ -149,6 +152,27 @@ int main(int argc, char** argv) {
             boot_probe_mode = true;
         } else if (arg == "--lle-libc") {
             lle_libc_mode = true;
+        } else if (arg == "--threads") {
+            enable_threads = true;
+        } else if (arg == "--no-threads") {
+            enable_threads = false;
+            if (!timeout_overridden) {
+                timeout_ms = 0;
+            }
+        } else if (arg == "--timeout-ms" && i + 1 < argc) {
+            try {
+                timeout_ms = std::stoull(argv[++i]);
+                timeout_overridden = true;
+            } catch (...) {
+                std::cerr << "[WARN] --timeout-ms invalido, usando " << timeout_ms << "\n";
+            }
+        } else if (arg.starts_with("--timeout-ms=")) {
+            try {
+                timeout_ms = std::stoull(std::string(arg.substr(13)));
+                timeout_overridden = true;
+            } catch (...) {
+                std::cerr << "[WARN] --timeout-ms invalido, usando " << timeout_ms << "\n";
+            }
         } else if (arg == "--max-hle-calls" && i + 1 < argc) {
             try {
                 max_hle_calls = std::stoull(argv[++i]);
@@ -210,7 +234,8 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        const bool ok = yotei::abi::run_boot_probe(runtime, true, lle_libc_mode, max_hle_calls);
+        const bool ok = yotei::abi::run_boot_probe(
+            runtime, true, lle_libc_mode, max_hle_calls, enable_threads, timeout_ms);
         yotei_runtime_destroy(runtime);
         return ok ? 0 : 1;
     }

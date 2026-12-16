@@ -42,13 +42,14 @@ bool TlsContext::initialize(
     std::size_t init_len,
     std::uint64_t tls_memsz,
     std::uint64_t tls_align,
-    std::string& out_error) {
+    std::string& out_error,
+    std::uint64_t guest_tid) {
     shutdown();
 
-    // Variante II x86-64 ELF ABI con DTV multimodulo:
+    // Variante II x86-64 ELF ABI con DTV multimodulo por hilo:
     //   [tls_start = TCB - aligned_tls_bytes .. TCB) -> .tdata + .tbss de eboot.bin (module_id = 1)
-    //   [TCB .. TCB + kTcbReserveBytes)             -> TCB (self, dtv en fs:[0x08], canary fs:[0x28], errno)
-    //   [DTV .. DTV + kDtvReserveBytes)             -> tabla DTV (dtv[0]=gen, dtv[1]=eboot, dtv[2..31]=PRX)
+    //   [TCB .. TCB + kTcbReserveBytes)             -> TCB (self, dtv fs:[0x08], tid fs:[0x10], canary fs:[0x28], errno fs:[0x30])
+    //   [DTV .. DTV + kDtvReserveBytes)             -> tabla DTV privada del hilo (dtv[0]=gen, dtv[1]=eboot, dtv[2..31]=PRX)
     const std::uint64_t effective_align = std::clamp<std::uint64_t>(
         (tls_align != 0 && (tls_align & (tls_align - 1)) == 0) ? tls_align : 16,
         16,
@@ -72,8 +73,10 @@ bool TlsContext::initialize(
     std::uint8_t* tcb = mem + aligned_tls;
     std::uint8_t* dtv = tcb + kTcbReserveBytes;
 
+    main_init_template_.clear();
     if (init_data != nullptr && init_len > 0) {
         std::memcpy(tls_start, init_data, init_len);
+        main_init_template_.assign(init_data, init_data + init_len);
     }
 
     // Tabla DTV multimodulo en `fs:[0x08]`:
@@ -86,13 +89,14 @@ bool TlsContext::initialize(
 
     // Campos estandar del TCB PS5/FreeBSD relativos a `fs:`:
     //   fs:[0x00] = self_ptr (TCB)
-    //   fs:[0x08] = dtv_ptr (puntero a la tabla DTV multimodulo)
-    //   fs:[0x10] = pthread_self sintetico
+    //   fs:[0x08] = dtv_ptr (puntero a la tabla DTV multimodulo privada)
+    //   fs:[0x10] = guest_tid unico del hilo (`pthread_self`)
     //   fs:[0x28] = __stack_chk_guard (canario de pila)
-    //   fs:[0x30] = errno por hilo (0)
+    //   fs:[0x30] = errno privado del hilo (0)
+    const std::uint64_t effective_tid = (guest_tid != 0) ? guest_tid : kDefaultThreadSelf;
     write_u64(tcb + 0x00, reinterpret_cast<std::uint64_t>(tcb));
     write_u64(tcb + 0x08, reinterpret_cast<std::uint64_t>(dtv));
-    write_u64(tcb + 0x10, kDefaultThreadSelf);
+    write_u64(tcb + 0x10, effective_tid);
     write_u64(tcb + 0x28, kDefaultStackCanary);
     write_u64(tcb + 0x30, 0);
 
@@ -102,7 +106,9 @@ bool TlsContext::initialize(
     tcb_ptr_ = tcb;
     dtv_ptr_ = dtv;
     tls_memsz_ = effective_memsz;
+    tls_align_ = effective_align;
     aligned_tls_bytes_ = aligned_tls;
+    guest_tid_ = effective_tid;
     return true;
 }
 
@@ -150,8 +156,16 @@ bool TlsContext::add_tls_module(
         return false;
     }
 
+    DynamicTlsModule mod{};
+    mod.module_id = module_id;
+    mod.raw_base = mem;
+    mod.tls_start = mem;
+    mod.alloc_bytes = alloc_bytes;
+    mod.memsz = effective_memsz;
+    mod.align = effective_align;
     if (init_data != nullptr && init_len > 0) {
         std::memcpy(mem, init_data, init_len);
+        mod.init_template.assign(init_data, init_data + init_len);
     }
 
     // Actualiza la entrada `dtv[module_id]` usada por `R_X86_64_DTPMOD64` +
@@ -160,14 +174,49 @@ bool TlsContext::add_tls_module(
     write_u64(dtv_ptr_, new_gen);
     write_u64(dtv_ptr_ + module_id * sizeof(std::uint64_t), reinterpret_cast<std::uint64_t>(mem));
 
-    dynamic_modules_.push_back(DynamicTlsModule{
-        module_id,
-        mem,
-        mem,
-        alloc_bytes,
-        effective_memsz,
-    });
+    dynamic_modules_.push_back(std::move(mod));
     return true;
+}
+
+bool TlsContext::clone_for_thread(
+    std::uint64_t guest_tid,
+    TlsContext& out_clone,
+    std::string& out_error) const {
+    if (!is_initialized()) {
+        out_error = "TlsContext::clone_for_thread: contexto maestro no inicializado";
+        return false;
+    }
+    // Cada hilo secundario recibe su propia copia de PT_TLS (eboot.bin + PRX),
+    // TCB, tabla DTV privada, canario, errno y `guest_tid` unico en `fs:[0x10]`.
+    if (!out_clone.initialize(
+            main_init_template_.empty() ? nullptr : main_init_template_.data(),
+            main_init_template_.size(),
+            tls_memsz_,
+            tls_align_,
+            out_error,
+            guest_tid)) {
+        return false;
+    }
+    for (const auto& mod : dynamic_modules_) {
+        if (!out_clone.add_tls_module(
+                mod.module_id,
+                mod.init_template.empty() ? nullptr : mod.init_template.data(),
+                mod.init_template.size(),
+                mod.memsz,
+                mod.align,
+                out_error)) {
+            out_clone.shutdown();
+            return false;
+        }
+    }
+    return true;
+}
+
+void TlsContext::set_guest_tid(std::uint64_t guest_tid) noexcept {
+    guest_tid_ = guest_tid;
+    if (tcb_ptr_ != nullptr) {
+        write_u64(tcb_ptr_ + 0x10, guest_tid);
+    }
 }
 
 void TlsContext::shutdown() {
@@ -179,6 +228,7 @@ void TlsContext::shutdown() {
         }
     }
     dynamic_modules_.clear();
+    main_init_template_.clear();
 
     if (block_base_ != nullptr) {
         VirtualFree(block_base_, 0, MEM_RELEASE);
@@ -189,7 +239,9 @@ void TlsContext::shutdown() {
     tcb_ptr_ = nullptr;
     dtv_ptr_ = nullptr;
     tls_memsz_ = 0;
+    tls_align_ = 16;
     aligned_tls_bytes_ = 0;
+    guest_tid_ = kDefaultThreadSelf;
 }
 
 std::uint64_t TlsContext::dtv_generation() const noexcept {
@@ -231,7 +283,7 @@ void* TlsContext::resolve_fs_offset(std::int64_t disp, std::size_t access_bytes)
     // Variante II x86-64 ELF ABI: el registro FS apunta al TCB.
     //   - disp < 0  -> variables `thread_local` en `.tdata`/`.tbss`, almacenadas
     //                  inmediatamente antes del TCB: [tls_start .. TCB).
-    //   - disp >= 0 -> campos del TCB (self, DTV, canario fs:[0x28], errno).
+    //   - disp >= 0 -> campos del TCB (self, DTV, tid, canario fs:[0x28], errno fs:[0x30]).
     const auto tls_start_addr = reinterpret_cast<std::uintptr_t>(tls_start_ptr_);
     const auto block_end_addr = reinterpret_cast<std::uintptr_t>(block_base_) + total_allocated_bytes_;
 

@@ -10,12 +10,14 @@
 //!   en NUL; si no, se devuelve `YoteiStatus::InvalidArg`.
 
 use std::collections::BTreeSet;
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use yotei_hle::dispatcher::HleDispatcher;
+use yotei_hle::sync::{SyncEngine, ThreadHostHooks};
 use yotei_hle::HleContext;
 use yotei_loader::memory_map::{
     diagnose_lle_module_path, map_and_relocate_image_path,
@@ -334,12 +336,12 @@ pub struct YoteiGuestHeapStats {
 }
 
 /// Entrada detallada del bufer circular de traza HLE por slot `JMPREL` para C++.
-/// Incluye `call_seq` (secuencia global 1-based) para ubicar exactamente la ventana
-/// de llamadas previas a un fallo tras miles de despachos.
+/// Incluye `call_seq` (secuencia global 1-based) y `guest_tid` del hilo invitado.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct YoteiSlotTraceEntry {
     pub call_seq: u64,
+    pub guest_tid: u64,
     pub slot_index: u32,
     pub used_fallback: bool,
     pub is_implemented: bool,
@@ -353,6 +355,35 @@ pub struct YoteiSlotTraceEntry {
     pub module_utf8: [c_char; 32],
     pub nid_utf8: [c_char; 32],
     pub symbol_utf8: [c_char; 64],
+}
+
+/// Fase 7: tabla de callbacks C++ para gestores de hilos Win32 reales y TLS/VEH por hilo.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct YoteiThreadHooks {
+    pub spawn_fn: Option<
+        unsafe extern "C" fn(
+            guest_tid: u64,
+            entry_rip: u64,
+            arg: u64,
+            stack_size: u64,
+            name_utf8: *const c_char,
+            user_ctx: *mut c_void,
+        ) -> i32,
+    >,
+    pub join_fn: Option<
+        unsafe extern "C" fn(
+            guest_tid: u64,
+            out_retval: *mut u64,
+            user_ctx: *mut c_void,
+        ) -> i32,
+    >,
+    pub detach_fn: Option<unsafe extern "C" fn(guest_tid: u64, user_ctx: *mut c_void) -> i32>,
+    pub current_tid_fn: Option<unsafe extern "C" fn(user_ctx: *mut c_void) -> u64>,
+    pub current_errno_fn: Option<unsafe extern "C" fn(user_ctx: *mut c_void) -> u64>,
+    pub current_dtv_fn: Option<unsafe extern "C" fn(module_id: u64, user_ctx: *mut c_void) -> u64>,
+    pub exit_thread_fn: Option<unsafe extern "C" fn(retval: u64, user_ctx: *mut c_void)>,
+    pub user_ctx: *mut c_void,
 }
 
 /// Entrada plana del histograma de NIDs y del resumen de fallbacks/stubs no implementados.
@@ -378,7 +409,7 @@ fn copy_str_to_c_buf(dst: &mut [c_char], s: &str) {
 
 /// Reporte de la sonda de arranque controlada (`--boot-probe`).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct YoteiBootProbeReport {
     pub entry_point_absolute: u64,
     pub tls_init_bytes: u32,
@@ -409,17 +440,39 @@ pub struct YoteiBootProbeReport {
     pub vfs_opens_not_found: u64,
     pub vfs_writes_rejected: u64,
     pub vfs_bytes_read: u64,
-    /// Fase 6: numero de hilos secundarios solicitados via `scePthreadCreate`.
+    /// Fase 6/7: numero de hilos secundarios solicitados via `scePthreadCreate`.
     pub spawned_thread_requests: u64,
+    /// Fase 7: parada por timeout cooperativo (`--timeout-ms`) y estadisticas reales de hilos/sync.
+    pub hle_timeout_reached: bool,
+    pub real_threads_spawned: u64,
+    pub real_threads_joined: u64,
+    pub sync_mutex_locks: u64,
+    pub sync_cond_waits: u64,
+    pub sync_eflag_waits: u64,
+    pub sync_sema_waits: u64,
+    pub sync_sleeps: u64,
+    /// Ultima ruta invitada abierta/resuelta con exito en `/app0/`.
+    pub vfs_last_path_utf8: [c_char; 128],
 }
 
-/// Handle opaco del runtime Rust.
+impl Default for YoteiBootProbeReport {
+    fn default() -> Self {
+        // SAFETY: Todos los campos son primitivos numericos, booleanos o arrays de c_char.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// Handle opaco del runtime Rust (seguro para acceso concurrente entre hilos invitados).
 pub struct YoteiRuntime {
     game_root: Option<String>,
     #[allow(dead_code)] vram_budget_mb: u64,
     #[allow(dead_code)] enable_async_shader_compile: bool,
     #[allow(dead_code)] hle: HleContext,
-    dispatcher: HleDispatcher,
+    /// Despachador HLE protegido por `Mutex`; las esperas bloqueantes se ejecutan
+    /// fuera de este lock mediante `HleDispatcher::dispatch_slot_concurrent`.
+    dispatcher: Mutex<HleDispatcher>,
+    /// Referencia directa al `SyncEngine` para consultar/activar `stop_requested` sin bloquear.
+    sync: Arc<SyncEngine>,
     probe: Option<GameRootSummary>,
     mapped_image: Option<MappedImage>,
     /// Modulo LLE `sce_module/libc.prx` mapeado con `module_id = 2` (Fase 5).
@@ -431,7 +484,7 @@ pub struct YoteiRuntime {
     /// Indices de slots `eboot.bin` enlazados directamente a exports reales de `libc.prx`
     /// (no deben sobrescribirse con thunks HLE).
     libc_linked_eboot_slots: BTreeSet<u32>,
-    step_count: u64,
+    step_count: AtomicU64,
 }
 
 impl YoteiRuntime {
@@ -482,20 +535,22 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
     dispatcher
         .state
         .set_game_root_dir(Path::new(&game_root).to_path_buf());
+    let sync = Arc::clone(&dispatcher.state.sync);
 
     let runtime = Box::new(YoteiRuntime {
         game_root: Some(game_root),
         vram_budget_mb: cfg.vram_budget_mb,
         enable_async_shader_compile: cfg.enable_async_shader_compile,
         hle,
-        dispatcher,
+        dispatcher: Mutex::new(dispatcher),
+        sync,
         probe: None,
         mapped_image: None,
         libc_module: None,
         jmprel_slot_strings: Vec::new(),
         libc_jmprel_slot_strings: Vec::new(),
         libc_linked_eboot_slots: BTreeSet::new(),
-        step_count: 0,
+        step_count: AtomicU64::new(0),
     });
     Box::into_raw(runtime)
 }
@@ -619,10 +674,14 @@ pub unsafe extern "C" fn yotei_runtime_map_and_relocate_eboot(
         return YoteiStatus::NotFound;
     };
 
-    let dispatcher = &runtime.dispatcher;
-    match map_and_relocate_image_path(&eboot.path, |module, nid| {
-        dispatcher.lookup(module, nid).is_some()
-    }) {
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let map_res = map_and_relocate_image_path(&eboot.path, |module, nid| {
+        disp.lookup(module, nid).is_some()
+    });
+    let registered_nids = disp.registered_nid_count() as u32;
+    let implemented_nids = disp.implemented_nid_count() as u32;
+    drop(disp);
+    match map_res {
         Ok(mapped) => {
             let stats = mapped.stats;
             *out_report = YoteiMapReport {
@@ -634,8 +693,8 @@ pub unsafe extern "C" fn yotei_runtime_map_and_relocate_eboot(
                 rela_glob_dat_applied: stats.rela_glob_dat_applied,
                 jmprel_bound: stats.jmprel_bound,
                 jmprel_known_nids: stats.jmprel_known_nids,
-                hle_registered_nids: runtime.dispatcher.registered_nid_count() as u32,
-                hle_implemented_nids: runtime.dispatcher.implemented_nid_count() as u32,
+                hle_registered_nids: registered_nids,
+                hle_implemented_nids: implemented_nids,
                 protected_segments: stats.protected_segments,
             };
             runtime.mapped_image = Some(mapped);
@@ -708,6 +767,7 @@ pub unsafe extern "C" fn yotei_runtime_jmprel_slot(
     let Some(strings) = runtime.jmprel_slot_strings.get(slot_index as usize) else {
         return YoteiStatus::NotFound;
     };
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
     *out_slot = YoteiJmprelSlot {
         slot_index: slot.slot_index,
         got_vaddr: slot.got_vaddr,
@@ -715,8 +775,8 @@ pub unsafe extern "C" fn yotei_runtime_jmprel_slot(
         module_utf8: strings.0.as_ptr(),
         nid_utf8: strings.1.as_ptr(),
         symbol_utf8: strings.2.as_ptr(),
-        known_in_hle: runtime.dispatcher.is_known_nid(&slot.module, &slot.nid),
-        implemented_in_hle: runtime.dispatcher.is_implemented_nid(&slot.module, &slot.nid),
+        known_in_hle: disp.is_known_nid(&slot.module, &slot.nid),
+        implemented_in_hle: disp.is_implemented_nid(&slot.module, &slot.nid),
     };
     YoteiStatus::Ok
 }
@@ -835,11 +895,11 @@ pub unsafe extern "C" fn yotei_runtime_diagnose_module(
         return YoteiStatus::NotFound;
     };
     let path = Path::new(&root).join(&rel);
-    let dispatcher = &runtime.dispatcher;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
     match diagnose_lle_module_path(
         &path,
-        |module, nid| dispatcher.is_known_nid(module, nid),
-        |module, nid| dispatcher.is_implemented_nid(module, nid),
+        |module, nid| disp.is_known_nid(module, nid),
+        |module, nid| disp.is_implemented_nid(module, nid),
     ) {
         Ok(d) => {
             *out_diag = YoteiLleDiagnostic::from(d);
@@ -865,14 +925,99 @@ pub unsafe extern "C" fn yotei_runtime_set_hle_call_limit(
     if runtime.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    // Fase 5: reinicia la ventana de sonda (contador de despachos de sonda,
-    // limite, traza y flag de bucle) conservando heap y DTV.
-    runtime.dispatcher.reset_probe_window(max_calls);
+    let runtime = &*runtime;
+    // Fase 5/7: reinicia la ventana de sonda conservando heap y DTV.
+    let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    disp.reset_probe_window(max_calls);
+    runtime.sync.stop_requested.store(false, Ordering::Release);
     YoteiStatus::Ok
 }
 
-/// Fase 4: `true` si el ultimo despacho HLE fue bloqueado por alcanzar `max_hle_calls`.
+/// Fase 7: registra los hooks C++ del gestor de hilos Win32 (`GuestThreadManager`)
+/// y de `VehGuard` (`current_tid`, `current_errno`, `current_dtv`, `exit_thread`).
+///
+/// # Safety
+/// `runtime` debe ser valido; `hooks` puede ser nulo para limpiar hooks.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_set_thread_hooks(
+    runtime: *mut YoteiRuntime,
+    hooks: *const YoteiThreadHooks,
+    enable_threads: bool,
+) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let rust_hooks = if hooks.is_null() {
+        ThreadHostHooks::default()
+    } else {
+        let h = *hooks;
+        ThreadHostHooks {
+            spawn_fn: h.spawn_fn,
+            join_fn: h.join_fn,
+            detach_fn: h.detach_fn,
+            current_tid_fn: h.current_tid_fn,
+            current_errno_fn: h.current_errno_fn,
+            current_dtv_fn: h.current_dtv_fn,
+            exit_thread_fn: h.exit_thread_fn,
+            user_ctx: h.user_ctx,
+        }
+    };
+    runtime.sync.set_host_hooks(rust_hooks, enable_threads);
+    YoteiStatus::Ok
+}
+
+/// Fase 7: configura el timeout cooperativo (`--timeout-ms`, 0 = sin timeout)
+/// y reinicia el cronometro de la sonda.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_set_timeout_ms(
+    runtime: *mut YoteiRuntime,
+    timeout_ms: u64,
+) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    runtime.sync.reset_probe_timing(timeout_ms);
+    YoteiStatus::Ok
+}
+
+/// Fase 7: solicita apagado cooperativo inmediato y despierta todos los hilos dormidos
+/// en primitivas de sincronizacion (`mutex`, `condvar`, `rwlock`, `eflag`, `sema`).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_request_stop(runtime: *mut YoteiRuntime) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    runtime.sync.request_stop();
+    YoteiStatus::Ok
+}
+
+/// Fase 7: consulta sin bloquear si `stop_requested` esta activo o expiro `--timeout-ms`.
+///
+/// # Safety
+/// `runtime` y `out_stopped` deben ser validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_is_stop_requested(
+    runtime: *mut YoteiRuntime,
+    out_stopped: *mut bool,
+) -> YoteiStatus {
+    if runtime.is_null() || out_stopped.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    *out_stopped = runtime.sync.should_stop();
+    YoteiStatus::Ok
+}
+
+/// Fase 4/7: `true` si se alcanzo `max_hle_calls`, bucle sin progreso o parada cooperativa.
 ///
 /// # Safety
 /// `runtime` debe ser un handle valido y `out_reached` escribible.
@@ -884,8 +1029,13 @@ pub unsafe extern "C" fn yotei_runtime_hle_limit_reached(
     if runtime.is_null() || out_reached.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    *out_reached = runtime.dispatcher.state.hle_call_limit_reached;
+    let runtime = &*runtime;
+    if runtime.sync.should_stop() {
+        *out_reached = true;
+        return YoteiStatus::Ok;
+    }
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    *out_reached = disp.state.hle_call_limit_reached;
     YoteiStatus::Ok
 }
 
@@ -901,12 +1051,13 @@ pub unsafe extern "C" fn yotei_runtime_slot_trace_count(
     if runtime.is_null() || out_count.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    *out_count = runtime.dispatcher.state.slot_trace_detailed.len() as u32;
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    *out_count = disp.state.slot_trace_detailed.len() as u32;
     YoteiStatus::Ok
 }
 
-/// Fase 4: copia una entrada de la traza HLE detallada por indice (0..count-1).
+/// Fase 4/7: copia una entrada de la traza HLE detallada por indice (0..count-1).
 ///
 /// # Safety
 /// `runtime` debe ser un handle valido y `out_entry` escribible.
@@ -919,12 +1070,14 @@ pub unsafe extern "C" fn yotei_runtime_slot_trace_entry(
     if runtime.is_null() || out_entry.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    let Some(entry) = runtime.dispatcher.state.slot_trace_detailed.get(index as usize) else {
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = disp.state.slot_trace_detailed.get(index as usize) else {
         return YoteiStatus::InvalidArg;
     };
     let mut out = YoteiSlotTraceEntry {
         call_seq: entry.call_seq,
+        guest_tid: entry.guest_tid,
         slot_index: entry.slot_index,
         used_fallback: entry.used_fallback,
         is_implemented: entry.is_implemented,
@@ -946,6 +1099,48 @@ pub unsafe extern "C" fn yotei_runtime_slot_trace_entry(
     YoteiStatus::Ok
 }
 
+/// Fase 7: numero de hilos invitados distintos con despachos HLE registrados.
+///
+/// # Safety
+/// `runtime` y `out_count` deben ser validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_per_thread_dispatch_count(
+    runtime: *mut YoteiRuntime,
+    out_count: *mut u32,
+) -> YoteiStatus {
+    if runtime.is_null() || out_count.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    *out_count = disp.state.per_thread_dispatches.len() as u32;
+    YoteiStatus::Ok
+}
+
+/// Fase 7: consulta el par `(guest_tid, dispatches)` del hilo `index`.
+///
+/// # Safety
+/// Todos los punteros deben ser validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_per_thread_dispatch_entry(
+    runtime: *mut YoteiRuntime,
+    index: u32,
+    out_tid: *mut u64,
+    out_calls: *mut u64,
+) -> YoteiStatus {
+    if runtime.is_null() || out_tid.is_null() || out_calls.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&tid, &calls)) = disp.state.per_thread_dispatches.iter().nth(index as usize) else {
+        return YoteiStatus::InvalidArg;
+    };
+    *out_tid = tid;
+    *out_calls = calls;
+    YoteiStatus::Ok
+}
+
 /// Fase 6: numero de NIDs unicos sin implementar (fallbacks o stubs `implemented == false`)
 /// invocados en la sonda actual.
 ///
@@ -959,8 +1154,9 @@ pub unsafe extern "C" fn yotei_runtime_unimplemented_summary_count(
     if runtime.is_null() || out_count.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    *out_count = runtime.dispatcher.state.unimplemented_calls.len() as u32;
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    *out_count = disp.state.unimplemented_calls.len() as u32;
     YoteiStatus::Ok
 }
 
@@ -978,8 +1174,9 @@ pub unsafe extern "C" fn yotei_runtime_unimplemented_summary_entry(
     if runtime.is_null() || out_entry.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    let summary = runtime.dispatcher.unimplemented_summary();
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let summary = disp.unimplemented_summary();
     let Some(item) = summary.get(index as usize) else {
         return YoteiStatus::InvalidArg;
     };
@@ -1010,8 +1207,9 @@ pub unsafe extern "C" fn yotei_runtime_nid_histogram_count(
     if runtime.is_null() || out_count.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    *out_count = runtime.dispatcher.nid_histogram().len() as u32;
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    *out_count = disp.nid_histogram().len() as u32;
     YoteiStatus::Ok
 }
 
@@ -1028,8 +1226,9 @@ pub unsafe extern "C" fn yotei_runtime_nid_histogram_entry(
     if runtime.is_null() || out_entry.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    let hist = runtime.dispatcher.nid_histogram();
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let hist = disp.nid_histogram();
     let Some(item) = hist.get(index as usize) else {
         return YoteiStatus::InvalidArg;
     };
@@ -1168,27 +1367,34 @@ pub unsafe extern "C" fn yotei_runtime_dispatch_jmprel_slot(
     if runtime.is_null() || out_value.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
+    // Referencia compartida inmutable: multiples hilos invitados pueden despachar
+    // concurrentemente sin alias `&mut`, serializando solo el acceso a `HleDispatcher`
+    // y soltando el lock antes de cualquier espera bloqueante.
+    let runtime = &*runtime;
     let Some(img) = runtime.mapped_image.as_ref() else {
         return YoteiStatus::NotFound;
     };
     let Some(slot) = img.jmprel_slots().get(slot_index as usize) else {
         return YoteiStatus::InvalidArg;
     };
-    let module = slot.module.clone();
-    let nid = slot.nid.clone();
     let args: &[u64] = if args6.is_null() || arg_count == 0 {
         &[]
     } else {
         std::slice::from_raw_parts(args6, arg_count)
     };
-    let outcome = runtime.dispatcher.dispatch_slot(slot_index, &module, &nid, args);
+    let outcome = HleDispatcher::dispatch_slot_concurrent(
+        &runtime.dispatcher,
+        slot_index,
+        &slot.module,
+        &slot.nid,
+        args,
+    );
     *out_value = outcome.value;
     YoteiStatus::Ok
 }
 
-/// Fase 4: rellena un reporte plano del estado de la sonda de arranque
-/// (punto de entrada absoluto, TLS, slots vivos, despachos y traza).
+/// Fase 4/7: rellena un reporte plano del estado de la sonda de arranque
+/// (punto de entrada absoluto, TLS, slots vivos, despachos, VFS, hilos y sync).
 ///
 /// # Safety
 /// `runtime` debe ser un handle valido y `out_report` escribible.
@@ -1200,23 +1406,24 @@ pub unsafe extern "C" fn yotei_runtime_boot_probe_stats(
     if runtime.is_null() || out_report.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
+    let runtime = &*runtime;
     let Some(img) = runtime.mapped_image.as_ref() else {
         *out_report = YoteiBootProbeReport::default();
         return YoteiStatus::NotFound;
     };
-    let heap_stats = runtime.dispatcher.state.guest_heap.stats;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let heap_stats = disp.state.guest_heap.stats;
     *out_report = YoteiBootProbeReport {
         entry_point_absolute: img.entry_point_absolute(),
         tls_init_bytes: img.tls_init_data().len() as u32,
         tls_memsz: img.tls_memsz(),
         tls_align: img.tls_align(),
         jmprel_slots_live: img.jmprel_slots().len() as u32,
-        hle_dispatches: runtime.dispatcher.total_dispatches(),
-        slot_trace_entries: runtime.dispatcher.state.slot_trace.len() as u32,
-        hle_call_limit_reached: runtime.dispatcher.state.hle_call_limit_reached,
-        hle_loop_detected: runtime.dispatcher.state.loop_detected,
-        hle_fallbacks: runtime.dispatcher.state.fallback_dispatches,
+        hle_dispatches: disp.total_dispatches(),
+        slot_trace_entries: disp.state.slot_trace.len() as u32,
+        hle_call_limit_reached: disp.state.hle_call_limit_reached,
+        hle_loop_detected: disp.state.loop_detected,
+        hle_fallbacks: disp.state.fallback_dispatches,
         guest_heap_active_allocs: heap_stats.active_allocs,
         guest_heap_bytes_in_use: heap_stats.bytes_in_use,
         guest_heap_arenas: heap_stats.arena_count,
@@ -1232,11 +1439,26 @@ pub unsafe extern "C" fn yotei_runtime_boot_probe_stats(
             .as_ref()
             .map(|m| m.module_id())
             .unwrap_or(0),
-        vfs_opens_ok: runtime.dispatcher.state.vfs.stats.opens_ok,
-        vfs_opens_not_found: runtime.dispatcher.state.vfs.stats.opens_not_found,
-        vfs_writes_rejected: runtime.dispatcher.state.vfs.stats.writes_rejected,
-        vfs_bytes_read: runtime.dispatcher.state.vfs.stats.bytes_read,
-        spawned_thread_requests: runtime.dispatcher.state.spawned_thread_requests,
+        vfs_opens_ok: disp.state.vfs.stats.opens_ok,
+        vfs_opens_not_found: disp.state.vfs.stats.opens_not_found,
+        vfs_writes_rejected: disp.state.vfs.stats.writes_rejected,
+        vfs_bytes_read: disp.state.vfs.stats.bytes_read,
+        spawned_thread_requests: disp.state.spawned_thread_requests,
+        hle_timeout_reached: disp.state.timeout_reached,
+        real_threads_spawned: runtime.sync.real_threads_spawned.load(Ordering::Relaxed),
+        real_threads_joined: runtime.sync.real_threads_joined.load(Ordering::Relaxed),
+        sync_mutex_locks: runtime.sync.mutex_locks_total.load(Ordering::Relaxed),
+        sync_cond_waits: runtime.sync.cond_waits_total.load(Ordering::Relaxed),
+        sync_eflag_waits: runtime.sync.eflag_waits_total.load(Ordering::Relaxed),
+        sync_sema_waits: runtime.sync.sema_waits_total.load(Ordering::Relaxed),
+        sync_sleeps: runtime.sync.sleeps_total.load(Ordering::Relaxed),
+        vfs_last_path_utf8: {
+            let mut buf = [0 as c_char; 128];
+            if let Some(p) = disp.state.vfs.stats.last_opened_guest_path.as_deref() {
+                copy_str_to_c_buf(&mut buf, p);
+            }
+            buf
+        },
     };
     YoteiStatus::Ok
 }
@@ -1270,9 +1492,9 @@ pub unsafe extern "C" fn yotei_runtime_load_lle_libc(
     }
     let libc_path = Path::new(&root).join("sce_module").join("libc.prx");
     let mapped = {
-        let dispatcher = &runtime.dispatcher;
+        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
         map_and_relocate_image_path_with_id(&libc_path, 2, |module, nid| {
-            dispatcher.is_known_nid(module, nid)
+            disp.is_known_nid(module, nid)
         })
     };
     let mapped = match mapped {
@@ -1413,6 +1635,7 @@ pub unsafe extern "C" fn yotei_runtime_libc_jmprel_slot(
     let Some(strings) = runtime.libc_jmprel_slot_strings.get(slot_index as usize) else {
         return YoteiStatus::NotFound;
     };
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
     *out_slot = YoteiJmprelSlot {
         slot_index: slot.slot_index,
         got_vaddr: slot.got_vaddr,
@@ -1420,8 +1643,8 @@ pub unsafe extern "C" fn yotei_runtime_libc_jmprel_slot(
         module_utf8: strings.0.as_ptr(),
         nid_utf8: strings.1.as_ptr(),
         symbol_utf8: strings.2.as_ptr(),
-        known_in_hle: runtime.dispatcher.is_known_nid(&slot.module, &slot.nid),
-        implemented_in_hle: runtime.dispatcher.is_implemented_nid(&slot.module, &slot.nid),
+        known_in_hle: disp.is_known_nid(&slot.module, &slot.nid),
+        implemented_in_hle: disp.is_implemented_nid(&slot.module, &slot.nid),
     };
     YoteiStatus::Ok
 }
@@ -1477,25 +1700,23 @@ pub unsafe extern "C" fn yotei_runtime_dispatch_libc_jmprel_slot(
     if runtime.is_null() || out_value.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    let (module, nid) = {
-        let Some(img) = runtime.libc_module.as_ref() else {
-            return YoteiStatus::NotFound;
-        };
-        let Some(slot) = img.jmprel_slots().get(slot_index as usize) else {
-            return YoteiStatus::InvalidArg;
-        };
-        (slot.module.clone(), slot.nid.clone())
+    let runtime = &*runtime;
+    let Some(img) = runtime.libc_module.as_ref() else {
+        return YoteiStatus::NotFound;
+    };
+    let Some(slot) = img.jmprel_slots().get(slot_index as usize) else {
+        return YoteiStatus::InvalidArg;
     };
     let args: &[u64] = if args6.is_null() || arg_count == 0 {
         &[]
     } else {
         std::slice::from_raw_parts(args6, arg_count)
     };
-    let outcome = runtime.dispatcher.dispatch_slot(
+    let outcome = HleDispatcher::dispatch_slot_concurrent(
+        &runtime.dispatcher,
         slot_index.saturating_add(1_000_000),
-        &module,
-        &nid,
+        &slot.module,
+        &slot.nid,
         args,
     );
     *out_value = outcome.value;
@@ -1537,11 +1758,9 @@ pub unsafe extern "C" fn yotei_runtime_register_tls_module(
         return YoteiStatus::InvalidArg;
     }
     let _ = tls_memsz;
-    let runtime = &mut *runtime;
-    runtime
-        .dispatcher
-        .state
-        .register_tls_module_base(module_id, tls_base);
+    let runtime = &*runtime;
+    let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    disp.state.register_tls_module_base(module_id, tls_base);
     YoteiStatus::Ok
 }
 
@@ -1635,8 +1854,9 @@ pub unsafe extern "C" fn yotei_runtime_get_guest_heap_stats(
     if runtime.is_null() || out_stats.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    let s = runtime.dispatcher.state.guest_heap.stats;
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let s = disp.state.guest_heap.stats;
     *out_stats = YoteiGuestHeapStats {
         alloc_count: s.alloc_count,
         free_count: s.free_count,
@@ -1673,13 +1893,19 @@ pub unsafe extern "C" fn yotei_runtime_dispatch_nid(
     let Some(nid) = cstr_to_string(nid_utf8) else {
         return YoteiStatus::InvalidArg;
     };
-    let runtime = &mut *runtime;
+    let runtime = &*runtime;
     let args: &[u64] = if args6.is_null() || arg_count == 0 {
         &[]
     } else {
         std::slice::from_raw_parts(args6, arg_count)
     };
-    let outcome = runtime.dispatcher.dispatch_nid(&module, &nid, args);
+    let (mut outcome, pending) = {
+        let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        disp.dispatch_nid_deferred(&module, &nid, args)
+    };
+    if let Some(op) = pending {
+        outcome.value = op.execute();
+    }
     *out_value = outcome.value;
     YoteiStatus::Ok
 }
@@ -1693,12 +1919,11 @@ pub unsafe extern "C" fn yotei_runtime_step(runtime: *mut YoteiRuntime) -> Yotei
     if runtime.is_null() {
         return YoteiStatus::InvalidArg;
     }
-    let runtime = &mut *runtime;
-    runtime.step_count = runtime.step_count.wrapping_add(1);
+    let runtime = &*runtime;
+    runtime.step_count.fetch_add(1, Ordering::Relaxed);
     // Fase 2: ejercita el despachador HLE por (modulo, nid) real.
-    let _ = runtime
-        .dispatcher
-        .dispatch_nid("libkernel", "pO96TwzOm5E#1#J", &[]);
+    let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = disp.dispatch_nid("libkernel", "pO96TwzOm5E#1#J", &[]);
     YoteiStatus::Ok
 }
 

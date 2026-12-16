@@ -1,37 +1,26 @@
-# SESION_ACTUAL — Inicio Fase 7 (tras release `pre-v0.07`)
+# SESION_ACTUAL — Punto de partida para Fase 8
 
-> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 4`.
+> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 6`.
 
 ## Propósito
 
-Iniciar **Fase 7** (multihilo real `scePthreadCreate` con TLS/DTV/VEH por hilo y sincronización real para cruzar la espera en `sceKernelUsleep(1000)` a `0x109c3ba`) tras el cierre y publicación de Fase 6 (`pre-v0.07`).
+Fase 7 completada localmente (multihilo real Win32 + TLS/DTV/VEH por hilo + sincronización real + lectura solo lectura PS5 APR/`libSceAmpr`). Punto de partida limpio para iniciar **Fase 8** (o corte `pre-v0.08` tras aprobación explícita).
 
 ## Mapa de fases
 
-- **Completadas:** Fase 0 (`pre-v0.01`), Fase 1 (`pre-v0.02`), Fase 2 (`pre-v0.03`), Fase 3 (`pre-v0.04`), Fase 4 (`pre-v0.05`), Fase 5 (`pre-v0.06`), Fase 6 (`pre-v0.07`).
-- **Activa / Siguiente:** **Fase 7** (ver `SIGUIENTE_PASO.md`).
+- **Publicadas:** Fase 0 (`pre-v0.01`) .. Fase 6 (`pre-v0.07`).
+- **Completada localmente (pendiente de push/tag gobernado):** **Fase 7** (`docs/phase7_multithread_report.md`).
+- **Siguiente:** **Fase 8** (frontera `0x16c2884` + subsistemas `AudioOut2`/`Net`/`Rtc`/`GameUpdate`/`VideoOut`/`Agc`).
 
-## Activo en este momento
+## Estado verificado al cierre de Fase 7
 
-Esperando arranque de Fase 7 en nueva sesión limpia.
-
-## Datos clave vigentes
-
-- **HLE / LLE:** `698` NIDs registrados / `531` handlers implementados en `25` módulos (`0` fallbacks en arranque; `libc.prx` LLE `116/116` conocidos, `102` implementados).
-- **Arranque real (`eboot.bin`):** completa `.init_array`, entra a `main()`, registra `577` shaders AGC y solicita `24` hilos en `scePthreadCreate`.
-- **VFS solo lectura `/app0/`:** lee `5.736.808 B` reales (`playgo.pgm`, `save_icon.png`) con `writes_rejected=0`.
-- **Frontera vigente (`--lle-libc --max-hle-calls 16384`):** espera cooperativa sin crashes en `sceKernelUsleep(1000)` (`offset 0x109c3ba`, `209` accesos `FS:` emulados, `4.940` despachos).
-
-## Probado y visto
-
-Limpio (pendiente de iniciar Fase 7).
-
-## Descartado vigente
-
-- Mantener solo lectura estricta en `/app0/`, `VehGuard` y límites acotados durante pruebas multihilo iniciales.
+- `cargo test --workspace`: **43/43** pasando sin warnings.
+- `scripts\build.cmd --run` (con `VK_LOADER_LAYERS_DISABLE=~implicit~`): `MT: Win32 GuestThreads OK`, `SMOKE TEST OK`, exit code `0`, **0 warnings/errores de `VK_LAYER_KHRONOS_validation`**.
+- `--boot-probe --lle-libc --threads --max-hle-calls 16384 --timeout-ms 3000`: **`12.014` despachos**, **`33` hilos Win32 reales (`fallos=0`)**, **`1.482` shaders AGC**, **`14` archivos / `26.905.706 B` leídos** en modo solo lectura (`/app0/sounds/scream/_generated/buss_config.bus`, `writes_rejected=0`), nueva frontera limpia `offset=0x16c2884`, `BOOT PROBE OK`.
+- Línea base `--no-threads` preservada (`4.941` despachos, `0` fallbacks, `577` shaders AGC, `0x109c3ba`).
 
 ## Barandillas
 
-- Solo lectura estricta sobre `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg`.
-- Cachés y temporales únicamente en `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\`.
+- Solo lectura estricta sobre `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg` (`EROFS` en escrituras `/app0/`).
+- Cachés únicamente en `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\`.
 - Sin `git push` ni tags sin aprobación explícita (`AGENTS.md` §5).

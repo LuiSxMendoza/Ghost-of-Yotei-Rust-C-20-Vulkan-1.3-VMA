@@ -7,6 +7,7 @@
 //   - Enlace vivo de los 715 slots JMPREL de eboot.bin -> HLE Rust o LLE libc.prx
 //   - Carga LLE de sce_module/libc.prx (module_id=2, DTPMOD64, 114 slots JMPREL)
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -14,14 +15,17 @@
 
 namespace yotei::abi {
 
-/// Contexto compartido entre el despachador SysV -> Win64 y el runtime Rust.
+class GuestThreadManager;
+
+/// Contexto compartido (thread-safe) entre el despachador SysV -> Win64 y el runtime Rust.
 struct SlotBridgeContext {
     YoteiRuntime* runtime = nullptr;
-    std::uint64_t dispatch_count = 0;
-    std::uint64_t last_value = 0;
-    /// Si es true, al alcanzar `max_hle_calls` (o bucle sin progreso) se solicita
-    /// una parada controlada de `VehGuard` en el call-site del invitado.
-    bool stop_on_hle_limit = false;
+    GuestThreadManager* thread_manager = nullptr;
+    std::atomic<std::uint64_t> dispatch_count{0};
+    std::atomic<std::uint64_t> last_value{0};
+    /// Si es true, al alcanzar `max_hle_calls`, bucle sin progreso o timeout cooperativo
+    /// se solicita una parada controlada de `VehGuard` en el call-site del hilo actual.
+    std::atomic<bool> stop_on_hle_limit{false};
 };
 
 /// Callback Win64 invocado por el despachador comun SysV -> Win64 cuando el
@@ -42,12 +46,15 @@ std::uint64_t __cdecl libc_jmprel_slot_bridge(std::uint32_t slot_index,
 bool run_phase4_abi_self_tests();
 
 /// Ejecuta la sonda de arranque controlada sobre el runtime ya mapeado:
-/// instala TLS + DTV multimodulo + VEH + sysvec, enlaza los slots JMPREL
-/// (HLE o LLE `libc.prx` si `lle_libc == true`) y ejecuta `e_entry` con
-/// limite `max_hle_calls` y detector de bucles sin progreso.
+/// instala TLS + DTV multimodulo + VEH unico + sysvec + GuestThreadManager,
+/// enlaza los slots JMPREL (HLE o LLE `libc.prx` si `lle_libc == true`) y
+/// ejecuta `e_entry` con limite `max_hle_calls`, hilos reales (`enable_threads`)
+/// y timeout cooperativo (`timeout_ms`).
 bool run_boot_probe(YoteiRuntime* runtime,
                     bool verbose,
                     bool lle_libc = false,
-                    std::uint64_t max_hle_calls = 1024);
+                    std::uint64_t max_hle_calls = 1024,
+                    bool enable_threads = true,
+                    std::uint64_t timeout_ms = 3000);
 
 } // namespace yotei::abi

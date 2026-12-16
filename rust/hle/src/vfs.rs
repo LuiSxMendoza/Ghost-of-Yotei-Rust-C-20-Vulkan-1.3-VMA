@@ -62,6 +62,32 @@ struct OpenVfsFile {
     guest_path: String,
 }
 
+/// Entrada registrada para la API SSD nativa de PS5 (`sceKernelApr*`), solo lectura.
+#[derive(Debug, Clone)]
+pub struct AprFileEntry {
+    pub guest_path: String,
+    pub host_path: PathBuf,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+/// Comando de lectura solo lectura encolado en un `SceAmprAprCommandBuffer`.
+#[derive(Debug, Clone)]
+pub struct AprReadCmd {
+    pub file_id: u32,
+    pub dst_addr: u64,
+    pub len: usize,
+    pub file_offset: u64,
+}
+
+/// Estado asociado a un buffer de comandos `libSceAmpr` identificado por su direccion invitada.
+#[derive(Debug, Clone, Default)]
+pub struct AprCommandBufferState {
+    pub buffer_addr: u64,
+    pub buffer_size: usize,
+    pub reads: Vec<AprReadCmd>,
+}
+
 /// Tabla de archivos abiertos y mapeo solo lectura `/app0/` -> `game_root_dir`.
 #[derive(Debug)]
 pub struct ReadOnlyVfs {
@@ -71,6 +97,12 @@ pub struct ReadOnlyVfs {
     /// Streams `FILE*` gestionados por `libc` HLE (identificados por handle >= 0x10000).
     next_stream_id: u64,
     streams: BTreeMap<u64, i32>,
+    /// Identificadores `SceAprFileId` (PS5 APR) mapeados en modo solo lectura.
+    next_apr_id: u32,
+    apr_files: BTreeMap<u32, AprFileEntry>,
+    apr_path_to_id: BTreeMap<String, u32>,
+    /// Colas de comandos `libSceAmpr` pendientes por direccion del objeto invitado.
+    apr_cmd_buffers: BTreeMap<u64, AprCommandBufferState>,
     pub stats: VfsStats,
 }
 
@@ -82,6 +114,10 @@ impl Default for ReadOnlyVfs {
             fds: BTreeMap::new(),
             next_stream_id: 0x0001_0000,
             streams: BTreeMap::new(),
+            next_apr_id: 1,
+            apr_files: BTreeMap::new(),
+            apr_path_to_id: BTreeMap::new(),
+            apr_cmd_buffers: BTreeMap::new(),
             stats: VfsStats::default(),
         }
     }
@@ -296,6 +332,166 @@ impl ReadOnlyVfs {
         } else {
             Err(ERRNO_EBADF)
         }
+    }
+
+    // --- API PS5 APR (`sceKernelApr*`, estrictamente solo lectura) ---
+
+    /// Resuelve una ruta invitada (`/app0/...`) a un `SceAprFileId` estable y su tamano.
+    /// Nunca crea ni modifica archivos; devuelve `Err(ERRNO_ENOENT)` si no existe.
+    pub fn apr_resolve_path(&mut self, guest_path: &str) -> Result<(u32, u64), i32> {
+        let normalized = guest_path.trim().replace('\\', "/");
+        let Some(host_path) = self.resolve_guest_path(&normalized) else {
+            self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
+            return Err(ERRNO_ENOENT);
+        };
+        let meta = match fs::metadata(&host_path) {
+            Ok(m) => m,
+            Err(_) => {
+                self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
+                return Err(ERRNO_ENOENT);
+            }
+        };
+        let size = meta.len();
+        let is_dir = meta.is_dir();
+        if let Some(&existing_id) = self.apr_path_to_id.get(&normalized) {
+            self.stats.opens_ok = self.stats.opens_ok.saturating_add(1);
+            self.stats.last_opened_guest_path = Some(normalized);
+            return Ok((existing_id, size));
+        }
+        let id = self.next_apr_id;
+        self.next_apr_id = self.next_apr_id.saturating_add(1);
+        self.apr_files.insert(
+            id,
+            AprFileEntry {
+                guest_path: normalized.clone(),
+                host_path,
+                size,
+                is_dir,
+            },
+        );
+        self.apr_path_to_id.insert(normalized.clone(), id);
+        self.stats.opens_ok = self.stats.opens_ok.saturating_add(1);
+        self.stats.last_opened_guest_path = Some(normalized);
+        Ok((id, size))
+    }
+
+    /// Consulta metadatos `(size, is_dir)` de un `SceAprFileId` resuelto.
+    pub fn apr_stat(&self, id: u32) -> Result<(u64, bool), i32> {
+        let entry = self.apr_files.get(&id).ok_or(ERRNO_ENOENT)?;
+        Ok((entry.size, entry.is_dir))
+    }
+
+    /// Lee `buf.len()` bytes desde `offset` en un archivo APR (solo lectura).
+    pub fn apr_read_at(&mut self, id: u32, offset: u64, buf: &mut [u8]) -> Result<usize, i32> {
+        let host_path = self
+            .apr_files
+            .get(&id)
+            .ok_or(ERRNO_ENOENT)?
+            .host_path
+            .clone();
+        let mut file = File::open(&host_path).map_err(|_| ERRNO_ENOENT)?;
+        file.seek(SeekFrom::Start(offset)).map_err(|_| ERRNO_EINVAL)?;
+        let mut total = 0usize;
+        while total < buf.len() {
+            let n = file.read(&mut buf[total..]).map_err(|_| ERRNO_EINVAL)?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        self.stats.bytes_read = self.stats.bytes_read.saturating_add(total as u64);
+        Ok(total)
+    }
+
+    /// Inicializa o reinicia un `AprCommandBuffer` invitado.
+    pub fn apr_cmdbuf_reset(&mut self, cmd_buf_addr: u64) {
+        if cmd_buf_addr == 0 {
+            return;
+        }
+        let entry = self.apr_cmd_buffers.entry(cmd_buf_addr).or_default();
+        entry.reads.clear();
+    }
+
+    /// Destruye el estado interno asociado a un `AprCommandBuffer` invitado.
+    pub fn apr_cmdbuf_destroy(&mut self, cmd_buf_addr: u64) {
+        self.apr_cmd_buffers.remove(&cmd_buf_addr);
+    }
+
+    /// Configura el buffer de respaldo del `AprCommandBuffer` (`sceAmprCommandBufferSetBuffer`).
+    pub fn apr_cmdbuf_set_buffer(&mut self, cmd_buf_addr: u64, buffer_addr: u64, size: usize) {
+        if cmd_buf_addr == 0 {
+            return;
+        }
+        let entry = self.apr_cmd_buffers.entry(cmd_buf_addr).or_default();
+        entry.buffer_addr = buffer_addr;
+        entry.buffer_size = size;
+        entry.reads.clear();
+    }
+
+    /// Consulta el tamano configurado del `AprCommandBuffer`.
+    pub fn apr_cmdbuf_size(&self, cmd_buf_addr: u64) -> usize {
+        self.apr_cmd_buffers
+            .get(&cmd_buf_addr)
+            .map(|e| e.buffer_size)
+            .unwrap_or(0)
+    }
+
+    /// Numero de comandos actualmente encolados en el `AprCommandBuffer`.
+    pub fn apr_cmdbuf_num_commands(&self, cmd_buf_addr: u64) -> usize {
+        self.apr_cmd_buffers
+            .get(&cmd_buf_addr)
+            .map(|e| e.reads.len())
+            .unwrap_or(0)
+    }
+
+    /// Encola una operacion de lectura solo lectura desde `SceAprFileId`.
+    pub fn apr_cmdbuf_push_read(&mut self, cmd_buf_addr: u64, cmd: AprReadCmd) {
+        if cmd_buf_addr == 0 {
+            return;
+        }
+        let entry = self.apr_cmd_buffers.entry(cmd_buf_addr).or_default();
+        entry.reads.push(cmd);
+    }
+
+    /// Extrae y ejecuta las lecturas pendientes de un `AprCommandBuffer` en modo
+    /// estrictamente solo lectura, escribiendo en los buffers destino del invitado.
+    ///
+    /// # Safety
+    /// Los `dst_addr` registrados en los comandos deben ser buffers escribibles del invitado.
+    pub unsafe fn apr_cmdbuf_execute(&mut self, cmd_buf_addr: u64) -> Result<usize, i32> {
+        let cmds: Vec<AprReadCmd> = match self.apr_cmd_buffers.get_mut(&cmd_buf_addr) {
+            Some(st) => std::mem::take(&mut st.reads),
+            None => return Ok(0),
+        };
+        let mut total_bytes = 0usize;
+        for cmd in cmds {
+            if cmd.len == 0 {
+                continue;
+            }
+            // Barandilla anti-AV bajo Mutex<HleDispatcher>: validamos y comprometemos
+            // (si estuviera en MEM_RESERVE) todo el rango destino antes de escribir.
+            if cmd.len > 64 * 1024 * 1024
+                || !crate::guest_heap::ensure_guest_range_writable(cmd.dst_addr, cmd.len)
+            {
+                return Err(ERRNO_EINVAL);
+            }
+            let mut tmp = vec![0u8; cmd.len];
+            let read_n = self.apr_read_at(cmd.file_id, cmd.file_offset, &mut tmp)?;
+            std::ptr::copy_nonoverlapping(
+                tmp.as_ptr(),
+                cmd.dst_addr as usize as *mut u8,
+                read_n,
+            );
+            if read_n < cmd.len {
+                std::ptr::write_bytes(
+                    (cmd.dst_addr as usize as *mut u8).add(read_n),
+                    0,
+                    cmd.len - read_n,
+                );
+            }
+            total_bytes = total_bytes.saturating_add(read_n);
+        }
+        Ok(total_bytes)
     }
 }
 

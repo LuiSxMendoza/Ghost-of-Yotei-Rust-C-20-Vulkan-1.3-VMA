@@ -101,6 +101,7 @@ add_custom_target(yotei_rust_core ALL
 add_executable(yotei_vk
   cpp/main.cpp
   cpp/abi-sys/abi_trampoline.cpp
+  cpp/abi-sys/guest_threads.cpp
   cpp/abi-sys/phase4_probes.cpp
   cpp/abi-sys/sysvec.cpp
   cpp/abi-sys/tls_context.cpp

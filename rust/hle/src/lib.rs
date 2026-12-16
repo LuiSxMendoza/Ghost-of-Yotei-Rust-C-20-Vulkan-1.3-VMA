@@ -7,6 +7,7 @@
 
 pub mod agc;
 pub mod agc_driver;
+pub mod ampr;
 pub mod dispatcher;
 pub mod guest_heap;
 pub mod kernel;
@@ -14,6 +15,7 @@ pub mod libc;
 pub mod libc_internal;
 pub mod psml;
 pub mod subsystems;
+pub mod sync;
 pub mod sysmodule;
 pub mod vfs;
 pub mod video_out;
@@ -256,7 +258,7 @@ mod tests {
     #[test]
     fn dispatcher_fase2_carga_tablas_y_despacha_nids_reales() {
         let mut disp = dispatcher::HleDispatcher::with_default_tables();
-        assert_eq!(disp.module_count(), 25);
+        assert_eq!(disp.module_count(), 26);
         assert_eq!(disp.module_nid_count("libSceAgc"), 71);
         assert_eq!(disp.module_nid_count("libSceAgcDriver"), 36);
         assert_eq!(disp.module_nid_count("libScePsml"), 13);
@@ -647,5 +649,321 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn fase7_sync_real_mutex_cond_rwlock_eflag_sema_equeue_y_sleep() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let engine = Arc::new(sync::SyncEngine::new());
+
+        // 1. Mutex Normal contendido entre 4 hilos reales.
+        let mtx_normal = engine.create_mutex(0x1000, sync::MutexKind::Normal);
+        let shared_counter = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for idx in 0..4u64 {
+            let eng = Arc::clone(&engine);
+            let m = Arc::clone(&mtx_normal);
+            let ctr = Arc::clone(&shared_counter);
+            let tid = 100 + idx;
+            handles.push(thread::spawn(move || {
+                for _ in 0..100 {
+                    assert_eq!(m.lock(tid, &eng, None), sync::SCE_OK);
+                    let cur = ctr.load(Ordering::Relaxed);
+                    ctr.store(cur + 1, Ordering::Relaxed);
+                    assert_eq!(m.unlock(tid), sync::SCE_OK);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("hilo mutex debe terminar");
+        }
+        assert_eq!(shared_counter.load(Ordering::SeqCst), 400);
+
+        // 2. Mutex Recursive, ErrorCheck y Adaptive (EDEADLK en auto-relock).
+        let mtx_rec = engine.create_mutex(0x1010, sync::MutexKind::Recursive);
+        assert_eq!(mtx_rec.lock(10, &engine, None), sync::SCE_OK);
+        assert_eq!(mtx_rec.lock(10, &engine, None), sync::SCE_OK);
+        assert_eq!(mtx_rec.try_lock(20), sync::SCE_KERNEL_ERROR_EBUSY);
+        assert_eq!(mtx_rec.unlock(10), sync::SCE_OK);
+        assert_eq!(mtx_rec.try_lock(20), sync::SCE_KERNEL_ERROR_EBUSY);
+        assert_eq!(mtx_rec.unlock(10), sync::SCE_OK);
+        assert_eq!(mtx_rec.try_lock(20), sync::SCE_OK);
+        assert_eq!(mtx_rec.unlock(20), sync::SCE_OK);
+
+        let mtx_adapt = engine.create_mutex(0x1020, sync::MutexKind::Adaptive);
+        assert_eq!(mtx_adapt.lock(11, &engine, None), sync::SCE_OK);
+        assert_eq!(
+            mtx_adapt.lock(11, &engine, None),
+            sync::SCE_KERNEL_ERROR_EDEADLK
+        );
+        assert_eq!(mtx_adapt.unlock(11), sync::SCE_OK);
+
+        let mtx_ec = engine.create_mutex(0x1030, sync::MutexKind::ErrorCheck);
+        assert_eq!(mtx_ec.lock(12, &engine, None), sync::SCE_OK);
+        assert_eq!(
+            mtx_ec.lock(12, &engine, None),
+            sync::SCE_KERNEL_ERROR_EDEADLK
+        );
+        assert_eq!(mtx_ec.unlock(99), sync::SCE_KERNEL_ERROR_EPERM);
+        assert_eq!(mtx_ec.unlock(12), sync::SCE_OK);
+
+        // 3. Condvar productor-consumidor entre hilos reales.
+        let cv_mtx = engine.create_mutex(0x2000, sync::MutexKind::Normal);
+        let cv = engine.create_cond(0x2010);
+        let ready = Arc::new(AtomicUsize::new(0));
+        let waiter = {
+            let eng = Arc::clone(&engine);
+            let m = Arc::clone(&cv_mtx);
+            let c = Arc::clone(&cv);
+            let r = Arc::clone(&ready);
+            thread::spawn(move || {
+                assert_eq!(m.lock(21, &eng, None), sync::SCE_OK);
+                while r.load(Ordering::Acquire) == 0 {
+                    assert_eq!(c.wait(&m, 21, &eng, None), sync::SCE_OK);
+                }
+                assert_eq!(m.unlock(21), sync::SCE_OK);
+            })
+        };
+        thread::sleep(Duration::from_millis(10));
+        assert_eq!(cv_mtx.lock(22, &engine, None), sync::SCE_OK);
+        ready.store(1, Ordering::Release);
+        cv.signal();
+        assert_eq!(cv_mtx.unlock(22), sync::SCE_OK);
+        waiter.join().expect("hilo condvar debe despertar");
+
+        // 4. RwLock: multiples lectores concurrentes y escritor exclusivo.
+        let rw = engine.create_rwlock(0x3000);
+        assert_eq!(rw.rdlock(31, &engine, None), sync::SCE_OK);
+        assert_eq!(rw.rdlock(32, &engine, None), sync::SCE_OK);
+        assert_eq!(rw.try_wrlock(33), sync::SCE_KERNEL_ERROR_EBUSY);
+        assert_eq!(rw.unlock(31), sync::SCE_OK);
+        assert_eq!(rw.unlock(32), sync::SCE_OK);
+        assert_eq!(rw.wrlock(33, &engine, None), sync::SCE_OK);
+        assert_eq!(rw.unlock(33), sync::SCE_OK);
+
+        // 5. EventFlag: espera AND con CLEAR_PAT entre hilos reales.
+        let ef_handle = engine.create_eflag(0);
+        let ef = engine.get_eflag(ef_handle).expect("eflag creado");
+        let ef_waiter = {
+            let eng = Arc::clone(&engine);
+            let ef_c = Arc::clone(&ef);
+            thread::spawn(move || {
+                let (rc, pat) = ef_c.wait(
+                    0x3,
+                    sync::EVF_WAITMODE_AND | sync::EVF_WAITMODE_CLEAR_PAT,
+                    &eng,
+                    Some(Instant::now() + Duration::from_secs(2)),
+                );
+                assert_eq!(rc, sync::SCE_OK);
+                assert_eq!(pat & 0x3, 0x3);
+            })
+        };
+        thread::sleep(Duration::from_millis(10));
+        assert_eq!(ef.set(0x1), sync::SCE_OK);
+        assert_eq!(ef.set(0x2), sync::SCE_OK);
+        ef_waiter.join().expect("eflag waiter debe completar");
+        assert_eq!(ef.poll(0x3, sync::EVF_WAITMODE_AND).0, sync::SCE_KERNEL_ERROR_EBUSY);
+
+        // 6. Semaforo: productor-consumidor.
+        let sem_handle = engine.create_sema(0, 4);
+        let sem = engine.get_sema(sem_handle).expect("sema creado");
+        let sem_waiter = {
+            let eng = Arc::clone(&engine);
+            let s = Arc::clone(&sem);
+            thread::spawn(move || {
+                assert_eq!(
+                    s.wait(2, &eng, Some(Instant::now() + Duration::from_secs(2))),
+                    sync::SCE_OK
+                );
+            })
+        };
+        thread::sleep(Duration::from_millis(10));
+        assert_eq!(sem.signal(2), sync::SCE_OK);
+        sem_waiter.join().expect("sema waiter debe completar");
+
+        // 7. Equeue + UserEvent: disparo y consumo de evento.
+        let eq_handle = engine.create_equeue();
+        let eq = engine.get_equeue(eq_handle).expect("equeue creado");
+        assert_eq!(eq.add_user_event(7), sync::SCE_OK);
+        let eq_waiter = {
+            let eng = Arc::clone(&engine);
+            let eq_c = Arc::clone(&eq);
+            thread::spawn(move || {
+                let (rc, evs) = eq_c.wait(4, &eng, Some(Instant::now() + Duration::from_secs(2)));
+                assert_eq!(rc, sync::SCE_OK);
+                assert_eq!(evs.len(), 1);
+                assert_eq!(evs[0].ident, 7);
+                assert_eq!(evs[0].udata, 0xDEAD_BEEF);
+            })
+        };
+        thread::sleep(Duration::from_millis(10));
+        assert_eq!(eq.trigger_user_event(7, 0xDEAD_BEEF), sync::SCE_OK);
+        eq_waiter.join().expect("equeue waiter debe recibir evento");
+
+        // 8. sleep_cooperative debe abortar rapido al activar `stop_requested`.
+        let t0 = Instant::now();
+        let sleeper = {
+            let eng = Arc::clone(&engine);
+            thread::spawn(move || eng.sleep_cooperative(Duration::from_secs(5)))
+        };
+        thread::sleep(Duration::from_millis(15));
+        engine.request_stop();
+        assert_eq!(sleeper.join().expect("sleeper debe terminar"), sync::SCE_OK);
+        assert!(t0.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn fase7_apr_y_ampr_lectura_solo_lectura() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "yotei_vk_apr_test_{}",
+            std::process::id()
+        ));
+        let sub_dir = tmp_root.join("cache_ps5");
+        std::fs::create_dir_all(&sub_dir).expect("crear dir temporal APR");
+        let sample_file = sub_dir.join("apr_sample.bin");
+        let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_APR_AMPR_OK";
+        std::fs::write(&sample_file, payload).expect("escribir archivo temporal APR");
+
+        disp.state.set_game_root_dir(tmp_root.clone());
+
+        // 1. sceKernelAprResolveFilepathsToIds con ruta relativa y prefijo `/app0/`.
+        let p1 = b"/app0/cache_ps5/apr_sample.bin\0";
+        let p2 = b"/app0/../escape.bin\0";
+        let path_ptrs: [u64; 2] = [p1.as_ptr() as usize as u64, p2.as_ptr() as usize as u64];
+        let mut ids: [u32; 2] = [0; 2];
+        let mut err_idx: u32 = 99;
+        let rc = disp.dispatch_nid(
+            "libkernel",
+            "WT-5NKy42fw",
+            &[
+                path_ptrs.as_ptr() as usize as u64,
+                1,
+                ids.as_mut_ptr() as usize as u64,
+                (&mut err_idx as *mut u32) as usize as u64,
+            ],
+        );
+        assert_eq!(rc.value, 0);
+        assert_ne!(ids[0], 0);
+        assert_eq!(err_idx, 0);
+
+        // Path traversal debe fallar con ENOENT.
+        let rc_esc = disp.dispatch_nid(
+            "libkernel",
+            "WT-5NKy42fw",
+            &[
+                unsafe { path_ptrs.as_ptr().add(1) } as usize as u64,
+                1,
+                unsafe { ids.as_mut_ptr().add(1) } as usize as u64,
+                (&mut err_idx as *mut u32) as usize as u64,
+            ],
+        );
+        assert_eq!(rc_esc.value, vfs::SCE_KERNEL_ERROR_ENOENT);
+
+        // 2. sceKernelAprGetFileStat devuelve tamano exacto del archivo.
+        let mut stat_buf = [0u8; 128];
+        let st_rc = disp.dispatch_nid(
+            "libkernel",
+            "ApkYaHb8Sek",
+            &[ids[0] as u64, stat_buf.as_mut_ptr() as usize as u64],
+        );
+        assert_eq!(st_rc.value, 0);
+        let st_size = u64::from_le_bytes(stat_buf[0x48..0x50].try_into().unwrap());
+        assert_eq!(st_size, payload.len() as u64);
+
+        // 3. Flujo libSceAmpr + sceKernelAprSubmitCommandBufferAndGetResult leyendo desde offset 10.
+        let cmd_buf_obj: u64 = 0x0000_5555_0000_1000;
+        let backing_buf: [u8; 256] = [0u8; 256];
+        let mut dst_buf = [0u8; 26];
+        let mut res_buf = [0xFFu32; 4];
+        let mut submit_id: u32 = 0;
+
+        assert_eq!(disp.dispatch_nid("libSceAmpr", "8aI7R7WaOlc", &[cmd_buf_obj]).value, 0);
+        assert_eq!(disp.dispatch_nid("libSceAmpr", "a8uLzYY--tM", &[cmd_buf_obj]).value, 0);
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAmpr",
+                "N-FSPA4S3nI",
+                &[cmd_buf_obj, backing_buf.as_ptr() as usize as u64, backing_buf.len() as u64],
+            )
+            .value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAmpr",
+                "mQ16-QdKv7k",
+                &[
+                    cmd_buf_obj,
+                    0,
+                    0,
+                    ids[0] as u64,
+                    dst_buf.as_mut_ptr() as usize as u64,
+                    dst_buf.len() as u64,
+                    10,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid("libSceAmpr", "gzndltBEzWc", &[cmd_buf_obj]).value,
+            1
+        );
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "ASoW5WE-UPo",
+                &[
+                    cmd_buf_obj,
+                    0,
+                    res_buf.as_mut_ptr() as usize as u64,
+                    (&mut submit_id as *mut u32) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_eq!(res_buf[0], 0);
+        assert_ne!(submit_id, 0);
+        assert_eq!(&dst_buf, &payload[10..36]);
+        assert_eq!(disp.dispatch_nid("libkernel", "26Y4A1h4q4g", &[submit_id as u64]).value, 0);
+        assert_eq!(disp.dispatch_nid("libSceAmpr", "Qs1xtplKo0U", &[cmd_buf_obj]).value, 0);
+        assert_eq!(disp.dispatch_nid("libSceAmpr", "GuchCTefuZw", &[cmd_buf_obj]).value, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn fase7_map_fixed_region_subrangos_16kib_y_range_writable() {
+        let mut heap = guest_heap::GuestAllocator::new();
+
+        // Reservamos un bloque de 256 KiB alineado a 64 KiB y mapeamos subrangos de 16 KiB encima.
+        let base = heap.map_region(256 * 1024, 0x1_0000);
+        assert_ne!(base, 0);
+        assert_eq!(base % 0x1_0000, 0);
+
+        for i in 0..8u64 {
+            let sub = base + i * 0x4000;
+            let mapped = heap.map_fixed_region(sub, 0x4000);
+            assert_eq!(mapped, sub);
+            assert!(guest_heap::ensure_guest_range_writable(sub, 0x4000));
+            unsafe {
+                std::ptr::write_volatile(sub as usize as *mut u64, 0xA500_0000 + i);
+                assert_eq!(
+                    std::ptr::read_volatile(sub as usize as *const u64),
+                    0xA500_0000 + i
+                );
+            }
+        }
+
+        // Direccion nula o no mapeada debe ser rechazada por ensure_guest_range_writable.
+        assert!(!guest_heap::ensure_guest_range_writable(0, 64));
+        assert!(!guest_heap::ensure_guest_range_writable(0x1000, 64));
     }
 }

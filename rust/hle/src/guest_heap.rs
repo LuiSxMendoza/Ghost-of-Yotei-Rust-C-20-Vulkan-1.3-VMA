@@ -24,7 +24,24 @@ use std::ptr;
 const MEM_COMMIT: u32 = 0x0000_1000;
 const MEM_RESERVE: u32 = 0x0000_2000;
 const MEM_RELEASE: u32 = 0x0000_8000;
+const MEM_FREE: u32 = 0x0001_0000;
+const MEM_PRIVATE: u32 = 0x0002_0000;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+#[cfg(windows)]
+#[repr(C)]
+struct MemoryBasicInformation {
+    base_address: *mut c_void,
+    allocation_base: *mut c_void,
+    allocation_protect: u32,
+    partition_id: u16,
+    _pad: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    mem_type: u32,
+}
 
 /// Tamano de cada arena de bloques pequenos/medianos (4 MiB).
 const ARENA_SIZE_BYTES: usize = 4 * 1024 * 1024;
@@ -44,6 +61,12 @@ extern "system" {
     ) -> *mut c_void;
 
     fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
+
+    fn VirtualQuery(
+        lp_address: *const c_void,
+        lp_buffer: *mut MemoryBasicInformation,
+        dw_length: usize,
+    ) -> usize;
 }
 
 /// Estadisticas del asignador de memoria invitada (`GuestHeap`).
@@ -89,9 +112,10 @@ pub struct GuestAllocator {
     pub stats: GuestHeapStats,
 }
 
-// Safety: `GuestAllocator` es propiedad exclusiva de `YoteiRuntime` y solo se accede
-// bajo la disciplina de propiedad de `YoteiRuntime`.
+// Safety: `GuestAllocator` gestiona memoria `VirtualAlloc` valida en el espacio
+// de direcciones del proceso y su acceso mutuo se serializa mediante `Mutex`.
 unsafe impl Send for GuestAllocator {}
+unsafe impl Sync for GuestAllocator {}
 
 impl Default for GuestAllocator {
     fn default() -> Self {
@@ -307,11 +331,12 @@ impl GuestAllocator {
     }
 
     /// Mapea memoria virtual en una direccion fija solicitada por el invitado
-    /// (por ejemplo `sceKernelBatchMap` en `0x10_0000_0000` para el heap de `libc.prx` LLE).
+    /// (por ejemplo `sceKernelBatchMap` en `0x10_0000_0000` o en subrangos de 16 KiB).
     ///
-    /// Si el tamano solicitado supera 64 MiB y el commit completo falla por cuota del SO,
-    /// reserva el rango completo (`MEM_RESERVE`) y compromete los primeros 64 MiB para
-    /// permitir que `sceLibcMspaceCreate` y el arranque inicial operen sin agotar RAM.
+    /// Gestiona correctamente subrangos dentro de bloques de 64 KiB ya reservados en
+    /// Windows: si la direccion cae en `MEM_RESERVE` hace `MEM_COMMIT` sin re-reservar;
+    /// si ya esta en `MEM_COMMIT` RW reutiliza el mapeo; si esta en `MEM_FREE` reserva
+    /// el bloque de 64 KiB y compromete el rango (hasta 1 GiB eager, o cabecera/cola).
     pub fn map_fixed_region(&mut self, requested_addr: u64, size: usize) -> u64 {
         if size == 0 {
             return 0;
@@ -322,85 +347,168 @@ impl GuestAllocator {
         if requested_addr == 0 {
             return self.map_region(aligned_size, 0x1_0000);
         }
-        let base_req = (requested_addr as usize) & !(0xFFFFusize);
-        let offset_in_gran = (requested_addr as usize) - base_req;
-        let Some(total_size) = align_up(aligned_size.saturating_add(offset_in_gran), PAGE_SIZE) else {
+        let req_page_start = (requested_addr as usize) & !(PAGE_SIZE - 1);
+        let req_end_raw = (requested_addr as usize).saturating_add(size);
+        let Some(req_page_end) = align_up(req_end_raw, PAGE_SIZE) else {
             return 0;
         };
-
-        #[cfg(windows)]
-        let raw_base: *mut u8 = unsafe {
-            // En Windows, `MEM_COMMIT` en `PAGE_READWRITE` es lazy en paginas fisicas:
-            // solo consume RAM por cada pagina realmente tocada. Permitimos commit
-            // completo hasta 1 GiB (suficiente para el mspace principal de ~620 MiB
-            // de `libc.prx` LLE); por encima de 1 GiB comprometemos cabecera y cola.
-            let max_eager_commit: usize = 1024 * 1024 * 1024;
-            if total_size <= max_eager_commit {
-                VirtualAlloc(
-                    base_req as *mut c_void,
-                    total_size,
-                    MEM_RESERVE | MEM_COMMIT,
-                    PAGE_READWRITE,
-                )
-                .cast::<u8>()
-            } else {
-                let reserved = VirtualAlloc(
-                    base_req as *mut c_void,
-                    total_size,
-                    MEM_RESERVE,
-                    PAGE_READWRITE,
-                );
-                if reserved.is_null() {
-                    ptr::null_mut()
-                } else {
-                    let head_commit = (64 * 1024 * 1024).min(total_size);
-                    let tail_commit = (4 * 1024 * 1024).min(total_size.saturating_sub(head_commit));
-                    let head_ok = !VirtualAlloc(
-                        reserved,
-                        head_commit,
-                        MEM_COMMIT,
-                        PAGE_READWRITE,
-                    )
-                    .is_null();
-                    let tail_ok = if tail_commit > 0 {
-                        let tail_ptr = reserved.cast::<u8>().add(total_size - tail_commit);
-                        !VirtualAlloc(
-                            tail_ptr.cast::<c_void>(),
-                            tail_commit,
-                            MEM_COMMIT,
-                            PAGE_READWRITE,
-                        )
-                        .is_null()
-                    } else {
-                        true
-                    };
-                    if !head_ok || !tail_ok {
-                        let _ = VirtualFree(reserved, 0, MEM_RELEASE);
-                        ptr::null_mut()
-                    } else {
-                        reserved.cast::<u8>()
-                    }
-                }
-            }
-        };
-
-        #[cfg(not(windows))]
-        let raw_base: *mut u8 = ptr::null_mut();
-
-        if raw_base.is_null() {
+        let span = req_page_end.saturating_sub(req_page_start);
+        if span == 0 {
             return 0;
         }
-        let raw_addr = raw_base as usize;
-        self.stats.mmap_count = self.stats.mmap_count.saturating_add(1);
-        self.record_alloc(
-            requested_addr,
-            total_size.min(64 * 1024 * 1024),
-            0x1_0000,
-            true,
-            raw_addr,
-            total_size,
-        );
-        requested_addr
+
+        #[cfg(windows)]
+        {
+            let mut cur = req_page_start;
+            let mut newly_reserved = false;
+            let mut first_raw_base: usize = 0;
+            let mut first_raw_size: usize = 0;
+            while cur < req_page_end {
+                let mut mbi: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+                let q = unsafe {
+                    VirtualQuery(
+                        cur as *const c_void,
+                        &mut mbi,
+                        std::mem::size_of::<MemoryBasicInformation>(),
+                    )
+                };
+                if q == 0 {
+                    return 0;
+                }
+                let region_start = mbi.base_address as usize;
+                let region_end = region_start.saturating_add(mbi.region_size);
+                let seg_end = req_page_end.min(region_end);
+                let seg_len = seg_end.saturating_sub(cur);
+                if seg_len == 0 {
+                    break;
+                }
+
+                if mbi.state == MEM_COMMIT {
+                    // Ya comprometida: verificar que es RW y continuar.
+                    let prot = mbi.protect & 0xFF;
+                    if prot != PAGE_READWRITE && prot != PAGE_EXECUTE_READWRITE {
+                        return 0;
+                    }
+                } else if mbi.state == MEM_RESERVE {
+                    // Bloque de 64 KiB ya reservado: solo comprometer el subrango solicitado.
+                    let max_eager_commit: usize = 1024 * 1024 * 1024;
+                    if seg_len <= max_eager_commit {
+                        let p = unsafe {
+                            VirtualAlloc(cur as *mut c_void, seg_len, MEM_COMMIT, PAGE_READWRITE)
+                        };
+                        if p.is_null() {
+                            return 0;
+                        }
+                    } else {
+                        let head = (64 * 1024 * 1024).min(seg_len);
+                        let p = unsafe {
+                            VirtualAlloc(cur as *mut c_void, head, MEM_COMMIT, PAGE_READWRITE)
+                        };
+                        if p.is_null() {
+                            return 0;
+                        }
+                    }
+                } else if mbi.state == MEM_FREE {
+                    let base_64k = cur & !(0xFFFFusize);
+                    let end_64k = align_up(seg_end, 0x1_0000).unwrap_or(seg_end).min(region_end);
+                    let reserve_len = end_64k.saturating_sub(base_64k);
+                    if reserve_len == 0 {
+                        return 0;
+                    }
+                    let max_eager_commit: usize = 1024 * 1024 * 1024;
+                    let raw = unsafe {
+                        if reserve_len <= max_eager_commit {
+                            VirtualAlloc(
+                                base_64k as *mut c_void,
+                                reserve_len,
+                                MEM_RESERVE | MEM_COMMIT,
+                                PAGE_READWRITE,
+                            )
+                        } else {
+                            let reserved = VirtualAlloc(
+                                base_64k as *mut c_void,
+                                reserve_len,
+                                MEM_RESERVE,
+                                PAGE_READWRITE,
+                            );
+                            if reserved.is_null() {
+                                ptr::null_mut()
+                            } else {
+                                let head_commit = (64 * 1024 * 1024).min(reserve_len);
+                                let tail_commit = (4 * 1024 * 1024)
+                                    .min(reserve_len.saturating_sub(head_commit));
+                                let head_ok = !VirtualAlloc(
+                                    reserved,
+                                    head_commit,
+                                    MEM_COMMIT,
+                                    PAGE_READWRITE,
+                                )
+                                .is_null();
+                                let tail_ok = if tail_commit > 0 {
+                                    let tail_ptr =
+                                        reserved.cast::<u8>().add(reserve_len - tail_commit);
+                                    !VirtualAlloc(
+                                        tail_ptr.cast::<c_void>(),
+                                        tail_commit,
+                                        MEM_COMMIT,
+                                        PAGE_READWRITE,
+                                    )
+                                    .is_null()
+                                } else {
+                                    true
+                                };
+                                if !head_ok || !tail_ok {
+                                    let _ = VirtualFree(reserved, 0, MEM_RELEASE);
+                                    ptr::null_mut()
+                                } else {
+                                    reserved
+                                }
+                            }
+                        }
+                    };
+                    if raw.is_null() {
+                        return 0;
+                    }
+                    if !newly_reserved {
+                        newly_reserved = true;
+                        first_raw_base = raw as usize;
+                        first_raw_size = reserve_len;
+                    } else {
+                        // Registrar bloques adicionales reservados para liberarlos en Drop sin colisionar claves.
+                        self.record_alloc(
+                            raw as usize as u64,
+                            reserve_len.min(64 * 1024 * 1024),
+                            0x1_0000,
+                            true,
+                            raw as usize,
+                            reserve_len,
+                        );
+                    }
+                } else {
+                    return 0;
+                }
+                cur = seg_end;
+            }
+
+            self.stats.mmap_count = self.stats.mmap_count.saturating_add(1);
+            if newly_reserved {
+                self.record_alloc(
+                    first_raw_base as u64,
+                    first_raw_size.min(64 * 1024 * 1024),
+                    0x1_0000,
+                    true,
+                    first_raw_base,
+                    first_raw_size,
+                );
+            }
+            requested_addr
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (requested_addr, span);
+            0
+        }
     }
 
     fn alloc_direct(&mut self, size: usize, align: usize, is_mmap: bool) -> u64 {
@@ -560,6 +668,74 @@ impl GuestAllocator {
         let aligned = (self.next_direct_phys_offset + a - 1) & !(a - 1);
         self.next_direct_phys_offset = aligned.saturating_add(len.max(0x1_0000));
         aligned
+    }
+}
+
+/// Verifica en Windows que todo el rango `[addr, addr + len)` es escribible (y si alguna
+/// subpagina esta en `MEM_RESERVE` privada `PAGE_READWRITE`, la compromete de forma segura).
+/// Evita cualquier Access Violation dentro de Rust mientras se retiene `Mutex<HleDispatcher>`.
+pub fn ensure_guest_range_writable(addr: u64, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if addr < 0x10000 || addr >= 0x0000_7FFF_FFFF_0000 {
+        return false;
+    }
+    let Some(end) = (addr as usize).checked_add(len) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        let mut cur = addr as usize;
+        while cur < end {
+            let mut mbi: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+            let q = unsafe {
+                VirtualQuery(
+                    cur as *const c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MemoryBasicInformation>(),
+                )
+            };
+            if q == 0 {
+                return false;
+            }
+            let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
+            let seg_end = end.min(region_end);
+            if seg_end <= cur {
+                return false;
+            }
+            if mbi.state == MEM_COMMIT {
+                let prot = mbi.protect & 0xFF;
+                if prot != PAGE_READWRITE && prot != PAGE_EXECUTE_READWRITE {
+                    return false;
+                }
+            } else if mbi.state == MEM_RESERVE
+                && mbi.mem_type == MEM_PRIVATE
+                && (mbi.allocation_protect & 0xFF) == PAGE_READWRITE
+            {
+                let page_start = cur & !(PAGE_SIZE - 1);
+                let page_end = align_up(seg_end, PAGE_SIZE).unwrap_or(seg_end).min(region_end);
+                let commit_len = page_end.saturating_sub(page_start);
+                if commit_len == 0 {
+                    return false;
+                }
+                let p = unsafe {
+                    VirtualAlloc(page_start as *mut c_void, commit_len, MEM_COMMIT, PAGE_READWRITE)
+                };
+                if p.is_null() {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            cur = seg_end;
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = end;
+        true
     }
 }
 

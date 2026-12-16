@@ -1,4 +1,5 @@
 #include "sysvec.hpp"
+#include "tls_context.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -13,7 +14,6 @@
 namespace yotei::abi {
 namespace {
 
-// Constantes POSIX/FreeBSD usadas por la tabla `sysvec`:
 constexpr std::uint64_t kProtRead = 0x1;
 constexpr std::uint64_t kProtWrite = 0x2;
 constexpr std::uint64_t kProtExec = 0x4;
@@ -23,6 +23,9 @@ constexpr std::uint64_t kAmd64SetFsbase = 129;
 
 constexpr std::uint64_t kErrInval = 22;
 constexpr std::uint64_t kErrNomem = 12;
+
+// Override por hilo para `sysarch(AMD64_SET_FSBASE)` cuando no existe `TlsContext`.
+thread_local std::uint64_t g_thread_fs_base_override = 0;
 
 DWORD prot_to_win32(std::uint64_t prot) noexcept {
     const bool r = (prot & kProtRead) != 0;
@@ -63,6 +66,7 @@ SysvecState::~SysvecState() {
 }
 
 void SysvecState::release_all_mappings() noexcept {
+    std::lock_guard<std::mutex> lock(mappings_mutex);
     for (auto& reg : mapped_regions) {
         if (reg.base != nullptr) {
             VirtualFree(reg.base, 0, MEM_RELEASE);
@@ -79,7 +83,9 @@ const char* ps5_syscall_name(std::uint64_t num) noexcept {
         case ps5_syscall::kMprotect: return "mprotect";
         case ps5_syscall::kSysarch: return "sysarch";
         case ps5_syscall::kClockGettime: return "clock_gettime";
+        case ps5_syscall::kNanosleep: return "nanosleep";
         case ps5_syscall::kIssetugid: return "issetugid";
+        case ps5_syscall::kSchedYield: return "sched_yield";
         case ps5_syscall::kSigprocmask: return "sigprocmask";
         case ps5_syscall::kThrSelf: return "thr_self";
         case ps5_syscall::kMmap: return "mmap";
@@ -92,17 +98,13 @@ bool dispatch_ps5_sysvec(
     std::uint64_t& out_ret,
     bool& out_carry_error,
     void* user_ctx) {
-    // Tabla `sysvec` PS5/FreeBSD amd64:
-    // Traduce los numeros de syscall de FreeBSD a operaciones seguras sobre
-    // Win32/estado del proceso invitado sin ejecutar nunca la instruccion
-    // `syscall` nativa de Windows.
     auto* state = static_cast<SysvecState*>(user_ctx);
     out_ret = 0;
     out_carry_error = false;
 
     if (state != nullptr) {
-        state->total_syscalls += 1;
-        state->last_num = regs.num;
+        state->total_syscalls.fetch_add(1, std::memory_order_relaxed);
+        state->last_num.store(regs.num, std::memory_order_relaxed);
     }
 
     bool known = true;
@@ -113,15 +115,45 @@ bool dispatch_ps5_sysvec(
         }
 
         case ps5_syscall::kIssetugid: {
-            // Proceso normal sin privilegios elevados.
+            out_ret = 0;
+            break;
+        }
+
+        case ps5_syscall::kSchedYield: {
+            SwitchToThread();
+            out_ret = 0;
+            break;
+        }
+
+        case ps5_syscall::kNanosleep: {
+            // Sleep acotado para no bloquear hilos en sysvec.
+            const std::uint64_t rqtp = regs.args[0];
+            DWORD sleep_ms = 1;
+            if (rqtp != 0 && is_writable_range(rqtp, 16)) {
+                const auto* ts = reinterpret_cast<const std::int64_t*>(rqtp);
+                const std::int64_t sec = ts[0] > 0 ? ts[0] : 0;
+                const std::int64_t nsec = ts[1] > 0 ? ts[1] : 0;
+                const std::uint64_t total_ms =
+                    static_cast<std::uint64_t>(sec) * 1000ULL +
+                    static_cast<std::uint64_t>(nsec) / 1000000ULL;
+                sleep_ms = static_cast<DWORD>(total_ms > 10 ? 10 : total_ms);
+            }
+            if (sleep_ms > 0) {
+                Sleep(sleep_ms);
+            } else {
+                SwitchToThread();
+            }
             out_ret = 0;
             break;
         }
 
         case ps5_syscall::kThrSelf: {
-            // int thr_self(long* id) -> escribe el TID sintetico en *args[0].
+            // int thr_self(long* id) -> prioriza el `guest_tid` del hilo actual en `VehGuard`.
             const std::uint64_t out_ptr = regs.args[0];
-            const std::uint64_t tid = (state != nullptr) ? state->tid : 0x5053350000000001ULL;
+            std::uint64_t tid = VehGuard::current_guest_tid();
+            if (tid == 0) {
+                tid = (state != nullptr) ? state->tid : TlsContext::kDefaultThreadSelf;
+            }
             if (out_ptr != 0 && is_writable_range(out_ptr, sizeof(std::uint64_t))) {
                 std::memcpy(reinterpret_cast<void*>(out_ptr), &tid, sizeof(tid));
             }
@@ -130,14 +162,12 @@ bool dispatch_ps5_sysvec(
         }
 
         case ps5_syscall::kClockGettime: {
-            // int clock_gettime(clockid_t clk, struct timespec* tp)
             const std::uint64_t clock_id = regs.args[0];
             const std::uint64_t tp_addr = regs.args[1];
             if (tp_addr != 0 && is_writable_range(tp_addr, 16)) {
                 std::int64_t sec = 0;
                 std::int64_t nsec = 0;
                 if (clock_id == 0) {
-                    // CLOCK_REALTIME -> FILETIME (100 ns desde 1601) a epoca Unix (1970).
                     FILETIME ft{};
                     GetSystemTimeAsFileTime(&ft);
                     const std::uint64_t ticks =
@@ -148,7 +178,6 @@ bool dispatch_ps5_sysvec(
                     sec = static_cast<std::int64_t>(unix100ns / 10000000ULL);
                     nsec = static_cast<std::int64_t>((unix100ns % 10000000ULL) * 100ULL);
                 } else {
-                    // CLOCK_MONOTONIC / CLOCK_PROCTIME -> QPC.
                     LARGE_INTEGER freq{};
                     LARGE_INTEGER counter{};
                     QueryPerformanceFrequency(&freq);
@@ -168,20 +197,28 @@ bool dispatch_ps5_sysvec(
         }
 
         case ps5_syscall::kSysarch: {
-            // int sysarch(int op, void* parms): gestiona AMD64_GET_FSBASE / SET_FSBASE.
+            // int sysarch(int op, void* parms): usa `TlsContext` del hilo actual para FSBASE.
             const std::uint64_t op = regs.args[0];
             const std::uint64_t parm_ptr = regs.args[1];
             if (op == kAmd64GetFsbase) {
-                const std::uint64_t base = (state != nullptr) ? state->fs_base : 0;
+                std::uint64_t base = 0;
+                if (g_thread_fs_base_override != 0) {
+                    base = g_thread_fs_base_override;
+                } else if (TlsContext* tls = VehGuard::current_thread_tls(); tls != nullptr && tls->is_initialized()) {
+                    base = tls->tcb_address();
+                } else if (state != nullptr) {
+                    base = state->fs_base;
+                }
                 if (parm_ptr != 0 && is_writable_range(parm_ptr, sizeof(std::uint64_t))) {
                     std::memcpy(reinterpret_cast<void*>(parm_ptr), &base, sizeof(base));
                 }
                 out_ret = 0;
             } else if (op == kAmd64SetFsbase) {
-                if (state != nullptr && parm_ptr != 0) {
+                if (parm_ptr != 0 && is_writable_range(parm_ptr, sizeof(std::uint64_t))) {
                     std::uint64_t new_base = 0;
-                    if (is_writable_range(parm_ptr, sizeof(std::uint64_t))) {
-                        std::memcpy(&new_base, reinterpret_cast<const void*>(parm_ptr), sizeof(new_base));
+                    std::memcpy(&new_base, reinterpret_cast<const void*>(parm_ptr), sizeof(new_base));
+                    g_thread_fs_base_override = new_base;
+                    if (state != nullptr && VehGuard::current_thread_tls() == nullptr) {
                         state->fs_base = new_base;
                     }
                 }
@@ -193,7 +230,6 @@ bool dispatch_ps5_sysvec(
         }
 
         case ps5_syscall::kMmap: {
-            // void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off)
             const std::uint64_t raw_len = regs.args[1];
             const std::uint64_t prot = regs.args[2];
             if (raw_len == 0) {
@@ -211,6 +247,7 @@ bool dispatch_ps5_sysvec(
                 break;
             }
             if (state != nullptr) {
+                std::lock_guard<std::mutex> lock(state->mappings_mutex);
                 state->mapped_regions.push_back(SysvecState::MappedRegion{mem, aligned_len});
             }
             out_ret = reinterpret_cast<std::uint64_t>(mem);
@@ -218,9 +255,9 @@ bool dispatch_ps5_sysvec(
         }
 
         case ps5_syscall::kMunmap: {
-            // int munmap(void* addr, size_t len)
             void* addr = reinterpret_cast<void*>(regs.args[0]);
             if (state != nullptr && addr != nullptr) {
+                std::lock_guard<std::mutex> lock(state->mappings_mutex);
                 for (auto it = state->mapped_regions.begin(); it != state->mapped_regions.end(); ++it) {
                     if (it->base == addr) {
                         VirtualFree(it->base, 0, MEM_RELEASE);
@@ -234,7 +271,6 @@ bool dispatch_ps5_sysvec(
         }
 
         case ps5_syscall::kMprotect: {
-            // int mprotect(void* addr, size_t len, int prot)
             void* addr = reinterpret_cast<void*>(regs.args[0]);
             const std::size_t len = static_cast<std::size_t>(regs.args[1]);
             const std::uint64_t prot = regs.args[2];
@@ -250,7 +286,6 @@ bool dispatch_ps5_sysvec(
         }
 
         case ps5_syscall::kSigprocmask: {
-            // int sigprocmask(int how, const sigset_t* set, sigset_t* oset)
             const std::uint64_t oset_addr = regs.args[2];
             if (oset_addr != 0 && is_writable_range(oset_addr, 16)) {
                 std::memset(reinterpret_cast<void*>(oset_addr), 0, 16);
@@ -268,11 +303,11 @@ bool dispatch_ps5_sysvec(
 
     if (state != nullptr) {
         if (known) {
-            state->known_syscalls += 1;
+            state->known_syscalls.fetch_add(1, std::memory_order_relaxed);
         } else {
-            state->unknown_syscalls += 1;
+            state->unknown_syscalls.fetch_add(1, std::memory_order_relaxed);
         }
-        state->last_ret = out_ret;
+        state->last_ret.store(out_ret, std::memory_order_relaxed);
     }
     return true;
 }

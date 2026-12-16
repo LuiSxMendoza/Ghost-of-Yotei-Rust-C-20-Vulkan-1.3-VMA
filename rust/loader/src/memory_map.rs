@@ -269,6 +269,12 @@ pub struct MappedImage {
     pub stats: MemoryMapStats,
 }
 
+// Safety: una vez mapeada y relocalizada, `MappedImage` solo expone lectura de
+// metadatos y direcciones ejecutables estables hasta que todos los hilos invitados
+// hayan terminado (`shutdown_and_join_all`) y el runtime se destruya.
+unsafe impl Send for MappedImage {}
+unsafe impl Sync for MappedImage {}
+
 /// Segmento `PT_LOAD` mapeado en memoria virtual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadSegmentInfo {

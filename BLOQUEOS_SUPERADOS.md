@@ -21,6 +21,8 @@
 | [BLK-011](#blk-011) | 2026-12-16 | HLE `libkernel` + ABI `libc.prx` LLE | `ScePthreadMutex*` devolvía handle entero (`0x1`) y `libc.prx` LLE accedía a `[mutex + 0x20]` | (Fase 5) |
 | [BLK-012](#blk-012) | 2026-12-16 | Forense HLE + `libSceAgc` | Traza cortada en `1.024` entradas y AV convergente en `rip_offset=0x16cbf19` (`RAX=0x0`) por `libSceAgc::2JtWUUiYBXs` | (Fase 6) |
 | [BLK-013](#blk-013) | 2026-12-16 | `libSceAgc` + VFS `/app0/` + Subsistemas `libSce*` | AV convergente en `rip_offset=0x16b4e19` (`[rax+0x10]`/`[rax+0x44]`) por `libSceAgc::f3dg2CSgRKY` y falta de VFS solo lectura | (Fase 6) |
+| [BLK-014](#blk-014) | 2026-12-16 | Multihilo Win32 + `SyncEngine` + `VehGuard` | Bucle sin espera en `Equeue`, auto-deadlock en `MutexKind::Adaptive` (`0x16818d3`) y spinlock sin HLE bajo `--timeout-ms` | (Fase 7) |
+| [BLK-015](#blk-015) | 2026-12-16 | HLE APR / `libSceAmpr` + `GuestAllocator` | Deadlock AV bajo `Mutex<HleDispatcher>` en `sceKernelAprWaitCommandBuffer` y subrangos de `16 KiB` en `sceKernelBatchMap` | (Fase 7) |
 
 ---
 
@@ -181,3 +183,27 @@
 - **Solución:** implementado `hle_agc_create_shader` en `rust/hle/src/agc.rs` (alojando `Shader` de `256 B` en `GuestAllocator` con `header` en `+0x00`, `code` en `+0x10` y tamaño `256` en `+0x44`), `sceAgcDriverRegisterOwner`, el VFS estrictamente solo lectura `rust/hle/src/vfs.rs` (conectado a `libc` y `libkernel`, rechazando escrituras con `EROFS`), `snprintf`/`sprintf`, `libSceSysmodule` con tabla real `loaded_sysmodules`, y `13` módulos en `rust/hle/src/subsystems.rs`.
 - **Archivos afectados:** `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`, `rust/hle/src/vfs.rs`, `rust/hle/src/libc.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/sysmodule.rs`, `rust/hle/src/subsystems.rs`, `rust/hle/src/lib.rs`, `rust/ffi/src/lib.rs`.
 - **Verificación:** `cargo test --workspace` (`40/40`), `0` fallbacks genéricos en ambos modos, `577` shaders AGC creados, `5.736.808 B` leídos de `/app0/` en modo HLE (`writes_rejected=0`) y `--boot-probe --lle-libc --max-hle-calls 16384` alcanza parada limpia por bucle `sceKernelUsleep` en `offset 0x109c3ba` sin crashes (`24` `scePthreadCreate`, `209` `FS:` emulados).
+
+### [BLK-014] Bucle sin espera en `Equeue`, auto-deadlock en `MutexKind::Adaptive` y spinlock puro bajo `--timeout-ms`
+
+- **ID:** `BLK-014`
+- **Fecha:** 2026-12-16
+- **Categoría:** Multihilo Win32 + `SyncEngine` + `VehGuard`
+- **Commit:** (Fase 7, en curso)
+- **Síntoma:** al activar los 24 hilos Win32 reales en `--boot-probe --lle-libc --threads`, dos trabajadores (`tid 0x17/0x18`) consumían 11.427 despachos en `sceKernelWaitEqueue` sin bloquearse; tras respaldar `Equeue`, el hilo principal se auto-bloqueaba en un `MutexKind::Adaptive` (`0x16818d3`); y tras corregir `Adaptive`, el proceso quedaba al 100% de CPU en un bucle de `libc.prx` (`offset_libc=0x3a8d4`) sin volver a entrar a HLE ni respetar `--timeout-ms`.
+- **Causa raíz:** (1) `sceKernelWaitEqueue` devolvía inmediatamente en vez de esperar en el SO; (2) el motor usa un contador propio de reentrada sobre `MutexKind::Adaptive` (`raw_type=4`) esperando `SCE_KERNEL_ERROR_EDEADLK` inmediato ante auto-relock del mismo hilo; (3) el `--timeout-ms` solo se evaluaba al entrar en HLE, por lo que un bucle puro en código invitado (`libc.prx+0x3a8d4`, provocado tras un fallo de stubs `sceKernelApr*`) no se interrumpía.
+- **Solución:** implementado `GuestEqueue` bloqueante real en `rust/hle/src/sync.rs` (espera fuera de `Mutex<HleDispatcher>` con rebanadas de 5 ms), tratado `MutexKind::Adaptive` con `EDEADLK` inmediato en auto-relock del mismo hilo, y añadido un watchdog cooperativo Win32 en `VehGuard` (`try_force_cooperative_stop_thread`) que solo redirige el contexto de un hilo si su `RIP` cae dentro de rangos registrados de código invitado puro.
+- **Archivos afectados:** `rust/hle/src/sync.rs`, `rust/hle/src/kernel.rs`, `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/guest_threads.cpp`, `cpp/abi-sys/phase4_probes.cpp`.
+- **Verificación:** `--boot-probe --lle-libc --max-hle-calls 16384 --timeout-ms 2000` lanza los 24 hilos Win32 reales (`fallos=0`), `FaWorkerIo1` despierta y supera `sceKernelUsleep(1000)` (`0x109c3ba`) en 1 solo sleep (`5.199` despachos, 100 NIDs únicos), y el watchdog captura con precisión `libc.prx+0x3a8d4` permitiendo identificar los stubs faltantes `sceKernelApr*`.
+
+### [BLK-015] Deadlock por AV bajo `Mutex<HleDispatcher>` en `sceKernelAprWaitCommandBuffer` y subrangos de `16 KiB` en `sceKernelBatchMap`
+
+- **ID:** `BLK-015`
+- **Fecha:** 2026-12-16
+- **Categoría:** HLE APR / `libSceAmpr` + `GuestAllocator` + `VehGuard`
+- **Commit:** (Fase 7)
+- **Síntoma:** (a) Tras registrar los 14 NIDs de `sceKernelApr*`, la sonda se congelaba permanentemente en el despacho `#5164..#5165` ignorando `--timeout-ms`. (b) Tras resolver `libSceAmpr` y habilitar lecturas reales solo lectura desde `/app0/`, el motor avanzó leyendo `25,3 MB` pero volvió a congelarse entre `#8975` y `#8990` justo después de `sceKernelBatchMap` (`#8943`, 20 entradas).
+- **Causa raíz:** (a) `hle_apr_wait_command_buffer` escribía en `args[1]` (`RSI` basura) pese a que `sceKernelAprWaitCommandBuffer(SceAprSubmitId id)` solo recibe 1 argumento; el Access Violation dentro de Rust ocurría manteniendo `Mutex<HleDispatcher>`, y `VehGuard::restore_to_host` saltaba sin ejecutar `Drop` del lock, dejando el mutex permanentemente bloqueado. (b) `GuestAllocator::map_fixed_region` intentaba `VirtualAlloc(MEM_RESERVE | MEM_COMMIT)` sobre bloques de `64 KiB` ya reservados al recibir entradas de `16 KiB` en `sceKernelBatchMap`, fallando y provocando que `apr_cmdbuf_execute` escribiera en memoria sin commitear bajo `Mutex<HleDispatcher>`.
+- **Solución:** (a) `hle_apr_wait_command_buffer` deja de desreferenciar `args[1]`. (b) `GuestAllocator::map_fixed_region` usa `VirtualQuery` por subrango (`MEM_COMMIT` reutilizado, `MEM_RESERVE` comprometido, `MEM_FREE` reservado+comprometido) y se añade `ensure_guest_range_writable` para validar/comprometer el rango destino antes de cualquier escritura en `apr_cmdbuf_execute` y salidas `sceKernelAprSubmitCommandBuffer*`.
+- **Archivos afectados:** `rust/hle/src/kernel.rs`, `rust/hle/src/vfs.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/guest_heap.rs`, `cpp/abi-sys/phase4_probes.cpp`.
+- **Verificación:** `cargo test --workspace` (`43/43`, 0 warnings) y `--boot-probe --lle-libc --threads --max-hle-calls 16384 --timeout-ms 3000` completan sin bloqueos (`12.014` despachos, `33` hilos Win32 reales con `fallos=0`, `14` archivos / `26.905.706 B` leídos en modo solo lectura hasta `/app0/sounds/scream/_generated/buss_config.bus`, `1.482` shaders AGC, nueva frontera limpia `offset=0x16c2884`, `BOOT PROBE OK`).

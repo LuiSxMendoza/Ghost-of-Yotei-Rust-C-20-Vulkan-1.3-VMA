@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <winternl.h>
 
+#include <array>
 #include <cstring>
 #include <vector>
 
@@ -20,7 +21,88 @@ extern "C" __declspec(dllimport) void __stdcall RtlRestoreContext(
 
 namespace yotei::abi {
 
+// Bloque de estado de recuperacion compatible con el thunk x64 emitido en tiempo de carga.
+// Offsets fijos (verificados con static_assert) para restaurar registros no volatiles Win64
+// directamente sobre `PCONTEXT` dentro del VEH.
+struct alignas(16) VehGuard::RecoveryState {
+    std::uint64_t active = 0;       // +0x00
+    std::uint64_t rip = 0;          // +0x08
+    std::uint64_t rsp = 0;          // +0x10
+    std::uint64_t rbp = 0;          // +0x18
+    std::uint64_t rbx = 0;          // +0x20
+    std::uint64_t rdi = 0;          // +0x28
+    std::uint64_t rsi = 0;          // +0x30
+    std::uint64_t r12 = 0;          // +0x38
+    std::uint64_t r13 = 0;          // +0x40
+    std::uint64_t r14 = 0;          // +0x48
+    std::uint64_t r15 = 0;          // +0x50
+    std::uint64_t out_result = 0;   // +0x58
+};
+
+static_assert(offsetof(VehGuard::RecoveryState, active) == 0x00);
+static_assert(offsetof(VehGuard::RecoveryState, rip) == 0x08);
+static_assert(offsetof(VehGuard::RecoveryState, rsp) == 0x10);
+static_assert(offsetof(VehGuard::RecoveryState, rbp) == 0x18);
+static_assert(offsetof(VehGuard::RecoveryState, rbx) == 0x20);
+static_assert(offsetof(VehGuard::RecoveryState, rdi) == 0x28);
+static_assert(offsetof(VehGuard::RecoveryState, rsi) == 0x30);
+static_assert(offsetof(VehGuard::RecoveryState, r12) == 0x38);
+static_assert(offsetof(VehGuard::RecoveryState, r13) == 0x40);
+static_assert(offsetof(VehGuard::RecoveryState, r14) == 0x48);
+static_assert(offsetof(VehGuard::RecoveryState, r15) == 0x50);
+static_assert(offsetof(VehGuard::RecoveryState, out_result) == 0x58);
+
+// Estado privado por hilo invitado vinculado a una variable `thread_local`.
+// Permite compartir un UNICO `AddVectoredExceptionHandler` para todo el proceso
+// aislando completamente el `TlsContext`, el `RecoveryState`, el `guest_tid` y el
+// `VehFaultReport` de cada hilo (principal y trabajadores).
+struct alignas(16) VehGuard::GuestThreadVehState {
+    VehGuard* guard = nullptr;
+    TlsContext* tls = nullptr;
+    std::uint64_t guest_tid = 0;
+    std::uint32_t win32_tid = 0;
+    bool is_worker = false;
+    RecoveryState recovery{};
+    VehFaultReport report{};
+    std::uint64_t pending_guest_return_addr = 0;
+    std::uint64_t pending_guest_args[6] = {};
+    bool pending_guest_args_valid = false;
+    std::uint64_t pending_guest_rsp = 0;
+    std::uint64_t pending_thread_exit_value = 0;
+};
+
 namespace {
+
+// Estado `thread_local` del hilo invitado actual.
+// Los hilos ajenos (driver Vulkan, hilos Win32 del SO) mantienen `nullptr`,
+// por lo que el VEH devuelve `EXCEPTION_CONTINUE_SEARCH` de inmediato sin interferir.
+thread_local VehGuard::GuestThreadVehState* g_thread_veh_state = nullptr;
+
+// Pequeño anillo protegido por `demand_commit_mutex_` con las ultimas regiones de
+// 64 KiB recien comprometidas bajo demanda. Si dos hilos acceden a la vez a la
+// misma pagina `MEM_RESERVE`, el segundo hilo puede ver ya `MEM_COMMIT` al entrar
+// al mutex; reconocer el chunk recien comprometido evita falsos Access Violation.
+struct RecentDemandCommits {
+    static constexpr std::size_t kCap = 32;
+    std::array<std::uintptr_t, kCap> chunks{};
+    std::size_t next_idx = 0;
+
+    void record(std::uintptr_t chunk_base) noexcept {
+        chunks[next_idx] = chunk_base;
+        next_idx = (next_idx + 1) % kCap;
+    }
+
+    bool contains(std::uintptr_t chunk_base) const noexcept {
+        for (std::uintptr_t c : chunks) {
+            if (c == chunk_base && c != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+RecentDemandCommits g_recent_demand_commits{};
 
 // Comprueba con VirtualQuery que `addr` cae en una pagina legible (no PAGE_NOACCESS
 // ni PAGE_GUARD) antes de intentar leer los 16 bytes de la instruccion en RIP.
@@ -52,13 +134,6 @@ bool is_range_readable(const void* addr, std::size_t len) noexcept {
     return start + len <= region_end;
 }
 
-// Codigo de excepcion `STATUS_GUARD_PAGE_VIOLATION` de Windows (0x80000001).
-// En Windows x64 el opcode `syscall` (0F 05) es valido en user-mode y NO genera
-// excepcion, por lo que el invitado ejecutaria una llamada al kernel real. Para
-// detenernos de forma determinista ANTES de esa instruccion la armamos como trampa
-// `INT3` (`VehGuard::arm_syscall_trap`), que el VEH clasifica como `VehStopReason::Syscall`.
-constexpr std::uint32_t kGuardPageViolation = 0x80000001u;
-
 // Copia hasta 32 bytes legibles anteriores a `rip` y hasta 16 bytes desde `rip`,
 // detectando el prefijo `syscall` (0F 05). Valida cada rango con `VirtualQuery`
 // para nunca disparar una excepcion anidada dentro del manejador VEH.
@@ -73,26 +148,14 @@ void capture_instruction_bytes(std::uint64_t rip, VehFaultReport& out) noexcept 
     if (!is_range_readable(code, 1)) {
         return;
     }
-    // Calcula cuantos bytes se pueden leer de forma segura dentro de la region comprometida.
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(code, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
         return;
-    }
-    const DWORD original_protect = mbi.Protect;
-    bool guard_cleared = false;
-    if ((original_protect & PAGE_GUARD) != 0) {
-        DWORD old_protect = 0;
-        if (VirtualProtect(mbi.BaseAddress, mbi.RegionSize,
-                           original_protect & ~static_cast<DWORD>(PAGE_GUARD),
-                           &old_protect) != 0) {
-            guard_cleared = true;
-        }
     }
     const auto region_start = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
     const auto region_end = region_start + mbi.RegionSize;
     const auto rip_addr = reinterpret_cast<std::uintptr_t>(code);
 
-    // Ventana previa: hasta 32 bytes antes de RIP sin cruzar la frontera inferior de la region.
     const std::size_t pre_avail = static_cast<std::size_t>(rip_addr - region_start);
     const std::size_t pre_copy = pre_avail < sizeof(out.pre_rip_bytes)
                                      ? pre_avail
@@ -111,17 +174,16 @@ void capture_instruction_bytes(std::uint64_t rip, VehFaultReport& out) noexcept 
         out.instruction_bytes_valid = static_cast<std::uint8_t>(to_copy);
         out.is_syscall = (to_copy >= 2 && out.instruction_bytes[0] == 0x0F && out.instruction_bytes[1] == 0x05);
     }
-    if (guard_cleared) {
-        DWORD restored = 0;
-        VirtualProtect(mbi.BaseAddress, mbi.RegionSize, original_protect, &restored);
-    }
 }
 
-// Rellena el bloque forense comun a partir del CONTEXT/EXCEPTION_RECORD en el punto de parada.
 void fill_fault_report(const EXCEPTION_RECORD* record,
                        const CONTEXT* ctx,
                        std::uint64_t guest_base,
+                       std::uint32_t win32_tid,
+                       std::uint64_t guest_tid,
                        VehFaultReport& out) noexcept {
+    out.win32_tid = win32_tid;
+    out.guest_tid = guest_tid;
     out.fault_rip = ctx->Rip;
     out.guest_base = guest_base;
     out.fault_rip_offset = (guest_base != 0 && ctx->Rip >= guest_base) ? (ctx->Rip - guest_base) : 0;
@@ -146,12 +208,6 @@ void fill_fault_report(const EXCEPTION_RECORD* record,
     }
 }
 
-// Rellena el bloque forense comun a partir del CONTEXT/EXCEPTION_RECORD en el punto de parada.
-
-// Puntero por hilo al `VehGuard` activo para aislar por completo otros hilos (driver Vulkan, etc.).
-thread_local VehGuard* g_active_veh_guard = nullptr;
-
-// Lee un registro GPR de 64 bits de `CONTEXT` usando el indice de codificacion x86-64 (0..15).
 std::uint64_t get_gpr(const CONTEXT* ctx, std::uint8_t idx) noexcept {
     switch (idx & 0xF) {
         case 0: return ctx->Rax;
@@ -196,7 +252,6 @@ void set_gpr(CONTEXT* ctx, std::uint8_t idx, std::uint64_t val) noexcept {
     }
 }
 
-// Actualiza los flags ZF/SF/CF/OF basicos tras una operacion entera (CMP/SUB/XOR/ADD).
 void update_rflags_arith(CONTEXT* ctx, std::uint64_t res, std::size_t width, bool cf, bool of) noexcept {
     const std::uint64_t mask = (width == 8) ? ~0ULL : ((1ULL << (width * 8)) - 1);
     const std::uint64_t sign_bit = 1ULL << (width * 8 - 1);
@@ -214,10 +269,13 @@ void update_rflags_arith(CONTEXT* ctx, std::uint64_t res, std::size_t width, boo
     if (of) ctx->EFlags |= kOf;
 }
 
-// Decodifica y emula instrucciones de memoria con prefijo `FS:` (0x64) en x86-64.
-// En Windows x64 la base de `FS` es 0, por lo que `mov rax, fs:[0x28]` dispara AV en 0x28.
-// Esta funcion traduce el operando de memoria al bloque `TlsContext` del invitado.
-bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& report) noexcept {
+// Decodifica y emula instrucciones de memoria con prefijo `FS:` (0x64) en x86-64
+// usando el `TlsContext` privado del hilo actual (`thread_local`).
+bool try_emulate_fs_instruction(CONTEXT* ctx,
+                                TlsContext* tls,
+                                VehFaultReport& report,
+                                bool& out_is_tls_negative) noexcept {
+    out_is_tls_negative = false;
     if (tls == nullptr || !tls->is_initialized() || ctx == nullptr || ctx->Rip == 0) {
         return false;
     }
@@ -231,7 +289,6 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
     bool has_67 = false;
     std::uint8_t rex = 0;
 
-    // 1. Prefijos legacy (hasta 4-5 bytes)
     while (pos < kMaxInstrBytes) {
         const std::uint8_t b = code[pos];
         if (b == 0x64) {
@@ -255,7 +312,6 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
         return false;
     }
 
-    // 2. Prefijo REX opcional (0x40..0x4F)
     if ((code[pos] & 0xF0) == 0x40) {
         rex = code[pos];
         ++pos;
@@ -274,11 +330,11 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
         return false;
     }
 
-    // Solo opcodes de 1 byte de memoria/registro de uso comun en TLS/canary PS5.
     const bool supported_opcode =
         (opcode == 0x8B || opcode == 0x89 || opcode == 0x33 || opcode == 0x3B ||
          opcode == 0x39 || opcode == 0x03 || opcode == 0x2B || opcode == 0xC7 ||
-         opcode == 0x83);
+         opcode == 0x83 || opcode == 0x81 || opcode == 0x8A || opcode == 0x88 ||
+         opcode == 0xC6 || opcode == 0x80);
     if (!supported_opcode) {
         return false;
     }
@@ -292,7 +348,6 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
         return false;
     }
 
-    // 3. Calculo del desplazamiento efectivo relativo a FS:[ea].
     std::int64_t fs_ea = 0;
 
     if (rm_raw == 4) {
@@ -310,7 +365,6 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
             fs_ea += static_cast<std::int64_t>(get_gpr(ctx, index_reg)) * scale;
         }
         if (base_raw == 5 && mod == 0) {
-            // [disp32] absoluto relativo a FS (patron clasico `fs:[0x28]` en x86-64: SIB=0x25).
             if (pos + 4 > kMaxInstrBytes) return false;
             std::int32_t disp32 = 0;
             std::memcpy(&disp32, code + pos, 4);
@@ -338,7 +392,8 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
         fs_ea += disp32;
     }
 
-    const std::size_t op_bytes = rex_w ? 8 : (has_66 ? 2 : 4);
+    const bool is_byte_op = (opcode == 0x8A || opcode == 0x88 || opcode == 0xC6 || opcode == 0x80);
+    const std::size_t op_bytes = is_byte_op ? 1 : (rex_w ? 8 : (has_66 ? 2 : 4));
     std::int64_t imm_val = 0;
     if (opcode == 0xC7) {
         if ((modrm & 0x38) != 0) return false;
@@ -347,10 +402,21 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
         std::memcpy(&imm32, code + pos, 4);
         pos += 4;
         imm_val = imm32;
-    } else if (opcode == 0x83) {
+    } else if (opcode == 0xC6) {
+        if ((modrm & 0x38) != 0) return false;
+        if (pos + 1 > kMaxInstrBytes) return false;
+        imm_val = static_cast<std::int8_t>(code[pos++]);
+    } else if (opcode == 0x83 || opcode == 0x80) {
         if (((modrm >> 3) & 0x7) != 7) return false;
         if (pos + 1 > kMaxInstrBytes) return false;
         imm_val = static_cast<std::int8_t>(code[pos++]);
+    } else if (opcode == 0x81) {
+        if (((modrm >> 3) & 0x7) != 7) return false;
+        if (pos + 4 > kMaxInstrBytes) return false;
+        std::int32_t imm32 = 0;
+        std::memcpy(&imm32, code + pos, 4);
+        pos += 4;
+        imm_val = imm32;
     }
 
     void* tls_slot = tls->resolve_fs_offset(fs_ea, op_bytes);
@@ -371,22 +437,42 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
             set_gpr(ctx, reg_field, v);
         } else if (op_bytes == 4) {
             set_gpr(ctx, reg_field, v & 0xFFFF'FFFFULL);
-        } else {
+        } else if (op_bytes == 2) {
             const std::uint64_t old = get_gpr(ctx, reg_field);
             set_gpr(ctx, reg_field, (old & ~0xFFFFULL) | (v & 0xFFFFULL));
+        } else {
+            // 8-bit sin REX para reg_field 4..7 seria AH/CH/DH/BH; nos limitamos a registros bajos o con REX.
+            if (rex == 0 && reg_field >= 4 && reg_field <= 7) {
+                const std::uint8_t base = static_cast<std::uint8_t>(reg_field - 4);
+                const std::uint64_t old = get_gpr(ctx, base);
+                set_gpr(ctx, base, (old & ~0xFF00ULL) | ((v & 0xFFULL) << 8));
+            } else {
+                const std::uint64_t old = get_gpr(ctx, reg_field);
+                set_gpr(ctx, reg_field, (old & ~0xFFULL) | (v & 0xFFULL));
+            }
         }
     };
     const std::uint64_t width_mask = (op_bytes == 8) ? ~0ULL : ((1ULL << (op_bytes * 8)) - 1);
-    const std::uint64_t reg_val = get_gpr(ctx, reg_field) & width_mask;
+    auto read_reg = [&]() -> std::uint64_t {
+        if (op_bytes == 1 && rex == 0 && reg_field >= 4 && reg_field <= 7) {
+            const std::uint8_t base = static_cast<std::uint8_t>(reg_field - 4);
+            return (get_gpr(ctx, base) >> 8) & 0xFFULL;
+        }
+        return get_gpr(ctx, reg_field) & width_mask;
+    };
+    const std::uint64_t reg_val = read_reg();
 
     switch (opcode) {
         case 0x8B: // mov r, fs:[m]
+        case 0x8A: // mov r8, fs:[m]
             write_reg(read_mem());
             break;
         case 0x89: // mov fs:[m], r
+        case 0x88: // mov fs:[m], r8
             write_mem(reg_val);
             break;
         case 0xC7: // mov fs:[m], imm32
+        case 0xC6: // mov byte ptr fs:[m], imm8
             write_mem(static_cast<std::uint64_t>(imm_val) & width_mask);
             break;
         case 0x33: { // xor r, fs:[m]
@@ -433,7 +519,9 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
             update_rflags_arith(ctx, res, op_bytes, cf, of);
             break;
         }
-        case 0x83: { // cmp fs:[m], imm8
+        case 0x83: // cmp fs:[m], imm8
+        case 0x81: // cmp fs:[m], imm32
+        case 0x80: { // cmp byte ptr fs:[m], imm8
             const std::uint64_t m = read_mem() & width_mask;
             const std::uint64_t rhs = static_cast<std::uint64_t>(imm_val) & width_mask;
             const std::uint64_t res = (m - rhs) & width_mask;
@@ -451,9 +539,8 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
     report.fs_emulated_count += 1;
     report.last_fs_offset = static_cast<std::uint64_t>(fs_ea);
     report.last_fs_signed_offset = fs_ea;
-    // Separacion forense: offsets negativos = .tdata/.tbss (PT_TLS, Variante II);
-    // offsets positivos = campos del TCB (self, DTV, canario, errno).
-    if (fs_ea < 0) {
+    out_is_tls_negative = (fs_ea < 0);
+    if (out_is_tls_negative) {
         report.fs_emulated_tls_count += 1;
     } else {
         report.fs_emulated_tcb_count += 1;
@@ -461,18 +548,12 @@ bool try_emulate_fs_instruction(CONTEXT* ctx, TlsContext* tls, VehFaultReport& r
     return true;
 }
 
-// Emite el thunk Win64 de recuperacion:
+// Emite el thunk Win64 de recuperacion (inmutable `PAGE_EXECUTE_READ`, 100% reentrante entre hilos):
 //   uint64_t guarded_entry(RCX=fn, RDX=user_ctx, R8=RecoveryState*)
-// Retorna 1 si `fn(user_ctx)` termino normalmente (escribiendo el retorno en `state->out_result`),
-// o 0 si el VEH salto directamente a la etiqueta `recovery_point`.
 void* build_recovery_stub_page(std::string& out_error) {
     std::vector<std::uint8_t> code;
     code.reserve(256);
 
-    // Prologo: 8 pushes -> RSP%16 == 0? Veamos:
-    // Al entrar al thunk: RSP%16 == 8 (return address).
-    // 8 pushes (rbp, rbx, rsi, rdi, r12, r13, r14, r15) -> 8 * 8 = 64B -> RSP%16 == 8.
-    // sub rsp, 40 (32B shadow space + 8B alineamiento) -> RSP%16 == 0!
     code.push_back(0x55);                         // push rbp
     code.insert(code.end(), {0x48, 0x89, 0xE5});  // mov rbp, rsp
     code.push_back(0x53);                         // push rbx
@@ -484,7 +565,7 @@ void* build_recovery_stub_page(std::string& out_error) {
     code.insert(code.end(), {0x41, 0x57});        // push r15
     code.insert(code.end(), {0x48, 0x83, 0xEC, 0x28}); // sub rsp, 40
 
-    // Guardamos los registros actuales en RecoveryState* (R8).
+    // Guardamos los registros no volatiles actuales en RecoveryState* (R8).
     code.insert(code.end(), {0x49, 0x89, 0x60, 0x10}); // mov [r8+0x10], rsp
     code.insert(code.end(), {0x49, 0x89, 0x68, 0x18}); // mov [r8+0x18], rbp
     code.insert(code.end(), {0x49, 0x89, 0x58, 0x20}); // mov [r8+0x20], rbx
@@ -495,7 +576,6 @@ void* build_recovery_stub_page(std::string& out_error) {
     code.insert(code.end(), {0x4D, 0x89, 0x70, 0x48}); // mov [r8+0x48], r14
     code.insert(code.end(), {0x4D, 0x89, 0x78, 0x50}); // mov [r8+0x50], r15
 
-    // Guardamos R8 en RBX (callee-saved y ya respaldado en pila y en state->rbx).
     code.insert(code.end(), {0x4C, 0x89, 0xC3}); // mov rbx, r8
 
     // lea rax, [rip + disp32] -> direccion de recovery_point
@@ -507,7 +587,7 @@ void* build_recovery_stub_page(std::string& out_error) {
     // state->active = 1
     code.insert(code.end(), {0x48, 0xC7, 0x03, 0x01, 0x00, 0x00, 0x00}); // mov qword ptr [rbx], 1
 
-    // Llamada Win64: fn(user_ctx) -> RCX estaba con fn, RDX con user_ctx
+    // Llamada Win64: fn(user_ctx)
     code.insert(code.end(), {0x48, 0x89, 0xC8}); // mov rax, rcx
     code.insert(code.end(), {0x48, 0x89, 0xD1}); // mov rcx, rdx
     code.insert(code.end(), {0xFF, 0xD0});       // call rax
@@ -557,47 +637,11 @@ void* build_recovery_stub_page(std::string& out_error) {
     return page;
 }
 
-} // namespace
-
-// Bloque de estado de recuperacion compatible con el thunk x64 emitido en tiempo de carga.
-// Offsets fijos (verificados con static_assert) para restaurar registros no volatiles Win64
-// directamente sobre `PCONTEXT` dentro del VEH.
-struct alignas(16) VehGuard::RecoveryState {
-    std::uint64_t active = 0;       // +0x00
-    std::uint64_t rip = 0;          // +0x08
-    std::uint64_t rsp = 0;          // +0x10
-    std::uint64_t rbp = 0;          // +0x18
-    std::uint64_t rbx = 0;          // +0x20
-    std::uint64_t rdi = 0;          // +0x28
-    std::uint64_t rsi = 0;          // +0x30
-    std::uint64_t r12 = 0;          // +0x38
-    std::uint64_t r13 = 0;          // +0x40
-    std::uint64_t r14 = 0;          // +0x48
-    std::uint64_t r15 = 0;          // +0x50
-    std::uint64_t out_result = 0;   // +0x58
-};
-
-static_assert(offsetof(VehGuard::RecoveryState, active) == 0x00);
-static_assert(offsetof(VehGuard::RecoveryState, rip) == 0x08);
-static_assert(offsetof(VehGuard::RecoveryState, rsp) == 0x10);
-static_assert(offsetof(VehGuard::RecoveryState, rbp) == 0x18);
-static_assert(offsetof(VehGuard::RecoveryState, rbx) == 0x20);
-static_assert(offsetof(VehGuard::RecoveryState, rdi) == 0x28);
-static_assert(offsetof(VehGuard::RecoveryState, rsi) == 0x30);
-static_assert(offsetof(VehGuard::RecoveryState, r12) == 0x38);
-static_assert(offsetof(VehGuard::RecoveryState, r13) == 0x40);
-static_assert(offsetof(VehGuard::RecoveryState, r14) == 0x48);
-static_assert(offsetof(VehGuard::RecoveryState, r15) == 0x50);
-static_assert(offsetof(VehGuard::RecoveryState, out_result) == 0x58);
-
 using GuardedEntryThunkFn = std::uint64_t (*)(
     GuardedCallbackFn fn,
     void* user_ctx,
     VehGuard::RecoveryState* state);
 
-// Restaura el flujo al thunk de recuperacion del host usando `RtlRestoreContext`
-// (no retorna: salta directamente a la etiqueta `recovery_point` del stub con la
-// pila y los registros no volatiles capturados antes de invocar al invitado).
 void restore_to_host(EXCEPTION_POINTERS* ep, const VehGuard::RecoveryState* rs) noexcept {
     alignas(16) CONTEXT restore = *ep->ContextRecord;
     restore.ContextFlags = CONTEXT_FULL;
@@ -614,6 +658,10 @@ void restore_to_host(EXCEPTION_POINTERS* ep, const VehGuard::RecoveryState* rs) 
     RtlRestoreContext(&restore, nullptr);
 }
 
+const VehFaultReport kEmptyReport{};
+
+} // namespace
+
 VehGuard::~VehGuard() {
     uninstall();
 }
@@ -621,60 +669,81 @@ VehGuard::~VehGuard() {
 bool VehGuard::install(TlsContext* tls, std::string& out_error) {
     uninstall();
 
-    recovery_state_ = new RecoveryState{};
+    main_thread_state_ = new GuestThreadVehState{};
+    main_thread_state_->guard = this;
+    main_thread_state_->tls = tls;
+    main_thread_state_->guest_tid =
+        (tls != nullptr && tls->guest_tid() != 0) ? tls->guest_tid() : TlsContext::kDefaultThreadSelf;
+    main_thread_state_->win32_tid = GetCurrentThreadId();
+    main_thread_state_->is_worker = false;
+
     recovery_stub_page_ = build_recovery_stub_page(out_error);
     if (recovery_stub_page_ == nullptr) {
-        delete recovery_state_;
-        recovery_state_ = nullptr;
+        delete main_thread_state_;
+        main_thread_state_ = nullptr;
         return false;
     }
 
-    tls_ = tls;
-    owner_thread_id_ = GetCurrentThreadId();
+    total_fs_emulated_.store(0, std::memory_order_relaxed);
+    total_fs_tcb_.store(0, std::memory_order_relaxed);
+    total_fs_tls_.store(0, std::memory_order_relaxed);
+    total_syscalls_emulated_.store(0, std::memory_order_relaxed);
+    total_demand_commits_.store(0, std::memory_order_relaxed);
+    clear_worker_fault_reports();
     reset_report();
 
+    // Un UNICO Vectored Exception Handler para todo el proceso; cada hilo invitado
+    // despacha usando su propio `GuestThreadVehState` en `thread_local`.
     veh_handle_ = AddVectoredExceptionHandler(
         1,
         reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(&VehGuard::vectored_handler));
     if (veh_handle_ == nullptr) {
         VirtualFree(recovery_stub_page_, 0, MEM_RELEASE);
         recovery_stub_page_ = nullptr;
-        delete recovery_state_;
-        recovery_state_ = nullptr;
+        delete main_thread_state_;
+        main_thread_state_ = nullptr;
         out_error = "AddVectoredExceptionHandler fallo en VehGuard::install";
         return false;
     }
-    g_active_veh_guard = this;
+    g_thread_veh_state = main_thread_state_;
     return true;
 }
 
 void VehGuard::uninstall() {
-    // Restaura los bytes originales `0F 05` de las trampas `INT3` que sigan
-    // mapeadas en memoria comprometida para dejar la imagen invitada limpia.
-    for (const auto& trap : syscall_traps_) {
-        auto* code = reinterpret_cast<std::uint8_t*>(trap.first);
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(code, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT) {
-            const auto region_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-            if (trap.first + 2 <= region_end && code[0] == 0xCC) {
-                DWORD old_protect = 0;
-                if (VirtualProtect(mbi.BaseAddress, mbi.RegionSize, PAGE_EXECUTE_READWRITE,
-                                   &old_protect) != 0) {
-                    code[0] = 0x0F;
-                    code[1] = 0x05;
-                    FlushInstructionCache(GetCurrentProcess(), code, 2);
-                    DWORD restored = 0;
-                    VirtualProtect(mbi.BaseAddress, mbi.RegionSize, old_protect, &restored);
+    {
+        std::unique_lock<std::shared_mutex> lock(traps_mutex_);
+        // Restaura los bytes originales `0F 05` de las trampas `INT3` que sigan
+        // mapeadas en memoria comprometida para dejar la imagen invitada limpia.
+        for (const auto& trap : syscall_traps_) {
+            auto* code = reinterpret_cast<std::uint8_t*>(trap.first);
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(code, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT) {
+                const auto region_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                if (trap.first + 2 <= region_end && code[0] == 0xCC) {
+                    DWORD old_protect = 0;
+                    if (VirtualProtect(mbi.BaseAddress, mbi.RegionSize, PAGE_EXECUTE_READWRITE,
+                                       &old_protect) != 0) {
+                        code[0] = 0x0F;
+                        code[1] = 0x05;
+                        FlushInstructionCache(GetCurrentProcess(), code, 2);
+                        DWORD restored = 0;
+                        VirtualProtect(mbi.BaseAddress, mbi.RegionSize, old_protect, &restored);
+                    }
                 }
             }
         }
+        syscall_traps_.clear();
+        syscall_dispatcher_ = nullptr;
+        syscall_user_ctx_ = nullptr;
     }
-    syscall_traps_.clear();
-    syscall_dispatcher_ = nullptr;
-    syscall_user_ctx_ = nullptr;
 
-    if (g_active_veh_guard == this) {
-        g_active_veh_guard = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(active_threads_mutex_);
+        active_threads_.clear();
+        guest_code_ranges_.clear();
+    }
+    if (g_thread_veh_state != nullptr && g_thread_veh_state->guard == this) {
+        g_thread_veh_state = nullptr;
     }
     if (veh_handle_ != nullptr) {
         RemoveVectoredExceptionHandler(veh_handle_);
@@ -684,66 +753,317 @@ void VehGuard::uninstall() {
         VirtualFree(recovery_stub_page_, 0, MEM_RELEASE);
         recovery_stub_page_ = nullptr;
     }
-    delete recovery_state_;
-    recovery_state_ = nullptr;
-    tls_ = nullptr;
-    owner_thread_id_ = 0;
+    delete main_thread_state_;
+    main_thread_state_ = nullptr;
 }
 
 bool VehGuard::execute_guarded(GuardedCallbackFn fn, void* user_ctx, std::uint64_t& out_result) {
     out_result = 0;
-    if (veh_handle_ == nullptr || recovery_stub_page_ == nullptr || recovery_state_ == nullptr || fn == nullptr) {
+    if (veh_handle_ == nullptr || recovery_stub_page_ == nullptr ||
+        main_thread_state_ == nullptr || fn == nullptr) {
         return false;
     }
 
-    VehGuard* previous = g_active_veh_guard;
-    g_active_veh_guard = this;
-    recovery_state_->active = 0;
-    recovery_state_->out_result = 0;
+    main_thread_state_->win32_tid = GetCurrentThreadId();
+    if (main_thread_state_->tls != nullptr && main_thread_state_->tls->guest_tid() != 0) {
+        main_thread_state_->guest_tid = main_thread_state_->tls->guest_tid();
+    }
+
+    GuestThreadVehState* previous = g_thread_veh_state;
+    g_thread_veh_state = main_thread_state_;
+    main_thread_state_->recovery.active = 0;
+    main_thread_state_->recovery.out_result = 0;
+    register_active_thread(main_thread_state_->win32_tid, main_thread_state_);
 
     auto thunk = reinterpret_cast<GuardedEntryThunkFn>(recovery_stub_page_);
-    const std::uint64_t completed = thunk(fn, user_ctx, recovery_state_);
-    recovery_state_->active = 0;
-    pending_guest_return_addr_ = 0;
-    pending_guest_args_valid_ = false;
-    pending_guest_rsp_ = 0;
+    const std::uint64_t completed = thunk(fn, user_ctx, &main_thread_state_->recovery);
+    unregister_active_thread(main_thread_state_->win32_tid);
+    main_thread_state_->recovery.active = 0;
+    main_thread_state_->pending_guest_return_addr = 0;
+    main_thread_state_->pending_guest_args_valid = false;
+    main_thread_state_->pending_guest_rsp = 0;
 
-    g_active_veh_guard = previous;
+    g_thread_veh_state = previous;
     if (completed != 0) {
-        out_result = recovery_state_->out_result;
-        report_.stop_reason = VehStopReason::NormalReturn;
+        out_result = main_thread_state_->recovery.out_result;
+        main_thread_state_->report.win32_tid = main_thread_state_->win32_tid;
+        main_thread_state_->report.guest_tid = main_thread_state_->guest_tid;
+        main_thread_state_->report.stop_reason = VehStopReason::NormalReturn;
         return true;
+    }
+    if (main_thread_state_->report.stop_reason == VehStopReason::ThreadExit) {
+        out_result = main_thread_state_->report.thread_exit_value;
+    }
+    return false;
+}
+
+bool VehGuard::execute_guarded_on_thread(TlsContext* thread_tls,
+                                         std::uint64_t guest_tid,
+                                         GuardedCallbackFn fn,
+                                         void* user_ctx,
+                                         std::uint64_t& out_result,
+                                         VehFaultReport& out_report) {
+    out_result = 0;
+    out_report = VehFaultReport{};
+    if (veh_handle_ == nullptr || recovery_stub_page_ == nullptr || fn == nullptr) {
+        return false;
+    }
+
+    // Cada hilo trabajador instala un `GuestThreadVehState` propio en su pila y lo
+    // enlaza a `thread_local`, compartiendo el unico VEH del proceso sin colisiones.
+    GuestThreadVehState local_state{};
+    local_state.guard = this;
+    local_state.tls = thread_tls;
+    local_state.guest_tid = guest_tid;
+    local_state.win32_tid = GetCurrentThreadId();
+    local_state.is_worker = true;
+    local_state.report.win32_tid = local_state.win32_tid;
+    local_state.report.guest_tid = guest_tid;
+
+    GuestThreadVehState* previous = g_thread_veh_state;
+    g_thread_veh_state = &local_state;
+    register_active_thread(local_state.win32_tid, &local_state);
+
+    auto thunk = reinterpret_cast<GuardedEntryThunkFn>(recovery_stub_page_);
+    const std::uint64_t completed = thunk(fn, user_ctx, &local_state.recovery);
+    unregister_active_thread(local_state.win32_tid);
+    local_state.recovery.active = 0;
+
+    g_thread_veh_state = previous;
+
+    if (completed != 0) {
+        out_result = local_state.recovery.out_result;
+        local_state.report.stop_reason = VehStopReason::NormalReturn;
+        out_report = local_state.report;
+        return true;
+    }
+
+    out_report = local_state.report;
+    if (local_state.report.stop_reason == VehStopReason::ThreadExit) {
+        out_result = local_state.report.thread_exit_value;
+        return true;
+    }
+
+    // Aislamiento de fallos en trabajadores: se registra fuera del contexto VEH
+    // (sin tocar el heap dentro del handler) en un vector protegido por mutex.
+    if (local_state.report.stop_reason == VehStopReason::Fault ||
+        local_state.report.stop_reason == VehStopReason::Syscall) {
+        record_worker_fault(local_state.report);
     }
     return false;
 }
 
 VehGuard* VehGuard::current() noexcept {
-    return g_active_veh_guard;
+    return (g_thread_veh_state != nullptr) ? g_thread_veh_state->guard : nullptr;
+}
+
+TlsContext* VehGuard::current_thread_tls() noexcept {
+    return (g_thread_veh_state != nullptr) ? g_thread_veh_state->tls : nullptr;
+}
+
+std::uint64_t VehGuard::current_guest_tid() noexcept {
+    return (g_thread_veh_state != nullptr) ? g_thread_veh_state->guest_tid : 0ULL;
+}
+
+std::uint64_t VehGuard::current_errno_address() noexcept {
+    TlsContext* tls = current_thread_tls();
+    return (tls != nullptr) ? tls->errno_address() : 0ULL;
+}
+
+std::uint64_t VehGuard::current_dtv_entry(std::uint64_t module_id) noexcept {
+    TlsContext* tls = current_thread_tls();
+    return (tls != nullptr) ? tls->dtv_entry(module_id) : 0ULL;
+}
+
+void VehGuard::set_tls_context(TlsContext* tls) noexcept {
+    if (main_thread_state_ != nullptr) {
+        main_thread_state_->tls = tls;
+        if (tls != nullptr && tls->guest_tid() != 0) {
+            main_thread_state_->guest_tid = tls->guest_tid();
+        }
+    }
 }
 
 void VehGuard::reset_report() noexcept {
-    report_ = VehFaultReport{};
-    pending_guest_return_addr_ = 0;
-    pending_guest_args_valid_ = false;
-    pending_guest_rsp_ = 0;
+    if (main_thread_state_ != nullptr) {
+        main_thread_state_->report = VehFaultReport{};
+        main_thread_state_->report.win32_tid = main_thread_state_->win32_tid;
+        main_thread_state_->report.guest_tid = main_thread_state_->guest_tid;
+        main_thread_state_->pending_guest_return_addr = 0;
+        main_thread_state_->pending_guest_args_valid = false;
+        main_thread_state_->pending_guest_rsp = 0;
+        main_thread_state_->pending_thread_exit_value = 0;
+    }
+}
+
+const VehFaultReport& VehGuard::report() const noexcept {
+    return (main_thread_state_ != nullptr) ? main_thread_state_->report : kEmptyReport;
+}
+
+std::vector<VehFaultReport> VehGuard::worker_fault_reports() const {
+    std::lock_guard<std::mutex> lock(worker_faults_mutex_);
+    return worker_faults_;
+}
+
+void VehGuard::clear_worker_fault_reports() {
+    std::lock_guard<std::mutex> lock(worker_faults_mutex_);
+    worker_faults_.clear();
+}
+
+void VehGuard::record_worker_fault(const VehFaultReport& rep) {
+    std::lock_guard<std::mutex> lock(worker_faults_mutex_);
+    worker_faults_.push_back(rep);
+}
+
+void VehGuard::add_guest_code_range(std::uint64_t base, std::uint64_t size) {
+    if (base == 0 || size == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(active_threads_mutex_);
+    guest_code_ranges_.emplace_back(base, base + size);
+}
+
+void VehGuard::clear_guest_code_ranges() {
+    std::lock_guard<std::mutex> lock(active_threads_mutex_);
+    guest_code_ranges_.clear();
+}
+
+void VehGuard::register_active_thread(std::uint32_t win32_tid, GuestThreadVehState* state) {
+    std::lock_guard<std::mutex> lock(active_threads_mutex_);
+    for (auto& kv : active_threads_) {
+        if (kv.first == win32_tid) {
+            kv.second = state;
+            return;
+        }
+    }
+    active_threads_.emplace_back(win32_tid, state);
+}
+
+void VehGuard::unregister_active_thread(std::uint32_t win32_tid) {
+    std::lock_guard<std::mutex> lock(active_threads_mutex_);
+    for (auto it = active_threads_.begin(); it != active_threads_.end(); ++it) {
+        if (it->first == win32_tid) {
+            active_threads_.erase(it);
+            return;
+        }
+    }
+}
+
+bool VehGuard::is_in_guest_code_range_locked(std::uint64_t rip) const noexcept {
+    for (const auto& r : guest_code_ranges_) {
+        if (rip >= r.first && rip < r.second) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VehGuard::try_force_cooperative_stop_thread(void* os_thread_handle, std::uint32_t win32_tid) {
+    if (os_thread_handle == nullptr || win32_tid == 0 || win32_tid == GetCurrentThreadId()) {
+        return false;
+    }
+    HANDLE h = static_cast<HANDLE>(os_thread_handle);
+    if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+        return false;
+    }
+
+    bool redirected = false;
+    alignas(16) CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (GetThreadContext(h, &ctx) != 0) {
+        std::lock_guard<std::mutex> lock(active_threads_mutex_);
+        GuestThreadVehState* target = nullptr;
+        for (const auto& kv : active_threads_) {
+            if (kv.first == win32_tid) {
+                target = kv.second;
+                break;
+            }
+        }
+        // Solo redirigimos si el hilo sigue en codigo invitado puro (nunca dentro de locks del host).
+        if (target != nullptr && target->recovery.active != 0 &&
+            is_in_guest_code_range_locked(ctx.Rip)) {
+            const std::uint64_t guest_base = guest_base_.load(std::memory_order_acquire);
+            VehFaultReport& rep = target->report;
+            rep.fault_recovered = true;
+            rep.fault_code = kCooperativeStopCode;
+            rep.stop_reason = VehStopReason::StopRequested;
+            rep.recovered_count += 1;
+            fill_fault_report(nullptr, &ctx, guest_base, target->win32_tid, target->guest_tid, rep);
+            target->recovery.active = 0;
+
+            ctx.Rip = target->recovery.rip;
+            ctx.Rsp = target->recovery.rsp;
+            ctx.Rbp = target->recovery.rbp;
+            ctx.Rbx = target->recovery.rbx;
+            ctx.Rdi = target->recovery.rdi;
+            ctx.Rsi = target->recovery.rsi;
+            ctx.R12 = target->recovery.r12;
+            ctx.R13 = target->recovery.r13;
+            ctx.R14 = target->recovery.r14;
+            ctx.R15 = target->recovery.r15;
+            if (SetThreadContext(h, &ctx) != 0) {
+                redirected = true;
+            }
+        }
+    }
+
+    ResumeThread(h);
+    return redirected;
 }
 
 void VehGuard::set_pending_guest_context(const std::uint64_t* args6, std::uint64_t guest_rsp) noexcept {
+    GuestThreadVehState* state = g_thread_veh_state;
+    if (state == nullptr) {
+        state = main_thread_state_;
+    }
+    if (state == nullptr) {
+        return;
+    }
     if (args6 != nullptr) {
         for (int i = 0; i < 6; ++i) {
-            pending_guest_args_[i] = args6[i];
+            state->pending_guest_args[i] = args6[i];
         }
-        pending_guest_args_valid_ = true;
+        state->pending_guest_args_valid = true;
     }
-    pending_guest_rsp_ = guest_rsp;
+    state->pending_guest_rsp = guest_rsp;
 }
 
 void VehGuard::request_hle_limit_stop(std::uint64_t guest_return_addr) {
-    // Parada controlada: el puente HLE ya agoto `max_hle_calls`. Se lanza una
-    // excepcion de software que el VEH captura, registra evidencia forense del
-    // call-site del invitado y recupera al host via RtlRestoreContext.
-    pending_guest_return_addr_ = guest_return_addr;
+    GuestThreadVehState* state = g_thread_veh_state;
+    if (state != nullptr) {
+        state->pending_guest_return_addr = guest_return_addr;
+    }
     RaiseException(kControlledStopCode, 0, 0, nullptr);
+}
+
+void VehGuard::request_cooperative_stop(std::uint64_t guest_return_addr) {
+    GuestThreadVehState* state = g_thread_veh_state;
+    if (state != nullptr) {
+        state->pending_guest_return_addr = guest_return_addr;
+    }
+    RaiseException(kCooperativeStopCode, 0, 0, nullptr);
+}
+
+void VehGuard::request_thread_exit(std::uint64_t retval) {
+    GuestThreadVehState* state = g_thread_veh_state;
+    if (state != nullptr) {
+        state->pending_thread_exit_value = retval;
+    }
+    RaiseException(kThreadExitCode, 0, 0, nullptr);
+}
+
+std::size_t VehGuard::syscall_trap_count() const noexcept {
+    std::shared_lock<std::shared_mutex> lock(traps_mutex_);
+    return syscall_traps_.size();
+}
+
+bool VehGuard::is_syscall_trap_locked(std::uint64_t addr) const noexcept {
+    for (const auto& trap : syscall_traps_) {
+        if (trap.first == addr) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool VehGuard::arm_syscall_trap(std::uint64_t addr, std::string& out_error) {
@@ -751,14 +1071,11 @@ bool VehGuard::arm_syscall_trap(std::uint64_t addr, std::string& out_error) {
         out_error = "arm_syscall_trap: direccion nula";
         return false;
     }
-    // Idempotente: si la direccion ya estaba armada como trampa, aceptarla.
-    for (const auto& trap : syscall_traps_) {
-        if (trap.first == addr) {
-            return true;
-        }
+    std::unique_lock<std::shared_mutex> lock(traps_mutex_);
+    if (is_syscall_trap_locked(addr)) {
+        return true;
     }
-    // Localizamos la pagina que contiene la instruccion y verificamos que sea
-    // legible y escribible (el invitado esta en PAGE_EXECUTE_READ normalmente).
+
     auto* code = reinterpret_cast<std::uint8_t*>(addr);
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(code, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
@@ -783,12 +1100,12 @@ bool VehGuard::arm_syscall_trap(std::uint64_t addr, std::string& out_error) {
         return false;
     }
     code[0] = 0xCC; // INT3 -> excepcion determinista antes de la llamada al kernel
-    code[1] = 0x90; // NOP de relleno (byte original del segundo opcode)
+    code[1] = 0x90; // NOP de relleno
     FlushInstructionCache(GetCurrentProcess(), code, 2);
     DWORD restored = 0;
     VirtualProtect(mbi.BaseAddress, mbi.RegionSize, old_protect, &restored);
 
-    syscall_traps_.emplace_back(addr, 0x0F);
+    syscall_traps_.emplace_back(addr, static_cast<std::uint8_t>(0x0F));
     return true;
 }
 
@@ -798,39 +1115,52 @@ long __stdcall VehGuard::vectored_handler(void* exception_pointers) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
-    VehGuard* guard = g_active_veh_guard;
-    if (guard == nullptr || GetCurrentThreadId() != guard->owner_thread_id_) {
+    // Despacho multihilo via `thread_local`: los hilos ajenos al invitado no tienen
+    // `GuestThreadVehState` vinculado y salen inmediatamente.
+    GuestThreadVehState* state = g_thread_veh_state;
+    if (state == nullptr || state->guard == nullptr || GetCurrentThreadId() != state->win32_tid) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
+    VehGuard* guard = state->guard;
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    const std::uint64_t guest_base = guard->guest_base_.load(std::memory_order_acquire);
 
-    // 0. Parada controlada solicitada por el puente HLE (limite max_hle_calls).
-    if (code == kControlledStopCode && guard->recovery_state_ != nullptr &&
-        guard->recovery_state_->active != 0) {
-        guard->recovery_state_->active = 0;
-        VehFaultReport& rep = guard->report_;
+    // 0. Parada controlada: limite HLE, apagado cooperativo (`stop_requested`) o `scePthreadExit`.
+    if ((code == kControlledStopCode || code == kCooperativeStopCode || code == kThreadExitCode) &&
+        state->recovery.active != 0) {
+        state->recovery.active = 0;
+        VehFaultReport& rep = state->report;
         rep.fault_recovered = true;
-        rep.stop_reason = VehStopReason::HleCallLimit;
+        rep.win32_tid = state->win32_tid;
+        rep.guest_tid = state->guest_tid;
         rep.fault_code = code;
-        rep.guest_base = guard->guest_base_;
-        // El RIP forense es el call-site del invitado (direccion de retorno de la
-        // llamada HLE), que es donde el codigo PS5 continuaria tras el thunk.
-        const std::uint64_t guest_rip = guard->pending_guest_return_addr_;
+        rep.guest_base = guest_base;
+        if (code == kThreadExitCode) {
+            rep.stop_reason = VehStopReason::ThreadExit;
+            rep.thread_exit_value = state->pending_thread_exit_value;
+        } else if (code == kCooperativeStopCode) {
+            rep.stop_reason = VehStopReason::StopRequested;
+        } else {
+            rep.stop_reason = VehStopReason::HleCallLimit;
+        }
+        const std::uint64_t guest_rip = state->pending_guest_return_addr;
         rep.fault_rip = guest_rip;
-        rep.fault_rip_offset = (guard->guest_base_ != 0 && guest_rip >= guard->guest_base_)
-                                   ? (guest_rip - guard->guest_base_)
+        rep.fault_rip_offset = (guest_base != 0 && guest_rip >= guest_base)
+                                   ? (guest_rip - guest_base)
                                    : 0;
         rep.fault_address = 0;
         rep.access_type = 0;
-        capture_instruction_bytes(guest_rip, rep);
-        if (guard->pending_guest_args_valid_) {
-            rep.rdi = guard->pending_guest_args_[0];
-            rep.rsi = guard->pending_guest_args_[1];
-            rep.rdx = guard->pending_guest_args_[2];
-            rep.rcx = guard->pending_guest_args_[3];
-            rep.r8 = guard->pending_guest_args_[4];
-            rep.r9 = guard->pending_guest_args_[5];
+        if (guest_rip != 0) {
+            capture_instruction_bytes(guest_rip, rep);
+        }
+        if (state->pending_guest_args_valid) {
+            rep.rdi = state->pending_guest_args[0];
+            rep.rsi = state->pending_guest_args[1];
+            rep.rdx = state->pending_guest_args[2];
+            rep.rcx = state->pending_guest_args[3];
+            rep.r8 = state->pending_guest_args[4];
+            rep.r9 = state->pending_guest_args[5];
         } else {
             rep.rax = ep->ContextRecord->Rax;
             rep.rcx = ep->ContextRecord->Rcx;
@@ -840,9 +1170,9 @@ long __stdcall VehGuard::vectored_handler(void* exception_pointers) {
             rep.r8 = ep->ContextRecord->R8;
             rep.r9 = ep->ContextRecord->R9;
         }
-        rep.rsp = guard->pending_guest_rsp_;
+        rep.rsp = state->pending_guest_rsp;
         rep.recovered_count += 1;
-        restore_to_host(ep, guard->recovery_state_);
+        restore_to_host(ep, &state->recovery);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
@@ -853,63 +1183,64 @@ long __stdcall VehGuard::vectored_handler(void* exception_pointers) {
          code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
          code == EXCEPTION_STACK_OVERFLOW);
 
-    // 0.b. Trampa `INT3` sobre una instruccion `syscall` (`0F 05`) del invitado:
-    //      en Windows x64 `0F 05` no lanza excepcion en user-mode, por lo que
-    //      la sustituimos por `0xCC 0x90`. Si existe un despachador `sysvec`
-    //      registrado (Fase 5) y emula la llamada, actualizamos RAX/CF, avanzamos
-    //      RIP + 2 y reanudamos; si no, aplicamos la parada controlada `Syscall`.
+    // 0.b. Trampa `INT3` sobre `syscall` (`0F 05`) del invitado (thread-safe via shared_lock).
     if (code == EXCEPTION_BREAKPOINT) {
-        for (const auto& trap : guard->syscall_traps_) {
-            if (trap.first == ep->ContextRecord->Rip) {
-                if (guard->syscall_dispatcher_ != nullptr) {
-                    SyscallRegs regs{};
-                    regs.num = ep->ContextRecord->Rax;
-                    // Convencion FreeBSD/PS5 amd64 para `syscall`: RDI, RSI, RDX, R10, R8, R9.
-                    regs.args[0] = ep->ContextRecord->Rdi;
-                    regs.args[1] = ep->ContextRecord->Rsi;
-                    regs.args[2] = ep->ContextRecord->Rdx;
-                    regs.args[3] = ep->ContextRecord->R10;
-                    regs.args[4] = ep->ContextRecord->R8;
-                    regs.args[5] = ep->ContextRecord->R9;
-                    regs.rip = ep->ContextRecord->Rip;
-                    regs.rsp = ep->ContextRecord->Rsp;
+        bool is_trap = false;
+        SyscallDispatchFn dispatcher = nullptr;
+        void* user_ctx = nullptr;
+        {
+            std::shared_lock<std::shared_mutex> lock(guard->traps_mutex_);
+            is_trap = guard->is_syscall_trap_locked(ep->ContextRecord->Rip);
+            if (is_trap) {
+                dispatcher = guard->syscall_dispatcher_;
+                user_ctx = guard->syscall_user_ctx_;
+            }
+        }
+        if (is_trap) {
+            if (dispatcher != nullptr) {
+                SyscallRegs regs{};
+                regs.num = ep->ContextRecord->Rax;
+                regs.args[0] = ep->ContextRecord->Rdi;
+                regs.args[1] = ep->ContextRecord->Rsi;
+                regs.args[2] = ep->ContextRecord->Rdx;
+                regs.args[3] = ep->ContextRecord->R10;
+                regs.args[4] = ep->ContextRecord->R8;
+                regs.args[5] = ep->ContextRecord->R9;
+                regs.rip = ep->ContextRecord->Rip;
+                regs.rsp = ep->ContextRecord->Rsp;
 
-                    std::uint64_t ret = 0;
-                    bool carry_error = false;
-                    if (guard->syscall_dispatcher_(regs, ret, carry_error, guard->syscall_user_ctx_)) {
-                        ep->ContextRecord->Rax = ret;
-                        if (carry_error) {
-                            ep->ContextRecord->EFlags |= 0x1u;  // CF = 1 (errno FreeBSD)
-                        } else {
-                            ep->ContextRecord->EFlags &= ~0x1u; // CF = 0 (exito)
-                        }
-                        ep->ContextRecord->Rip += 2; // salta la trampa `CC 90` (2 bytes de `0F 05`)
-                        guard->report_.syscalls_emulated += 1;
-                        guard->report_.last_syscall_num = regs.num;
-                        guard->report_.last_syscall_ret = ret;
-                        return EXCEPTION_CONTINUE_EXECUTION;
+                std::uint64_t ret = 0;
+                bool carry_error = false;
+                if (dispatcher(regs, ret, carry_error, user_ctx)) {
+                    ep->ContextRecord->Rax = ret;
+                    if (carry_error) {
+                        ep->ContextRecord->EFlags |= 0x1u;
+                    } else {
+                        ep->ContextRecord->EFlags &= ~0x1u;
                     }
-                }
-                if (guard->recovery_state_ != nullptr && guard->recovery_state_->active != 0) {
-                    guard->recovery_state_->active = 0;
-                    VehFaultReport& rep = guard->report_;
-                    rep.fault_recovered = true;
-                    rep.fault_code = code;
-                    rep.recovered_count += 1;
-                    rep.guest_base = guard->guest_base_;
-                    fill_fault_report(ep->ExceptionRecord, ep->ContextRecord,
-                                      guard->guest_base_, rep);
-                    // Los bytes en RIP son la trampa `INT3`; para el informe forense
-                    // publicamos los bytes ORIGINALES de la instruccion `syscall`.
-                    rep.instruction_bytes[0] = 0x0F;
-                    rep.instruction_bytes[1] = 0x05;
-                    rep.instruction_bytes_valid = 2;
-                    rep.is_syscall = true;
-                    rep.stop_reason = VehStopReason::Syscall;
-                    restore_to_host(ep, guard->recovery_state_);
+                    ep->ContextRecord->Rip += 2;
+                    state->report.syscalls_emulated += 1;
+                    state->report.last_syscall_num = regs.num;
+                    state->report.last_syscall_ret = ret;
+                    guard->total_syscalls_emulated_.fetch_add(1, std::memory_order_relaxed);
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
-                break;
+            }
+            if (state->recovery.active != 0) {
+                state->recovery.active = 0;
+                VehFaultReport& rep = state->report;
+                rep.fault_recovered = true;
+                rep.fault_code = code;
+                rep.recovered_count += 1;
+                fill_fault_report(ep->ExceptionRecord, ep->ContextRecord, guest_base,
+                                  state->win32_tid, state->guest_tid, rep);
+                rep.instruction_bytes[0] = 0x0F;
+                rep.instruction_bytes[1] = 0x05;
+                rep.instruction_bytes_valid = 2;
+                rep.is_syscall = true;
+                rep.stop_reason = VehStopReason::Syscall;
+                restore_to_host(ep, &state->recovery);
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
     }
@@ -918,68 +1249,82 @@ long __stdcall VehGuard::vectored_handler(void* exception_pointers) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
-    // 1. Emulacion transparente de `FS:` si fue Access Violation sobre el TLS invitado.
+    // 1. Emulacion transparente de `FS:` usando el `TlsContext` privado del hilo actual.
+    bool is_tls_neg = false;
     if (code == EXCEPTION_ACCESS_VIOLATION &&
-        try_emulate_fs_instruction(ep->ContextRecord, guard->tls_, guard->report_)) {
+        try_emulate_fs_instruction(ep->ContextRecord, state->tls, state->report, is_tls_neg)) {
+        guard->total_fs_emulated_.fetch_add(1, std::memory_order_relaxed);
+        if (is_tls_neg) {
+            guard->total_fs_tls_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            guard->total_fs_tcb_.fetch_add(1, std::memory_order_relaxed);
+        }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
-    // 1.b. Paginado bajo demanda (demand-commit) sobre rangos `MEM_RESERVE` privados
-    //      con `AllocationProtect == PAGE_READWRITE` creados por `sceKernelBatchMap`
-    //      (p. ej. el espacio DirectMemory de 12 GiB en `0x10_0000_0000` usado por
-    //      `sceLibcMspaceCreate` en modo `--lle-libc`). No afecta a direcciones bajas
-    //      nulas (`MEM_FREE`) ni a paginas de guarda de pila (`MEM_COMMIT` + `PAGE_NOACCESS`).
+    // 1.b. Paginado bajo demanda (demand-commit) thread-safe sobre rangos `MEM_RESERVE` privados
+    //      `PAGE_READWRITE` creados por `sceKernelBatchMap` (>= 4 GiB).
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+        const std::uint64_t access_type = ep->ExceptionRecord->ExceptionInformation[0];
         const std::uint64_t fault_addr = ep->ExceptionRecord->ExceptionInformation[1];
-        if (fault_addr >= 0x100000000ULL) {
+        if (fault_addr >= 0x100000000ULL && (access_type == 0 || access_type == 1)) {
+            std::lock_guard<std::mutex> lock(guard->demand_commit_mutex_);
             MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQuery(reinterpret_cast<const void*>(fault_addr), &mbi, sizeof(mbi)) != 0 &&
-                mbi.State == MEM_RESERVE && mbi.Type == MEM_PRIVATE &&
-                mbi.AllocationProtect == PAGE_READWRITE) {
-                const std::uintptr_t region_start = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-                const std::uintptr_t region_end = region_start + mbi.RegionSize;
-                std::uintptr_t chunk_base = static_cast<std::uintptr_t>(fault_addr) & ~std::uintptr_t(0xFFFF);
-                if (chunk_base < region_start) {
-                    chunk_base = region_start;
-                }
-                std::size_t commit_len = 64 * 1024;
-                if (chunk_base + commit_len > region_end) {
-                    commit_len = region_end - chunk_base;
-                }
-                if (commit_len > 0 &&
-                    VirtualAlloc(reinterpret_cast<void*>(chunk_base), commit_len, MEM_COMMIT,
-                                 PAGE_READWRITE) != nullptr) {
-                    guard->report_.demand_commits += 1;
+            if (VirtualQuery(reinterpret_cast<const void*>(fault_addr), &mbi, sizeof(mbi)) != 0) {
+                const std::uintptr_t chunk_base_aligned =
+                    static_cast<std::uintptr_t>(fault_addr) & ~std::uintptr_t(0xFFFF);
+                if (mbi.State == MEM_RESERVE && mbi.Type == MEM_PRIVATE &&
+                    mbi.AllocationProtect == PAGE_READWRITE) {
+                    const std::uintptr_t region_start = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+                    const std::uintptr_t region_end = region_start + mbi.RegionSize;
+                    std::uintptr_t chunk_base = chunk_base_aligned;
+                    if (chunk_base < region_start) {
+                        chunk_base = region_start;
+                    }
+                    std::size_t commit_len = 64 * 1024;
+                    if (chunk_base + commit_len > region_end) {
+                        commit_len = region_end - chunk_base;
+                    }
+                    if (commit_len > 0 &&
+                        VirtualAlloc(reinterpret_cast<void*>(chunk_base), commit_len, MEM_COMMIT,
+                                     PAGE_READWRITE) != nullptr) {
+                        g_recent_demand_commits.record(chunk_base_aligned);
+                        state->report.demand_commits += 1;
+                        guard->total_demand_commits_.fetch_add(1, std::memory_order_relaxed);
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                } else if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+                           (mbi.Protect & 0xFF) == PAGE_READWRITE &&
+                           g_recent_demand_commits.contains(chunk_base_aligned)) {
+                    // Otro hilo acaba de comprometer este bloque de 64 KiB concurrentemente.
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
             }
         }
     }
 
-        // 2. Recuperacion determinista si estamos dentro de `execute_guarded(...)`.
-    if (guard->recovery_state_ != nullptr && guard->recovery_state_->active != 0) {
-        guard->recovery_state_->active = 0;
-        VehFaultReport& rep = guard->report_;
+    // 2. Recuperacion determinista en el hilo actual sin tumbar el proceso ni otros hilos.
+    if (state->recovery.active != 0) {
+        state->recovery.active = 0;
+        VehFaultReport& rep = state->report;
         rep.fault_recovered = true;
         rep.fault_code = code;
         rep.recovered_count += 1;
-        fill_fault_report(ep->ExceptionRecord, ep->ContextRecord, guard->guest_base_, rep);
-        // En Windows x64 `syscall` (0F 05) no esta permitido en user-mode: el
-        // hardware lanza #UD/#GP (ILLEGAL_INSTRUCTION/PRIV_INSTRUCTION). Si los
-        // bytes en RIP son 0F 05 lo clasificamos explicitamente como Syscall.
+        fill_fault_report(ep->ExceptionRecord, ep->ContextRecord, guest_base,
+                          state->win32_tid, state->guest_tid, rep);
+        const std::uint64_t sentinel = guard->return_sentinel_addr_.load(std::memory_order_acquire);
         if (rep.is_syscall ||
             ((code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION) &&
              rep.instruction_bytes_valid >= 2 &&
              rep.instruction_bytes[0] == 0x0F && rep.instruction_bytes[1] == 0x05)) {
             rep.is_syscall = true;
             rep.stop_reason = VehStopReason::Syscall;
-        } else if (guard->return_sentinel_addr_ != 0 &&
-                   rep.fault_rip == guard->return_sentinel_addr_) {
+        } else if (sentinel != 0 && rep.fault_rip == sentinel) {
             rep.stop_reason = VehStopReason::NormalReturn;
         } else {
             rep.stop_reason = VehStopReason::Fault;
         }
-        restore_to_host(ep, guard->recovery_state_);
+        restore_to_host(ep, &state->recovery);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 

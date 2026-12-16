@@ -555,6 +555,18 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
         "sceNpTrophy2RegisterContext_hle",
         stub_return_zero,
     ),
+    entry(
+        "libSceNpTrophy2",
+        "bIDov3wBu5Q",
+        "sceNpTrophy2RegisterContext",
+        stub_return_zero,
+    ),
+    entry(
+        "libSceNpTrophy2",
+        "y3zHpdZO6ME",
+        "sceNpTrophy2GetTrophyInfoArray",
+        stub_return_zero,
+    ),
     // libSceNpUniversalDataSystem
     entry(
         "libSceNpUniversalDataSystem",
@@ -573,6 +585,12 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
         "hT0IAEvN+M0",
         "sceNpUniversalDataSystemCreateHandle",
         hle_playgo_open,
+    ),
+    entry(
+        "libSceNpUniversalDataSystem",
+        "tpFJ8LIKvPw",
+        "sceNpUniversalDataSystemRegisterContext",
+        stub_return_zero,
     ),
 ];
 
