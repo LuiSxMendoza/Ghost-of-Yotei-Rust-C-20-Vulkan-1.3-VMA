@@ -1,6 +1,6 @@
 # yotei-vk
 
-**Versión actual:** `pre-v0.05` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
+**Versión actual:** `pre-v0.06` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
 
 Runtime de portabilidad híbrido de investigación técnica para ejecutar binarios y assets de **Ghost of Yotei** (PS5, `PPSA26344`) en PC Windows x64.
 
@@ -10,18 +10,18 @@ Runtime de portabilidad híbrido de investigación técnica para ejecutar binari
 
 ## Estado Actual y Progreso de Arranque
 
-| Área | Semáforo | Estado real (`pre-v0.05`) |
+| Área | Semáforo | Estado real (`pre-v0.06`) |
 | --- | --- | --- |
-| **¿Bootea el juego?** | Sonda controlada (`--boot-probe`) | No llega a intro/menús todavía; ejecuta salto real controlado en `e_entry` (`0x70`) bajo `VehGuard` y recorre `41` llamadas HLE antes de parar sin crash. |
-| **Ventana y Render** | Activo (`--window`) | Win32 `1280x720`, Vulkan 1.3 + `volk` + Dynamic Rendering + caché `YVKC` en 3 etapas (`ColdPrecompile`, `LoadingScreen`, `AsyncBackground`). |
+| **¿Bootea el juego?** | Sonda profunda (`--boot-probe` / `--lle-libc`) | No llega a intro/menús todavía; cruza `0x167348c` y ejecuta >1.024 llamadas limpias (hasta 8.192 en sonda profunda) con 8 accesos `FS:` emulados en HLE y LLE sin crash. |
+| **Ventana y Render** | Activo (`--window`) | Win32 `1280x720`, Vulkan 1.3 + `volk` + Dynamic Rendering + caché `YVKC` en 3 etapas en `H:\...\_yotei_vk_cache\`. |
 | **Shaders RDNA2 -> SPIR-V** | Prototipo validado | Traduce y dibuja geometría RDNA2 real validada con `spirv-val --target-env vulkan1.3` (pendiente conectar shaders de `all_shaders.xpps`). |
-| **Carga de `eboot.bin`** | En RAM y parcheado | `5` `PT_LOAD` (`116.6 MiB`), `209.666` `RELA`, permisos combinados por página y `715/715` `JMPREL` conectados a thunks W^X. |
-| **CPU / ABI / TLS / VEH** | Puente operativo | Trampolines Win64 <-> SysV, `PT_TLS` Variant II (`392 B`), emulación `FS:` con signo (TCB positivo y `PT_TLS` negativo) y recuperación determinista VEH. |
-| **HLE / LLE (`libc.prx`)** | En progreso | `246` NIDs / `72` handlers HLE (`6` módulos); `sce_module/libc.prx` diagnosticado para LLE (pendientes `3` `R_X86_64_DTPMOD64` y `70` NIDs). |
+| **Carga de `eboot.bin` y PRX** | Multimódulo en RAM | `eboot.bin` (`id=1`) + `sce_module/libc.prx` LLE (`id=2`, 2.949 exports, 3/3 `R_X86_64_DTPMOD64`, 134 GOT + 123 datos enlazados a `libc` nativo). |
+| **CPU / ABI / TLS / Syscalls** | Puente operativo | Trampolines Win64 <-> SysV (doble pool W^X), DTV multimódulo en `fs:[0x08]` (`eboot` 392 B + `libc` 1.128 B), `demand_commit` VEH y despachador `sysvec` (36+4 trampas `0F 05`, 9 syscalls PS5/FreeBSD). |
+| **HLE / LLE (`libc.prx`)** | Cobertura 100% `libc.prx` | 641 NIDs registrados / 442 handlers implementados en 8 módulos (116/116 imports de `libc.prx` cubiertos, `GuestAllocator` con arenas de 4 MiB y objetos `pthread` de 128 B). |
 
-**Qué hace hoy:** presenta frames reales en `--window` con shaders RDNA2 traducidos al vuelo y ejecuta en `--boot-probe` el prólogo CRT real de `eboot.bin` desde `0x70`, superando `41` llamadas HLE (incluyendo inicialización de mutexes `scePthreadMutexattrInit` / `scePthreadMutexInit` / `scePthreadMutexattrDestroy`).
+**Qué hace hoy:** presenta frames reales en `--window` con shaders RDNA2 traducidos al vuelo; en `--boot-probe` y `--boot-probe --lle-libc` ejecuta el arranque real de `eboot.bin` junto con `sce_module/libc.prx` nativo en RAM, supera el bloqueo anterior de `0x167348c`, gestiona asignaciones reales de memoria (~72.7 MiB en 466 allocs), emula 8 accesos `FS:` y supera 1.024 llamadas limpias con exit code 0.
 
-**Hasta dónde arranca y qué lo detiene:** se detiene de forma controlada en `rip_offset=0x167348c` (`mov [rax], rcx` con `RAX=0x0`) porque un fallback de `libc` devolvió puntero nulo. Siguiente hito (Fase 5): cubrir los NIDs faltantes de `libc`/`libkernel`, soportar `R_X86_64_DTPMOD64` para LLE de `libc.prx` y seguir avanzando el arranque.
+**Hasta dónde arranca y qué lo detiene:** en sonda profunda (`--max-hle-calls 8192`), tanto HLE como LLE convergen en la nueva frontera `rip_offset=0x16cbf19` (`mov ecx, [rax+0x38]` con `RAX=0x0`, `addr=0x38`). Siguiente hito (Fase 6): hacer circular `slot_trace_detailed` para identificar el stub exacto que devuelve `RAX=0x0` (y `libkernel::tU5e3f9gSiU`), completar `.init_array` y avanzar hacia `main` y subsistemas `libSce*`.
 
 ---
 
@@ -110,7 +110,8 @@ scripts\build.cmd --run
 | Fase 2 | Completada | HLE inicial (721 NIDs catalogados, `HleDispatcher` 244 NIDs / 70 handlers) + swapchain Vulkan 1.3 + `volk` + mapeo virtual `eboot.bin` (corte `pre-v0.03`). |
 | Fase 3 | Completada | Traductor RDNA2 -> SPIR-V 1.6 + pipeline cache `YVKC` en 3 etapas + primer draw real (corte `pre-v0.04`). |
 | Fase 4 | Completada | ABI SysV/Win64 + TLS `fs`/`gs` + VEH + puentes `JMPREL` -> HLE + primer salto controlado a `e_entry` (corte `pre-v0.05`). |
-| Fase 5 | Siguiente | Cobertura HLE de `libc`/`libkernel`, `R_X86_64_DTPMOD64` para LLE de `libc.prx` y continuidad desde `0x167348c`. |
+| Fase 5 | Completada | Cobertura HLE de `libc`/`libkernel` (641 NIDs / 442 handlers), `GuestAllocator`, `R_X86_64_DTPMOD64` + DTV multimódulo, LLE real de `sce_module/libc.prx`, `sysvec` y cruce de `0x167348c` hasta `0x16cbf19` (corte `pre-v0.06`). |
+| Fase 6 | Siguiente | Traza circular `slot_trace_detailed`, resolución del stub nulo previo a `0x16cbf19` (y `libkernel::tU5e3f9gSiU`), cierre de `.init_array` y avance hacia `main` / subsistemas `libSce*`. |
 
 ---
 

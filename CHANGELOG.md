@@ -2,6 +2,41 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.06] - 2026-12-16
+
+Sexto corte: cobertura HLE al 100% de los imports de `libc.prx` con `GuestAllocator`, loader multimódulo con LLE real de `sce_module/libc.prx`, DTV multimódulo + despachador `sysvec` + `demand_commit`, cruce de `rip_offset=0x167348c` y convergencia en la nueva frontera `rip_offset=0x16cbf19`.
+
+### Cobertura HLE ampliada y `GuestAllocator` (`rust/hle/`)
+
+- Ampliación a **641 NIDs registrados** y **442 handlers implementados** en 8 módulos (`libSceAgc`, `libSceAgcDriver`, `libScePsml`, `libSceVideoOut`, `libkernel`, `libSceSysmodule`, `libc`/`libSceLibcInternal`, `libSceLibcInternalExt`), cubriendo el **100% de los imports de `libc.prx` (`116/116`)**.
+- Nuevo `GuestAllocator` respaldado por `VirtualAlloc` con arenas de 4 MiB, `map_fixed_region` (`sceKernelBatchMap`), página de globals (`errno`, `SceProcParam`, `_sceLibcParam`, `stdio`) y bloques reales de 128 B alineados a 16 para objetos `pthread`.
+
+### Loader multimódulo y LLE real de `sce_module/libc.prx` (`rust/loader/`, `rust/ffi/`)
+
+- Soporte `module_id` (`eboot.bin=1`, `libc.prx=2`), relocalizaciones `R_X86_64_DTPMOD64` (`3/3`) y `R_X86_64_DTPOFF64`.
+- Índice de **2.949 exports** en `DT_SYMTAB` de `libc.prx`, enlace directo de **134 entradas GOT `JMPREL`** y **123 relocalizaciones de datos** de `eboot.bin` hacia `libc.prx` nativo.
+- Segundo `AbiTrampolinePool` W^X dedicado para los **114/114** slots `JMPREL` propios de `libc.prx`.
+
+### DTV multimódulo, `sysvec` y `demand_commit` (`cpp/abi-sys/`)
+
+- DTV multimódulo en `fs:[0x08]` con capacidad para hasta 31 módulos (`eboot.bin` 392 B + `libc.prx` 1.128 B) sincronizado con `__tls_get_addr`.
+- Despachador `sysvec` PS5/FreeBSD con **9 syscalls** (`getpid`, `munmap`, `mprotect`, `sysarch`, `clock_gettime`, `issetugid`, `sigprocmask`, `thr_self`, `mmap`) sobre **36+4 trampas `0F 05`** restaurables en `VehGuard`.
+- Paginado bajo demanda `demand_commit` en `VehGuard` y nuevas flags CLI `--lle-libc` y `--max-hle-calls`.
+
+### Avance real de arranque (`docs/phase5_lle_boot_report.md`)
+
+- Cruce de la frontera previa `rip_offset=0x167348c` tanto en modo HLE (`--boot-probe`) como en modo LLE (`--boot-probe --lle-libc`), completando **1.024 llamadas limpias** por defecto (`BOOT PROBE OK`, exit code 0).
+- En sonda profunda (`--max-hle-calls 8192`), ambos modos emulan **8 accesos `FS:`** y convergen en la nueva frontera **`rip_offset=0x16cbf19`** (`mov ecx, [rax+0x38]` con `RAX=0x0`, `addr=0x38`).
+
+### Bloqueos superados (`BLOQUEOS_SUPERADOS.md`)
+
+- `BLK-010`: ajuste de firma del detector de bucles en `HleDispatcher` y respaldo `sceKernelBatchMap` + `demand_commit` para el `mspace` nativo en `0x10_0000_0000`.
+- `BLK-011`: respaldo real de 128 B en `GuestAllocator` para `ScePthreadMutex*` y primitivas de sincronización.
+
+### Verificación
+
+- **37/37 tests de Rust en verde** (`cargo test --workspace`), smoke test Vulkan 1.3 con **0 warnings** de `VK_LAYER_KHRONOS_validation` (`SMOKE TEST OK`, exit code 0) y `--boot-probe` / `--boot-probe --lle-libc` en exit code 0.
+
 ## [pre-v0.05] - 2026-12-15
 
 Quinto corte: almacenamiento en disco `H:`, capa ABI SysV AMD64 <-> Win64 + TLS + VEH, enlace vivo de `715` slots `JMPREL`, primer salto real controlado a `e_entry` (`0x70`) con `41` llamadas HLE, diagnóstico LLE de `sce_module/libc.prx` y nueva sección de estado de arranque en `README.md`.
