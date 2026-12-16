@@ -2,6 +2,40 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.08] - 2026-12-16
+
+Octavo corte: multihilo real Win32 para `scePthreadCreate` con `TlsContext`/DTV/`VehGuard` por hilo, motor de sincronización real sin lock global (`SyncEngine`), lectura SSD nativa PS5 APR (`14` `sceKernelApr*`) + `libSceAmpr` (`10` NIDs) en modo solo lectura (`26.905.706 B` leídos, `1.482` shaders AGC, `33` workers Win32 con `0` fallos) y avance hasta la nueva frontera limpia `offset=0x16c2884` alcanzando `libSceVideoOut` y `libSceAudioOut2`.
+
+### Multihilo real Win32 y aislamiento por hilo (`cpp/abi-sys/guest_threads`, `veh_guard`, `tls_context`)
+
+- Nuevo `GuestThreadManager`: crea hilos nativos Win32 reales (`2 MiB` pila host) para `scePthreadCreate` con pilas invitadas dedicadas y página de guarda inferior `PAGE_NOACCESS`, clonando `TlsContext` + DTV multimódulo independiente por hilo (`initialize_from_template`, `errno` privado en `fs:[0x30]`, `guest_tid` único) y apagado cooperativo anti-UAF `shutdown_and_join_all()`.
+- `VehGuard` único por proceso reentrante mediante `thread_local GuestThreadVehState*`, `std::shared_mutex` en trampas `INT3` de `0F 05`, `demand_commit` thread-safe, aislamiento de fallos por hilo trabajador, soporte de `scePthreadExit` y watchdog cooperativo `--timeout-ms` restringido estrictamente a rangos de código invitado puro.
+- Nuevas flags CLI `--threads` / `--no-threads` / `--timeout-ms` y autotest multihilo C++ determinista (`MT: Win32 GuestThreads OK`, 2 hilos SysV, mutex `400/400`).
+
+### Concurrencia y sincronización real (`rust/hle/src/sync.rs`, `rust/ffi/`)
+
+- `YoteiRuntime` thread-safe con `Mutex<HleDispatcher>` + `Arc<SyncEngine>` y patrón `PendingBlockingOp` ejecutado **fuera** del lock global en rebanadas cooperativas de `5 ms` (`stop_requested` + deadline `--timeout-ms`).
+- Primitivas reales del SO por dirección/handle invitado: `GuestMutex` (Normal, Recursive, ErrorCheck y `Adaptive` devolviendo `SCE_KERNEL_ERROR_EDEADLK` inmediato en auto-relock), `GuestCond`, `GuestRwLock`, `GuestEventFlag`, `GuestSema`, `GuestEqueue` (`sceKernelWaitEqueue`/`TriggerUserEvent`) y `sleep_cooperative`.
+
+### Lectura SSD nativa PS5 APR y `libSceAmpr` (`rust/hle/src/ampr.rs`, `kernel.rs`, `vfs.rs`, `guest_heap.rs`)
+
+- Cobertura ampliada a **727 NIDs registrados / 577 handlers implementados en 26 módulos**: `14` NIDs `sceKernelApr*` en `libkernel` y nuevo módulo `libSceAmpr` (`10` NIDs resueltos por SHA-1) sobre `ReadOnlyVfs` estrictamente solo lectura (`/app0/`, `writes_rejected=0`).
+- Puente SysV de **8 argumentos** en `cpp/abi-sys/phase4_probes.cpp` (`RDI..R9` + `[guest_rsp+8]`/`[guest_rsp+16]`) capturando el 7.º parámetro `file_offset` de `sceAmprAprCommandBufferReadFile`.
+- Soporte de subrangos de `16 KiB` sobre bloques `64 KiB` en `GuestAllocator::map_fixed_region` vía `VirtualQuery` (`sceKernelBatchMap`) y blindaje `ensure_guest_range_writable` para evitar AVs bajo `Mutex<HleDispatcher>`.
+
+### Avance real de arranque (`docs/phase7_multithread_report.md`)
+
+- En `--boot-probe --lle-libc --threads --max-hle-calls 16384 --timeout-ms 3000`: **`33` hilos Win32 reales creados (`0` fallos, `34` hilos activos)**, **`12.014` despachos**, **`1.482` shaders AGC**, **`14` archivos / `26.905.706 B` (~25,7 MiB) leídos** en solo lectura (`all_shaders.xpps`, `all_shaders.texmeshman`, `lang_english_audio.xpps`, `pulse.sprig.*`, `/app0/sounds/scream/_generated/buss_config.bus`), **`841` accesos `FS:`**, **`1.368` `demand_commits`** y nueva frontera limpia en `offset=0x16c2884` (`R9=0xffffffff`) tras contactar `libSceVideoOut`, `libSceAudioOut2`, `libSceNet`, `libSceRtc` y `libSceGameUpdate`.
+
+### Bloqueos superados (`BLOQUEOS_SUPERADOS.md`)
+
+- `BLK-014`: espera bloqueante real en `GuestEqueue`, corrección de auto-deadlock en `MutexKind::Adaptive` (`0x16818d3`) y watchdog cooperativo en `VehGuard` para bucles puros de código invitado bajo `--timeout-ms`.
+- `BLK-015`: corrección del deadlock por AV bajo `Mutex<HleDispatcher>` en `sceKernelAprWaitCommandBuffer` y soporte de subrangos `16 KiB` en `sceKernelBatchMap` (`map_fixed_region` + `ensure_guest_range_writable`).
+
+### Verificación
+
+- **43/43 tests de Rust en verde** (`cargo test --workspace`, 0 warnings), autotest multihilo C++ OK (`400/400`), smoke test Vulkan 1.3 con **0 warnings** de `VK_LAYER_KHRONOS_validation` (`SMOKE TEST OK`, exit code 0) y sondas `--boot-probe` / `--boot-probe --lle-libc` (`--threads` y `--no-threads`) en exit code 0.
+
 ## [pre-v0.07] - 2026-12-16
 
 Séptimo corte: telemetría forense circular de 64 entradas, resolución de las fronteras convergentes de AGC (`0x16cbf19` y `0x16b4e19`), VFS estrictamente solo lectura `/app0/`, expansión a 25 módulos HLE (`0` fallbacks) y entrada de `eboot.bin` a `main()` con 577 shaders AGC registrados y espera cooperativa sin crashes en `sceKernelUsleep(1000)` (`offset 0x109c3ba`).

@@ -1,6 +1,6 @@
 # yotei-vk
 
-**Versión actual:** `pre-v0.07` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
+**Versión actual:** `pre-v0.08` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
 
 Runtime de portabilidad híbrido de investigación técnica para ejecutar binarios y assets de **Ghost of Yotei** (PS5, `PPSA26344`) en PC Windows x64.
 
@@ -10,18 +10,18 @@ Runtime de portabilidad híbrido de investigación técnica para ejecutar binari
 
 ## Estado Actual y Progreso de Arranque
 
-| Área | Semáforo | Estado real (`pre-v0.07`) |
+| Área | Semáforo | Estado real (`pre-v0.08`) |
 | --- | --- | --- |
-| **¿Bootea el juego?** | En `main()` esperando hilos (`--boot-probe --lle-libc`) | Completa `.init_array`, entra a `main()`, crea 577 shaders AGC, lee 5.73 MiB reales de `/app0/`, solicita 24 hilos (`scePthreadCreate`) y alcanza espera cooperativa en `sceKernelUsleep(1000)` con 0 crashes y 0 fallbacks. Todavía no muestra video/menús. |
+| **¿Bootea el juego?** | Multihilo real + carga de shaders/audio (`--boot-probe --lle-libc`) | 34 hilos reales activos (`main` + 33 workers Win32, 0 fallos), 12.014 despachos, 1.482 shaders AGC, 25,7 MiB leídos de `/app0/` (`all_shaders.xpps`, `all_shaders.texmeshman`, audio Scream) y contacto inicial con `libSceVideoOut` y `libSceAudioOut2`. Todavía no muestra video/menús. |
 | **Ventana y Render** | Activo (`--window`) | Win32 `1280x720`, Vulkan 1.3 + `volk` + Dynamic Rendering + caché `YVKC` en 3 etapas en `H:\...\_yotei_vk_cache\`. |
-| **Shaders RDNA2 -> SPIR-V** | Prototipo validado + 577 capturados | Lifter validado con `spirv-val`; en arranque real `libSceAgc` ya registra 577 shaders internos del juego listos para futura conexión. |
-| **Carga de `eboot.bin`, PRX y VFS** | Multimódulo + VFS solo lectura | `eboot.bin` (`id=1`) + `sce_module/libc.prx` LLE (`id=2`, 2.949 exports) + VFS `/app0/` estrictamente solo lectura (5.736.808 B leídos: `playgo.pgm`, `save_icon.png`; escrituras rechazadas con `EROFS`). |
-| **CPU / ABI / TLS / Syscalls** | Puente operativo (209 `FS:`) | Trampolines Win64 <-> SysV W^X, DTV multimódulo, `demand_commit` VEH, 209 accesos `FS:` emulados en arranque real, `sysvec` con 9 syscalls y búfer circular forense de 64 entradas. |
-| **HLE / LLE (25 módulos)** | 0 fallbacks en arranque | 698 NIDs registrados / 531 handlers implementados en 25 módulos (`libSceAgc`, `libSceSysmodule`, 16 subsistemas `libSce*`, `libkernel` y `libc.prx` LLE `116/116`). |
+| **Shaders RDNA2 -> SPIR-V** | Prototipo validado + 1.482 capturados | Lifter validado con `spirv-val`; en arranque real el motor ya procesa `all_shaders.xpps` y crea 1.482 shaders AGC listos para conectar al lifter. |
+| **Carga de `eboot.bin`, PRX y VFS/APR** | Multimódulo + PS5 APR solo lectura | `eboot.bin` (`id=1`) + `libc.prx` LLE (`id=2`) + VFS solo lectura `/app0/` y API SSD nativa `sceKernelApr*` / `libSceAmpr` (14 archivos, 26.905.706 B leídos, `writes_rejected=0`). |
+| **CPU / ABI / TLS / Multihilo** | 34 hilos Win32 reales (841 `FS:`) | Puente SysV de 8 argumentos, `VehGuard` `thread_local` reentrante, `TlsContext`/DTV por hilo, 841 accesos `FS:`, 1.368 `demand_commits`, watchdog cooperativo y `SyncEngine` real sin lock global. |
+| **HLE / LLE (subsistemas PS5)** | Cobertura ampliada + `libSceAmpr` | 727 NIDs registrados / 577 handlers implementados en 26 módulos (incluyendo 14 `sceKernelApr*` y 10 `libSceAmpr`); alcanzados `libSceVideoOut`, `libSceAudioOut2`, `libSceNet`, `libSceRtc` y `libSceGameUpdate`. |
 
-**Qué hace hoy:** presenta frames reales en `--window` con shaders RDNA2 traducidos al vuelo; en `--boot-probe --lle-libc --max-hle-calls 16384` completa `.init_array`, entra a `main()`, registra 577 shaders internos en `libSceAgc`, lee 5.736.808 B reales desde `/app0/` en solo lectura (`playgo.pgm` y `save_icon.png`), emula 209 accesos `FS:` y ejecuta 4.940 despachos con 0 fallbacks y 0 crashes.
+**Qué hace hoy:** presenta frames reales en `--window` con shaders RDNA2 traducidos al vuelo; en `--boot-probe --lle-libc --threads` lanza 33 hilos trabajadores Win32 reales con 0 fallos, supera la espera en `0x109c3ba`, lee 26.905.706 B (~25,7 MiB) en solo lectura mediante PS5 APR / `libSceAmpr` (`all_shaders.xpps`, `all_shaders.texmeshman`, `lang_english_audio.xpps`, `pulse.sprig.*`, `buss_config.bus`), crea 1.482 shaders AGC, ejecuta 12.014 despachos con 4.294 locks / 47 conds / 133 semas reales, 841 accesos `FS:` y 1.368 `demand_commits` (330,5 MB en `GuestAllocator`) cerrando limpiamente con exit code 0.
 
-**Hasta dónde arranca y qué lo detiene:** el hilo principal solicita 24 hilos trabajadores vía `scePthreadCreate` y entra en espera cooperativa en `sceKernelUsleep(1000)` (`rip_offset=0x109c3ba`) esperando a que esos hilos ejecuten sus tareas. Siguiente hito (Fase 7): implementar multihilo real Win32 para `scePthreadCreate` con `TlsContext` + DTV por hilo y sincronización real (mutex/condvar/rwlock) para despertar el motor hacia `libSceVideoOut` y el pipeline gráfico.
+**Hasta dónde arranca y qué lo detiene:** alcanza nuevos subsistemas (`libSceVideoOut`, `libSceAudioOut2`, `libSceNet`, `libSceRtc`, `libSceGameUpdate` y nuevos NIDs de `libSceAgc`) con 39 fallbacks nuevos y se detiene de forma limpia en `offset=0x16c2884` (lectura `RDI+R9*4` con `R9=0xffffffff`, `addr=0x1edc25f21a4`). Siguiente hito (Fase 8): implementar los fallbacks reales de `libSceVideoOut`, `libSceAudioOut2`, `libSceRtc`, `libSceNet` y `libSceAgc` previos a `0x16c2884` para registrar framebuffers reales y avanzar hacia el primer flip de pantalla.
 
 ---
 
@@ -112,7 +112,8 @@ scripts\build.cmd --run
 | Fase 4 | Completada | ABI SysV/Win64 + TLS `fs`/`gs` + VEH + puentes `JMPREL` -> HLE + primer salto controlado a `e_entry` (corte `pre-v0.05`). |
 | Fase 5 | Completada | Cobertura HLE de `libc`/`libkernel` (641 NIDs / 442 handlers), `GuestAllocator`, `R_X86_64_DTPMOD64` + DTV multimódulo, LLE real de `sce_module/libc.prx`, `sysvec` y cruce de `0x167348c` hasta `0x16cbf19` (corte `pre-v0.06`). |
 | Fase 6 | Completada | Búfer circular forense (64 entradas), resolución de `0x16cbf19` (`libSceAgc::2JtWUUiYBXs`) y `0x16b4e19` (`libSceAgc::f3dg2CSgRKY`, 577 shaders), VFS solo lectura `/app0/` (`5.736.808 B` leídos), 25 módulos HLE (`698` NIDs / `531` handlers, 0 fallbacks) y entrada a `main()` hasta `sceKernelUsleep(1000)` en `0x109c3ba` (corte `pre-v0.07`). |
-| Fase 7 | Siguiente | Multihilo real Win32 para `scePthreadCreate` con `TlsContext` + DTV + `VehGuard` por hilo, sincronización real (`mutex`/`condvar`/`rwlock`) para destrabar `0x109c3ba`, E/S interna de `libc.prx` en `/app0/` y avance hacia `libSceVideoOut` / pipeline gráfico. |
+| Fase 7 | Completada | Multihilo real Win32 (`GuestThreadManager`) con `TlsContext`/DTV/`VehGuard` por hilo, `SyncEngine` real sin lock global, API SSD nativa PS5 APR (`14` `sceKernelApr*`) + `libSceAmpr` (`10` NIDs) solo lectura (`26.905.706 B` leídos, `1.482` shaders AGC, `34` hilos activos, `12.014` despachos) y nueva frontera limpia en `offset=0x16c2884` (corte `pre-v0.08`). |
+| Fase 8 | Siguiente | Implementar los 39 fallbacks nuevos de `libSceVideoOut`, `libSceAudioOut2`, `libSceRtc`, `libSceNet`, `libSceGameUpdate` y `libSceAgc` previos a `offset=0x16c2884` (`R9=0xffffffff`), registrar framebuffers reales en `libSceVideoOut` y capturar comandos/flips iniciales. |
 
 ---
 
