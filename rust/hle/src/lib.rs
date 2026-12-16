@@ -13,7 +13,9 @@ pub mod kernel;
 pub mod libc;
 pub mod libc_internal;
 pub mod psml;
+pub mod subsystems;
 pub mod sysmodule;
+pub mod vfs;
 pub mod video_out;
 
 use std::collections::BTreeMap;
@@ -254,7 +256,7 @@ mod tests {
     #[test]
     fn dispatcher_fase2_carga_tablas_y_despacha_nids_reales() {
         let mut disp = dispatcher::HleDispatcher::with_default_tables();
-        assert_eq!(disp.module_count(), 9);
+        assert_eq!(disp.module_count(), 25);
         assert_eq!(disp.module_nid_count("libSceAgc"), 71);
         assert_eq!(disp.module_nid_count("libSceAgcDriver"), 36);
         assert_eq!(disp.module_nid_count("libScePsml"), 13);
@@ -314,7 +316,7 @@ mod tests {
         assert_eq!(blocked.value, 0);
         // La llamada bloqueada queda registrada como ultima entrada de la traza.
         assert_eq!(
-            disp.state.slot_trace_detailed.last().map(|e| e.slot_index),
+            disp.state.slot_trace_detailed.back().map(|e| e.slot_index),
             Some(2)
         );
     }
@@ -357,5 +359,293 @@ mod tests {
         // 5. sceKernelGetProcParam y __error devuelven punteros validos.
         assert_ne!(disp.dispatch_nid("libkernel", "959qrazPIrg", &[]).value, 0);
         assert_ne!(disp.dispatch_nid("libkernel", "9BcDykPmo1I", &[]).value, 0);
+    }
+
+    #[test]
+    fn fase6_bufer_circular_histograma_y_fallbacks() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+        disp.reset_probe_window(200);
+
+        // Despachamos 80 llamadas (> 64) para verificar el comportamiento FIFO circular.
+        for i in 0..75u64 {
+            let _ = disp.dispatch_slot(10, "libkernel", "pO96TwzOm5E", &[i]);
+        }
+        for i in 0..3u64 {
+            let _ = disp.dispatch_slot(20, "libSceDesconocido", "FakeNidFase6", &[i]);
+        }
+        for i in 0..2u64 {
+            let _ = disp.dispatch_slot(30, "libkernel", "tU5e3f9gSiU", &[i]);
+        }
+
+        assert_eq!(
+            disp.state.slot_trace_detailed.len(),
+            dispatcher::DEFAULT_RING_TRACE_CAPACITY
+        );
+        assert_eq!(
+            disp.state.slot_trace.len(),
+            dispatcher::DEFAULT_RING_TRACE_CAPACITY
+        );
+        // La primera entrada en ventana debe ser la secuencia #17 (80 - 64 + 1) y la ultima #80.
+        assert_eq!(disp.state.slot_trace_detailed.front().unwrap().call_seq, 17);
+        assert_eq!(disp.state.slot_trace_detailed.back().unwrap().call_seq, 80);
+
+        // Resumen de fallbacks/stubs: ordenado descendente por conteo.
+        let unimpl = disp.unimplemented_summary();
+        assert_eq!(unimpl.len(), 2);
+        assert_eq!(unimpl[0].module, "libSceDesconocido");
+        assert_eq!(unimpl[0].nid, "FakeNidFase6");
+        assert_eq!(unimpl[0].count, 3);
+        assert!(!unimpl[0].known_in_table); // fallback generico
+        assert!(!unimpl[0].implemented);
+        assert_eq!(unimpl[1].module, "libkernel");
+        assert_eq!(unimpl[1].nid, "tU5e3f9gSiU");
+        assert_eq!(unimpl[1].count, 2);
+        assert!(unimpl[1].known_in_table); // stub0 conocido
+        assert!(!unimpl[1].implemented);
+
+        // Histograma global ordenado descendente.
+        let hist = disp.nid_histogram();
+        assert_eq!(hist[0].module, "libkernel");
+        assert_eq!(hist[0].nid, "pO96TwzOm5E");
+        assert_eq!(hist[0].count, 75);
+    }
+
+    #[test]
+    fn fase6_agc_structs_sysmodule_y_subsistemas() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+
+        // 1. libSceAgc::2JtWUUiYBXs devuelve tabla AGC valida (resuelve 0x16cbf19).
+        let table_ptr = disp.dispatch_nid("libSceAgc", "2JtWUUiYBXs", &[0]).value;
+        assert_ne!(table_ptr, 0);
+        assert!(disp.state.guest_heap.contains_address(table_ptr));
+        unsafe {
+            let base = table_ptr as usize as *const u8;
+            assert_ne!(std::ptr::read_unaligned(base.add(0x00) as *const u64), 0);
+            assert_ne!(std::ptr::read_unaligned(base.add(0x30) as *const u64), 0);
+            assert_eq!(std::ptr::read_unaligned(base.add(0x38) as *const u32), 0);
+        }
+
+        // 2. libSceAgc::f3dg2CSgRKY aloja Shader con header en +0x00, code en +0x10 y size en +0x44.
+        let mut out_shader: u64 = 0;
+        let out_ptr = (&mut out_shader as *mut u64) as usize as u64;
+        let res = disp.dispatch_nid(
+            "libSceAgc",
+            "f3dg2CSgRKY",
+            &[out_ptr, 0x1111_2222, 0x3333_4444],
+        );
+        assert_eq!(res.value, 0);
+        assert_ne!(out_shader, 0);
+        unsafe {
+            let base = out_shader as usize as *const u8;
+            assert_eq!(std::ptr::read_unaligned(base.add(0x00) as *const u64), 0x1111_2222);
+            assert_eq!(std::ptr::read_unaligned(base.add(0x10) as *const u64), 0x3333_4444);
+            assert_eq!(std::ptr::read_unaligned(base.add(0x44) as *const u32), 256);
+        }
+
+        // 3. libSceSysmodule mantiene tabla real de modulos cargados.
+        const MODULE_ID: u64 = 0x001B;
+        assert_eq!(
+            disp.dispatch_nid("libSceSysmodule", "fMP5NHUOaMk", &[MODULE_ID]).value,
+            0x805A_1000
+        );
+        assert_eq!(
+            disp.dispatch_nid("libSceSysmodule", "g8cM39EUZ6o", &[MODULE_ID]).value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid("libSceSysmodule", "fMP5NHUOaMk", &[MODULE_ID]).value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid("libSceSysmodule", "fMP5NHUOaMk", &[MODULE_ID + 1]).value,
+            0x805A_1000
+        );
+        assert_eq!(
+            disp.dispatch_nid("libSceSysmodule", "eR2bZFAAU0Q", &[MODULE_ID]).value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid("libSceSysmodule", "fMP5NHUOaMk", &[MODULE_ID]).value,
+            0x805A_1000
+        );
+
+        // 4. Subsistemas libSce* y scePthreadCreate.
+        let mut user_id: i32 = 0;
+        let u_ptr = (&mut user_id as *mut i32) as usize as u64;
+        assert_eq!(
+            disp.dispatch_nid("libSceUserService", "CdWp0oHWGr0", &[u_ptr]).value,
+            0
+        );
+        assert_ne!(user_id, 0);
+        let pad_h = disp.dispatch_nid("libScePad", "xk0AcarP3V4", &[user_id as u64, 0, 0, 0]).value;
+        assert!(pad_h >= 1);
+        assert_eq!(
+            disp.dispatch_nid("libSceCoredump", "8zLSfEfW5AU", &[0, 0]).value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid("libSceSaveData_native", "TywrFKCoLGY", &[0]).value,
+            0
+        );
+        let mut tid: u64 = 0;
+        let tid_ptr = (&mut tid as *mut u64) as usize as u64;
+        assert_eq!(
+            disp.dispatch_nid("libkernel", "6UgtwV+0zb4", &[tid_ptr, 0, 0x1000, 0, 0]).value,
+            0
+        );
+        assert_ne!(tid, 0);
+        assert_eq!(disp.state.spawned_thread_requests, 1);
+
+        // 5. snprintf en libc HLE construye rutas reales.
+        let mut buf = [0u8; 64];
+        let fmt = b"/app0/%s/%s.%s\0";
+        let s1 = b"cache_ps5\0";
+        let s2 = b"all_shaders\0";
+        let s3 = b"xpps\0";
+        let n = disp.dispatch_nid(
+            "libc",
+            "eLdDw6l0-bU",
+            &[
+                buf.as_mut_ptr() as usize as u64,
+                buf.len() as u64,
+                fmt.as_ptr() as usize as u64,
+                s1.as_ptr() as usize as u64,
+                s2.as_ptr() as usize as u64,
+                s3.as_ptr() as usize as u64,
+            ],
+        );
+        let expected = b"/app0/cache_ps5/all_shaders.xpps";
+        assert_eq!(n.value as usize, expected.len());
+        assert_eq!(&buf[..expected.len()], expected);
+    }
+
+    #[test]
+    fn fase6_vfs_solo_lectura_rechaza_escritura_y_escape() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+
+        // Directorio temporal aislado fuera del juego para probar lectura real y rechazo de escritura.
+        let tmp_root = std::env::temp_dir().join(format!(
+            "yotei_vk_vfs_test_{}",
+            std::process::id()
+        ));
+        let sub_dir = tmp_root.join("cache_ps5");
+        std::fs::create_dir_all(&sub_dir).expect("crear dir temporal VFS");
+        let sample_file = sub_dir.join("sample.bin");
+        let payload = b"YOTEI_VFS_READONLY_OK_1234567890";
+        std::fs::write(&sample_file, payload).expect("escribir archivo temporal de prueba");
+
+        disp.state.set_game_root_dir(tmp_root.clone());
+
+        // 1. Apertura solo lectura por libc::fopen + fseek/ftell/fread/fclose.
+        let path_c = b"/app0/cache_ps5/sample.bin\0";
+        let mode_rb = b"rb\0";
+        let fp = disp
+            .dispatch_nid(
+                "libc",
+                "xeYO4u7uyJ0",
+                &[
+                    path_c.as_ptr() as usize as u64,
+                    mode_rb.as_ptr() as usize as u64,
+                ],
+            )
+            .value;
+        assert_ne!(fp, 0);
+        // fseek(fp, 0, SEEK_END) + ftell(fp) + fseek(fp, 0, SEEK_SET) + fread + fclose.
+        assert_eq!(disp.dispatch_nid("libc", "rQFVBXp-Cxg", &[fp, 0, 2]).value, 0);
+        assert_eq!(
+            disp.dispatch_nid("libc", "Qazy8LmXTvw", &[fp]).value,
+            payload.len() as u64
+        );
+        assert_eq!(disp.dispatch_nid("libc", "rQFVBXp-Cxg", &[fp, 0, 0]).value, 0);
+        let mut fbuf = [0u8; 64];
+        let fitems = disp
+            .dispatch_nid(
+                "libc",
+                "lbB+UlZqVG0",
+                &[fbuf.as_mut_ptr() as usize as u64, 1, payload.len() as u64, fp],
+            )
+            .value;
+        assert_eq!(fitems as usize, payload.len());
+        assert_eq!(&fbuf[..payload.len()], payload);
+        assert_eq!(disp.dispatch_nid("libc", "uodLYyUip20", &[fp]).value, 0);
+
+        // API directa ReadOnlyVfs: lectura, seek, fstat, rechazo EROFS y bloqueo de escape `..`.
+        let mut read_buf = [0u8; 64];
+        let fd = disp
+            .state
+            .vfs
+            .open_readonly("/app0/cache_ps5/sample.bin", 0)
+            .expect("open_readonly debe abrir archivo existente");
+        let nread = disp.state.vfs.read(fd, &mut read_buf).expect("read ok");
+        assert_eq!(nread, payload.len());
+        assert_eq!(&read_buf[..nread], payload);
+        assert_eq!(disp.state.vfs.seek(fd, 0, vfs::SEEK_END).unwrap(), payload.len() as u64);
+        assert_eq!(disp.state.vfs.fstat_fd(fd).unwrap(), (payload.len() as u64, false));
+        assert!(disp.state.vfs.close(fd).is_ok());
+
+        // 2. Cualquier flag o modo de escritura debe rechazarse con EROFS.
+        assert_eq!(
+            disp.state.vfs.open_readonly("/app0/cache_ps5/sample.bin", 0x0001),
+            Err(vfs::ERRNO_EROFS)
+        );
+        assert_eq!(
+            disp.state.vfs.open_readonly("/app0/cache_ps5/nuevo.bin", 0x0202),
+            Err(vfs::ERRNO_EROFS)
+        );
+        assert_eq!(
+            disp.state.vfs.fopen_readonly("/app0/cache_ps5/sample.bin", "wb"),
+            Err(vfs::ERRNO_EROFS)
+        );
+        assert_eq!(
+            disp.state.vfs.fopen_readonly("/app0/cache_ps5/sample.bin", "rb+"),
+            Err(vfs::ERRNO_EROFS)
+        );
+        assert!(disp.state.vfs.stats.writes_rejected >= 4);
+
+        // 3. Path traversal (`..`) y rutas fuera de `/app0/` deben bloquearse con ENOENT.
+        assert_eq!(
+            disp.state.vfs.open_readonly("/app0/../escape.txt", 0),
+            Err(vfs::ERRNO_ENOENT)
+        );
+        assert_eq!(
+            disp.state.vfs.open_readonly("/etc/passwd", 0),
+            Err(vfs::ERRNO_ENOENT)
+        );
+
+        // 4. sceKernelOpen / sceKernelRead / sceKernelWrite / sceKernelClose via dispatcher.
+        let kfd = disp
+            .dispatch_nid(
+                "libkernel",
+                "1G3lF1Gg1k8",
+                &[path_c.as_ptr() as usize as u64, 0, 0],
+            )
+            .value as i64;
+        assert!(kfd >= 100);
+        let mut kbuf = [0u8; 32];
+        let kn = disp
+            .dispatch_nid(
+                "libkernel",
+                "Cg4srZ6TKbU",
+                &[kfd as u64, kbuf.as_mut_ptr() as usize as u64, kbuf.len() as u64],
+            )
+            .value as usize;
+        assert_eq!(kn, 32);
+        assert_eq!(&kbuf, &payload[..32]);
+        // sceKernelWrite sobre fd del VFS debe devolver SCE_KERNEL_ERROR_EROFS.
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "4wSze92BhLI",
+                &[kfd as u64, kbuf.as_ptr() as usize as u64, 4],
+            )
+            .value,
+            vfs::SCE_KERNEL_ERROR_EROFS
+        );
+        assert_eq!(
+            disp.dispatch_nid("libkernel", "UK2Tl2DWUns", &[kfd as u64]).value,
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

@@ -39,7 +39,12 @@ struct VehFaultReport {
     std::uint64_t fault_rip_offset = 0; // RIP - guest_base (solo si RIP cae en la imagen)
     std::uint64_t fault_address = 0;
     std::uint64_t access_type = 0; // 0=read, 1=write, 8=execute
-    // 16 bytes reales leidos en RIP (validando previamente que la pagina sea legible).
+    // Contexto forense alrededor de RIP (validando previamente legibilidad con VirtualQuery):
+    // - `pre_rip_bytes`: hasta 32 bytes inmediatamente anteriores a RIP (`[RIP - valid .. RIP)`),
+    //   utiles para ver la llamada `call [rip+...]` o calculo previo que produjo `RAX=0`.
+    // - `instruction_bytes`: hasta 16 bytes a partir de RIP (`[RIP .. RIP + valid)`).
+    std::uint8_t pre_rip_bytes[32] = {};
+    std::uint8_t pre_rip_bytes_valid = 0;
     std::uint8_t instruction_bytes[16] = {};
     std::uint8_t instruction_bytes_valid = 0;
     bool is_syscall = false; // true si los bytes en RIP son `0F 05`

@@ -16,6 +16,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_return_zero};
+use crate::vfs::{ERRNO_EBADF, ERRNO_EROFS};
 
 const MODULE: &str = "libc";
 
@@ -656,6 +657,174 @@ fn hle_swprintf_s(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     0
 }
 
+/// Formateador ligero `printf`-style para `snprintf`/`sprintf` en modo HLE puro.
+/// Permite construir rutas de recursos reales (como `/app0/cache_ps5/all_shaders.xpps`)
+/// a partir de los registros SysV (`args`), sin depender de `libc.prx` LLE.
+fn format_c_string(fmt: &[u8], varargs: &[u64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(fmt.len() + 32);
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() {
+            break;
+        }
+        if fmt[i] == b'%' {
+            out.push(b'%');
+            i += 1;
+            continue;
+        }
+        // Flags (-, +, espacio, #, 0)
+        let mut zero_pad = false;
+        while i < fmt.len() && matches!(fmt[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            if fmt[i] == b'0' {
+                zero_pad = true;
+            }
+            i += 1;
+        }
+        // Ancho opcional
+        let mut width = 0usize;
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            width = width.saturating_mul(10).saturating_add((fmt[i] - b'0') as usize);
+            i += 1;
+        }
+        // Precision opcional (p. ej. `%.Ns` o `%.*s`)
+        let mut precision: Option<usize> = None;
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            if i < fmt.len() && fmt[i] == b'*' {
+                let p = varargs.get(arg_idx).copied().unwrap_or(0) as usize;
+                arg_idx += 1;
+                precision = Some(p);
+                i += 1;
+            } else {
+                let mut p = 0usize;
+                while i < fmt.len() && fmt[i].is_ascii_digit() {
+                    p = p.saturating_mul(10).saturating_add((fmt[i] - b'0') as usize);
+                    i += 1;
+                }
+                precision = Some(p);
+            }
+        }
+        // Modificadores de longitud (h, l, ll, z, j, t)
+        let mut is_long = false;
+        while i < fmt.len() && matches!(fmt[i], b'h' | b'l' | b'z' | b'j' | b't') {
+            if matches!(fmt[i], b'l' | b'z' | b'j' | b't') {
+                is_long = true;
+            }
+            i += 1;
+        }
+        if i >= fmt.len() {
+            break;
+        }
+        let spec = fmt[i];
+        i += 1;
+        let raw = varargs.get(arg_idx).copied().unwrap_or(0);
+        arg_idx += 1;
+
+        let formatted = match spec {
+            b's' => {
+                if raw == 0 {
+                    "(null)".to_owned()
+                } else {
+                    let bytes = unsafe { read_cstr(raw) };
+                    let slice = match precision {
+                        Some(p) => &bytes[..bytes.len().min(p)],
+                        None => &bytes[..],
+                    };
+                    String::from_utf8_lossy(slice).into_owned()
+                }
+            }
+            b'c' => ((raw as u8) as char).to_string(),
+            b'd' | b'i' => {
+                if is_long {
+                    format!("{}", raw as i64)
+                } else {
+                    format!("{}", raw as i32)
+                }
+            }
+            b'u' => {
+                if is_long {
+                    format!("{}", raw)
+                } else {
+                    format!("{}", raw as u32)
+                }
+            }
+            b'x' => {
+                if is_long {
+                    format!("{:x}", raw)
+                } else {
+                    format!("{:x}", raw as u32)
+                }
+            }
+            b'X' => {
+                if is_long {
+                    format!("{:X}", raw)
+                } else {
+                    format!("{:X}", raw as u32)
+                }
+            }
+            b'p' => format!("0x{:x}", raw),
+            _ => String::new(),
+        };
+        if width > formatted.len() {
+            let pad = if zero_pad { b'0' } else { b' ' };
+            for _ in 0..(width - formatted.len()) {
+                out.push(pad);
+            }
+        }
+        out.extend_from_slice(formatted.as_bytes());
+    }
+    out
+}
+
+/// `snprintf(char *buf, size_t size, const char *fmt, ...)`.
+fn hle_snprintf(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let dst = args.first().copied().unwrap_or(0);
+    let size = args.get(1).copied().unwrap_or(0) as usize;
+    let fmt_ptr = args.get(2).copied().unwrap_or(0);
+    if fmt_ptr == 0 {
+        return 0;
+    }
+    let fmt = unsafe { read_cstr(fmt_ptr) };
+    let rendered = format_c_string(&fmt, if args.len() > 3 { &args[3..] } else { &[] });
+    if dst != 0 && size > 0 {
+        let n = rendered.len().min(size - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(rendered.as_ptr(), dst as usize as *mut u8, n);
+            *(dst as usize as *mut u8).add(n) = 0;
+        }
+    }
+    rendered.len() as u64
+}
+
+/// `sprintf(char *buf, const char *fmt, ...)`.
+fn hle_sprintf(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let dst = args.first().copied().unwrap_or(0);
+    let fmt_ptr = args.get(1).copied().unwrap_or(0);
+    if fmt_ptr == 0 {
+        return 0;
+    }
+    let fmt = unsafe { read_cstr(fmt_ptr) };
+    let rendered = format_c_string(&fmt, if args.len() > 2 { &args[2..] } else { &[] });
+    if dst != 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                rendered.as_ptr(),
+                dst as usize as *mut u8,
+                rendered.len(),
+            );
+            *(dst as usize as *mut u8).add(rendered.len()) = 0;
+        }
+    }
+    rendered.len() as u64
+}
+
 fn hle_puts(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     0
 }
@@ -664,12 +833,135 @@ fn hle_putchar(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     0
 }
 
-fn hle_fopen(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
-    state.alloc_handle()
+/// `fopen(path, mode)`: abre archivos exclusivamente en modo SOLO LECTURA
+/// bajo `/app0/` -> `game_root_dir`. Cualquier modo con escritura (`w`, `a`, `+`)
+/// se rechaza con `errno = EROFS` y retorna `NULL` (0).
+fn hle_fopen(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let path_ptr = args.first().copied().unwrap_or(0);
+    let mode_ptr = args.get(1).copied().unwrap_or(0);
+    if path_ptr == 0 {
+        state.set_errno(ERRNO_EBADF);
+        return 0;
+    }
+    let path_bytes = unsafe { read_cstr(path_ptr) };
+    let path_str = String::from_utf8_lossy(&path_bytes);
+    let mode_str = if mode_ptr != 0 {
+        let mode_bytes = unsafe { read_cstr(mode_ptr) };
+        String::from_utf8_lossy(&mode_bytes).into_owned()
+    } else {
+        "rb".to_owned()
+    };
+    match state.vfs.fopen_readonly(&path_str, &mode_str) {
+        Ok(stream) => stream,
+        Err(errno) => {
+            state.set_errno(errno);
+            0
+        }
+    }
 }
 
-fn hle_fputs(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+/// `fclose(FILE *stream)`: cierra un stream abierto por `hle_fopen`.
+fn hle_fclose(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let stream = args.first().copied().unwrap_or(0);
+    if stream == 0 {
+        return u64::MAX;
+    }
+    match state.vfs.fclose(stream) {
+        Ok(()) => 0,
+        Err(errno) => {
+            state.set_errno(errno);
+            u64::MAX
+        }
+    }
+}
+
+/// `fread(ptr, size, nmemb, stream)`: lee elementos reales desde el VFS solo lectura.
+fn hle_fread(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let dst = args.first().copied().unwrap_or(0);
+    let elem_size = args.get(1).copied().unwrap_or(0) as usize;
+    let nmemb = args.get(2).copied().unwrap_or(0) as usize;
+    let stream = args.get(3).copied().unwrap_or(0);
+    if dst == 0 || elem_size == 0 || nmemb == 0 {
+        return 0;
+    }
+    let Some(fd) = state.vfs.stream_fd(stream) else {
+        state.set_errno(ERRNO_EBADF);
+        return 0;
+    };
+    let total = elem_size.saturating_mul(nmemb);
+    let slice = unsafe { std::slice::from_raw_parts_mut(dst as usize as *mut u8, total) };
+    match state.vfs.read(fd, slice) {
+        Ok(bytes) => (bytes / elem_size) as u64,
+        Err(errno) => {
+            state.set_errno(errno);
+            0
+        }
+    }
+}
+
+/// `fwrite(ptr, size, nmemb, stream)`: rechaza escritura en disco con `EROFS`.
+/// Solo descarta sin error si apunta a los descriptores sinteticos `stdout`/`stderr`.
+fn hle_fwrite(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let nmemb = args.get(2).copied().unwrap_or(0);
+    let stream = args.get(3).copied().unwrap_or(0);
+    if stream == state.guest_heap.std_file_addr(1) || stream == state.guest_heap.std_file_addr(2) {
+        return nmemb;
+    }
+    let err = state.vfs.reject_write();
+    state.set_errno(err);
     0
+}
+
+/// `fseek(stream, offset, whence)`: mueve el cursor del archivo en el VFS solo lectura.
+fn hle_fseek(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let stream = args.first().copied().unwrap_or(0);
+    let offset = args.get(1).copied().unwrap_or(0) as i64;
+    let whence = args.get(2).copied().unwrap_or(0) as i32;
+    let Some(fd) = state.vfs.stream_fd(stream) else {
+        state.set_errno(ERRNO_EBADF);
+        return u64::MAX;
+    };
+    match state.vfs.seek(fd, offset, whence) {
+        Ok(_) => 0,
+        Err(errno) => {
+            state.set_errno(errno);
+            u64::MAX
+        }
+    }
+}
+
+/// `ftell(stream)`: devuelve la posicion actual en bytes del stream VFS.
+fn hle_ftell(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let stream = args.first().copied().unwrap_or(0);
+    let Some(fd) = state.vfs.stream_fd(stream) else {
+        state.set_errno(ERRNO_EBADF);
+        return u64::MAX;
+    };
+    match state.vfs.tell(fd) {
+        Ok(pos) => pos,
+        Err(errno) => {
+            state.set_errno(errno);
+            u64::MAX
+        }
+    }
+}
+
+/// `feof(stream)`: devuelve `1` si el stream alcanzo fin de archivo, `0` en caso contrario.
+fn hle_feof(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let stream = args.first().copied().unwrap_or(0);
+    let Some(fd) = state.vfs.stream_fd(stream) else {
+        return 1;
+    };
+    if state.vfs.is_eof(fd) { 1 } else { 0 }
+}
+
+fn hle_fputs(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let stream = args.get(1).copied().unwrap_or(0);
+    if stream == state.guest_heap.std_file_addr(1) || stream == state.guest_heap.std_file_addr(2) {
+        return 0;
+    }
+    state.set_errno(ERRNO_EROFS);
+    u64::MAX
 }
 
 fn hle_rand(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
@@ -897,8 +1189,8 @@ pub const LIBC_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("hcuQgD53UxM", "printf", stub_return_zero),
     implemented_entry("fffwELXNVFA", "fprintf", stub_return_zero),
     implemented_entry("pDBDcY6uLSA", "vfprintf", stub_return_zero),
-    implemented_entry("tcVi5SivF7Q", "sprintf", stub_return_zero),
-    implemented_entry("eLdDw6l0-bU", "snprintf", stub_return_zero),
+    implemented_entry("tcVi5SivF7Q", "sprintf", hle_sprintf),
+    implemented_entry("eLdDw6l0-bU", "snprintf", hle_snprintf),
     implemented_entry("Q2V+iqvjgC0", "vsnprintf", stub_return_zero),
     implemented_entry("YQ0navp+YIc", "puts", hle_puts),
     implemented_entry("QrZZdJ8XsX0", "fputs", hle_fputs),
@@ -908,14 +1200,14 @@ pub const LIBC_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("Im55VJ-Bekc", "swprintf_s", hle_swprintf_s),
     implemented_entry("1Pk0qZQGeWo", "sscanf", stub_return_zero),
     implemented_entry("xeYO4u7uyJ0", "fopen", hle_fopen),
-    implemented_entry("uodLYyUip20", "fclose", stub_return_zero),
-    implemented_entry("lbB+UlZqVG0", "fread", stub_return_zero),
-    implemented_entry("MpxhMh8QFro", "fwrite", stub_return_zero),
+    implemented_entry("uodLYyUip20", "fclose", hle_fclose),
+    implemented_entry("lbB+UlZqVG0", "fread", hle_fread),
+    implemented_entry("MpxhMh8QFro", "fwrite", hle_fwrite),
     implemented_entry("MUjC4lbHrK4", "fflush", stub_return_zero),
-    implemented_entry("rQFVBXp-Cxg", "fseek", stub_return_zero),
-    implemented_entry("Qazy8LmXTvw", "ftell", stub_return_zero),
+    implemented_entry("rQFVBXp-Cxg", "fseek", hle_fseek),
+    implemented_entry("Qazy8LmXTvw", "ftell", hle_ftell),
     implemented_entry("AHxyhN96dy4", "ferror", stub_return_zero),
-    implemented_entry("LxcEU+ICu8U", "feof", stub_return_zero),
+    implemented_entry("LxcEU+ICu8U", "feof", hle_feof),
     implemented_entry("St9nbxSoezk", "clearerr", stub_return_zero),
     implemented_entry("vZMcAfsA31I", "setbuf", stub_return_zero),
     implemented_entry("WkkeywLJcgU", "wcslen", stub_return_zero),

@@ -18,6 +18,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_return_zero};
+use crate::vfs::{ERRNO_EINVAL, SCE_KERNEL_ERROR_EINVAL, SCE_KERNEL_ERROR_EROFS, errno_to_sce, write_orbis_stat};
 
 const MODULE: &str = "libkernel";
 
@@ -155,10 +156,6 @@ fn hle_munmap(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 // Handles, proc param, errno y TLS dinamico (`__tls_get_addr`)
 // ---------------------------------------------------------------------------
 
-fn hle_alloc_handle(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
-    state.alloc_handle()
-}
-
 fn hle_create_handle_out(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let h = state.alloc_handle();
     let out = args.first().copied().unwrap_or(0);
@@ -204,6 +201,214 @@ fn hle_get_process_time(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
 
 fn hle_get_tsc_frequency(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     PS5_TSC_FREQ_HZ
+}
+
+/// `sceKernelReadTsc()`: contador monotono en ticks (~3.5 GHz).
+fn hle_read_tsc(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    state.elapsed_micros().saturating_mul(3_500)
+}
+
+// ---------------------------------------------------------------------------
+// VFS estrictamente solo lectura (`/app0/` -> `game_root_dir`) en `libkernel`
+// ---------------------------------------------------------------------------
+
+const MAX_PATH_LEN: usize = 4096;
+
+unsafe fn read_guest_cstr(ptr: u64) -> String {
+    if ptr == 0 {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let p = ptr as usize as *const u8;
+    for i in 0..MAX_PATH_LEN {
+        let b = *p.add(i);
+        if b == 0 {
+            break;
+        }
+        buf.push(b);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// `sceKernelOpen(path, flags, mode)`: abre en solo lectura bajo `/app0/`.
+/// Cualquier flag de escritura se rechaza con `SCE_KERNEL_ERROR_EROFS`.
+fn hle_kernel_open(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let path_ptr = args.first().copied().unwrap_or(0);
+    let flags = args.get(1).copied().unwrap_or(0) as u32;
+    if path_ptr == 0 {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
+    let path = unsafe { read_guest_cstr(path_ptr) };
+    match state.vfs.open_readonly(&path, flags) {
+        Ok(fd) => fd as u64,
+        Err(errno) => errno_to_sce(errno),
+    }
+}
+
+/// `_open(path, flags, mode)` (POSIX usado por `libc.prx` LLE): devuelve `fd` o `-1` con `errno`.
+fn hle_posix_open(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let path_ptr = args.first().copied().unwrap_or(0);
+    let flags = args.get(1).copied().unwrap_or(0) as u32;
+    if path_ptr == 0 {
+        state.set_errno(ERRNO_EINVAL);
+        return u64::MAX;
+    }
+    let path = unsafe { read_guest_cstr(path_ptr) };
+    match state.vfs.open_readonly(&path, flags) {
+        Ok(fd) => fd as u64,
+        Err(errno) => {
+            state.set_errno(errno);
+            u64::MAX
+        }
+    }
+}
+
+fn hle_kernel_close(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let fd = args.first().copied().unwrap_or(0) as i32;
+    match state.vfs.close(fd) {
+        Ok(()) => 0,
+        Err(errno) => errno_to_sce(errno),
+    }
+}
+
+fn hle_posix_close(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let fd = args.first().copied().unwrap_or(0) as i32;
+    match state.vfs.close(fd) {
+        Ok(()) => 0,
+        Err(errno) => {
+            state.set_errno(errno);
+            u64::MAX
+        }
+    }
+}
+
+fn hle_kernel_read(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let fd = args.first().copied().unwrap_or(0) as i32;
+    let buf = args.get(1).copied().unwrap_or(0);
+    let nbytes = args.get(2).copied().unwrap_or(0) as usize;
+    if buf == 0 {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(buf as usize as *mut u8, nbytes) };
+    match state.vfs.read(fd, slice) {
+        Ok(n) => n as u64,
+        Err(errno) => errno_to_sce(errno),
+    }
+}
+
+fn hle_posix_read(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let fd = args.first().copied().unwrap_or(0) as i32;
+    let buf = args.get(1).copied().unwrap_or(0);
+    let nbytes = args.get(2).copied().unwrap_or(0) as usize;
+    if buf == 0 {
+        state.set_errno(ERRNO_EINVAL);
+        return u64::MAX;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(buf as usize as *mut u8, nbytes) };
+    match state.vfs.read(fd, slice) {
+        Ok(n) => n as u64,
+        Err(errno) => {
+            state.set_errno(errno);
+            u64::MAX
+        }
+    }
+}
+
+/// `sceKernelWrite`: permite descartar `stdout`/`stderr` (`fd` 1 y 2) pero rechaza
+/// toda escritura a archivos con `SCE_KERNEL_ERROR_EROFS`.
+fn hle_kernel_write(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let fd = args.first().copied().unwrap_or(0) as i32;
+    let nbytes = args.get(2).copied().unwrap_or(0);
+    if fd == 1 || fd == 2 {
+        return nbytes;
+    }
+    let _ = state.vfs.reject_write();
+    SCE_KERNEL_ERROR_EROFS
+}
+
+fn hle_posix_write(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let fd = args.first().copied().unwrap_or(0) as i32;
+    let nbytes = args.get(2).copied().unwrap_or(0);
+    if fd == 1 || fd == 2 {
+        return nbytes;
+    }
+    let err = state.vfs.reject_write();
+    state.set_errno(err);
+    u64::MAX
+}
+
+fn hle_kernel_lseek(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let fd = args.first().copied().unwrap_or(0) as i32;
+    let offset = args.get(1).copied().unwrap_or(0) as i64;
+    let whence = args.get(2).copied().unwrap_or(0) as i32;
+    match state.vfs.seek(fd, offset, whence) {
+        Ok(pos) => pos,
+        Err(errno) => errno_to_sce(errno),
+    }
+}
+
+fn hle_posix_lseek(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let fd = args.first().copied().unwrap_or(0) as i32;
+    let offset = args.get(1).copied().unwrap_or(0) as i64;
+    let whence = args.get(2).copied().unwrap_or(0) as i32;
+    match state.vfs.seek(fd, offset, whence) {
+        Ok(pos) => pos,
+        Err(errno) => {
+            state.set_errno(errno);
+            u64::MAX
+        }
+    }
+}
+
+fn hle_kernel_stat(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let path_ptr = args.first().copied().unwrap_or(0);
+    let sb = args.get(1).copied().unwrap_or(0);
+    if path_ptr == 0 || sb == 0 {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
+    let path = unsafe { read_guest_cstr(path_ptr) };
+    match state.vfs.stat_path(&path) {
+        Ok((size, is_dir)) => {
+            unsafe { write_orbis_stat(sb, size, is_dir) };
+            0
+        }
+        Err(errno) => errno_to_sce(errno),
+    }
+}
+
+fn hle_kernel_fstat(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let fd = args.first().copied().unwrap_or(0) as i32;
+    let sb = args.get(1).copied().unwrap_or(0);
+    if sb == 0 {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
+    match state.vfs.fstat_fd(fd) {
+        Ok((size, is_dir)) => {
+            unsafe { write_orbis_stat(sb, size, is_dir) };
+            0
+        }
+        Err(errno) => errno_to_sce(errno),
+    }
+}
+
+/// Rechaza operaciones mutadoras sobre el sistema de archivos con `SCE_KERNEL_ERROR_EROFS`.
+fn hle_kernel_reject_write(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    let _ = state.vfs.reject_write();
+    SCE_KERNEL_ERROR_EROFS
+}
+
+fn hle_posix_reject_write(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    let err = state.vfs.reject_write();
+    state.set_errno(err);
+    u64::MAX
+}
+
+/// `scePthreadCreate(thread_out, attr, entry, arg, name)`:
+/// Registra la solicitud de hilo secundario y entrega un handle sintetico estable sin
+/// lanzar hilos concurrentes no sincronizados durante la sonda de arranque mono-hilo.
+fn hle_pthread_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    state.spawned_thread_requests = state.spawned_thread_requests.saturating_add(1);
+    hle_create_handle_out(state, args)
 }
 
 fn hle_clock_gettime(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
@@ -488,9 +693,9 @@ pub const KERNEL_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("cmo1RIYva9o", "scePthreadMutexInit", hle_mutex_init),
     implemented_entry("smWEktiyyG0", "scePthreadMutexattrDestroy", hle_sync_attr_destroy),
     implemented_entry("6ULAa0fq4jA", "scePthreadRwlockInit", hle_rwlock_init),
-    stub_entry("BB+kb08Tl9A"),
-    stub_entry("mqdNorrB+gI"),
-    stub_entry("+L98PIbGttk"),
+    implemented_entry("BB+kb08Tl9A", "scePthreadRwlockDestroy", hle_rwlock_destroy),
+    implemented_entry("mqdNorrB+gI", "scePthreadRwlockWrlock", hle_rwlock_wrlock),
+    implemented_entry("+L98PIbGttk", "scePthreadRwlockUnlock", hle_rwlock_unlock),
     implemented_entry("Ox9i0c7L5w0", "scePthreadRwlockRdlock", hle_rwlock_rdlock),
     implemented_entry(
         "n1-v6FgU7MQ",
@@ -504,25 +709,25 @@ pub const KERNEL_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("2Of0f+3mhhE", "scePthreadMutexDestroy", hle_mutex_destroy),
     implemented_entry("9UK1vLZQft4", "scePthreadMutexLock", hle_mutex_lock),
     implemented_entry("tn3VlD0hG60", "scePthreadMutexUnlock", hle_mutex_unlock),
-    stub_entry("1-LFLmRFxxM"),
-    implemented_entry("naInUjYt3so", "sceKernelRmdir", stub_return_zero),
-    stub_entry("AUXVxWeJU-A"),
+    implemented_entry("1-LFLmRFxxM", "sceKernelMkdir", hle_kernel_reject_write),
+    implemented_entry("naInUjYt3so", "sceKernelRmdir", hle_kernel_reject_write),
+    implemented_entry("AUXVxWeJU-A", "sceKernelUnlink", hle_kernel_reject_write),
     implemented_entry("2Tb92quprl0", "scePthreadCondInit", hle_cond_init),
-    implemented_entry("UK2Tl2DWUns", "sceKernelClose", stub_return_zero),
-    stub_entry("kDh-NfxgMtE"),
-    stub_entry("JGgj7Uvrl+A"),
+    implemented_entry("UK2Tl2DWUns", "sceKernelClose", hle_kernel_close),
+    implemented_entry("kDh-NfxgMtE", "scePthreadCondSignal", stub_return_zero),
+    implemented_entry("JGgj7Uvrl+A", "scePthreadCondBroadcast", stub_return_zero),
     implemented_entry("WKAXJ4XBPQ4", "scePthreadCondWait", stub_return_zero),
-    stub_entry("g+PZd2hiacg"),
-    implemented_entry("1G3lF1Gg1k8", "sceKernelOpen", hle_alloc_handle),
-    stub_entry("kBwCPsYX-m4"),
+    implemented_entry("g+PZd2hiacg", "scePthreadCondDestroy", stub_return_zero),
+    implemented_entry("1G3lF1Gg1k8", "sceKernelOpen", hle_kernel_open),
+    implemented_entry("kBwCPsYX-m4", "sceKernelFstat", hle_kernel_fstat),
     implemented_entry("j2AIqSqJP0w", "sceKernelGetdents", stub_return_zero),
-    stub_entry("oib76F-12fk"),
-    implemented_entry("Cg4srZ6TKbU", "sceKernelRead", stub_return_zero),
-    implemented_entry("4wSze92BhLI", "sceKernelWrite", stub_return_zero),
-    stub_entry("52NcYU9+lEo"),
-    implemented_entry("eV9wAD2riIA", "sceKernelStat", stub_return_zero),
+    implemented_entry("oib76F-12fk", "sceKernelLseek", hle_kernel_lseek),
+    implemented_entry("Cg4srZ6TKbU", "sceKernelRead", hle_kernel_read),
+    implemented_entry("4wSze92BhLI", "sceKernelWrite", hle_kernel_write),
+    implemented_entry("52NcYU9+lEo", "sceKernelRename", hle_kernel_reject_write),
+    implemented_entry("eV9wAD2riIA", "sceKernelStat", hle_kernel_stat),
     implemented_entry("9BcDykPmo1I", "__error", hle_error),
-    stub_entry("B+vc2AO2Zrc"),
+    implemented_entry("B+vc2AO2Zrc", "sceKernelAllocateMainDirectMemory", hle_allocate_direct_memory),
     implemented_entry("1jfXLRVzisc", "sceKernelUsleep", stub_return_zero),
     implemented_entry("4czppHBiriw", "sceKernelSignalSema", stub_return_zero),
     implemented_entry("Zxa0VhQVTsk", "sceKernelWaitSema", stub_return_zero),
@@ -532,10 +737,10 @@ pub const KERNEL_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("MBuItvba6z8", "sceKernelReleaseDirectMemory", stub_return_zero),
     implemented_entry("D0OdFMjp46I", "sceKernelCreateEqueue", hle_create_handle_out),
     implemented_entry("fzyMKs9kim0", "sceKernelWaitEqueue", stub_return_zero),
-    stub_entry("4R6-OvI2cEA"),
+    implemented_entry("4R6-OvI2cEA", "sceKernelAddUserEvent", stub_return_zero),
     implemented_entry("F6e0kwo4cnk", "sceKernelTriggerUserEvent", stub_return_zero),
     implemented_entry("LJDwdSNTnDg", "sceKernelDeleteUserEvent", stub_return_zero),
-    stub_entry("L-Q3LEjIbgA"),
+    implemented_entry("L-Q3LEjIbgA", "sceKernelMapDirectMemory", hle_map_direct_memory),
     implemented_entry("kBJzF8x4SyE", "sceKernelBatchMap2", hle_batch_map),
     implemented_entry("nsYoNRywwNg", "scePthreadAttrInit", hle_sync_attr_init),
     implemented_entry("x1X76arYMxU", "scePthreadAttrGet", stub_return_zero),
@@ -547,12 +752,12 @@ pub const KERNEL_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("Ou3iL1abvng", "__stack_chk_fail", stub_return_zero),
     implemented_entry("onNY9Byn-W8", "scePthreadJoin", stub_return_zero),
     stub_entry("1FGvU0i9saQ"),
-    stub_entry("m5-2bsNfv7s"),
+    implemented_entry("m5-2bsNfv7s", "scePthreadCondattrInit", hle_sync_attr_init),
     implemented_entry("waPcxYiR3WA", "scePthreadCondattrDestroy", stub_return_zero),
     implemented_entry("DzES9hQF4f4", "scePthreadAttrSetschedparam", stub_return_zero),
-    stub_entry("-Wreprtu0Qs"),
-    implemented_entry("6UgtwV+0zb4", "scePthreadCreate", hle_create_handle_out),
-    stub_entry("-2IRUCO--PM"),
+    implemented_entry("-Wreprtu0Qs", "scePthreadAttrSetdetachstate", stub_return_zero),
+    implemented_entry("6UgtwV+0zb4", "scePthreadCreate", hle_pthread_create),
+    implemented_entry("-2IRUCO--PM", "sceKernelReadTsc", hle_read_tsc),
     stub_entry("WT-5NKy42fw"),
     stub_entry("gEpBkcwxUjw"),
     stub_entry("i3HWvW35jao"),
@@ -580,8 +785,8 @@ pub const KERNEL_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("NcaWUxfMNIQ", "sceKernelMapNamedDirectMemory", hle_map_direct_memory),
     implemented_entry("rVjRvHJ0X6c", "sceKernelVirtualQuery", stub_return_zero),
     implemented_entry("cQke9UuBQOk", "sceKernelMunmap", hle_munmap),
-    stub_entry("EI-5-jlq2dE"),
-    stub_entry("Ru36fiTtJzA"),
+    implemented_entry("EI-5-jlq2dE", "scePthreadGetthreadid", hle_pthread_self),
+    implemented_entry("Ru36fiTtJzA", "scePthreadAttrGetstackaddr", stub_return_zero),
     implemented_entry("3kg7rT0NQIs", "scePthreadExit", stub_return_zero),
     implemented_entry("upoVrzMHFeE", "scePthreadMutexTrylock", hle_mutex_lock),
     implemented_entry("R1Jvn8bSCW8", "sceKernelDeleteSema", stub_return_zero),
@@ -607,19 +812,19 @@ pub const KERNEL_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("yS8U2TGCe1A", "nanosleep", stub_return_zero),
     implemented_entry("T72hz6ffq08", "scePthreadYield", stub_return_zero),
     implemented_entry("n88vx3C5nW8", "gettimeofday", hle_gettimeofday),
-    stub_entry("p5EcQeEeJAE"),
+    implemented_entry("p5EcQeEeJAE", "_sceKernelRtldSetApplicationHeapAPI", stub_return_zero),
     implemented_entry("py6L8jiVAN8", "sceKernelGetSanitizerMallocReplaceExternal", stub_return_zero),
-    stub_entry("-YTW+qXc3CQ"),
+    implemented_entry("-YTW+qXc3CQ", "sceKernelInternalMemoryGetModuleSegmentInfo", stub_return_zero),
     implemented_entry("IWIBBdTHit4", "sceKernelMapFlexibleMemory", hle_map_flexible_memory),
-    stub_entry("3k6kx-zOOSQ"),
+    implemented_entry("3k6kx-zOOSQ", "sceKernelMlock", stub_return_zero),
     implemented_entry("jh+8XiK4LeE", "sceKernelIsAddressSanitizerEnabled", stub_return_zero),
-    stub_entry("DRuBt2pvICk"),
-    stub_entry("FxVZqBAA7ks"),
-    stub_entry("6c3rCVE-fTU"),
-    stub_entry("NNtFaKJbPt0"),
-    implemented_entry("Oy6IpwgtYOk", "lseek", stub_return_zero),
-    implemented_entry("c7ZnT7V1B98", "rmdir", stub_return_zero),
-    implemented_entry("VAzswvTOCzI", "unlink", stub_return_zero),
+    implemented_entry("DRuBt2pvICk", "_read", hle_posix_read),
+    implemented_entry("FxVZqBAA7ks", "_write", hle_posix_write),
+    implemented_entry("6c3rCVE-fTU", "_open", hle_posix_open),
+    implemented_entry("NNtFaKJbPt0", "_close", hle_posix_close),
+    implemented_entry("Oy6IpwgtYOk", "lseek", hle_posix_lseek),
+    implemented_entry("c7ZnT7V1B98", "rmdir", hle_posix_reject_write),
+    implemented_entry("VAzswvTOCzI", "unlink", hle_posix_reject_write),
     implemented_entry("FXPWHNk8Of0", "scePthreadAttrGetschedparam", stub_return_zero),
     implemented_entry("bnZxYgAFeA0", "sceKernelGetSanitizerNewReplaceExternal", stub_return_zero),
     stub_entry("cfwBSQyr5Ys"),
@@ -633,12 +838,12 @@ pub const KERNEL_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("f7KBOafysXo", "sceKernelGetModuleInfoFromAddr", stub_return_zero),
     stub_entry("Fjc4-n1+y2g"),
     implemented_entry("kbw4UHHSYy0", "__pthread_cxa_finalize", stub_return_zero),
-    stub_entry("NhpspxdjEKU"),
+    implemented_entry("NhpspxdjEKU", "_nanosleep", stub_return_zero),
     implemented_entry("6Z83sYWFlA8", "_exit", stub_return_zero),
     implemented_entry("0NTHN1NKONI", "sceKernelConvertLocaltimeToUtc", stub_return_zero),
     implemented_entry("6xVpy0Fdq+I", "_sigprocmask", stub_return_zero),
     stub_entry("djxxOmW6-aw"),
-    stub_entry("hHlZQUnlxSM"),
+    implemented_entry("hHlZQUnlxSM", "getrusage", stub_return_zero),
     implemented_entry("-o5uEDpN+oY", "sceKernelConvertUtcToLocaltime", stub_return_zero),
     implemented_entry("lLMT9vJAck0", "clock_gettime", hle_clock_gettime),
     implemented_entry("QBi7HCK03hw", "sceKernelClockGettime", hle_clock_gettime),
@@ -649,8 +854,8 @@ pub const KERNEL_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("Op8TBGY5KHg", "pthread_cond_wait", stub_return_zero),
     implemented_entry("mkx2fVhNMsg", "pthread_cond_broadcast", stub_return_zero),
     implemented_entry("0Cq8ipKr9n0", "sceKernelUtimes", stub_return_zero),
-    implemented_entry("WlyEA-sLDf0", "sceKernelTruncate", stub_return_zero),
-    implemented_entry("fgIsQ10xYVA", "sceKernelChmod", stub_return_zero),
+    implemented_entry("WlyEA-sLDf0", "sceKernelTruncate", hle_kernel_reject_write),
+    implemented_entry("fgIsQ10xYVA", "sceKernelChmod", hle_kernel_reject_write),
     implemented_entry("8+s5BzZjxSg", "scePthreadAttrGetaffinity", stub_return_zero),
     implemented_entry("bIHoZCTomsI", "scePthreadRwlockTrywrlock", hle_rwlock_wrlock),
     implemented_entry("XD3mDeybCnk", "scePthreadRwlockTryrdlock", hle_rwlock_rdlock),

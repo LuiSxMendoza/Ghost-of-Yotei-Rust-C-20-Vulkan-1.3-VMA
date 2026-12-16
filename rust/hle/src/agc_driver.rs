@@ -9,7 +9,25 @@ use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_retur
 
 const MODULE: &str = "libSceAgcDriver";
 
-fn hle_agc_driver_register_resource(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+fn hle_agc_driver_register_owner(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let out_handle = args.first().copied().unwrap_or(0);
+    let handle = state.alloc_handle() as u32;
+    if out_handle != 0 {
+        unsafe {
+            std::ptr::write_unaligned(out_handle as usize as *mut u32, handle);
+        }
+    }
+    0
+}
+
+fn hle_agc_driver_register_resource(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let out_handle = args.first().copied().unwrap_or(0);
+    let handle = state.alloc_handle() as u32;
+    if out_handle != 0 {
+        unsafe {
+            std::ptr::write_unaligned(out_handle as usize as *mut u32, handle);
+        }
+    }
     0
 }
 
@@ -36,7 +54,13 @@ pub const AGC_DRIVER_ENTRIES: &[HleStubEntry] = &[
     stub_entry("AhGvpITrf4M"),
     stub_entry("gSRnr79F8tQ"),
     stub_entry("w2rJhmD+dsE"),
-    stub_entry("X-Nm5KLREeg"),
+    HleStubEntry {
+        module: MODULE,
+        nid: "X-Nm5KLREeg",
+        symbol_name: "sceAgcDriverRegisterOwner",
+        implemented: true,
+        handler: hle_agc_driver_register_owner,
+    },
     HleStubEntry {
         module: MODULE,
         nid: "W5z4eZrjEas",

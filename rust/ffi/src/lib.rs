@@ -333,13 +333,16 @@ pub struct YoteiGuestHeapStats {
     pub arenas: u32,
 }
 
-/// Entrada detallada de la traza HLE por slot `JMPREL` para C++.
-/// Las cadenas viven en buffers fijos NUL-terminados propiedad de esta struct.
+/// Entrada detallada del bufer circular de traza HLE por slot `JMPREL` para C++.
+/// Incluye `call_seq` (secuencia global 1-based) para ubicar exactamente la ventana
+/// de llamadas previas a un fallo tras miles de despachos.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct YoteiSlotTraceEntry {
+    pub call_seq: u64,
     pub slot_index: u32,
     pub used_fallback: bool,
+    pub is_implemented: bool,
     pub rdi: u64,
     pub rsi: u64,
     pub rdx: u64,
@@ -347,6 +350,18 @@ pub struct YoteiSlotTraceEntry {
     pub r8: u64,
     pub r9: u64,
     pub value: u64,
+    pub module_utf8: [c_char; 32],
+    pub nid_utf8: [c_char; 32],
+    pub symbol_utf8: [c_char; 64],
+}
+
+/// Entrada plana del histograma de NIDs y del resumen de fallbacks/stubs no implementados.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct YoteiNidUsageSummary {
+    pub count: u64,
+    pub known_in_table: bool,
+    pub implemented: bool,
     pub module_utf8: [c_char; 32],
     pub nid_utf8: [c_char; 32],
     pub symbol_utf8: [c_char; 64],
@@ -389,6 +404,13 @@ pub struct YoteiBootProbeReport {
     pub libc_tls_memsz: u64,
     /// `module_id` asignado a `libc.prx` en la DTV (`2` cuando esta cargado).
     pub libc_module_id: u64,
+    /// Fase 6: telemetria del VFS estrictamente solo lectura (`/app0/`).
+    pub vfs_opens_ok: u64,
+    pub vfs_opens_not_found: u64,
+    pub vfs_writes_rejected: u64,
+    pub vfs_bytes_read: u64,
+    /// Fase 6: numero de hilos secundarios solicitados via `scePthreadCreate`.
+    pub spawned_thread_requests: u64,
 }
 
 /// Handle opaco del runtime Rust.
@@ -456,7 +478,10 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
 
     let mut hle = HleContext::new();
     hle.register_default_modules();
-    let dispatcher = HleDispatcher::with_default_tables();
+    let mut dispatcher = HleDispatcher::with_default_tables();
+    dispatcher
+        .state
+        .set_game_root_dir(Path::new(&game_root).to_path_buf());
 
     let runtime = Box::new(YoteiRuntime {
         game_root: Some(game_root),
@@ -899,8 +924,10 @@ pub unsafe extern "C" fn yotei_runtime_slot_trace_entry(
         return YoteiStatus::InvalidArg;
     };
     let mut out = YoteiSlotTraceEntry {
+        call_seq: entry.call_seq,
         slot_index: entry.slot_index,
         used_fallback: entry.used_fallback,
+        is_implemented: entry.is_implemented,
         rdi: entry.args6[0],
         rsi: entry.args6[1],
         rdx: entry.args6[2],
@@ -915,6 +942,108 @@ pub unsafe extern "C" fn yotei_runtime_slot_trace_entry(
     copy_str_to_c_buf(&mut out.module_utf8, &entry.module);
     copy_str_to_c_buf(&mut out.nid_utf8, &entry.nid);
     copy_str_to_c_buf(&mut out.symbol_utf8, &entry.symbol_name);
+    *out_entry = out;
+    YoteiStatus::Ok
+}
+
+/// Fase 6: numero de NIDs unicos sin implementar (fallbacks o stubs `implemented == false`)
+/// invocados en la sonda actual.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_count` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_unimplemented_summary_count(
+    runtime: *mut YoteiRuntime,
+    out_count: *mut u32,
+) -> YoteiStatus {
+    if runtime.is_null() || out_count.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    *out_count = runtime.dispatcher.state.unimplemented_calls.len() as u32;
+    YoteiStatus::Ok
+}
+
+/// Fase 6: copia la entrada `index` (ordenada por conteo descendente) del resumen de
+/// fallbacks y stubs no implementados invocados en la sonda actual.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_entry` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_unimplemented_summary_entry(
+    runtime: *mut YoteiRuntime,
+    index: u32,
+    out_entry: *mut YoteiNidUsageSummary,
+) -> YoteiStatus {
+    if runtime.is_null() || out_entry.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let summary = runtime.dispatcher.unimplemented_summary();
+    let Some(item) = summary.get(index as usize) else {
+        return YoteiStatus::InvalidArg;
+    };
+    let mut out = YoteiNidUsageSummary {
+        count: item.count,
+        known_in_table: item.known_in_table,
+        implemented: item.implemented,
+        module_utf8: [0; 32],
+        nid_utf8: [0; 32],
+        symbol_utf8: [0; 64],
+    };
+    copy_str_to_c_buf(&mut out.module_utf8, &item.module);
+    copy_str_to_c_buf(&mut out.nid_utf8, &item.nid);
+    copy_str_to_c_buf(&mut out.symbol_utf8, &item.symbol_name);
+    *out_entry = out;
+    YoteiStatus::Ok
+}
+
+/// Fase 6: numero de NIDs distintos presentes en el histograma de la sonda actual.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_count` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_nid_histogram_count(
+    runtime: *mut YoteiRuntime,
+    out_count: *mut u32,
+) -> YoteiStatus {
+    if runtime.is_null() || out_count.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    *out_count = runtime.dispatcher.nid_histogram().len() as u32;
+    YoteiStatus::Ok
+}
+
+/// Fase 6: copia la entrada `index` del histograma de NIDs mas invocados (orden descendente).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido y `out_entry` escribible.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_nid_histogram_entry(
+    runtime: *mut YoteiRuntime,
+    index: u32,
+    out_entry: *mut YoteiNidUsageSummary,
+) -> YoteiStatus {
+    if runtime.is_null() || out_entry.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &mut *runtime;
+    let hist = runtime.dispatcher.nid_histogram();
+    let Some(item) = hist.get(index as usize) else {
+        return YoteiStatus::InvalidArg;
+    };
+    let mut out = YoteiNidUsageSummary {
+        count: item.count,
+        known_in_table: item.known_in_table,
+        implemented: item.implemented,
+        module_utf8: [0; 32],
+        nid_utf8: [0; 32],
+        symbol_utf8: [0; 64],
+    };
+    copy_str_to_c_buf(&mut out.module_utf8, &item.module);
+    copy_str_to_c_buf(&mut out.nid_utf8, &item.nid);
+    copy_str_to_c_buf(&mut out.symbol_utf8, &item.symbol_name);
     *out_entry = out;
     YoteiStatus::Ok
 }
@@ -1103,6 +1232,11 @@ pub unsafe extern "C" fn yotei_runtime_boot_probe_stats(
             .as_ref()
             .map(|m| m.module_id())
             .unwrap_or(0),
+        vfs_opens_ok: runtime.dispatcher.state.vfs.stats.opens_ok,
+        vfs_opens_not_found: runtime.dispatcher.state.vfs.stats.opens_not_found,
+        vfs_writes_rejected: runtime.dispatcher.state.vfs.stats.writes_rejected,
+        vfs_bytes_read: runtime.dispatcher.state.vfs.stats.bytes_read,
+        spawned_thread_requests: runtime.dispatcher.state.spawned_thread_requests,
     };
     YoteiStatus::Ok
 }

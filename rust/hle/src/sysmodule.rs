@@ -8,19 +8,32 @@ use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_retur
 
 const MODULE: &str = "libSceSysmodule";
 
-fn hle_sysmodule_load(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
-    // SCE_OK: modulo marcado como cargado de forma simulada.
+/// Codigo de error PS4/PS5 `SCE_SYSMODULE_ERROR_UNLOADED` (0x805A1000).
+pub const SCE_SYSMODULE_ERROR_UNLOADED: u64 = 0x805A_1000;
+
+/// `sceSysmoduleLoadModule(id)`: registra el ID en la tabla real `loaded_sysmodules` y retorna `SCE_OK`.
+fn hle_sysmodule_load(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let module_id = args.first().copied().unwrap_or(0) as u32;
+    state.loaded_sysmodules.insert(module_id);
     0
 }
 
-fn hle_sysmodule_unload(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
-    // SCE_OK: descarga simulada sin tocar el sistema anfitrion.
+/// `sceSysmoduleUnloadModule(id)`: elimina el ID de la tabla `loaded_sysmodules` y retorna `SCE_OK`.
+fn hle_sysmodule_unload(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let module_id = args.first().copied().unwrap_or(0) as u32;
+    state.loaded_sysmodules.remove(&module_id);
     0
 }
 
-fn hle_sysmodule_is_loaded(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
-    // SCE_OK (0) indica modulo cargado en la API PS4/PS5.
-    0
+/// `sceSysmoduleIsLoaded(id)`: devuelve `SCE_OK` (0) si el modulo fue cargado
+/// previamente mediante `sceSysmoduleLoadModule`, o `SCE_SYSMODULE_ERROR_UNLOADED` si no.
+fn hle_sysmodule_is_loaded(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let module_id = args.first().copied().unwrap_or(0) as u32;
+    if state.loaded_sysmodules.contains(&module_id) {
+        0
+    } else {
+        SCE_SYSMODULE_ERROR_UNLOADED
+    }
 }
 
 /// `sceSysmoduleGetModuleInfoForUnwind(addr, flags, out_info)`: rellena a cero

@@ -11,14 +11,26 @@
 //! - Tabla DTV por `module_id` sincronizada con `TlsContext` para `__tls_get_addr`.
 //! - Detector de bucles sin progreso para sondas `--boot-probe` acotadas.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::guest_heap::GuestAllocator;
+use crate::vfs::ReadOnlyVfs;
+
+/// Capacidad por defecto del bufer circular de traza HLE.
+///
+/// Un bufer circular (ring buffer) de tamano fijo mantiene siempre la ventana
+/// exacta de las ultimas N llamadas ejecutadas justo antes de una parada o fallo,
+/// descartando las mas antiguas cuando se superan las 64 llamadas sin consumir
+/// memoria ilimitada ni ocultar la llamada que devolvio NULL tras miles de despachos.
+pub const DEFAULT_RING_TRACE_CAPACITY: usize = 64;
 
 /// Entrada detallada de la traza HLE por slot `JMPREL`.
 #[derive(Debug, Clone)]
 pub struct SlotTraceEntry {
+    /// Numero secuencial global (1-based) dentro de la ventana de sonda actual.
+    pub call_seq: u64,
     pub slot_index: u32,
     pub module: String,
     pub nid: String,
@@ -27,6 +39,19 @@ pub struct SlotTraceEntry {
     pub args6: [u64; 6],
     pub value: u64,
     pub used_fallback: bool,
+    /// `true` si el NID estaba registrado con handler implementado (no stub 0 por omision).
+    pub is_implemented: bool,
+}
+
+/// Resumen agregado de llamadas por `(modulo, nid)` para histograma y fallbacks/stubs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NidUsageSummary {
+    pub module: String,
+    pub nid: String,
+    pub symbol_name: String,
+    pub count: u64,
+    pub known_in_table: bool,
+    pub implemented: bool,
 }
 
 /// Estado runtime compartido entre todos los handlers HLE.
@@ -44,12 +69,19 @@ pub struct HleRuntimeState {
     pub last_fallback: Option<(String, String)>,
     /// Limite maximo de despachos HLE permitidos durante una sonda de arranque (0 = sin limite).
     pub max_hle_calls: u64,
-    /// Traza acotada de los despachos por slot (`(slot_index, modulo, nid, valor)`).
-    pub slot_trace: Vec<(u32, String, String, u64)>,
-    /// Traza detallada en orden de llamada (nombre, argumentos RDI..R9, valor, fallback).
-    pub slot_trace_detailed: Vec<SlotTraceEntry>,
-    /// Maximo de entradas retenidas en `slot_trace` (evita crecer sin limite).
+    /// Traza circular acotada de los ultimos despachos por slot (`(slot_index, modulo, nid, valor)`).
+    pub slot_trace: VecDeque<(u32, String, String, u64)>,
+    /// Bufer circular (ring buffer) con las ultimas N llamadas detalladas antes de detenerse.
+    /// Al alcanzar `max_trace_entries`, `pop_front()` descarta la entrada mas antigua para
+    /// garantizar visibilidad forense inmediata de la ventana previa a cualquier fallo.
+    pub slot_trace_detailed: VecDeque<SlotTraceEntry>,
+    /// Capacidad fija del bufer circular (`DEFAULT_RING_TRACE_CAPACITY = 64`).
     pub max_trace_entries: usize,
+    /// Secuencia global de llamadas registradas en el bufer circular durante la sonda.
+    pub trace_seq_counter: u64,
+    /// Conteo de fallbacks desconocidos o stubs `implemented == false` invocados en la sonda.
+    /// Permite detectar de inmediato cualquier funcion que este devolviendo 0 por omision.
+    pub unimplemented_calls: BTreeMap<(String, String), (u64, bool, String)>,
     /// `true` si se alcanzo `max_hle_calls` o se disparo el detector de bucle sin progreso.
     pub hle_call_limit_reached: bool,
     /// `true` si la parada se debio a repeticion consecutiva sin progreso del mismo call-site.
@@ -74,6 +106,21 @@ pub struct HleRuntimeState {
     pub mspaces: BTreeMap<u64, (u64, usize)>,
     /// Callbacks registrados por `atexit` / `__cxa_atexit`: `(func, arg, dso_handle)`.
     pub atexit_handlers: Vec<(u64, u64, u64)>,
+    /// Fase 6: puntero en `GuestAllocator` a la tabla de propiedades/registros AGC
+    /// devuelta por `libSceAgc::2JtWUUiYBXs` (resuelve el bloqueo `rip_offset=0x16cbf19`).
+    pub agc_config_table_ptr: u64,
+    /// Fase 6: conjunto real de IDs de modulos cargados por `libSceSysmodule`.
+    pub loaded_sysmodules: BTreeSet<u32>,
+    /// Fase 6: VFS estrictamente de solo lectura (`/app0/` -> `game_root_dir`).
+    pub vfs: ReadOnlyVfs,
+    /// Fase 6: estado de inicializacion de subsistemas `libSce*` de alto nivel.
+    pub common_dialog_initialized: bool,
+    pub user_service_initialized: bool,
+    pub initial_user_id: u32,
+    pub pad_initialized: bool,
+    pub splash_screen_hidden: bool,
+    /// Fase 6: numero de hilos secundarios solicitados via `scePthreadCreate`.
+    pub spawned_thread_requests: u64,
     /// Contador interno para deteccion de bucles repetitivos sin progreso:
     /// guarda `(slot_index, rdi, rsi, rdx, ret_value)` para distinguir llamadas
     /// repetitivas reales sin avance de asignaciones sucesivas que devuelven
@@ -92,9 +139,11 @@ impl Default for HleRuntimeState {
             fallback_dispatches: 0,
             last_fallback: None,
             max_hle_calls: 0,
-            slot_trace: Vec::new(),
-            slot_trace_detailed: Vec::new(),
-            max_trace_entries: 1024,
+            slot_trace: VecDeque::with_capacity(DEFAULT_RING_TRACE_CAPACITY),
+            slot_trace_detailed: VecDeque::with_capacity(DEFAULT_RING_TRACE_CAPACITY),
+            max_trace_entries: DEFAULT_RING_TRACE_CAPACITY,
+            trace_seq_counter: 0,
+            unimplemented_calls: BTreeMap::new(),
             hle_call_limit_reached: false,
             loop_detected: false,
             guest_heap: GuestAllocator::new(),
@@ -107,6 +156,15 @@ impl Default for HleRuntimeState {
             rwlock_states: BTreeMap::new(),
             mspaces: BTreeMap::new(),
             atexit_handlers: Vec::new(),
+            agc_config_table_ptr: 0,
+            loaded_sysmodules: BTreeSet::new(),
+            vfs: ReadOnlyVfs::default(),
+            common_dialog_initialized: false,
+            user_service_initialized: false,
+            initial_user_id: 0x1000_0001,
+            pad_initialized: false,
+            splash_screen_hidden: false,
+            spawned_thread_requests: 0,
             last_call_sig: None,
             repeat_sig_streak: 0,
         }
@@ -160,6 +218,21 @@ impl HleRuntimeState {
         }
     }
 
+    /// Configura la ruta raiz solo lectura del juego para el VFS `/app0/`.
+    pub fn set_game_root_dir(&mut self, root: PathBuf) {
+        self.vfs.set_root_dir(root);
+    }
+
+    /// Escribe un codigo `errno` en la variable global `errno` del invitado.
+    pub fn set_errno(&mut self, errno: i32) {
+        let ptr = self.guest_heap.errno_addr();
+        if ptr != 0 {
+            unsafe {
+                std::ptr::write_unaligned(ptr as usize as *mut i32, errno);
+            }
+        }
+    }
+
     /// Crea una clave TLS dinamica (`pthread_key_create` / `scePthreadKeyCreate`).
     pub fn create_pthread_key(&mut self) -> u32 {
         let k = self.next_pthread_key;
@@ -174,8 +247,32 @@ impl HleRuntimeState {
         self.loop_detected = false;
         self.slot_trace.clear();
         self.slot_trace_detailed.clear();
+        self.trace_seq_counter = 0;
+        self.unimplemented_calls.clear();
         self.last_call_sig = None;
         self.repeat_sig_streak = 0;
+    }
+
+    /// Inserta una entrada en el bufer circular respetando `max_trace_entries`.
+    /// Si la cola ya esta llena, expulsa el elemento mas antiguo (`pop_front`)
+    /// para conservar exactamente la ventana de las ultimas N llamadas.
+    pub fn push_trace_entry(&mut self, mut entry: SlotTraceEntry) {
+        self.trace_seq_counter = self.trace_seq_counter.saturating_add(1);
+        entry.call_seq = self.trace_seq_counter;
+        let cap = self.max_trace_entries.max(1);
+        while self.slot_trace.len() >= cap {
+            self.slot_trace.pop_front();
+        }
+        while self.slot_trace_detailed.len() >= cap {
+            self.slot_trace_detailed.pop_front();
+        }
+        self.slot_trace.push_back((
+            entry.slot_index,
+            entry.module.clone(),
+            entry.nid.clone(),
+            entry.value,
+        ));
+        self.slot_trace_detailed.push_back(entry);
     }
 }
 
@@ -218,6 +315,7 @@ pub fn normalize_nid(nid_or_full: &str) -> &str {
 pub struct DispatchOutcome {
     pub value: u64,
     pub used_fallback: bool,
+    pub is_implemented: bool,
     pub symbol_name: &'static str,
 }
 
@@ -226,11 +324,13 @@ pub struct DispatchOutcome {
 pub struct HleDispatcher {
     /// Mapa `modulo -> (nid_11_chars -> HleStubEntry)`.
     tables: BTreeMap<String, BTreeMap<String, HleStubEntry>>,
-    /// Conteo de llamadas por `(modulo, nid)`.
+    /// Conteo acumulado global de llamadas por `(modulo, nid)` (nunca se pierde al rotar el ring buffer).
     call_counts: BTreeMap<(String, String), u64>,
+    /// Conteo de llamadas de la ventana de sonda actual para histograma especifico del arranque.
+    probe_call_counts: BTreeMap<(String, String), u64>,
     /// Total de despachos realizados por `dispatch_nid`.
     total_dispatches: u64,
-    /// Despachos realizados en la sonda actual (reiniciable con `reset_probe_dispatches`).
+    /// Despachos realizados en la sonda actual (reiniciable con `reset_probe_window`).
     probe_dispatches: u64,
     /// Estado runtime compartido por los stubs.
     pub state: HleRuntimeState,
@@ -253,6 +353,7 @@ impl HleDispatcher {
         crate::sysmodule::register(&mut d);
         crate::libc::register(&mut d);
         crate::libc_internal::register(&mut d);
+        crate::subsystems::register(&mut d);
         d
     }
 
@@ -324,11 +425,84 @@ impl HleDispatcher {
         self.call_counts.len()
     }
 
+    /// Despachos realizados en la sonda actual.
+    pub fn probe_dispatches(&self) -> u64 {
+        self.probe_dispatches
+    }
+
     /// Reinicia el contador de la sonda actual y la traza (usado antes de saltar a `e_entry`).
+    /// Mantiene intactos `total_dispatches` y `call_counts` globales.
     pub fn reset_probe_window(&mut self, max_calls: u64) {
         self.probe_dispatches = 0;
+        self.probe_call_counts.clear();
         self.state.max_hle_calls = max_calls;
         self.state.reset_probe_counters();
+    }
+
+    /// Devuelve el resumen de todos los fallbacks desconocidos y stubs no implementados
+    /// (`implemented == false`) invocados en la sonda actual, ordenados por frecuencia descendente.
+    pub fn unimplemented_summary(&self) -> Vec<NidUsageSummary> {
+        let mut items: Vec<NidUsageSummary> = self
+            .state
+            .unimplemented_calls
+            .iter()
+            .map(|((module, nid), (count, known, sym))| NidUsageSummary {
+                module: module.clone(),
+                nid: nid.clone(),
+                symbol_name: sym.clone(),
+                count: *count,
+                known_in_table: *known,
+                implemented: false,
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.module.cmp(&b.module))
+                .then_with(|| a.nid.cmp(&b.nid))
+        });
+        items
+    }
+
+    /// Devuelve el histograma de NIDs mas invocados en la sonda actual (o globales si la sonda
+    /// no ha despachado aun), ordenado por numero de invocaciones descendente.
+    pub fn nid_histogram(&self) -> Vec<NidUsageSummary> {
+        let source = if self.probe_call_counts.is_empty() {
+            &self.call_counts
+        } else {
+            &self.probe_call_counts
+        };
+        let mut items: Vec<NidUsageSummary> = source
+            .iter()
+            .map(|((module, nid), &count)| {
+                if let Some(entry) = self.lookup(module, nid) {
+                    NidUsageSummary {
+                        module: module.clone(),
+                        nid: nid.clone(),
+                        symbol_name: entry.symbol_name.to_owned(),
+                        count,
+                        known_in_table: true,
+                        implemented: entry.implemented,
+                    }
+                } else {
+                    NidUsageSummary {
+                        module: module.clone(),
+                        nid: nid.clone(),
+                        symbol_name: String::new(),
+                        count,
+                        known_in_table: false,
+                        implemented: false,
+                    }
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.module.cmp(&b.module))
+                .then_with(|| a.nid.cmp(&b.nid))
+        });
+        items
     }
 
     /// Llamadas recibidas por un `(modulo, nid)` concreto.
@@ -355,20 +529,40 @@ impl HleDispatcher {
             .call_counts
             .entry((module.to_owned(), nid.clone()))
             .or_insert(0) += 1;
+        *self
+            .probe_call_counts
+            .entry((module.to_owned(), nid.clone()))
+            .or_insert(0) += 1;
 
         if let Some(entry) = self.tables.get(module).and_then(|m| m.get(&nid)).copied() {
+            if !entry.implemented {
+                let rec = self
+                    .state
+                    .unimplemented_calls
+                    .entry((module.to_owned(), nid.clone()))
+                    .or_insert_with(|| (0, true, entry.symbol_name.to_owned()));
+                rec.0 = rec.0.saturating_add(1);
+            }
             let value = (entry.handler)(&mut self.state, args);
             DispatchOutcome {
                 value,
                 used_fallback: false,
+                is_implemented: entry.implemented,
                 symbol_name: entry.symbol_name,
             }
         } else {
             self.state.fallback_dispatches = self.state.fallback_dispatches.saturating_add(1);
+            let rec = self
+                .state
+                .unimplemented_calls
+                .entry((module.to_owned(), nid.clone()))
+                .or_insert_with(|| (0, false, String::new()));
+            rec.0 = rec.0.saturating_add(1);
             self.state.last_fallback = Some((module.to_owned(), nid));
             DispatchOutcome {
                 value: 0,
                 used_fallback: true,
+                is_implemented: false,
                 symbol_name: "",
             }
         }
@@ -378,8 +572,8 @@ impl HleDispatcher {
     ///
     /// Aplica el limite `state.max_hle_calls` (0 = sin limite) y detecta bucles
     /// sin progreso (misma tupla `(slot_index, rdi, rsi, rdx, valor_retorno)`
-    /// repetida >= 64 veces consecutivas). Registra cada llamada en
-    /// `state.slot_trace_detailed`.
+    /// repetida >= 64 veces consecutivas). Registra cada llamada en el bufer
+    /// circular `state.slot_trace_detailed` (ultimas `max_trace_entries` llamadas).
     pub fn dispatch_slot(
         &mut self,
         slot_index: u32,
@@ -394,32 +588,30 @@ impl HleDispatcher {
             if loop_hit {
                 self.state.loop_detected = true;
             }
-            if self.state.slot_trace.len() < self.state.max_trace_entries {
-                let nid = normalize_nid(nid_or_full).to_owned();
-                let sym_name = self
-                    .lookup(module, &nid)
-                    .map(|e| e.symbol_name.to_owned())
-                    .unwrap_or_default();
-                self.state
-                    .slot_trace
-                    .push((slot_index, module.to_owned(), nid.clone(), 0));
-                let mut args6 = [0u64; 6];
-                for (i, slot) in args6.iter_mut().enumerate() {
-                    *slot = args.get(i).copied().unwrap_or(0);
-                }
-                self.state.slot_trace_detailed.push(SlotTraceEntry {
-                    slot_index,
-                    module: module.to_owned(),
-                    nid,
-                    symbol_name: sym_name,
-                    args6,
-                    value: 0,
-                    used_fallback: true,
-                });
+            let nid = normalize_nid(nid_or_full).to_owned();
+            let sym_name = self
+                .lookup(module, &nid)
+                .map(|e| e.symbol_name.to_owned())
+                .unwrap_or_default();
+            let mut args6 = [0u64; 6];
+            for (i, slot) in args6.iter_mut().enumerate() {
+                *slot = args.get(i).copied().unwrap_or(0);
             }
+            self.state.push_trace_entry(SlotTraceEntry {
+                call_seq: 0,
+                slot_index,
+                module: module.to_owned(),
+                nid,
+                symbol_name: sym_name,
+                args6,
+                value: 0,
+                used_fallback: true,
+                is_implemented: false,
+            });
             return DispatchOutcome {
                 value: 0,
                 used_fallback: true,
+                is_implemented: false,
                 symbol_name: "",
             };
         }
@@ -443,25 +635,22 @@ impl HleDispatcher {
                 self.state.loop_detected = true;
             }
         }
-        if self.state.slot_trace.len() < self.state.max_trace_entries {
-            let nid = normalize_nid(nid_or_full).to_owned();
-            self.state
-                .slot_trace
-                .push((slot_index, module.to_owned(), nid.clone(), outcome.value));
-            let mut args6 = [0u64; 6];
-            for (i, slot) in args6.iter_mut().enumerate() {
-                *slot = args.get(i).copied().unwrap_or(0);
-            }
-            self.state.slot_trace_detailed.push(SlotTraceEntry {
-                slot_index,
-                module: module.to_owned(),
-                nid,
-                symbol_name: outcome.symbol_name.to_owned(),
-                args6,
-                value: outcome.value,
-                used_fallback: outcome.used_fallback,
-            });
+        let nid = normalize_nid(nid_or_full).to_owned();
+        let mut args6 = [0u64; 6];
+        for (i, slot) in args6.iter_mut().enumerate() {
+            *slot = args.get(i).copied().unwrap_or(0);
         }
+        self.state.push_trace_entry(SlotTraceEntry {
+            call_seq: 0,
+            slot_index,
+            module: module.to_owned(),
+            nid,
+            symbol_name: outcome.symbol_name.to_owned(),
+            args6,
+            value: outcome.value,
+            used_fallback: outcome.used_fallback,
+            is_implemented: outcome.is_implemented,
+        });
         outcome
     }
 }

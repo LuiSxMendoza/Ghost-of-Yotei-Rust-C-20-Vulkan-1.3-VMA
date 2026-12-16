@@ -1,27 +1,26 @@
-# SIGUIENTE_PASO — Fase 6: Superar `rip_offset=0x16cbf19`, cierre de constructores estáticos y entrada a `main` / subsistemas `libSce*`
+# SIGUIENTE_PASO — Fase 7: Ejecución de Hilos Trabajadores (`scePthreadCreate`), E/S en `--lle-libc` y Avance hacia el Primer Frame AGC/VideoOut
 
-## Punto de partida exacto (frontera convergente HLE y LLE)
+## Punto de partida exacto (tras completar Fase 6)
 
-Tras completar Fase 5, tanto `build\yotei_vk.exe --boot-probe` como `build\yotei_vk.exe --boot-probe --lle-libc` superan por completo la parada anterior (`0x167348c`), completan limpiamente las `1.024` llamadas por defecto y, al elevar el límite (`--max-hle-calls 8192`), convergen exactamente en la misma nueva frontera tras ejecutar `8` accesos `FS:` emulados:
+Con las fronteras `0x16cbf19` y `0x16b4e19` resueltas, `eboot.bin` ya completa `.init_array`, entra a `main()`, inicializa `577` shaders de `libSceAgc`, lee archivos reales desde `/app0/` en modo HLE (`5.736.808 B` con `writes_rejected=0`) y solicita la creación de `24` hilos trabajadores (`scePthreadCreate`) con **`0` fallbacks genéricos** en ambos modos:
 
-- **Offset relativo:** `0x16cbf19` (dentro de `PT_LOAD[0]` RX de `eboot.bin`).
-- **Bytes en RIP:** `8b 48 38 48 85 c9 74 3a 48 8d 34 8d 00 00 00 00` (`mov ecx, dword ptr [rax + 0x38]; test rcx, rcx; je +0x3a`).
-- **Dirección fallida:** `0x38` (`RAX=0x0`, `RDI=0xd`, `RSI=0xd`, `RDX=0x4`, `is_syscall=no`).
-- **Contexto:** ocurrió tras >1.024 llamadas HLE/LLE durante la inicialización de constructores estáticos globales (después de crear el mspace principal y registrar cientos de destructores en `__cxa_atexit`).
+- **`--boot-probe --lle-libc --max-hle-calls 16384`:** `4.940` despachos, `209` `FS:` emulados, `67` mmaps, **0 crashes**; se detiene limpiamente por detector de bucles en `offset 0x109c3ba` (`sceKernelUsleep(1000)`), donde el hilo principal espera a que sus hilos trabajadores completen la carga inicial.
+- **`--boot-probe --max-hle-calls 16384` (HLE puro):** `12.011` despachos, `570` `fread` reales (`playgo.pgm` + `save_icon.png`), `19` `FS:` emulados; llama a `exit(1)` en `offset 0x166360e` tras procesar `all_shaders` / `.xpps`.
 
-## Pasos concretos de Fase 6
+## Pasos concretos de Fase 7
 
-1. **Diagnóstico forense de `rip_offset=0x16cbf19` y ampliación de traza:**
-   - Desensamblar la función que contiene `0x16cbf19` y capturar las últimas 32 llamadas HLE justo antes del fallo (sin cortar la traza en 1.024 entradas: usar búfer circular en `slot_trace_detailed` para conservar siempre el final de la ejecución).
-   - Identificar qué llamada previa devolvió `RAX=0x0` (incluyendo resolver el NID pendiente `libkernel::tU5e3f9gSiU` y los primeros `libSce*` llamados en constructores tardíos).
-2. **Cobertura HLE de subsistemas tempranos de plataforma:**
-   - Implementar los stubs reales requeridos para completar `DT_INIT` / `.init_array` y llegar a `main` (gestión de hilos, `libSceSystemService`, `libSceUserService`, `libSceVideoOut`, `libSceAgc`/`libSceAgcDriver` y sistema de archivos de solo lectura sobre `Data/`).
-   - Evaluar la ejecución controlada de `DT_INIT` de `libc.prx` (`0x10`) en `--lle-libc` antes de entrar a `e_entry` de `eboot.bin`.
-3. **Continuidad de `sysvec` y depuración de módulos PRX:**
-   - Confirmar si tras `0x16cbf19` se alcanzan los primeros sitios `syscall` reales (`0F 05`) en `eboot.bin` o `libc.prx` y ampliar la tabla `sysvec` según demanda real.
+1. **Ejecución controlada de hilos invitados (`scePthreadCreate`):**
+   - Diseñar un planificador o lanzador real de hilos invitados en `cpp/abi-sys/` + `rust/hle/` (cada hilo con su propia pila invitada, bloque `TlsContext`/DTV y cobertura `VehGuard`), permitiendo que los hilos trabajadores creados por `main()` ejecuten sus tareas de carga/inicialización y desbloqueen la espera `sceKernelUsleep(1000)` en `0x109c3ba`.
+   - Implementar sincronización real mínima (`scePthreadMutex*`, `scePthreadCond*`, `sceKernelWaitSema`/`SignalSema`, `sceKernelWaitEventFlag`) para evitar carreras entre el hilo principal y los workers.
+2. **Conexión de E/S de `libc.prx` LLE al VFS `/app0/` y resolución de `exit(1)` en HLE puro:**
+   - Identificar qué NIDs de `libkernel` o syscalls usa `libc.prx` internamente al abrir `/app0/cache_ps5/playgo.pgm` y conectarlos al `ReadOnlyVfs` (manteniendo `writes_rejected` / `EROFS`).
+   - Diagnosticar la causa del `not_found=1` y del `exit(1)` en `0x166360e` en modo HLE puro (posible diferencia en `vsnprintf`/formato de ruta o archivo `all_shaders.xpps`).
+3. **Resolución de los 6 stubs `[stub0]` restantes y primeros comandos gráficos:**
+   - Resolver `libkernel::tU5e3f9gSiU`, `libSceAgc::BfBDZGbti7A`, `libSceAgc::wRbq6ZjNop4`, `libSceAgcDriver::MM4IZSEYytQ`, `libSceAgcDriver::XlNp7jzGiPo` y `libSceVideoOut::Nv8c-Kb+DUM`.
+   - Capturar las primeras llamadas de registro de framebuffers (`sceVideoOutRegisterBuffers*`), command buffers AGC o `sceVideoOutSubmitFlip`.
 
-## Criterios de salida de Fase 6
+## Criterios de salida de Fase 7
 
-- Búfer circular de traza HLE y resolución de la causa raíz de `rip_offset=0x16cbf19`.
-- `--boot-probe` y `--boot-probe --lle-libc` avanzando más allá de `0x16cbf19` (objetivo: completar `.init_array` y entrar en `main` o la primera inicialización de `libSceVideoOut`/`libSceAgc`).
-- Informe `docs/phase6_*.md`, actualización de `BLOQUEOS_SUPERADOS.md` (append-only) y todas las puertas en verde (`cargo test --workspace`, `scripts\build.cmd --run` con 0 warnings de validación, `--boot-probe` y `--boot-probe --lle-libc` con exit code `0`).
+- Desbloqueo del bucle `sceKernelUsleep` en `0x109c3ba` en `--boot-probe --lle-libc` mediante ejecución controlada de workers `scePthreadCreate`.
+- Lectura real del VFS solo lectura `/app0/` verificada también en modo `--lle-libc` (`opens_ok > 0`, `writes_rejected=0`).
+- Informe `docs/phase7_*.md`, actualización de `BLOQUEOS_SUPERADOS.md` (append-only) y todas las puertas en verde (`cargo test --workspace`, `scripts\build.cmd --run` con `0` warnings de validación, `--boot-probe` y `--boot-probe --lle-libc` con exit code `0`).

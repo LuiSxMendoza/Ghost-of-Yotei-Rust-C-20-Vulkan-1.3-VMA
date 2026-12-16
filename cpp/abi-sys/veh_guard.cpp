@@ -59,10 +59,11 @@ bool is_range_readable(const void* addr, std::size_t len) noexcept {
 // `INT3` (`VehGuard::arm_syscall_trap`), que el VEH clasifica como `VehStopReason::Syscall`.
 constexpr std::uint32_t kGuardPageViolation = 0x80000001u;
 
-// Copia hasta 16 bytes legibles desde `rip` y detecta el prefijo `syscall` (0F 05).
-// Si la pagina esta marcada con `PAGE_GUARD`, se desactiva temporalmente el flag
-// para poder leer los bytes sin provocar una excepcion anidada.
+// Copia hasta 32 bytes legibles anteriores a `rip` y hasta 16 bytes desde `rip`,
+// detectando el prefijo `syscall` (0F 05). Valida cada rango con `VirtualQuery`
+// para nunca disparar una excepcion anidada dentro del manejador VEH.
 void capture_instruction_bytes(std::uint64_t rip, VehFaultReport& out) noexcept {
+    out.pre_rip_bytes_valid = 0;
     out.instruction_bytes_valid = 0;
     out.is_syscall = false;
     if (rip == 0) {
@@ -87,25 +88,33 @@ void capture_instruction_bytes(std::uint64_t rip, VehFaultReport& out) noexcept 
             guard_cleared = true;
         }
     }
-    const auto region_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    const auto avail = region_end - reinterpret_cast<std::uintptr_t>(code);
+    const auto region_start = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+    const auto region_end = region_start + mbi.RegionSize;
+    const auto rip_addr = reinterpret_cast<std::uintptr_t>(code);
+
+    // Ventana previa: hasta 32 bytes antes de RIP sin cruzar la frontera inferior de la region.
+    const std::size_t pre_avail = static_cast<std::size_t>(rip_addr - region_start);
+    const std::size_t pre_copy = pre_avail < sizeof(out.pre_rip_bytes)
+                                     ? pre_avail
+                                     : sizeof(out.pre_rip_bytes);
+    if (pre_copy > 0) {
+        std::memcpy(out.pre_rip_bytes, code - pre_copy, pre_copy);
+        out.pre_rip_bytes_valid = static_cast<std::uint8_t>(pre_copy);
+    }
+
+    const auto avail = region_end - rip_addr;
     const std::size_t to_copy = avail < sizeof(out.instruction_bytes)
                                     ? static_cast<std::size_t>(avail)
                                     : sizeof(out.instruction_bytes);
-    if (to_copy == 0) {
-        if (guard_cleared) {
-            DWORD restored = 0;
-            VirtualProtect(mbi.BaseAddress, mbi.RegionSize, original_protect, &restored);
-        }
-        return;
+    if (to_copy > 0) {
+        std::memcpy(out.instruction_bytes, code, to_copy);
+        out.instruction_bytes_valid = static_cast<std::uint8_t>(to_copy);
+        out.is_syscall = (to_copy >= 2 && out.instruction_bytes[0] == 0x0F && out.instruction_bytes[1] == 0x05);
     }
-    std::memcpy(out.instruction_bytes, code, to_copy);
     if (guard_cleared) {
         DWORD restored = 0;
         VirtualProtect(mbi.BaseAddress, mbi.RegionSize, original_protect, &restored);
     }
-    out.instruction_bytes_valid = static_cast<std::uint8_t>(to_copy);
-    out.is_syscall = (to_copy >= 2 && out.instruction_bytes[0] == 0x0F && out.instruction_bytes[1] == 0x05);
 }
 
 // Rellena el bloque forense comun a partir del CONTEXT/EXCEPTION_RECORD en el punto de parada.

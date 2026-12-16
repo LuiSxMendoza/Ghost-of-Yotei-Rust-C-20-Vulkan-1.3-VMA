@@ -1012,37 +1012,66 @@ bool run_boot_probe(YoteiRuntime* runtime,
     YoteiGuestHeapStats heap_stats{};
     yotei_runtime_get_guest_heap_stats(runtime, &heap_stats);
 
-    // Traza HLE en orden (si supera 96 entradas, muestra las 48 iniciales y las 48 finales).
+    // Fase 6: bufer circular de traza HLE (conserva siempre las ultimas 64 llamadas).
+    // Mostramos las ultimas 32 llamadas previas a la parada con secuencia global, RDI/RSI/RDX y RAX.
     std::uint32_t trace_count = 0;
     yotei_runtime_slot_trace_count(runtime, &trace_count);
-    std::cout << "  Traza HLE (" << trace_count << " entradas, fallbacks="
-              << post_report.hle_fallbacks
+    std::cout << "  Traza HLE circular (" << trace_count << " en ventana, total_global="
+              << post_report.hle_dispatches << ", fallbacks=" << post_report.hle_fallbacks
               << ", limite=" << (post_report.hle_call_limit_reached ? "si" : "no")
               << ", bucle=" << (post_report.hle_loop_detected ? "si" : "no") << "):\n";
     auto print_trace_entry = [&](std::uint32_t idx) {
         YoteiSlotTraceEntry te{};
         if (yotei_runtime_slot_trace_entry(runtime, idx, &te) == YoteiStatus::Ok) {
             const bool is_libc_slot = te.slot_index >= 1000000u;
-            std::cout << "    [" << idx << "] " << (is_libc_slot ? "libc_slot=" : "slot=")
+            std::cout << "    [#" << te.call_seq << "] " << (is_libc_slot ? "libc_slot=" : "slot=")
                       << (is_libc_slot ? (te.slot_index - 1000000u) : te.slot_index)
                       << " " << te.module_utf8 << "::" << te.nid_utf8
                       << " name=" << (te.symbol_utf8[0] ? te.symbol_utf8 : "(fallback)")
-                      << " rdi=0x" << std::hex << te.rdi << " rsi=0x" << te.rsi << std::dec
-                      << " -> 0x" << std::hex << te.value << std::dec
-                      << (te.used_fallback ? " [fallback]" : "") << "\n";
+                      << " rdi=0x" << std::hex << te.rdi
+                      << " rsi=0x" << te.rsi
+                      << " rdx=0x" << te.rdx
+                      << " -> 0x" << te.value << std::dec
+                      << (te.used_fallback ? " [fallback]" : (!te.is_implemented ? " [stub0]" : "")) << "\n";
         }
     };
-    if (trace_count <= 96) {
-        for (std::uint32_t i = 0; i < trace_count; ++i) {
-            print_trace_entry(i);
+    const std::uint32_t show_tail = 32;
+    const std::uint32_t start_idx = (trace_count > show_tail) ? (trace_count - show_tail) : 0;
+    if (start_idx > 0) {
+        std::cout << "    ... (mostrando ultimas " << (trace_count - start_idx)
+                  << " de " << trace_count << " en bufer circular) ...\n";
+    }
+    for (std::uint32_t i = start_idx; i < trace_count; ++i) {
+        print_trace_entry(i);
+    }
+
+    // Resumen de fallbacks desconocidos y stubs sin implementar invocados durante la sonda.
+    std::uint32_t unimpl_count = 0;
+    yotei_runtime_unimplemented_summary_count(runtime, &unimpl_count);
+    std::cout << "  Fallbacks/stubs no implementados invocados: " << unimpl_count << "\n";
+    for (std::uint32_t i = 0; i < unimpl_count && i < 24; ++i) {
+        YoteiNidUsageSummary u{};
+        if (yotei_runtime_unimplemented_summary_entry(runtime, i, &u) == YoteiStatus::Ok) {
+            std::cout << "    - " << u.module_utf8 << "::" << u.nid_utf8
+                      << (u.symbol_utf8[0] ? (std::string(" (") + u.symbol_utf8 + ")") : "")
+                      << " x" << u.count
+                      << (u.known_in_table ? " [stub0]" : " [fallback]") << "\n";
         }
-    } else {
-        for (std::uint32_t i = 0; i < 48; ++i) {
-            print_trace_entry(i);
-        }
-        std::cout << "    ... (" << (trace_count - 96) << " entradas intermedias omitidas) ...\n";
-        for (std::uint32_t i = trace_count - 48; i < trace_count; ++i) {
-            print_trace_entry(i);
+    }
+
+    // Histograma compacto (top 12 NIDs mas invocados en la sonda).
+    std::uint32_t hist_count = 0;
+    yotei_runtime_nid_histogram_count(runtime, &hist_count);
+    if (hist_count > 0) {
+        std::cout << "  Histograma NIDs (top " << (hist_count < 12 ? hist_count : 12)
+                  << " de " << hist_count << " unicos):\n";
+        for (std::uint32_t i = 0; i < hist_count && i < 12; ++i) {
+            YoteiNidUsageSummary h{};
+            if (yotei_runtime_nid_histogram_entry(runtime, i, &h) == YoteiStatus::Ok) {
+                std::cout << "    " << (i + 1) << ". " << h.module_utf8 << "::" << h.nid_utf8
+                          << " (" << (h.symbol_utf8[0] ? h.symbol_utf8 : "?") << ") x"
+                          << h.count << (h.implemented ? "" : " [stub0/fb]") << "\n";
+            }
         }
     }
 
@@ -1054,6 +1083,11 @@ bool run_boot_probe(YoteiRuntime* runtime,
               << " pico=" << heap_stats.peak_bytes_in_use << " B"
               << " arenas=" << heap_stats.arenas
               << " mmaps=" << heap_stats.mmap_count << "\n";
+    std::cout << "  VFS (/app0/ solo lectura): opens_ok=" << post_report.vfs_opens_ok
+              << " not_found=" << post_report.vfs_opens_not_found
+              << " writes_rejected=" << post_report.vfs_writes_rejected
+              << " bytes_read=" << post_report.vfs_bytes_read
+              << " | scePthreadCreate=" << post_report.spawned_thread_requests << "\n";
     std::cout << "  Sysvec (0F 05): emuladas=" << fr.syscalls_emulated
               << " (conocidas=" << sysvec_state.known_syscalls
               << ", desconocidas=" << sysvec_state.unknown_syscalls << ")";
@@ -1079,8 +1113,12 @@ bool run_boot_probe(YoteiRuntime* runtime,
         std::cout << "    RIP dentro de libc.prx LLE: offset_libc=0x" << std::hex
                   << (fr.fault_rip - lle_report.mapped_base) << std::dec << "\n";
     }
-    std::cout << "    bytes RIP: " << hex_dump(fr.instruction_bytes, fr.instruction_bytes_valid)
-              << "\n";
+    if (fr.pre_rip_bytes_valid > 0) {
+        std::cout << "    bytes [RIP-" << static_cast<unsigned>(fr.pre_rip_bytes_valid)
+                  << "..RIP): " << hex_dump(fr.pre_rip_bytes, fr.pre_rip_bytes_valid) << "\n";
+    }
+    std::cout << "    bytes [RIP..RIP+" << static_cast<unsigned>(fr.instruction_bytes_valid)
+              << "): " << hex_dump(fr.instruction_bytes, fr.instruction_bytes_valid) << "\n";
     std::cout << "    RAX=0x" << std::hex << fr.rax << " RDI=0x" << fr.rdi
               << " RSI=0x" << fr.rsi << " RDX=0x" << fr.rdx
               << " RCX=0x" << fr.rcx << " R8=0x" << fr.r8

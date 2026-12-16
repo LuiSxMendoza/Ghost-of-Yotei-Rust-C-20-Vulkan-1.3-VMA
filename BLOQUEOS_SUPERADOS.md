@@ -19,6 +19,8 @@
 | [BLK-009](#blk-009) | 2026-12-15 | ABI Trampolines (`abi_trampoline.cpp`) | `{49, 0xB8}` decimal emitía `xor` en vez de `REX.WB` (`0x49`) | `pre-v0.05` |
 | [BLK-010](#blk-010) | 2026-12-16 | HLE / `GuestAllocator` + `VehGuard` (`--lle-libc`) | Falso positivo de detector de bucles sobre `sceLibcMspaceMemalign` y commit parcial de `sceKernelBatchMap` en `0x10_0000_0000` | (Fase 5) |
 | [BLK-011](#blk-011) | 2026-12-16 | HLE `libkernel` + ABI `libc.prx` LLE | `ScePthreadMutex*` devolvía handle entero (`0x1`) y `libc.prx` LLE accedía a `[mutex + 0x20]` | (Fase 5) |
+| [BLK-012](#blk-012) | 2026-12-16 | Forense HLE + `libSceAgc` | Traza cortada en `1.024` entradas y AV convergente en `rip_offset=0x16cbf19` (`RAX=0x0`) por `libSceAgc::2JtWUUiYBXs` | (Fase 6) |
+| [BLK-013](#blk-013) | 2026-12-16 | `libSceAgc` + VFS `/app0/` + Subsistemas `libSce*` | AV convergente en `rip_offset=0x16b4e19` (`[rax+0x10]`/`[rax+0x44]`) por `libSceAgc::f3dg2CSgRKY` y falta de VFS solo lectura | (Fase 6) |
 
 ---
 
@@ -155,3 +157,27 @@
 - **Solución:** añadida `hle_alloc_opaque_sync_obj` en `rust/hle/src/kernel.rs` que respalda cada objeto de sincronización y atributo con un bloque de 128 bytes alineado a 16 en `GuestAllocator`, liberándolo en los `*Destroy`.
 - **Archivos afectados:** `rust/hle/src/kernel.rs`.
 - **Verificación:** `--boot-probe --lle-libc` completa limpiamente 1.024 llamadas (`BOOT PROBE OK`, exit code 0) y con `--max-hle-calls 8192` converge con el modo HLE en la frontera `rip_offset=0x16cbf19`.
+
+### [BLK-012] Traza HLE cortada en `1.024` entradas y AV convergente en `rip_offset=0x16cbf19` (`libSceAgc::2JtWUUiYBXs`)
+
+- **ID:** `BLK-012`
+- **Fecha:** 2026-12-16
+- **Categoría:** Forense HLE + `libSceAgc`
+- **Commit:** (Fase 6)
+- **Síntoma:** al superar `1.024` llamadas HLE/LLE con `--max-hle-calls 8192`, ambos modos fallaban en `rip_offset=0x16cbf19` (`mov ecx, [rax+0x38]`, `RAX=0x0`, `addr=0x38`) mientras `slot_trace_detailed` dejaba de grabar tras la entrada `#1024`, ocultando qué llamada previa había retornado `NULL`.
+- **Causa raíz:** `slot_trace_detailed` era un `Vec` lineal acotado al inicio en lugar de un búfer circular, y el NID `libSceAgc::2JtWUUiYBXs` operaba como stub `return 0` en lugar de devolver una tabla de propiedades AGC válida en memoria invitada.
+- **Solución:** convertido `slot_trace_detailed` a `VecDeque` circular (capacidad `64`) con `call_seq`, histograma global y resumen de fallbacks/stubs + volcado `[RIP-32..RIP)` en `VehGuard`; implementado `hle_agc_get_property_table` (`2JtWUUiYBXs`) en `rust/hle/src/agc.rs` alojando la tabla de propiedades (`+0x00..+0x18` subtablas válidas, `+0x30` array, `+0x38` contador `0`) en `GuestAllocator`.
+- **Archivos afectados:** `rust/hle/src/dispatcher.rs`, `rust/hle/src/agc.rs`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`.
+- **Verificación:** `--boot-probe` y `--boot-probe --lle-libc` superan `0x16cbf19`, completan `.init_array` y entran en `main()`.
+
+### [BLK-013] AV convergente en `rip_offset=0x16b4e19` (`libSceAgc::f3dg2CSgRKY`) y E/S inicial en `/app0/`
+
+- **ID:** `BLK-013`
+- **Fecha:** 2026-12-16
+- **Categoría:** `libSceAgc` + VFS `/app0/` + Subsistemas `libSce*`
+- **Commit:** (Fase 6)
+- **Síntoma:** tras entrar a `main()` con `--max-hle-calls 16384`, ambos modos se detenían en `rip_offset=0x16b4e19` (`mov rdx, [rax+0x10]; mov ecx, [rax+0x44]` con `RAX=0x0`) durante la inicialización de shaders de `Agc::Toolkit`, además de intentar abrir `/app0/cache_ps5/playgo.pgm` e invocar `libSceCoredump`, `libSceSaveData_native`, `libSceShare`, `libSceNpTrophy2`, `libSceNpUniversalDataSystem` y `libSceNpGameIntent`.
+- **Causa raíz:** `libSceAgc::f3dg2CSgRKY` (`sce::Agc::createShader`) no escribía el puntero `Shader*` en `*rdi`, dejando `[0x6fc8b48]=NULL`, y faltaba una capa VFS de solo lectura para `/app0/` junto con los stubs coherentes de los subsistemas `libSce*` iniciales.
+- **Solución:** implementado `hle_agc_create_shader` en `rust/hle/src/agc.rs` (alojando `Shader` de `256 B` en `GuestAllocator` con `header` en `+0x00`, `code` en `+0x10` y tamaño `256` en `+0x44`), `sceAgcDriverRegisterOwner`, el VFS estrictamente solo lectura `rust/hle/src/vfs.rs` (conectado a `libc` y `libkernel`, rechazando escrituras con `EROFS`), `snprintf`/`sprintf`, `libSceSysmodule` con tabla real `loaded_sysmodules`, y `13` módulos en `rust/hle/src/subsystems.rs`.
+- **Archivos afectados:** `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`, `rust/hle/src/vfs.rs`, `rust/hle/src/libc.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/sysmodule.rs`, `rust/hle/src/subsystems.rs`, `rust/hle/src/lib.rs`, `rust/ffi/src/lib.rs`.
+- **Verificación:** `cargo test --workspace` (`40/40`), `0` fallbacks genéricos en ambos modos, `577` shaders AGC creados, `5.736.808 B` leídos de `/app0/` en modo HLE (`writes_rejected=0`) y `--boot-probe --lle-libc --max-hle-calls 16384` alcanza parada limpia por bucle `sceKernelUsleep` en `offset 0x109c3ba` sin crashes (`24` `scePthreadCreate`, `209` `FS:` emulados).
