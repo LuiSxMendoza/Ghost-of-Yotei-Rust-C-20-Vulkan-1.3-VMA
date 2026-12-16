@@ -23,6 +23,10 @@
 | [BLK-013](#blk-013) | 2026-12-16 | `libSceAgc` + VFS `/app0/` + Subsistemas `libSce*` | AV convergente en `rip_offset=0x16b4e19` (`[rax+0x10]`/`[rax+0x44]`) por `libSceAgc::f3dg2CSgRKY` y falta de VFS solo lectura | (Fase 6) |
 | [BLK-014](#blk-014) | 2026-12-16 | Multihilo Win32 + `SyncEngine` + `VehGuard` | Bucle sin espera en `Equeue`, auto-deadlock en `MutexKind::Adaptive` (`0x16818d3`) y spinlock sin HLE bajo `--timeout-ms` | (Fase 7) |
 | [BLK-015](#blk-015) | 2026-12-16 | HLE APR / `libSceAmpr` + `GuestAllocator` | Deadlock AV bajo `Mutex<HleDispatcher>` en `sceKernelAprWaitCommandBuffer` y subrangos de `16 KiB` en `sceKernelBatchMap` | (Fase 7) |
+| [BLK-016](#blk-016) | 2026-12-16 | `libSceAgc` (ConfigTable + `sce::Agc::Shader`) | `R9=0xffffffff` en `0x16c2884` por tabla `2JtWUUiYBXs` vacía y AVs en `0x16c9c63`/`0x16bd0a6` por `Shader` incompleto | (Fase 8) |
+| [BLK-017](#blk-017) | 2026-12-16 | `libSceAudioOut2` + `libSceAgc`/`AgcDriver` (PM4) | Polling infinito en `sceAudioOut2PortGetState` (`0x344bcc`) y spin-wait GPU label (`0x15ca51e`/`0x15cad12`) por PM4 omitidos | (Fase 8) |
+| [BLK-018](#blk-018) | 2026-12-16 | `libSceAgc` (`Shader`/`Register`) + `libSceAudioOut2` + Pila 4 MiB / `VehGuard` | AVs por `m_stage` ausente (`0xa74fd4`), `sce::Agc::Register` sin inicializar, handles u64 de `AudioOut2` y desbordamiento de pila principal en `0xb50714` | (Fase 8) |
+| [BLK-019](#blk-019) | 2026-12-16 | `libSceAgc` / `libSceAgcDriver` (Encadenado DCB PM4 + Flip) | Spin-wait de GPU label en `0x15cad12` y `0xd62b02` por `VEGu4dixjUg`/`xSAR0LTcRKM`/`i1jyy49AjXU`/`YUeqkyT7mEQ` en `stub0` | (Fase 8) |
 
 ---
 
@@ -207,3 +211,51 @@
 - **Solución:** (a) `hle_apr_wait_command_buffer` deja de desreferenciar `args[1]`. (b) `GuestAllocator::map_fixed_region` usa `VirtualQuery` por subrango (`MEM_COMMIT` reutilizado, `MEM_RESERVE` comprometido, `MEM_FREE` reservado+comprometido) y se añade `ensure_guest_range_writable` para validar/comprometer el rango destino antes de cualquier escritura en `apr_cmdbuf_execute` y salidas `sceKernelAprSubmitCommandBuffer*`.
 - **Archivos afectados:** `rust/hle/src/kernel.rs`, `rust/hle/src/vfs.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/guest_heap.rs`, `cpp/abi-sys/phase4_probes.cpp`.
 - **Verificación:** `cargo test --workspace` (`43/43`, 0 warnings) y `--boot-probe --lle-libc --threads --max-hle-calls 16384 --timeout-ms 3000` completan sin bloqueos (`12.014` despachos, `33` hilos Win32 reales con `fallos=0`, `14` archivos / `26.905.706 B` leídos en modo solo lectura hasta `/app0/sounds/scream/_generated/buss_config.bus`, `1.482` shaders AGC, nueva frontera limpia `offset=0x16c2884`, `BOOT PROBE OK`).
+
+### [BLK-016] `R9=0xffffffff` en `0x16c2884` por tabla `2JtWUUiYBXs` vacía y AVs en `0x16c9c63`/`0x16bd0a6` por `sce::Agc::Shader` incompleto
+
+- **ID:** `BLK-016`
+- **Fecha:** 2026-12-16
+- **Categoría:** `libSceAgc` (ConfigTable + `sce::Agc::Shader`)
+- **Commit:** (Fase 8)
+- **Síntoma:** (a) En `offset=0x16c2884`, `StateBuffer::setState` leía `RDI+R9*4` con `R9=0xffffffff`. (b) Tras resolverlo, aparecieron AVs en `0x16c9c63` (`m_specials`/`m_stage_info` nulos) y `0x16bd0a6` (offsets `u16` en `m_specials_meta` leídos como `0` en vez de centinela ausente `0xffff`).
+- **Causa raíz:** (a) La tabla `libSceAgc::2JtWUUiYBXs` exponía `entry_count=0`, provocando que el buscador de hashes devolviera centinelas `-1` (`0xffffffff`) como índice de registro. (b) `hle_agc_create_shader` alojaba solo 256 B sin sub-bloques válidos en `+0x08` (`m_specials`), `+0x28` (`m_stage_info`) ni `+0x180..+0x1c0` (`m_specials_meta` rellenado con `0xff`).
+- **Solución:** poblados los 51 hashes y bloques (`8B`/`16B`/`32B`/`136B`) de `2JtWUUiYBXs` con `m_offset` en `1..=60` y `m_data=0` en `rust/hle/src/agc.rs`, y ampliado `sce::Agc::Shader` a 512 B con sub-bloques válidos y `m_specials_meta` a `0xff`.
+- **Archivos afectados:** `rust/hle/src/agc.rs`.
+- **Verificación:** `--boot-probe --lle-libc --threads` supera `0x16c2884`, `0x16c9c63` y `0x16bd0a6`, registrando `ports=1`, `reg_calls=4`, `buffers=8` (`3840x2160`) en `libSceVideoOut` y `1.482` shaders AGC sin fallos.
+
+### [BLK-017] Polling infinito en `sceAudioOut2PortGetState` (`0x344bcc`) y spin-wait GPU label (`0x15ca51e`/`0x15cad12`) por paquetes PM4 omitidos
+
+- **ID:** `BLK-017`
+- **Fecha:** 2026-12-16
+- **Categoría:** `libSceAudioOut2` + `libSceAgc`/`libSceAgcDriver` (PM4)
+- **Commit:** (Fase 8)
+- **Síntoma:** (a) Un hilo de audio hacía polling infinito sobre `sceAudioOut2PortGetState` en `0x344bcc`. (b) Los workers `JobWorker7`/`JobWorker8` quedaban en spin-wait `rdtsc` esperando un GPU label de 64 bits en `[r14]` (`0x15ca51e`, `0x15cad12`) mientras el motor nunca alcanzaba `SubmitDcb`/`SubmitAcb` (`submits=0`).
+- **Causa raíz:** (a) `SceAudioOut2PortState` no rellenaba `+0x00 u16 output=1`, `+0x02 u8 channel=2`, `+0x04 i16 volume=100`, `+0x06 u16 flag=0`. (b) Los constructores PM4 de `libSceAgc` (`eZ4+17OQz4Q`, `wr23dPKyWc0`, `e1DFTg+Sd8U`, `cFazmnXpJOE`, `KT-hTp-Ch14`) eran no-op y no avanzaban `curr_ptr` (`[cmdbuf+0x10]`), por lo que el motor veía tamaño `0` y omitía `SubmitAcb`/`SubmitDcb`, dejando los GPU labels en `0`.
+- **Solución:** implementado el layout real de `SceAudioOut2PortState` en `rust/hle/src/audio_out2.rs`, emisión real de paquetes PM4 Type-3 (`RELEASE_MEM` `0x49`, `INDIRECT_BUFFER` `0x3F`, `NOP` `0x10`) sobre `CommandBuffer` en `rust/hle/src/agc.rs`, y recorrido recursivo de `INDIRECT_BUFFER` + escritura de labels `RELEASE_MEM` en `rust/hle/src/agc_driver.rs`.
+- **Archivos afectados:** `rust/hle/src/audio_out2.rs`, `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`.
+- **Verificación:** `ScreamWorker` sale del polling de `AudioOut2` (`contexts=1`, `ports=1`), el motor emite el primer Async Compute Buffer real (`acb_submits=1`, `cmd_bytes=136`, `pm4_pkts=16`) y desbloquea `JobWorker8`.
+
+### [BLK-018] AVs por `m_stage` ausente (`0xa74fd4`), `sce::Agc::Register` sin inicializar, handles u64 de `AudioOut2` y pila principal en `0xb50714`
+
+- **ID:** `BLK-018`
+- **Fecha:** 2026-12-16
+- **Categoría:** `libSceAgc` (`Shader`/`Register`) + `libSceAudioOut2` + Pila 4 MiB / `VehGuard`
+- **Commit:** (Fase 8)
+- **Síntoma:** (a) AV en `StateBuffer::setState` (`0x16c2884`, `R9=0x60d707a0`) por registros en pila sin inicializar. (b) AV en `caller_offset=0xa74fd4` porque todos los shaders se marcaban con `m_stage=0`. (c) Fallbacks/handles inválidos en `libSceAudioOut2`, `libSceAcm` y `libSceAjm`. (d) Desbordamiento silencioso de la pila principal (`256 KiB`) en `offset=0xb50714` (`RBP - RSP = 0x5fb20`, ~384 KiB), produciendo `0xC0000005` en `RSP-8` y excepciones anidadas si `VehGuard` decodificaba `ctx->Rip` ilegible.
+- **Causa raíz:** (a) `libSceAgc::dbOlWdppb4o` y `D9sr1xGUriE` no inicializaban los arrays `sce::Agc::Register` (`{ u32 m_offset, u32 m_data }`). (b) `hle_agc_create_shader` no copiaba `m_stage` (`+0x5a`) ni `m_codeSize` (`+0x44`) desde la cabecera AGC real (`"1234"`). (c) En PS5 `sceAudioOut2ContextCreate` escribe un handle `u64` en `args[3]` (`RCX`), `UserCreate` en `args[1]` y `PortCreate` en `args[2]`, y `sceAudioOut2ContextGetQueueLevel` (`R7d0F1g2qsU`) requiere `*rsi=0`, `*rdx=1`. (d) `kGuestStackPages=64` (`256 KiB`) era insuficiente para marcos >384 KiB de `eboot.bin`.
+- **Solución:** implementados constructores seguros de registros en `dbOlWdppb4o`/`D9sr1xGUriE`, copia validada de `m_stage` y `m_codeSize` con `ensure_guest_range_readable` en `hle_agc_create_shader`, firmas PS5 exactas de `libSceAudioOut2` + tablas de `libSceAcm` (5 NIDs) y `libSceAjm` (17 NIDs), blindaje `is_range_readable(ctx->Rip)` en `cpp/abi-sys/veh_guard.cpp`, y ampliación de la pila principal dedicada a `4 MiB` (`kGuestStackPages=1024`) en `cpp/abi-sys/phase4_probes.cpp`.
+- **Archivos afectados:** `rust/hle/src/agc.rs`, `rust/hle/src/audio_out2.rs`, `rust/hle/src/subsystems.rs`, `rust/hle/src/guest_heap.rs`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`.
+- **Verificación:** `eboot.bin` supera `0xa74fd4` y `0xb50714` con `0` fallos en los 33 hilos trabajadores Win32 y alcanza el ciclo de dibujo principal (`SubmitDcb`).
+
+### [BLK-019] Spin-wait de GPU label en `0x15cad12` y `0xd62b02` por encadenado DCB PM4 y `setFlip` sin implementar
+
+- **ID:** `BLK-019`
+- **Fecha:** 2026-12-16
+- **Categoría:** `libSceAgc` / `libSceAgcDriver` (Encadenado DCB PM4 + Flip)
+- **Commit:** (Fase 8)
+- **Síntoma:** (a) Un `JobWorker` quedaba en spin-wait `rdtsc` en `0x15cad12` tras el primer `SubmitAcb` cuando `0xb32d60` reseteaba el `CommandBuffer`. (b) Tras alcanzar el primer `SubmitDcb` real (`0xd6252c`), el hilo principal quedaba esperando el GPU label final del frame en `0xd62b02` mientras el DCB solo contenía 32 bytes.
+- **Causa raíz:** (a) Tras el reset del `CommandBuffer` en `0xb32d60`, el emisor `wr23dPKyWc0`/`eZ4+17OQz4Q` encontraba el buffer sin chunk asignado y no completaba el GPU label. (b) El motor encadena los chunks del Draw Command Buffer mediante `VEGu4dixjUg` (`getChainPacketSize = 16 B`) y `xSAR0LTcRKM` (`INDIRECT_BUFFER` `0x3F`), emite el `RELEASE_MEM` del DCB vía `i1jyy49AjXU` (`0x16c4a48`/`0x16c4ab2`) y programa el flip mediante `YUeqkyT7mEQ` (`sce::Agc::Core::setFlip`, `0xd61b59`), que estaban como `stub0`.
+- **Solución:** añadido respaldo de escritura segura del GPU label cuando `emit_pm4_dwords` detecta `CommandBuffer` sin chunk, implementados `VEGu4dixjUg` (`16`), `xSAR0LTcRKM` (`INDIRECT_BUFFER` `0x3F`), `i1jyy49AjXU` (`RELEASE_MEM` `0x49`), `57labkp+rSQ`/`aJf+j5yntiU` (`NOP` `0x10`) y `YUeqkyT7mEQ` (acoplado a `VideoOutState::record_flip` y `EVFILT_DISPLAY`), y ampliado el recorrido anti-ciclos de `INDIRECT_BUFFER` en `rust/hle/src/agc_driver.rs` hasta profundidad `128`.
+- **Archivos afectados:** `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`.
+- **Verificación:** `cargo test --workspace` (`47/47`) y `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000` completan el primer frame GPU (`dcb_submits=1`, `acb_submits=2`, `pm4_pkts=606`), registran el primer flip real (`VideoOut: flips=1`, `3840x2160`, `8` buffers), desbloquean los `33` workers (`fallos=0`) y avanzan hasta `caller_offset=0xec76fa` con `BOOT PROBE OK` y exit code `0`.

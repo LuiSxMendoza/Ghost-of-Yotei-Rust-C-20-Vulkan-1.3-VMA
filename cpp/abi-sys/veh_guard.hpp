@@ -61,7 +61,10 @@ struct VehFaultReport {
     std::uint64_t rsi = 0;
     std::uint64_t r8 = 0;
     std::uint64_t r9 = 0;
+    std::uint64_t rbp = 0;
     std::uint64_t rsp = 0;
+    std::uint64_t caller_rip = 0;
+    std::uint64_t caller_rip_offset = 0;
     // Estadisticas de emulacion FS: separando TCB positivo y PT_TLS negativo.
     std::uint64_t fs_emulated_count = 0;
     std::uint64_t fs_emulated_tcb_count = 0;

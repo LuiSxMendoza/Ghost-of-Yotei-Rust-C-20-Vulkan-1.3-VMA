@@ -12,11 +12,16 @@
 //! Todos los NIDs han sido verificados por SHA-1 oficial de PS4/PS5 contra el catalogo de `eboot.bin`.
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_return_zero};
+use crate::guest_heap::ensure_guest_range_writable;
 
 /// `SCE_USER_SERVICE_ERROR_NO_EVENT` (no hay eventos de login/logout pendientes).
 const SCE_USER_SERVICE_ERROR_NO_EVENT: u64 = 0x8096_0007;
 /// `SCE_SYSTEM_SERVICE_ERROR_NO_EVENT` (no hay eventos del sistema pendientes).
 const SCE_SYSTEM_SERVICE_ERROR_NO_EVENT: u64 = 0x80A1_0002;
+/// `SCE_NET_ERROR_EWOULDBLOCK` y `SCE_NET_ERROR_ENETUNREACH` (modo offline limpio).
+const SCE_NET_ERROR_EWOULDBLOCK: u64 = 0x8041_0123;
+const SCE_NET_ERROR_ENETUNREACH: u64 = 0x8041_0133;
+const SCE_NET_ERROR_RESOLVER_ENOHOST: u64 = 0x8041_01DD;
 
 const fn entry(
     module: &'static str,
@@ -295,7 +300,7 @@ fn hle_app_content_param_get_int(_state: &mut HleRuntimeState, args: &[u64]) -> 
 
 fn hle_netctl_get_info(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_info = args.get(1).copied().unwrap_or(0);
-    if out_info != 0 {
+    if ensure_guest_range_writable(out_info, 64) {
         unsafe {
             std::ptr::write_bytes(out_info as usize as *mut u8, 0, 64);
         }
@@ -306,7 +311,7 @@ fn hle_netctl_get_info(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 /// `sceNetCtlGetState(int *state)` -> `0` (`SCE_NET_CTL_STATE_DISCONNECTED`, offline limpio).
 fn hle_netctl_get_state(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_state = args.first().copied().unwrap_or(0);
-    if out_state != 0 {
+    if ensure_guest_range_writable(out_state, 4) {
         unsafe {
             std::ptr::write_unaligned(out_state as usize as *mut i32, 0);
         }
@@ -314,9 +319,32 @@ fn hle_netctl_get_state(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     0
 }
 
+/// `sceNpGetState(SceUserServiceUserId userId, SceNpState *state)` -> `1` (`SIGNED_OUT`, offline).
+fn hle_np_get_state(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let out_state = args.get(1).copied().unwrap_or(0);
+    if ensure_guest_range_writable(out_state, 4) {
+        unsafe {
+            std::ptr::write_unaligned(out_state as usize as *mut i32, 1);
+        }
+    }
+    0
+}
+
+/// `sceAjmInitialize(int64_t reserved, SceAjmContextId *pContext)`.
+fn hle_ajm_initialize(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let out_ctx = args.get(1).copied().unwrap_or(0);
+    let handle = state.alloc_handle() as u32;
+    if ensure_guest_range_writable(out_ctx, 4) {
+        unsafe {
+            std::ptr::write_unaligned(out_ctx as usize as *mut u32, handle);
+        }
+    }
+    0
+}
+
 fn hle_netctl_register_cb(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_cid = args.get(2).copied().unwrap_or(0);
-    if out_cid != 0 {
+    if ensure_guest_range_writable(out_cid, 4) {
         let cid = state.alloc_handle() as i32;
         unsafe {
             std::ptr::write_unaligned(out_cid as usize as *mut i32, cid);
@@ -331,13 +359,145 @@ fn hle_netctl_register_cb(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 /// Rellena 16 bytes deterministas no nulos para identificacion offline.
 fn hle_open_psid_get(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_id = args.first().copied().unwrap_or(0);
-    if out_id != 0 {
+    if ensure_guest_range_writable(out_id, 16) {
         let id_bytes: [u8; 16] = *b"YOTEI-VK-PS5-001";
         unsafe {
             std::ptr::copy_nonoverlapping(id_bytes.as_ptr(), out_id as usize as *mut u8, 16);
         }
     }
     0
+}
+
+// --- libSceNet (modo offline coherente, 25 NIDs importados por eboot.bin) ---
+
+fn hle_net_alloc_id(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    state.alloc_handle()
+}
+
+fn hle_net_htons(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let v = args.first().copied().unwrap_or(0) as u16;
+    u64::from(v.swap_bytes())
+}
+
+fn hle_net_errno_loc(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    state.current_errno_addr()
+}
+
+fn hle_net_offline_connect(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    state.set_errno(51); // ENETUNREACH
+    SCE_NET_ERROR_ENETUNREACH
+}
+
+fn hle_net_offline_io(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    state.set_errno(35); // EWOULDBLOCK
+    SCE_NET_ERROR_EWOULDBLOCK
+}
+
+fn hle_net_resolver_fail(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    SCE_NET_ERROR_RESOLVER_ENOHOST
+}
+
+fn hle_net_get_mac_address(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let out_addr = args.first().copied().unwrap_or(0);
+    if ensure_guest_range_writable(out_addr, 6) {
+        let mac: [u8; 6] = [0x02, 0x59, 0x4F, 0x54, 0x45, 0x49];
+        unsafe {
+            std::ptr::copy_nonoverlapping(mac.as_ptr(), out_addr as usize as *mut u8, 6);
+        }
+    }
+    0
+}
+
+fn hle_net_ether_ntostr(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let src_ptr = args.first().copied().unwrap_or(0);
+    let dst_ptr = args.get(1).copied().unwrap_or(0);
+    let len = args.get(2).copied().unwrap_or(0) as usize;
+    if len == 0 || !ensure_guest_range_writable(dst_ptr, len.min(32)) {
+        return 0;
+    }
+    let mac = if ensure_guest_range_writable(src_ptr, 6) {
+        let mut b = [0u8; 6];
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_ptr as usize as *const u8, b.as_mut_ptr(), 6);
+        }
+        b
+    } else {
+        [0x02, 0x59, 0x4F, 0x54, 0x45, 0x49]
+    };
+    let formatted = format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    );
+    let bytes = formatted.as_bytes();
+    let n = bytes.len().min(len - 1);
+    unsafe {
+        let dst = dst_ptr as usize as *mut u8;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+        *dst.add(n) = 0;
+    }
+    0
+}
+
+fn hle_net_inet_pton(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let src_ptr = args.get(1).copied().unwrap_or(0);
+    let dst_ptr = args.get(2).copied().unwrap_or(0);
+    if src_ptr == 0 || !ensure_guest_range_writable(dst_ptr, 4) {
+        return 0;
+    }
+    let mut buf = Vec::with_capacity(64);
+    unsafe {
+        let p = src_ptr as usize as *const u8;
+        for i in 0..64 {
+            let b = *p.add(i);
+            if b == 0 {
+                break;
+            }
+            buf.push(b);
+        }
+    }
+    let Ok(s) = std::str::from_utf8(&buf) else {
+        return 0;
+    };
+    if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(ip.octets().as_ptr(), dst_ptr as usize as *mut u8, 4);
+        }
+        return 1;
+    }
+    0
+}
+
+fn hle_net_inet_ntop(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let src_ptr = args.get(1).copied().unwrap_or(0);
+    let dst_ptr = args.get(2).copied().unwrap_or(0);
+    let size = args.get(3).copied().unwrap_or(0) as usize;
+    if size == 0 || !ensure_guest_range_writable(dst_ptr, size.min(64)) {
+        return 0;
+    }
+    let octets = if ensure_guest_range_writable(src_ptr, 4) {
+        let mut b = [0u8; 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_ptr as usize as *const u8, b.as_mut_ptr(), 4);
+        }
+        b
+    } else {
+        [127, 0, 0, 1]
+    };
+    let formatted = format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]);
+    let bytes = formatted.as_bytes();
+    let n = bytes.len().min(size - 1);
+    unsafe {
+        let dst = dst_ptr as usize as *mut u8;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+        *dst.add(n) = 0;
+    }
+    dst_ptr
+}
+
+// --- libSceGameUpdate (4 NIDs importados por eboot.bin) ---
+
+fn hle_game_update_create_request(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    state.alloc_handle()
 }
 
 pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
@@ -592,6 +752,80 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
         "sceNpUniversalDataSystemRegisterContext",
         stub_return_zero,
     ),
+    // libSceNet (25 imports de eboot.bin, modo offline coherente)
+    entry("libSceNet", "dgJBaeJnGpo", "sceNetPoolCreate", hle_net_alloc_id),
+    entry("libSceNet", "K7RlrTkI-mw", "sceNetPoolDestroy", stub_return_zero),
+    entry("libSceNet", "Q4qBuN-c0ZM", "sceNetSocket", hle_net_alloc_id),
+    entry("libSceNet", "45ggEzakPJQ", "sceNetSocketClose", stub_return_zero),
+    entry("libSceNet", "2mKX2Spso7I", "sceNetSetsockopt", stub_return_zero),
+    entry("libSceNet", "xphrZusl78E", "sceNetGetsockopt", stub_return_zero),
+    entry("libSceNet", "bErx49PgxyY", "sceNetBind", stub_return_zero),
+    entry("libSceNet", "OXXX4mUk3uk", "sceNetConnect", hle_net_offline_connect),
+    entry("libSceNet", "beRjXBn-z+o", "sceNetSend", hle_net_offline_io),
+    entry("libSceNet", "gvD1greCu0A", "sceNetSendto", hle_net_offline_io),
+    entry("libSceNet", "9wO9XrMsNhc", "sceNetRecv", hle_net_offline_io),
+    entry("libSceNet", "304ooNZxWDY", "sceNetRecvfrom", hle_net_offline_io),
+    entry("libSceNet", "SF47kB2MNTo", "sceNetEpollCreate", hle_net_alloc_id),
+    entry("libSceNet", "Inp1lfL+Jdw", "sceNetEpollDestroy", stub_return_zero),
+    entry("libSceNet", "ZVw46bsasAk", "sceNetEpollControl", stub_return_zero),
+    entry("libSceNet", "drjIbDbA7UQ", "sceNetEpollWait", stub_return_zero),
+    entry("libSceNet", "C4UgDHHPvdw", "sceNetResolverCreate", hle_net_alloc_id),
+    entry("libSceNet", "kJlYH5uMAWI", "sceNetResolverDestroy", stub_return_zero),
+    entry("libSceNet", "Nd91WaWmG2w", "sceNetResolverStartNtoa", hle_net_resolver_fail),
+    entry("libSceNet", "iWQWrwiSt8A", "sceNetHtons", hle_net_htons),
+    entry("libSceNet", "6Oc0bLsIYe0", "sceNetGetMacAddress", hle_net_get_mac_address),
+    entry("libSceNet", "v6M4txecCuo", "sceNetEtherNtostr", hle_net_ether_ntostr),
+    entry("libSceNet", "8Kcp5d-q1Uo", "sceNetInetPton", hle_net_inet_pton),
+    entry("libSceNet", "9vA2aW+CHuA", "sceNetInetNtop", hle_net_inet_ntop),
+    entry("libSceNet", "HQOwnfMGipQ", "sceNetErrnoLoc", hle_net_errno_loc),
+    // libSceGameUpdate (4 imports de eboot.bin)
+    entry("libSceGameUpdate", "YJtKLttI9fM", "sceGameUpdateInitialize", stub_return_zero),
+    entry("libSceGameUpdate", "UvcvKaFvupA", "sceGameUpdateCreateRequest", hle_game_update_create_request),
+    entry("libSceGameUpdate", "bcCyjHN5sn0", "sceGameUpdateDeleteRequest", stub_return_zero),
+    entry("libSceGameUpdate", "LYVV9z8+owM", "sceGameUpdateCheck", stub_return_zero),
+    // libSceAcm (Audio Codec Manager PS5 — 5 imports de eboot.bin)
+    entry("libSceAcm", "ZIXln2K3XMk", "sceAcmContextCreate", stub_return_zero),
+    entry("libSceAcm", "jBgBjAj02R8", "sceAcmContextDestroy", stub_return_zero),
+    entry("libSceAcm", "8fe55ktlNVo", "sceAcmContextAux1_hle", stub_return_zero),
+    entry("libSceAcm", "RLN3gRlXJLE", "sceAcmContextAux2_hle", stub_return_zero),
+    entry("libSceAcm", "u70oWo92SYQ", "sceAcmContextAux3_hle", stub_return_zero),
+    // libSceAjm (Audio Job Manager PS5 — 17 imports de eboot.bin)
+    entry("libSceAjm", "dl+4eHSzUu4", "sceAjmInitialize", hle_ajm_initialize),
+    entry("libSceAjm", "MHur6qCsUus", "sceAjmFinalize", stub_return_zero),
+    entry("libSceAjm", "Q3dyFuwGn64", "sceAjmModuleRegister", stub_return_zero),
+    entry("libSceAjm", "Wi7DtlLV+KI", "sceAjmModuleUnregister", stub_return_zero),
+    entry("libSceAjm", "bkRHEYG6lEM", "sceAjmMemoryRegister", stub_return_zero),
+    entry("libSceAjm", "pIpGiaYkHkM", "sceAjmMemoryUnregister", stub_return_zero),
+    entry("libSceAjm", "AxoDrINp4J8", "sceAjmInstanceCreate", hle_net_alloc_id),
+    entry("libSceAjm", "RbLbuKv8zho", "sceAjmInstanceDestroy", stub_return_zero),
+    entry("libSceAjm", "-qLsfDAywIY", "sceAjmBatchWait", stub_return_zero),
+    entry("libSceAjm", "WfAiBW8Wcek", "sceAjmBatchErrorDump", stub_return_zero),
+    entry("libSceAjm", "1t3ixYNXyuc", "sceAjmDecAt9ParseConfigData", stub_return_zero),
+    entry("libSceAjm", "eDFeTyi+G3Y", "sceAjmDecMp3ParseFrame", stub_return_zero),
+    entry("libSceAjm", "MmpF1XsQiHw", "sceAjmBatchAux1_hle", stub_return_zero),
+    entry("libSceAjm", "5tOfnaClcqM", "sceAjmBatchAux2_hle", stub_return_zero),
+    entry("libSceAjm", "3cAg7xN995U", "sceAjmBatchAux3_hle", stub_return_zero),
+    entry("libSceAjm", "7FZsbyVRM4U", "sceAjmBatchAux4_hle", stub_return_zero),
+    entry("libSceAjm", "Z9NVCesiP0Q", "sceAjmBatchAux5_hle", stub_return_zero),
+    // libSceHttp / libSceHttp2 / libSceSsl (modo offline seguro)
+    entry("libSceHttp", "A9cVMUtEp4Y", "sceHttpInit", hle_net_alloc_id),
+    entry("libSceHttp", "0gYjPTR-6cY", "sceHttpCreateTemplate", hle_net_alloc_id),
+    entry("libSceHttp", "0S9tTH0uqTU", "sceHttpSetConnectTimeOut", stub_return_zero),
+    entry("libSceHttp", "xegFfZKBVlw", "sceHttpSetSendTimeOut", stub_return_zero),
+    entry("libSceHttp", "yigr4V0-HTM", "sceHttpSetRecvTimeOut", stub_return_zero),
+    entry("libSceHttp", "DK+GoXCNT04", "sceHttpsLoadCert", stub_return_zero),
+    entry("libSceHttp2", "3JCe3lCbQ8A", "sceHttp2Init", hle_net_alloc_id),
+    entry("libSceSsl", "hdpVEUDFW3s", "sceSslInit", hle_net_alloc_id),
+    // libSceNpManager / libSceNpSessionSignaling / libSceVoiceQoS (offline limpio)
+    entry("libSceNpManager", "3Zl8BePTh9Y", "sceNpCheckCallback", stub_return_zero),
+    entry("libSceNpManager", "eQH7nWPcAgc", "sceNpGetState", hle_np_get_state),
+    entry("libSceNpManager", "qQJfO8HAiaY", "sceNpRegisterStateCallbackA", hle_net_alloc_id),
+    entry("libSceNpManager", "hw5KNqAAels", "sceNpManagerInitAux_hle", stub_return_zero),
+    entry("libSceNpSessionSignaling", "ysmw6J-P8Ak", "sceNpSessionSignalingInitialize", stub_return_zero),
+    entry("libSceNpSessionSignaling", "OTilStjd9L8", "sceNpSessionSignalingGetLocalNetInfo", stub_return_zero),
+    entry("libSceNpSessionSignaling", "aBuX0PX-T7I", "sceNpSessionSignalingAux1_hle", stub_return_zero),
+    entry("libSceNpSessionSignaling", "r8mVMwlafF8", "sceNpSessionSignalingAux2_hle", stub_return_zero),
+    entry("libSceVoiceQoS", "U8IfNl6-Css", "sceVoiceQoSInit", stub_return_zero),
 ];
 
 /// Registra los subsistemas `libSceCommonDialog`, `libSceUserService`, `libScePad` y

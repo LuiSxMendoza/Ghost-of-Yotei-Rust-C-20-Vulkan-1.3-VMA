@@ -671,6 +671,10 @@ pub struct GuestEqueue {
 
 impl GuestEqueue {
     pub const EVFILT_USER: i16 = -11;
+    /// Filtro de eventos de finalizacion de comandos GPU / EOP (`sceAgcDriverAddEqEvent`).
+    pub const EVFILT_GRAPHICS_CORE: i16 = -14;
+    /// Filtro de eventos de presentacion/flip y vblank (`libSceVideoOut`).
+    pub const EVFILT_DISPLAY: i16 = -15;
 
     pub fn new() -> Self {
         Self {
@@ -679,44 +683,59 @@ impl GuestEqueue {
         }
     }
 
-    pub fn add_user_event(&self, id: i32) -> u64 {
+    /// Registra un evento generico (user, GPU EOP o flip/vblank de VideoOut) en la cola.
+    /// Permite despertar hilos bloqueados en `sceKernelWaitEqueue` sin sostener el lock del dispatcher.
+    pub fn add_event(&self, filter: i16, ident: u64, udata: u64) -> u64 {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let ident = id as i64 as u64;
         g.events.insert(
-            (Self::EVFILT_USER, ident),
+            (filter, ident),
             EqueueRegisteredEvent {
                 ident,
-                filter: Self::EVFILT_USER,
-                udata: 0,
+                filter,
+                udata,
                 triggered: false,
             },
         );
         SCE_OK
     }
 
-    pub fn delete_user_event(&self, id: i32) -> u64 {
+    /// Elimina un evento registrado por `(filter, ident)`.
+    pub fn delete_event(&self, filter: i16, ident: u64) -> u64 {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let ident = id as i64 as u64;
-        g.events.remove(&(Self::EVFILT_USER, ident));
+        g.events.remove(&(filter, ident));
         SCE_OK
     }
 
-    pub fn trigger_user_event(&self, id: i32, udata: u64) -> u64 {
+    /// Dispara un evento `(filter, ident)` y despierta a todos los hilos esperando en esta `GuestEqueue`.
+    pub fn trigger_event(&self, filter: i16, ident: u64, udata: u64) -> u64 {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let ident = id as i64 as u64;
         let entry = g
             .events
-            .entry((Self::EVFILT_USER, ident))
+            .entry((filter, ident))
             .or_insert(EqueueRegisteredEvent {
                 ident,
-                filter: Self::EVFILT_USER,
+                filter,
                 udata,
                 triggered: false,
             });
-        entry.udata = udata;
+        if udata != 0 {
+            entry.udata = udata;
+        }
         entry.triggered = true;
         self.cv.notify_all();
         SCE_OK
+    }
+
+    pub fn add_user_event(&self, id: i32) -> u64 {
+        self.add_event(Self::EVFILT_USER, id as i64 as u64, 0)
+    }
+
+    pub fn delete_user_event(&self, id: i32) -> u64 {
+        self.delete_event(Self::EVFILT_USER, id as i64 as u64)
+    }
+
+    pub fn trigger_user_event(&self, id: i32, udata: u64) -> u64 {
+        self.trigger_event(Self::EVFILT_USER, id as i64 as u64, udata)
     }
 
     pub fn mark_deleted(&self) {

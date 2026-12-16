@@ -8,12 +8,14 @@
 pub mod agc;
 pub mod agc_driver;
 pub mod ampr;
+pub mod audio_out2;
 pub mod dispatcher;
 pub mod guest_heap;
 pub mod kernel;
 pub mod libc;
 pub mod libc_internal;
 pub mod psml;
+pub mod rtc;
 pub mod subsystems;
 pub mod sync;
 pub mod sysmodule;
@@ -258,7 +260,7 @@ mod tests {
     #[test]
     fn dispatcher_fase2_carga_tablas_y_despacha_nids_reales() {
         let mut disp = dispatcher::HleDispatcher::with_default_tables();
-        assert_eq!(disp.module_count(), 26);
+        assert!(disp.module_count() >= 31);
         assert_eq!(disp.module_nid_count("libSceAgc"), 71);
         assert_eq!(disp.module_nid_count("libSceAgcDriver"), 36);
         assert_eq!(disp.module_nid_count("libScePsml"), 13);
@@ -424,7 +426,10 @@ mod tests {
             let base = table_ptr as usize as *const u8;
             assert_ne!(std::ptr::read_unaligned(base.add(0x00) as *const u64), 0);
             assert_ne!(std::ptr::read_unaligned(base.add(0x30) as *const u64), 0);
-            assert_eq!(std::ptr::read_unaligned(base.add(0x38) as *const u32), 0);
+            assert_eq!(
+                std::ptr::read_unaligned(base.add(0x38) as *const u32),
+                agc::AGC_CONFIG_HASHES.len() as u32
+            );
         }
 
         // 2. libSceAgc::f3dg2CSgRKY aloja Shader con header en +0x00, code en +0x10 y size en +0x44.
@@ -965,5 +970,454 @@ mod tests {
         // Direccion nula o no mapeada debe ser rechazada por ensure_guest_range_writable.
         assert!(!guest_heap::ensure_guest_range_writable(0, 64));
         assert!(!guest_heap::ensure_guest_range_writable(0x1000, 64));
+    }
+
+    #[test]
+    fn fase8_video_out_ciclo_completo_y_equeue_display() {
+        use std::time::{Duration, Instant};
+
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+
+        // 1. Abrir puerto de salida principal.
+        let handle = disp.dispatch_nid("libSceVideoOut", "Up36PTk687E", &[0xFF, 0, 0, 0]).value as i32;
+        assert!(handle > 0);
+        assert_eq!(disp.state.video_out.ports_opened_total, 1);
+
+        // 2. Configurar atributos de framebuffer 4K (3840x2160) y registrar 2 buffers.
+        let mut attr_buf = [0u8; 48];
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceVideoOut",
+                "PjS5uASwcV8",
+                &[attr_buf.as_mut_ptr() as usize as u64, 0x8000_0000, 1, 3840, 2160, 0],
+            )
+            .value,
+            0
+        );
+        let mut buffers_raw = [0u64; 8]; // 2 entradas SceVideoOutBuffers (32 B c/u)
+        buffers_raw[0] = 0x0000_4000_0000;
+        buffers_raw[4] = 0x0000_4200_0000;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceVideoOut",
+                "rKBUtgRrtbk",
+                &[
+                    handle as u64,
+                    0,
+                    0,
+                    buffers_raw.as_ptr() as usize as u64,
+                    2,
+                    attr_buf.as_ptr() as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_eq!(disp.state.video_out.register_buffers_calls, 1);
+        assert_eq!(disp.state.video_out.registered_buffers_total, 2);
+        assert_eq!(disp.state.video_out.last_registered_width, 3840);
+        assert_eq!(disp.state.video_out.last_registered_height, 2160);
+
+        // 3. Vincular una GuestEqueue al puerto para validar el evento EVFILT_DISPLAY al hacer flip.
+        let eq_handle = disp.state.sync.create_equeue();
+        let eq = disp.state.sync.get_equeue(eq_handle).expect("equeue creada");
+        assert_eq!(
+            disp.state
+                .video_out
+                .add_flip_event(handle, eq_handle, 0xCAFE_1234, &disp.state.sync),
+            0
+        );
+
+        // 4. Enviar flip y comprobar GetFlipStatus, IsFlipPending == 0 y entrega en GuestEqueue.
+        assert_eq!(disp.dispatch_nid("libSceVideoOut", "CBiu4mCE1DA", &[handle as u64, 0]).value, 0);
+        assert_eq!(
+            disp.dispatch_nid("libSceVideoOut", "U46NwOiJpys", &[handle as u64, 1, 1, 42]).value,
+            0
+        );
+        assert_eq!(disp.dispatch_nid("libSceVideoOut", "zgXifHT9ErY", &[handle as u64]).value, 0);
+        assert_eq!(disp.state.video_out.submits_flip_total, 1);
+        assert_eq!(disp.state.video_out.last_flip_buffer_index, 1);
+        assert_eq!(disp.state.video_out.last_flip_arg, 42);
+
+        let mut flip_status = [0u8; 64];
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceVideoOut",
+                "SbU3dwp80lQ",
+                &[handle as u64, flip_status.as_mut_ptr() as usize as u64],
+            )
+            .value,
+            0
+        );
+        let count = u64::from_le_bytes(flip_status[0..8].try_into().unwrap());
+        let flip_arg = i64::from_le_bytes(flip_status[24..32].try_into().unwrap());
+        let flip_pending = i32::from_le_bytes(flip_status[52..56].try_into().unwrap());
+        let current_buf = i32::from_le_bytes(flip_status[56..60].try_into().unwrap());
+        assert_eq!(count, 1);
+        assert_eq!(flip_arg, 42);
+        assert_eq!(flip_pending, 0);
+        assert_eq!(current_buf, 1);
+
+        let (rc, evs) = eq.wait(4, &disp.state.sync, Some(Instant::now() + Duration::from_secs(1)));
+        assert_eq!(rc, sync::SCE_OK);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].filter, sync::GuestEqueue::EVFILT_DISPLAY);
+        assert_eq!(evs[0].udata, 0xCAFE_1234);
+
+        // 5. Desregistrar buffers limpia el set del puerto.
+        assert_eq!(disp.dispatch_nid("libSceVideoOut", "N5KDtkIjjJ4", &[handle as u64, 0]).value, 0);
+        assert!(disp.state.video_out.ports.get(&handle).unwrap().buffer_sets.is_empty());
+    }
+
+    #[test]
+    fn fase8_rtc_ticks_y_conversiones_utc() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+
+        // 1. Reloj UTC actual debe superar UNIX_EPOCH_TICKS.
+        let mut tick_now: u64 = 0;
+        let mut tick_net: u64 = 0;
+        assert_eq!(
+            disp.dispatch_nid("libSceRtc", "18B2NS1y9UU", &[(&mut tick_now as *mut u64) as usize as u64])
+                .value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid("libSceRtc", "zO9UL3qIINQ", &[(&mut tick_net as *mut u64) as usize as u64])
+                .value,
+            0
+        );
+        assert!(tick_now > rtc::UNIX_EPOCH_TICKS);
+        assert!(tick_net >= tick_now);
+
+        // 2. Roundtrip exacto con timestamp Unix conocido: 1700000000 = 2023-11-14 22:13:20 UTC.
+        let mut dt = rtc::SceRtcDateTime::default();
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceRtc",
+                "bDEVVP4bTjQ",
+                &[(&mut dt as *mut rtc::SceRtcDateTime) as usize as u64, 1_700_000_000],
+            )
+            .value,
+            0
+        );
+        assert_eq!((dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second), (2023, 11, 14, 22, 13, 20));
+
+        let mut tick_roundtrip: u64 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceRtc",
+                "8w-H19ip48I",
+                &[
+                    (&dt as *const rtc::SceRtcDateTime) as usize as u64,
+                    (&mut tick_roundtrip as *mut u64) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_eq!(tick_roundtrip, rtc::UNIX_EPOCH_TICKS + 1_700_000_000u64 * 1_000_000);
+
+        // 3. sceRtcTickAddDays (+10 dias) y sceRtcSetTick.
+        let mut tick_plus10: u64 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceRtc",
+                "NR1J0N7L2xY",
+                &[
+                    (&mut tick_plus10 as *mut u64) as usize as u64,
+                    (&tick_roundtrip as *const u64) as usize as u64,
+                    10,
+                ],
+            )
+            .value,
+            0
+        );
+        let mut dt_plus10 = rtc::SceRtcDateTime::default();
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceRtc",
+                "ueega6v3GUw",
+                &[
+                    (&mut dt_plus10 as *mut rtc::SceRtcDateTime) as usize as u64,
+                    (&tick_plus10 as *const u64) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_eq!((dt_plus10.year, dt_plus10.month, dt_plus10.day), (2023, 11, 24));
+
+        // 4. Conversion UTC <-> local consistente.
+        let mut tick_local: u64 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceRtc",
+                "M1TvFst-jrM",
+                &[
+                    (&tick_plus10 as *const u64) as usize as u64,
+                    (&mut tick_local as *mut u64) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_eq!(tick_local, tick_plus10);
+    }
+
+    #[test]
+    fn fase8_audio_out2_ciclo_handles_u64_y_estado() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+
+        assert_eq!(disp.dispatch_nid("libSceAudioOut2", "g2tViFIohHE", &[]).value, 0);
+
+        // QueryMemory informa requisitos no nulos.
+        let mut mem_info = [0u64; 4];
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAudioOut2",
+                "pDmme7Bgm6E",
+                &[0, mem_info.as_mut_ptr() as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert!(mem_info[0] >= 64 * 1024);
+
+        // ContextCreate escribe handle u64 en args[3], UserCreate en args[1], PortCreate en args[2].
+        let mut ctx_h: u64 = 0;
+        let mut user_h: u64 = 0;
+        let mut port_h: u64 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAudioOut2",
+                "0x6o1VVAYSY",
+                &[0, 0, 0, (&mut ctx_h as *mut u64) as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_ne!(ctx_h, 0);
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAudioOut2",
+                "xywYcRB7nbQ",
+                &[0, (&mut user_h as *mut u64) as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_ne!(user_h, 0);
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAudioOut2",
+                "JK2wamZPzwM",
+                &[user_h, 0, (&mut port_h as *mut u64) as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_ne!(port_h, 0);
+
+        // sceAudioOut2PortGetState devuelve layout verificado en eboot+0x344bcc.
+        let mut port_state = [0u8; 24];
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAudioOut2",
+                "gatEUKG+Ea4",
+                &[port_h, port_state.as_mut_ptr() as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_eq!(u16::from_le_bytes(port_state[0..2].try_into().unwrap()), 1); // output conectado
+        assert_eq!(port_state[2], 2); // stereo 2ch
+        assert_eq!(i16::from_le_bytes(port_state[4..6].try_into().unwrap()), 100);
+
+        // sceAudioOut2ContextGetQueueLevel (R7d0F1g2qsU) escribe *rsi=0 y *rdx=1.
+        let mut q_cur: u32 = 99;
+        let mut q_avail: u32 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAudioOut2",
+                "R7d0F1g2qsU",
+                &[
+                    ctx_h,
+                    (&mut q_cur as *mut u32) as usize as u64,
+                    (&mut q_avail as *mut u32) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_eq!(q_cur, 0);
+        assert_eq!(q_avail, 1);
+
+        // Push y Advance contabilizan actividad y Destroy limpia recursos.
+        assert_eq!(disp.dispatch_nid("libSceAudioOut2", "aII9h5nli9U", &[ctx_h, 0, 1]).value, 0);
+        assert_eq!(disp.dispatch_nid("libSceAudioOut2", "PE2zHMqLSHs", &[ctx_h]).value, 0);
+        assert_eq!(disp.state.audio_out2.pushes_total, 1);
+        assert_eq!(disp.state.audio_out2.advances_total, 1);
+        assert_eq!(disp.dispatch_nid("libSceAudioOut2", "cd+Rtw+D1x8", &[port_h]).value, 0);
+        assert_eq!(disp.dispatch_nid("libSceAudioOut2", "IaZXJ9M79uo", &[user_h]).value, 0);
+        assert_eq!(disp.dispatch_nid("libSceAudioOut2", "on6ZH7Abo10", &[ctx_h]).value, 0);
+    }
+
+    #[test]
+    fn fase8_regresion_0x16c2884_agc_tabla_shader_y_pm4() {
+        use std::time::{Duration, Instant};
+
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+
+        // 1. Regresion 0x16c2884: todos los 51 hashes de 2JtWUUiYBXs deben existir en la tabla
+        //    con bloques validos y offsets de registro acotados (1..=60), nunca 0xffffffff.
+        let table_ptr = disp.dispatch_nid("libSceAgc", "2JtWUUiYBXs", &[0]).value;
+        assert_ne!(table_ptr, 0);
+        unsafe {
+            let tbl = table_ptr as usize as *const u8;
+            let entries_ptr = std::ptr::read_unaligned(tbl.add(0x30) as *const u64) as usize as *const u32;
+            let count = std::ptr::read_unaligned(tbl.add(0x38) as *const u32) as usize;
+            assert_eq!(count, agc::AGC_CONFIG_HASHES.len());
+            assert_eq!(count, 51);
+            for (i, &(expected_hash, _size)) in agc::AGC_CONFIG_HASHES.iter().enumerate() {
+                let hash = std::ptr::read_unaligned(entries_ptr.add(i * 3));
+                let slot_ref = std::ptr::read_unaligned(entries_ptr.add(i * 3 + 1));
+                assert_eq!(hash, expected_hash);
+                let sub_idx = (slot_ref & 3) as usize;
+                let entry_idx = ((slot_ref & 0x3fc) >> 2) as usize;
+                let sub_ptr = std::ptr::read_unaligned(tbl.add(sub_idx * 8) as *const u64) as usize as *const u64;
+                let block_ptr = std::ptr::read_unaligned(sub_ptr.add(entry_idx)) as usize as *const u32;
+                let reg_offset = std::ptr::read_unaligned(block_ptr);
+                assert_ne!(reg_offset, u32::MAX, "offset no puede ser centinela -1 (0xffffffff)");
+                assert!((1..=60).contains(&reg_offset));
+            }
+        }
+
+        // 2. sce::Agc::Shader con cabecera "1234" real propaga m_stage (+0x5a) y m_codeSize (+0x44).
+        let mut shader_hdr = [0u8; 0x80];
+        shader_hdr[0..4].copy_from_slice(b"1234");
+        shader_hdr[0x44..0x48].copy_from_slice(&512u32.to_le_bytes());
+        shader_hdr[0x5a] = 2; // Pixel Shader
+        let mut out_shader: u64 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAgc",
+                "f3dg2CSgRKY",
+                &[
+                    (&mut out_shader as *mut u64) as usize as u64,
+                    shader_hdr.as_ptr() as usize as u64,
+                    0x7777_8888,
+                ],
+            )
+            .value,
+            0
+        );
+        unsafe {
+            let sh = out_shader as usize as *const u8;
+            assert_eq!(std::ptr::read_unaligned(sh.add(0x44) as *const u32), 512);
+            assert_eq!(*sh.add(0x5a), 2);
+            assert_ne!(std::ptr::read_unaligned(sh.add(0x08) as *const u64), 0);
+            assert_ne!(std::ptr::read_unaligned(sh.add(0x28) as *const u64), 0);
+        }
+
+        // 3. Emision PM4 encadenada (VEGu4dixjUg + xSAR0LTcRKM + i1jyy49AjXU) + SubmitDcb
+        //    debe seguir INDIRECT_BUFFER, escribir el GPU label y disparar EVFILT_GRAPHICS_CORE.
+        assert_eq!(disp.dispatch_nid("libSceAgc", "VEGu4dixjUg", &[]).value, 16);
+        let mut chunk0 = [0u32; 32];
+        let mut chunk1 = [0u32; 32];
+        let mut cb0: [u64; 4] = [
+            chunk0.as_mut_ptr() as usize as u64,
+            unsafe { chunk0.as_mut_ptr().add(chunk0.len()) } as usize as u64,
+            chunk0.as_mut_ptr() as usize as u64,
+            unsafe { chunk0.as_mut_ptr().add(chunk0.len()) } as usize as u64,
+        ];
+        let mut cb1: [u64; 4] = [
+            chunk1.as_mut_ptr() as usize as u64,
+            unsafe { chunk1.as_mut_ptr().add(chunk1.len()) } as usize as u64,
+            chunk1.as_mut_ptr() as usize as u64,
+            unsafe { chunk1.as_mut_ptr().add(chunk1.len()) } as usize as u64,
+        ];
+
+        let mut gpu_label: u64 = 0;
+        let expected_val: u64 = 0x1234_5678_9ABC_DEF0;
+        // Emitimos RELEASE_MEM en chunk1 y encadenamos chunk0 -> chunk1 con INDIRECT_BUFFER.
+        assert_ne!(
+            disp.dispatch_nid(
+                "libSceAgc",
+                "i1jyy49AjXU",
+                &[
+                    cb1.as_mut_ptr() as usize as u64,
+                    4,
+                    0,
+                    (&mut gpu_label as *mut u64) as usize as u64,
+                    (&expected_val as *const u64) as usize as u64,
+                    2,
+                ],
+            )
+            .value,
+            0
+        );
+        let chunk1_dwords = ((cb1[2] - cb1[0]) / 4) as u64;
+        assert_ne!(
+            disp.dispatch_nid(
+                "libSceAgc",
+                "xSAR0LTcRKM",
+                &[
+                    cb0.as_mut_ptr() as usize as u64,
+                    1,
+                    0,
+                    chunk1.as_ptr() as usize as u64,
+                    chunk1_dwords,
+                ],
+            )
+            .value,
+            0
+        );
+
+        // Suscribir GuestEqueue a EVFILT_GRAPHICS_CORE y enviar DCB.
+        let eq_h = disp.state.sync.create_equeue();
+        let eq = disp.state.sync.get_equeue(eq_h).expect("equeue creada");
+        assert_eq!(
+            disp.dispatch_nid("libSceAgcDriver", "w2rJhmD+dsE", &[eq_h, 0x10, 0xBEEF]).value,
+            0
+        );
+        #[repr(C)]
+        struct SubmitDesc {
+            cmd_ptr: u64,
+            size_dwords: u32,
+            flag: u32,
+        }
+        let desc = SubmitDesc {
+            cmd_ptr: chunk0.as_ptr() as usize as u64,
+            size_dwords: ((cb0[2] - cb0[0]) / 4) as u32,
+            flag: 0,
+        };
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAgcDriver",
+                "UglJIZjGssM",
+                &[(&desc as *const SubmitDesc) as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_eq!(gpu_label, expected_val);
+        assert_eq!(disp.state.agc.dcb_submits, 1);
+        assert!(disp.state.agc.pm4_packets_parsed >= 2);
+
+        let (rc, evs) = eq.wait(4, &disp.state.sync, Some(Instant::now() + Duration::from_secs(1)));
+        assert_eq!(rc, sync::SCE_OK);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].filter, sync::GuestEqueue::EVFILT_GRAPHICS_CORE);
+        assert_eq!(evs[0].udata, 0xBEEF);
+
+        // 4. YUeqkyT7mEQ (sce::Agc::Core::setFlip) registra flip en VideoOutState.
+        let v_handle = disp.dispatch_nid("libSceVideoOut", "Up36PTk687E", &[0xFF, 0, 0, 0]).value;
+        assert_eq!(
+            disp.dispatch_nid("libSceAgc", "YUeqkyT7mEQ", &[cb0.as_mut_ptr() as usize as u64, v_handle, 0, 1, 7])
+                .value,
+            0
+        );
+        assert_eq!(disp.state.video_out.submits_flip_total, 1);
+        assert_eq!(disp.state.video_out.last_flip_arg, 7);
     }
 }

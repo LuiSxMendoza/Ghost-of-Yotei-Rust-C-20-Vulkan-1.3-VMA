@@ -51,6 +51,9 @@ pub struct VfsStats {
     pub writes_rejected: u64,
     pub bytes_read: u64,
     pub last_opened_guest_path: Option<String>,
+    /// Fase 8: lista unica en orden de apertura de rutas invitadas abiertas/resueltas
+    /// (POSIX y APR) bajo `/app0/`, util para detectar shaders, UI, audio y video de intro.
+    pub unique_opened_paths: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -130,6 +133,22 @@ impl ReadOnlyVfs {
 
     pub fn root_dir(&self) -> Option<&Path> {
         self.root_dir.as_deref()
+    }
+
+    /// Registra una ruta invitada abierta/resuelta con exito en el historial unico.
+    fn record_opened_path(&mut self, guest_path: &str) {
+        let normalized = guest_path.trim().replace('\\', "/");
+        if !normalized.is_empty()
+            && !self.stats.unique_opened_paths.iter().any(|p| p == &normalized)
+        {
+            self.stats.unique_opened_paths.push(normalized.clone());
+        }
+        self.stats.last_opened_guest_path = Some(normalized);
+    }
+
+    /// Devuelve la lista unica de rutas invitadas abiertas durante la sesion.
+    pub fn unique_opened_paths(&self) -> &[String] {
+        &self.stats.unique_opened_paths
     }
 
     /// Comprueba si los flags POSIX/PS5 de `open()` solicitan acceso de escritura.
@@ -218,7 +237,7 @@ impl ReadOnlyVfs {
             },
         );
         self.stats.opens_ok = self.stats.opens_ok.saturating_add(1);
-        self.stats.last_opened_guest_path = Some(guest_path.to_owned());
+        self.record_opened_path(guest_path);
         Ok(fd)
     }
 
@@ -355,7 +374,7 @@ impl ReadOnlyVfs {
         let is_dir = meta.is_dir();
         if let Some(&existing_id) = self.apr_path_to_id.get(&normalized) {
             self.stats.opens_ok = self.stats.opens_ok.saturating_add(1);
-            self.stats.last_opened_guest_path = Some(normalized);
+            self.record_opened_path(&normalized);
             return Ok((existing_id, size));
         }
         let id = self.next_apr_id;
@@ -371,7 +390,7 @@ impl ReadOnlyVfs {
         );
         self.apr_path_to_id.insert(normalized.clone(), id);
         self.stats.opens_ok = self.stats.opens_ok.saturating_add(1);
-        self.stats.last_opened_guest_path = Some(normalized);
+        self.record_opened_path(&normalized);
         Ok((id, size))
     }
 

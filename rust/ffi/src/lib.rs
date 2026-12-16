@@ -453,6 +453,28 @@ pub struct YoteiBootProbeReport {
     pub sync_sleeps: u64,
     /// Ultima ruta invitada abierta/resuelta con exito en `/app0/`.
     pub vfs_last_path_utf8: [c_char; 128],
+    /// Fase 8: numero de rutas unicas abiertas/resueltas bajo `/app0/` (VFS + APR).
+    pub vfs_unique_paths_count: u32,
+    /// Fase 8: telemetria con estado real de `libSceVideoOut`.
+    pub video_out_ports_opened: u64,
+    pub video_out_register_buffers_calls: u64,
+    pub video_out_registered_buffers: u64,
+    pub video_out_flips: u64,
+    pub video_out_last_width: u32,
+    pub video_out_last_height: u32,
+    /// Fase 8: telemetria de `libSceAgc` + `libSceAgcDriver` (tabla 2JtWUUiYBXs, DCB/ACB, PM4).
+    pub agc_config_entries: u32,
+    pub agc_shaders_created: u64,
+    pub agc_dcb_submits: u64,
+    pub agc_acb_submits: u64,
+    pub agc_cmd_bytes: u64,
+    pub agc_pm4_packets: u64,
+    pub agc_suspend_points: u64,
+    /// Fase 8: telemetria con estado real de `libSceAudioOut2`.
+    pub audio_out2_contexts: u64,
+    pub audio_out2_ports: u64,
+    pub audio_out2_pushes: u64,
+    pub audio_out2_advances: u64,
 }
 
 impl Default for YoteiBootProbeReport {
@@ -1141,6 +1163,51 @@ pub unsafe extern "C" fn yotei_runtime_per_thread_dispatch_entry(
     YoteiStatus::Ok
 }
 
+/// Fase 8: numero de rutas unicas abiertas/resueltas bajo `/app0/` (VFS + APR).
+///
+/// # Safety
+/// `runtime` y `out_count` deben ser validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_vfs_opened_path_count(
+    runtime: *mut YoteiRuntime,
+    out_count: *mut u32,
+) -> YoteiStatus {
+    if runtime.is_null() || out_count.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    *out_count = disp.state.vfs.unique_opened_paths().len() as u32;
+    YoteiStatus::Ok
+}
+
+/// Fase 8: copia en `out_buf` (UTF-8 NUL-terminado) la ruta unica `index` abierta en `/app0/`.
+///
+/// # Safety
+/// `runtime` y `out_buf` deben ser validos con capacidad `buf_len >= 1`.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_vfs_opened_path_entry(
+    runtime: *mut YoteiRuntime,
+    index: u32,
+    out_buf: *mut c_char,
+    buf_len: usize,
+) -> YoteiStatus {
+    if runtime.is_null() || out_buf.is_null() || buf_len == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = disp.state.vfs.unique_opened_paths().get(index as usize) else {
+        return YoteiStatus::InvalidArg;
+    };
+    let slice = std::slice::from_raw_parts_mut(out_buf, buf_len);
+    for b in slice.iter_mut() {
+        *b = 0;
+    }
+    copy_str_to_c_buf(slice, path);
+    YoteiStatus::Ok
+}
+
 /// Fase 6: numero de NIDs unicos sin implementar (fallbacks o stubs `implemented == false`)
 /// invocados en la sonda actual.
 ///
@@ -1459,6 +1526,24 @@ pub unsafe extern "C" fn yotei_runtime_boot_probe_stats(
             }
             buf
         },
+        vfs_unique_paths_count: disp.state.vfs.unique_opened_paths().len() as u32,
+        video_out_ports_opened: disp.state.video_out.ports_opened_total,
+        video_out_register_buffers_calls: disp.state.video_out.register_buffers_calls,
+        video_out_registered_buffers: disp.state.video_out.registered_buffers_total,
+        video_out_flips: disp.state.video_out.submits_flip_total,
+        video_out_last_width: disp.state.video_out.last_registered_width,
+        video_out_last_height: disp.state.video_out.last_registered_height,
+        agc_config_entries: disp.state.agc.config_table_entries,
+        agc_shaders_created: disp.state.agc.shaders_created,
+        agc_dcb_submits: disp.state.agc.dcb_submits,
+        agc_acb_submits: disp.state.agc.acb_submits,
+        agc_cmd_bytes: disp.state.agc.total_cmd_bytes,
+        agc_pm4_packets: disp.state.agc.pm4_packets_parsed,
+        agc_suspend_points: disp.state.agc.suspend_points,
+        audio_out2_contexts: disp.state.audio_out2.contexts_created_total,
+        audio_out2_ports: disp.state.audio_out2.ports_created_total,
+        audio_out2_pushes: disp.state.audio_out2.pushes_total,
+        audio_out2_advances: disp.state.audio_out2.advances_total,
     };
     YoteiStatus::Ok
 }

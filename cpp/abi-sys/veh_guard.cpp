@@ -194,7 +194,27 @@ void fill_fault_report(const EXCEPTION_RECORD* record,
     out.rsi = ctx->Rsi;
     out.r8 = ctx->R8;
     out.r9 = ctx->R9;
+    out.rbp = ctx->Rbp;
     out.rsp = ctx->Rsp;
+    out.caller_rip = 0;
+    out.caller_rip_offset = 0;
+    if (ctx->Rbp != 0) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        const auto ret_slot = ctx->Rbp + 8;
+        if (VirtualQuery(reinterpret_cast<const void*>(ret_slot), &mbi, sizeof(mbi)) != 0 &&
+            mbi.State == MEM_COMMIT &&
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0) {
+            const auto region_end =
+                reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (ret_slot + sizeof(std::uint64_t) <= region_end) {
+                std::memcpy(&out.caller_rip, reinterpret_cast<const void*>(ret_slot),
+                            sizeof(out.caller_rip));
+                if (guest_base != 0 && out.caller_rip >= guest_base) {
+                    out.caller_rip_offset = out.caller_rip - guest_base;
+                }
+            }
+        }
+    }
     capture_instruction_bytes(ctx->Rip, out);
     if (record != nullptr) {
         out.fault_code = record->ExceptionCode;
@@ -280,8 +300,19 @@ bool try_emulate_fs_instruction(CONTEXT* ctx,
         return false;
     }
 
-    const auto* code = reinterpret_cast<const std::uint8_t*>(ctx->Rip);
+    // Validamos legibilidad de la pagina de codigo antes de leer `ctx->Rip` para evitar
+    // una excepcion anidada dentro del VEH si el invitado salta a un RIP no mapeado.
+    const auto* raw_code = reinterpret_cast<const std::uint8_t*>(ctx->Rip);
     constexpr std::size_t kMaxInstrBytes = 15;
+    std::uint8_t code[kMaxInstrBytes]{};
+    std::size_t avail_bytes = 0;
+    while (avail_bytes < kMaxInstrBytes && is_range_readable(raw_code + avail_bytes, 1)) {
+        code[avail_bytes] = raw_code[avail_bytes];
+        ++avail_bytes;
+    }
+    if (avail_bytes < 2) {
+        return false;
+    }
     std::size_t pos = 0;
 
     bool has_fs = false;
@@ -289,7 +320,7 @@ bool try_emulate_fs_instruction(CONTEXT* ctx,
     bool has_67 = false;
     std::uint8_t rex = 0;
 
-    while (pos < kMaxInstrBytes) {
+    while (pos < avail_bytes) {
         const std::uint8_t b = code[pos];
         if (b == 0x64) {
             has_fs = true;
@@ -308,14 +339,14 @@ bool try_emulate_fs_instruction(CONTEXT* ctx,
         }
     }
 
-    if (!has_fs || has_67 || pos >= kMaxInstrBytes) {
+    if (!has_fs || has_67 || pos >= avail_bytes) {
         return false;
     }
 
     if ((code[pos] & 0xF0) == 0x40) {
         rex = code[pos];
         ++pos;
-        if (pos >= kMaxInstrBytes) {
+        if (pos >= avail_bytes) {
             return false;
         }
     }
@@ -326,7 +357,7 @@ bool try_emulate_fs_instruction(CONTEXT* ctx,
     const bool rex_b = (rex & 0x01) != 0;
 
     const std::uint8_t opcode = code[pos++];
-    if (pos >= kMaxInstrBytes) {
+    if (pos >= avail_bytes) {
         return false;
     }
 
@@ -351,7 +382,7 @@ bool try_emulate_fs_instruction(CONTEXT* ctx,
     std::int64_t fs_ea = 0;
 
     if (rm_raw == 4) {
-        if (pos >= kMaxInstrBytes) {
+        if (pos >= avail_bytes) {
             return false;
         }
         const std::uint8_t sib = code[pos++];
@@ -365,7 +396,7 @@ bool try_emulate_fs_instruction(CONTEXT* ctx,
             fs_ea += static_cast<std::int64_t>(get_gpr(ctx, index_reg)) * scale;
         }
         if (base_raw == 5 && mod == 0) {
-            if (pos + 4 > kMaxInstrBytes) return false;
+            if (pos + 4 > avail_bytes) return false;
             std::int32_t disp32 = 0;
             std::memcpy(&disp32, code + pos, 4);
             pos += 4;
@@ -381,11 +412,11 @@ bool try_emulate_fs_instruction(CONTEXT* ctx,
     }
 
     if (mod == 1) {
-        if (pos + 1 > kMaxInstrBytes) return false;
+        if (pos + 1 > avail_bytes) return false;
         const auto disp8 = static_cast<std::int8_t>(code[pos++]);
         fs_ea += disp8;
     } else if (mod == 2) {
-        if (pos + 4 > kMaxInstrBytes) return false;
+        if (pos + 4 > avail_bytes) return false;
         std::int32_t disp32 = 0;
         std::memcpy(&disp32, code + pos, 4);
         pos += 4;
@@ -397,22 +428,22 @@ bool try_emulate_fs_instruction(CONTEXT* ctx,
     std::int64_t imm_val = 0;
     if (opcode == 0xC7) {
         if ((modrm & 0x38) != 0) return false;
-        if (pos + 4 > kMaxInstrBytes) return false;
+        if (pos + 4 > avail_bytes) return false;
         std::int32_t imm32 = 0;
         std::memcpy(&imm32, code + pos, 4);
         pos += 4;
         imm_val = imm32;
     } else if (opcode == 0xC6) {
         if ((modrm & 0x38) != 0) return false;
-        if (pos + 1 > kMaxInstrBytes) return false;
+        if (pos + 1 > avail_bytes) return false;
         imm_val = static_cast<std::int8_t>(code[pos++]);
     } else if (opcode == 0x83 || opcode == 0x80) {
         if (((modrm >> 3) & 0x7) != 7) return false;
-        if (pos + 1 > kMaxInstrBytes) return false;
+        if (pos + 1 > avail_bytes) return false;
         imm_val = static_cast<std::int8_t>(code[pos++]);
     } else if (opcode == 0x81) {
         if (((modrm >> 3) & 0x7) != 7) return false;
-        if (pos + 4 > kMaxInstrBytes) return false;
+        if (pos + 4 > avail_bytes) return false;
         std::int32_t imm32 = 0;
         std::memcpy(&imm32, code + pos, 4);
         pos += 4;

@@ -1,24 +1,26 @@
-# SIGUIENTE_PASO — Fase 8: Frontera `0x16c2884`, Subsistemas `VideoOut`/`AudioOut2`/`Rtc`/`Net`/`GameUpdate`/`Agc` y Framebuffers Iniciales
+# SIGUIENTE_PASO — Fase 9: Bucle Sostenido de Frames, Carga de Intro/UI y Puente PM4 -> Vulkan 1.3
 
-## Punto de partida exacto (tras publicación de `pre-v0.08`)
+## Punto de partida exacto (cierre de Fase 8)
 
-Con el multihilo real Win32 (`GuestThreadManager`), sincronización real (`SyncEngine` + `PendingBlockingOp` fuera de lock) y lectura real solo lectura PS5 APR + `libSceAmpr` operativos, `--boot-probe --lle-libc --threads --max-hle-calls 16384 --timeout-ms 3000` supera completamente el antiguo bucle `sceKernelUsleep(1000)` (`0x109c3ba`):
+Tras resolver `BLK-016`..`BLK-019` (`2JtWUUiYBXs` 51 hashes, `sce::Agc::Shader` 512 B + `m_stage`, pila principal de 4 MiB, `AudioOut2` con firmas PS5 reales, emisión PM4 + encadenado DCB `VEGu4dixjUg`/`xSAR0LTcRKM`/`i1jyy49AjXU`/`YUeqkyT7mEQ`), `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000` alcanza su primer ciclo completo de renderizado y presentación:
 
-- **34 hilos reales activos** (`main` + **33 hilos trabajadores Win32**, `fallos=0`).
-- **12.014 despachos HLE** sobre **163 NIDs únicos**, **1.482 shaders AGC** creados, **26.905.706 B (~25,7 MiB) reales leídos** en modo solo lectura de 14 archivos en `/app0/` (`all_shaders.xpps`, `all_shaders.texmeshman`, `lang_english_audio.xpps`, `pulse.sprig.*`, `/app0/sounds/scream/_generated/buss_config.bus`, `writes_rejected=0`), `841` accesos `FS:` y `1.368` `demand_commits` (`330,5 MB` en `GuestAllocator`).
-- **Nueva frontera limpia:** `offset=0x16c2884` (lectura `RDI+R9*4` con `R9=0xffffffff`, `addr=0x1edc25f21a4`, `BOOT PROBE OK`, exit code `0`), tras aparecer **39 fallbacks nuevos** (`50` stubs/fallbacks acumulados) en `libSceVideoOut`, `libSceAudioOut2`, `libSceRtc`, `libSceNet`, `libSceGameUpdate` y nuevos NIDs de `libSceAgc`.
+- **34 hilos reales activos** (`main` + 33 workers Win32, `fallos=0`, `0` hilos bloqueados en spin-wait).
+- **`31.330` despachos HLE** sobre **`221` NIDs únicos** (`0` fallbacks genéricos; `823` NIDs registrados / `709` handlers).
+- **Primer frame GPU y primer flip reales:** `VideoOut: ports=1 reg_calls=4 buffers=8 flips=1 last_fb=3840x2160`, `AGC/AgcDriver: config_entries=51 shaders=1482 dcb_submits=1 acb_submits=2 cmd_bytes=448 pm4_pkts=606 suspend_pts=5`, `AudioOut2: contexts=1 ports=1`.
+- **VFS/APR solo lectura:** `15` aperturas (`12` únicos) y `26.906.034 B` leídos desde `/app0/` (`writes_rejected=0`).
+- **Nueva frontera limpia:** parada cooperativa por `--timeout-ms` en `offset=0xe245b2` (`caller_offset=0xec76fa`), ya dentro del bucle principal posterior al primer flip.
 
-## Pasos concretos de Fase 8
+## Pasos concretos de Fase 9
 
-1. **Diagnóstico forense de la frontera `offset=0x16c2884` (`R9=0xffffffff`):**
-   - Inspeccionar (solo lectura) la rutina de `eboot.bin` alrededor de `0x16c2884` y los despachos HLE inmediatamente previos para identificar qué tabla/índice o fallo de inicialización dejó `R9=0xffffffff`.
-2. **Resolver los 39 fallbacks nuevos previos a `0x16c2884`:**
-   - Resolver por SHA-1 e implementar handlers coherentes para `libSceVideoOut`, `libSceAudioOut2`, `libSceRtc`, `libSceNet`, `libSceGameUpdate` y los nuevos NIDs de `libSceAgc` / `libSceAgcDriver` invocados durante el arranque multihilo.
-3. **Registro de framebuffers reales en `libSceVideoOut` y captura de comandos/flips iniciales:**
-   - Despertar y rastrear `sceVideoOutOpen`, `sceVideoOutRegisterBuffers*`, `sceVideoOutAddFlipEvent` / `SubmitFlip` y los primeros command buffers gráficos AGC emitidos por el motor.
+1. **Sostener múltiples frames consecutivos tras `caller_offset=0xec76fa`:**
+   - Analizar la espera `0xe245b2` llamada desde `0xec76fa` y los 20 `stub0` restantes de `libSceAgc` (`-HOOCn0JY48`, `z2duB-hHQSM`, `UZbQjYAwwXM`, `H7uZqCoNuWk`, `VmW0Tdpy420`, etc.) para habilitar múltiples `SubmitDcb`/`SubmitAcb` y flips consecutivos (`flips > 1`) sin agotar el presupuesto en `rdtsc`.
+2. **Avanzar hacia video de intro, UI y bombeo de audio:**
+   - Rastrear actividad de `MovieDecoder`, `snd_stream_*` / `AudioOut2` (`pushes`/`advances`) y nuevas aperturas en `/app0/` (UI, streams de video/intro, fuentes y audio).
+3. **Decodificación PM4 de comandos gráficos y puente a Vulkan 1.3:**
+   - Extraer opcodes PM4 de estado/draw/clear/copy de los DCB reales (`606+` paquetes) y preparar el puente hacia el swapchain Vulkan 1.3 para presentar el framebuffer registrado en `libSceVideoOut`.
 
-## Criterios de salida de Fase 8
+## Criterios de salida de Fase 9
 
-- Frontera `0x16c2884` diagnosticada y superada bajo `--boot-probe --lle-libc --threads`, resolviendo los fallbacks reales de `libSceVideoOut`, `libSceAudioOut2`, `libSceRtc`, `libSceNet`, `libSceGameUpdate` y `libSceAgc`.
-- Tests unitarios para los nuevos módulos/handlers HLE en `cargo test --workspace`.
-- Informe `docs/phase8_*.md`, actualización append-only de `BLOQUEOS_SUPERADOS.md` y todas las puertas en verde (`cargo test --workspace`, `scripts\build.cmd --run` con exit code `0` y `0` warnings de validación Vulkan, `--boot-probe` y `--boot-probe --lle-libc`).
+- Múltiples frames GPU y flips consecutivos (`dcb_submits > 1`, `flips > 1`) en `--boot-probe --lle-libc --threads` con `fallos=0` y solo lectura estricta en `/app0/`.
+- Decodificación e inspección estructurada de paquetes PM4 de draw/clear/compute + primeros comandos traducidos al backend Vulkan 1.3.
+- Tests unitarios ampliados en `cargo test --workspace`, informe `docs/phase9_*.md`, actualización append-only de `BLOQUEOS_SUPERADOS.md` y todas las puertas en verde con `0` warnings de validación Vulkan.

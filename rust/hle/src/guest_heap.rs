@@ -26,7 +26,9 @@ const MEM_RESERVE: u32 = 0x0000_2000;
 const MEM_RELEASE: u32 = 0x0000_8000;
 const MEM_FREE: u32 = 0x0001_0000;
 const MEM_PRIVATE: u32 = 0x0002_0000;
+const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
 #[cfg(windows)]
@@ -726,6 +728,57 @@ pub fn ensure_guest_range_writable(addr: u64, len: usize) -> bool {
                     return false;
                 }
             } else {
+                return false;
+            }
+            cur = seg_end;
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = end;
+        true
+    }
+}
+
+/// Verifica en Windows que todo el rango `[addr, addr + len)` esta comprometido y es legible
+/// (incluyendo paginas `PAGE_READONLY`/`PAGE_EXECUTE_READ` como `.rodata` de `eboot.bin`).
+pub fn ensure_guest_range_readable(addr: u64, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if addr < 0x10000 || addr >= 0x0000_7FFF_FFFF_0000 {
+        return false;
+    }
+    let Some(end) = (addr as usize).checked_add(len) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        let mut cur = addr as usize;
+        while cur < end {
+            let mut mbi: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+            let q = unsafe {
+                VirtualQuery(
+                    cur as *const c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MemoryBasicInformation>(),
+                )
+            };
+            if q == 0 || mbi.state != MEM_COMMIT {
+                return false;
+            }
+            let prot = mbi.protect & 0xFF;
+            if prot != PAGE_READONLY
+                && prot != PAGE_READWRITE
+                && prot != PAGE_EXECUTE_READ
+                && prot != PAGE_EXECUTE_READWRITE
+            {
+                return false;
+            }
+            let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
+            let seg_end = end.min(region_end);
+            if seg_end <= cur {
                 return false;
             }
             cur = seg_end;

@@ -16,9 +16,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::agc::AgcState;
+use crate::audio_out2::AudioOut2State;
 use crate::guest_heap::GuestAllocator;
 use crate::sync::{PendingBlockingOp, SyncEngine};
 use crate::vfs::ReadOnlyVfs;
+use crate::video_out::VideoOutState;
 
 /// Capacidad por defecto del bufer circular de traza HLE.
 ///
@@ -110,9 +113,15 @@ pub struct HleRuntimeState {
     pub mspaces: BTreeMap<u64, (u64, usize)>,
     /// Callbacks registrados por `atexit` / `__cxa_atexit`: `(func, arg, dso_handle)`.
     pub atexit_handlers: Vec<(u64, u64, u64)>,
-    /// Fase 6: puntero en `GuestAllocator` a la tabla de propiedades/registros AGC
-    /// devuelta por `libSceAgc::2JtWUUiYBXs` (resuelve el bloqueo `rip_offset=0x16cbf19`).
+    /// Fase 6/8: puntero en `GuestAllocator` a la tabla de propiedades/registros AGC
+    /// devuelta por `libSceAgc::2JtWUUiYBXs` (poblada con los 51 hashes en Fase 8).
     pub agc_config_table_ptr: u64,
+    /// Fase 8: estado y telemetria de `libSceAgc` + `libSceAgcDriver` (submits DCB/ACB, PM4, EOP).
+    pub agc: AgcState,
+    /// Fase 8: estado real de puertos, buffers y flips de `libSceVideoOut`.
+    pub video_out: VideoOutState,
+    /// Fase 8: estado real de usuarios, contextos y puertos de `libSceAudioOut2`.
+    pub audio_out2: AudioOut2State,
     /// Fase 6: conjunto real de IDs de modulos cargados por `libSceSysmodule`.
     pub loaded_sysmodules: BTreeSet<u32>,
     /// Fase 6: VFS estrictamente de solo lectura (`/app0/` -> `game_root_dir`).
@@ -168,6 +177,9 @@ impl Default for HleRuntimeState {
             mspaces: BTreeMap::new(),
             atexit_handlers: Vec::new(),
             agc_config_table_ptr: 0,
+            agc: AgcState::default(),
+            video_out: VideoOutState::default(),
+            audio_out2: AudioOut2State::default(),
             loaded_sysmodules: BTreeSet::new(),
             vfs: ReadOnlyVfs::default(),
             common_dialog_initialized: false,
@@ -382,6 +394,8 @@ impl HleDispatcher {
         crate::ampr::register(&mut d);
         crate::psml::register(&mut d);
         crate::video_out::register(&mut d);
+        crate::audio_out2::register(&mut d);
+        crate::rtc::register(&mut d);
         crate::kernel::register(&mut d);
         crate::sysmodule::register(&mut d);
         crate::libc::register(&mut d);

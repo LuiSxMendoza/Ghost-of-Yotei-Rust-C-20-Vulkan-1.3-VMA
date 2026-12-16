@@ -1,33 +1,26 @@
-# SESION_ACTUAL — Arranque de Fase 8
+# SESION_ACTUAL — Arranque de Fase 9
 
-> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 6`.
+> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 7`.
 
-## Propósito
+## Punto de partida (cierre limpio de Fase 8)
 
-Iniciar **Fase 8** tras el cierre y publicación de Fase 7 (`pre-v0.08`): superar la frontera `offset=0x16c2884` (`R9=0xffffffff`) resolviendo los 39 fallbacks reales de `libSceVideoOut`, `libSceAudioOut2`, `libSceRtc`, `libSceNet`, `libSceGameUpdate` y `libSceAgc` para despertar el registro de framebuffers reales y los primeros comandos/flips gráficos.
+- **Commit local de Fase 8:** `feat(phase8): implement stateful libSceVideoOut, AudioOut2, Rtc, Net and Agc submit telemetry` (sin push ni tags; versión publicada vigente `pre-v0.08`, lista para corte `pre-v0.09` tras aprobación explícita).
+- **Puertas en verde:** `47/47` tests en `cargo test --workspace`, `scripts\build.cmd --run` (`SMOKE TEST OK`, exit 0, 0 warnings `VK_LAYER_KHRONOS_validation`), `--boot-probe` (`BOOT PROBE OK`, exit 0) y `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000` (`BOOT PROBE OK`, exit 0).
+- **Hito alcanzado en `--boot-probe --lle-libc --threads`:**
+  - **34 hilos activos** (`main` + 33 workers Win32, `fallos=0`, `0` en spin-wait).
+  - **`31.330` despachos HLE**, **`221` NIDs únicos**, **`0` fallbacks genéricos** (`823` NIDs / `709` handlers).
+  - **`VideoOut`:** `ports=1`, `reg_calls=4`, `buffers=8`, **`flips=1`**, `last_fb=3840x2160`.
+  - **`AGC/AgcDriver`:** `config_entries=51`, `shaders=1.482`, **`dcb_submits=1`**, **`acb_submits=2`**, `cmd_bytes=448`, **`pm4_pkts=606`**, `suspend_pts=5`.
+  - **`AudioOut2`:** `contexts=1`, `ports=1`.
+  - **`VFS/APR` (`/app0/` solo lectura):** `15` opens (`12` únicos), `26.906.034 B` leídos, `writes_rejected=0`.
+  - **Frontera actual:** parada cooperativa limpia (`--timeout-ms`) en `offset=0xe245b2` (`caller_offset=0xec76fa`) tras completar el primer frame GPU y el primer flip.
 
-## Mapa de fases
+## Restricciones vigentes
 
-- **Completadas y publicadas:** Fases 0 a 7 (`pre-v0.01` .. `pre-v0.08`).
-- **Activa / siguiente:** **Fase 8** (frontera `0x16c2884`, subsistemas `VideoOut`/`AudioOut2`/`Rtc`/`Net`/`GameUpdate`/`Agc` y captura de framebuffers/flips).
+- Solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg`; cachés solo en `_yotei_vk_cache\`.
+- Nunca sostener `Mutex<HleDispatcher>` durante esperas bloqueantes (`PendingBlockingOp` fuera de lock) ni desreferenciar punteros invitados sin `ensure_guest_range_writable`/`readable`.
+- Preservar `libkernel::tU5e3f9gSiU` sin marcar implementado para mantener `rust/hle/src/lib.rs:403`.
 
-## Activo en este momento
+## Próximo foco (Fase 9)
 
-Esperando arranque de **Fase 8** en nueva sesión limpia.
-
-## Datos clave vigentes (`pre-v0.08`)
-
-- **Multihilo real Win32:** `33` workers creados (`34` hilos activos con `main`, `fallos=0`), `12.014` despachos HLE, `4.294` mutex locks, `47` cond waits, `133` sema waits.
-- **Shaders y VFS/APR solo lectura:** `1.482` shaders AGC creados; `14` archivos / `26.905.706 B` (~25,7 MiB) leídos vía PS5 APR / `libSceAmpr` (`all_shaders.xpps`, `all_shaders.texmeshman`, `lang_english_audio.xpps`, `pulse.sprig.*`, `/app0/sounds/scream/_generated/buss_config.bus`; `writes_rejected=0`).
-- **Memoria y ABI:** `841` accesos `FS:`, `1.368` `demand_commits`, `330,5 MB` en `GuestAllocator` (`727` NIDs registrados / `577` handlers en `26` módulos).
-- **Frontera actual:** parada limpia en `offset=0x16c2884` (lectura `RDI+R9*4` con `R9=0xffffffff`, `addr=0x1edc25f21a4`) tras `39` fallbacks nuevos en `libSceVideoOut`, `libSceAudioOut2`, `libSceNet`, `libSceRtc`, `libSceGameUpdate` y `libSceAgc`.
-
-## Probado y visto
-
-Limpio (pendiente de iniciar Fase 8).
-
-## Descartado vigente
-
-- Nunca sostener `Mutex<HleDispatcher>` durante esperas bloqueantes (usar siempre `PendingBlockingOp` fuera de lock).
-- Nunca tocar memoria invitada bajo lock sin validar/comprometer antes con `ensure_guest_range_writable` (`BLK-015`).
-- Mantener `/app0/` estrictamente solo lectura (`H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg` intactos; cachés solo en `_yotei_vk_cache\`).
+Ver `SIGUIENTE_PASO.md`: analizar `caller_offset=0xec76fa` y las esperas posteriores al primer flip para sostener múltiples frames consecutivos, despertar carga de video/UI/audio (`MovieDecoder`, `AudioOut2` push/advance) e iniciar la decodificación PM4 -> Vulkan 1.3.

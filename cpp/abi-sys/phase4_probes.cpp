@@ -1149,9 +1149,10 @@ bool run_boot_probe(YoteiRuntime* runtime,
     ep_page->envp = reinterpret_cast<std::uint64_t>(ep_page->envp_arr);
     ep_page->auxv = reinterpret_cast<std::uint64_t>(ep_page->auxv_arr);
 
-    // Pila dedicada del invitado: 256 KiB (64 paginas) + 1 pagina de guarda inferior
-    // (PAGE_NOACCESS) para detectar desbordamientos de pila dentro del VEH.
-    constexpr std::size_t kGuestStackPages = 64;
+    // Pila dedicada del invitado: 4 MiB (1024 paginas, acorde al hilo principal de PS5,
+    // donde funciones del motor como 0xb50714 reservan marcos > 384 KiB) + 1 pagina de guarda
+    // inferior (PAGE_NOACCESS) para detectar desbordamientos de pila.
+    constexpr std::size_t kGuestStackPages = 1024;
     constexpr std::size_t kPageSize = 4096;
     const std::size_t stack_total = (kGuestStackPages + 1) * kPageSize;
     auto* stack_raw = static_cast<std::uint8_t*>(
@@ -1445,6 +1446,7 @@ bool run_boot_probe(YoteiRuntime* runtime,
               << " arenas=" << heap_stats.arenas
               << " mmaps=" << heap_stats.mmap_count << "\n";
     std::cout << "  VFS (/app0/ solo lectura): opens_ok=" << post_report.vfs_opens_ok
+              << " unique=" << post_report.vfs_unique_paths_count
               << " not_found=" << post_report.vfs_opens_not_found
               << " writes_rejected=" << post_report.vfs_writes_rejected
               << " bytes_read=" << post_report.vfs_bytes_read;
@@ -1452,6 +1454,57 @@ bool run_boot_probe(YoteiRuntime* runtime,
         std::cout << " last_path=\"" << post_report.vfs_last_path_utf8 << "\"";
     }
     std::cout << " | scePthreadCreate=" << post_report.spawned_thread_requests << "\n";
+    // Fase 8: lista unica de archivos abiertos en VFS/APR destacando shaders, UI, audio y video/intro.
+    std::uint32_t vfs_path_count = 0;
+    if (yotei_runtime_vfs_opened_path_count(runtime, &vfs_path_count) == YoteiStatus::Ok &&
+        vfs_path_count > 0) {
+        std::cout << "  VFS/APR archivos unicos (" << vfs_path_count << "):\n";
+        for (std::uint32_t i = 0; i < vfs_path_count && i < 32; ++i) {
+            char pbuf[256] = {};
+            if (yotei_runtime_vfs_opened_path_entry(runtime, i, pbuf, sizeof(pbuf)) == YoteiStatus::Ok) {
+                std::string ps(pbuf);
+                const char* tag = "";
+                if (ps.find("shader") != std::string::npos) {
+                    tag = " [SHADER]";
+                } else if (ps.find(".mp4") != std::string::npos || ps.find(".webm") != std::string::npos ||
+                           ps.find(".bik") != std::string::npos || ps.find("movie") != std::string::npos ||
+                           ps.find("video") != std::string::npos || ps.find("intro") != std::string::npos) {
+                    tag = " [VIDEO/INTRO]";
+                } else if (ps.find("ui") != std::string::npos || ps.find("font") != std::string::npos ||
+                           ps.find("menu") != std::string::npos || ps.find("hud") != std::string::npos) {
+                    tag = " [UI]";
+                } else if (ps.find("audio") != std::string::npos || ps.find("sound") != std::string::npos ||
+                           ps.find(".bus") != std::string::npos) {
+                    tag = " [AUDIO]";
+                }
+                std::cout << "    - " << ps << tag << "\n";
+            }
+        }
+        if (vfs_path_count > 32) {
+            std::cout << "    ... (+" << (vfs_path_count - 32) << " archivos mas)\n";
+        }
+    }
+    // Fase 8: telemetria de VideoOut, AGC/AgcDriver y AudioOut2.
+    std::cout << "  VideoOut: ports=" << post_report.video_out_ports_opened
+              << " reg_calls=" << post_report.video_out_register_buffers_calls
+              << " buffers=" << post_report.video_out_registered_buffers
+              << " flips=" << post_report.video_out_flips;
+    if (post_report.video_out_last_width > 0 && post_report.video_out_last_height > 0) {
+        std::cout << " last_fb=" << post_report.video_out_last_width << "x"
+                  << post_report.video_out_last_height;
+    }
+    std::cout << "\n";
+    std::cout << "  AGC/AgcDriver: config_entries=" << post_report.agc_config_entries
+              << " shaders=" << post_report.agc_shaders_created
+              << " dcb_submits=" << post_report.agc_dcb_submits
+              << " acb_submits=" << post_report.agc_acb_submits
+              << " cmd_bytes=" << post_report.agc_cmd_bytes
+              << " pm4_pkts=" << post_report.agc_pm4_packets
+              << " suspend_pts=" << post_report.agc_suspend_points << "\n";
+    std::cout << "  AudioOut2: contexts=" << post_report.audio_out2_contexts
+              << " ports=" << post_report.audio_out2_ports
+              << " pushes=" << post_report.audio_out2_pushes
+              << " advances=" << post_report.audio_out2_advances << "\n";
     std::cout << "  Multihilo Win32: habilitado=" << (enable_threads ? "si" : "no")
               << " creados=" << thread_stats.spawned
               << " completados=" << thread_stats.completed
@@ -1469,21 +1522,21 @@ bool run_boot_probe(YoteiRuntime* runtime,
     std::uint32_t pt_count = 0;
     if (yotei_runtime_per_thread_dispatch_count(runtime, &pt_count) == YoteiStatus::Ok && pt_count > 0) {
         std::cout << "  Despachos HLE por hilo (" << pt_count << " hilos activos):";
-        for (std::uint32_t i = 0; i < pt_count && i < 16; ++i) {
+        for (std::uint32_t i = 0; i < pt_count && i < 40; ++i) {
             std::uint64_t tid = 0;
             std::uint64_t calls = 0;
             if (yotei_runtime_per_thread_dispatch_entry(runtime, i, &tid, &calls) == YoteiStatus::Ok) {
                 std::cout << " [tid=0x" << std::hex << tid << std::dec << ":" << calls << "]";
             }
         }
-        if (pt_count > 16) {
-            std::cout << " ... (+" << (pt_count - 16) << ")";
+        if (pt_count > 40) {
+            std::cout << " ... (+" << (pt_count - 40) << ")";
         }
         std::cout << "\n";
     }
     if (!thread_snaps.empty()) {
         std::cout << "  Resumen hilos secundarios (" << thread_snaps.size() << "):\n";
-        for (std::size_t i = 0; i < thread_snaps.size() && i < 16; ++i) {
+        for (std::size_t i = 0; i < thread_snaps.size() && i < 40; ++i) {
             const auto& ts = thread_snaps[i];
             std::cout << "    - tid=0x" << std::hex << ts.guest_tid
                       << " win32=" << std::dec << ts.win32_tid
@@ -1497,11 +1550,14 @@ bool run_boot_probe(YoteiRuntime* runtime,
                 std::cout << " FAULT(code=0x" << std::hex << ts.veh_report.fault_code
                           << ", off=0x" << ts.veh_report.fault_rip_offset
                           << ", addr=0x" << ts.veh_report.fault_address << ")" << std::dec;
+            } else if (ts.veh_report.stop_reason == VehStopReason::StopRequested &&
+                       ts.veh_report.fault_rip_offset != 0) {
+                std::cout << " STOP(off=0x" << std::hex << ts.veh_report.fault_rip_offset << ")" << std::dec;
             }
             std::cout << "\n";
         }
-        if (thread_snaps.size() > 16) {
-            std::cout << "    ... (" << (thread_snaps.size() - 16) << " hilos mas)\n";
+        if (thread_snaps.size() > 40) {
+            std::cout << "    ... (" << (thread_snaps.size() - 40) << " hilos mas)\n";
         }
     }
     std::cout << "  Sysvec (0F 05): emuladas=" << fr.syscalls_emulated
@@ -1538,7 +1594,12 @@ bool run_boot_probe(YoteiRuntime* runtime,
     std::cout << "    RAX=0x" << std::hex << fr.rax << " RDI=0x" << fr.rdi
               << " RSI=0x" << fr.rsi << " RDX=0x" << fr.rdx
               << " RCX=0x" << fr.rcx << " R8=0x" << fr.r8
-              << " R9=0x" << fr.r9 << " RSP=0x" << fr.rsp << std::dec << "\n";
+              << " R9=0x" << fr.r9 << " RBP=0x" << fr.rbp
+              << " RSP=0x" << fr.rsp << std::dec << "\n";
+    if (fr.caller_rip != 0) {
+        std::cout << "    Caller [RBP+8]=0x" << std::hex << fr.caller_rip
+                  << " caller_offset=0x" << fr.caller_rip_offset << std::dec << "\n";
+    }
 
     // Clasificacion forense del punto de parada respecto a la imagen mapeada.
     std::uint32_t seg_count = 0;
@@ -1576,13 +1637,13 @@ bool run_boot_probe(YoteiRuntime* runtime,
         }
     }
 
-    // Diagnostico Fase 5/6 segun motivo de parada.
+    // Diagnostico Fase 5/6/8 segun motivo de parada.
     if (fr.is_syscall) {
         std::cout << "  Diagnostico: syscall PS5/FreeBSD detenido sin emulador en offset 0x"
                   << std::hex << fr.fault_rip_offset << std::dec << ".\n";
     } else if (fr.stop_reason == VehStopReason::HleCallLimit ||
                fr.stop_reason == VehStopReason::StopRequested) {
-        const char* why = post_report.hle_timeout_reached
+        const char* why = (post_report.hle_timeout_reached || fr.stop_reason == VehStopReason::StopRequested)
                               ? "timeout cooperativo (--timeout-ms) alcanzado"
                               : (post_report.hle_loop_detected
                                      ? "bucle sin progreso detectado"
