@@ -792,6 +792,78 @@ pub fn ensure_guest_range_readable(addr: u64, len: usize) -> bool {
     }
 }
 
+/// Variante de `ensure_guest_range_readable` para buffers GPU/VideoOut alojados en regiones
+/// `MEM_RESERVE` privadas `PAGE_READWRITE` (p. ej. direct memory > 1 GiB cuyos framebuffers
+/// aun no fueron tocados por la CPU): compromete bajo demanda dichas paginas antes de leer.
+pub fn ensure_guest_range_readable_commit_rw(addr: u64, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if addr < 0x10000 || addr >= 0x0000_7FFF_FFFF_0000 {
+        return false;
+    }
+    let Some(end) = (addr as usize).checked_add(len) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        let mut cur = addr as usize;
+        while cur < end {
+            let mut mbi: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+            let q = unsafe {
+                VirtualQuery(
+                    cur as *const c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MemoryBasicInformation>(),
+                )
+            };
+            if q == 0 {
+                return false;
+            }
+            let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
+            let seg_end = end.min(region_end);
+            if seg_end <= cur {
+                return false;
+            }
+            if mbi.state == MEM_COMMIT {
+                let prot = mbi.protect & 0xFF;
+                if prot != PAGE_READONLY
+                    && prot != PAGE_READWRITE
+                    && prot != PAGE_EXECUTE_READ
+                    && prot != PAGE_EXECUTE_READWRITE
+                {
+                    return false;
+                }
+            } else if mbi.state == MEM_RESERVE
+                && mbi.mem_type == MEM_PRIVATE
+                && (mbi.allocation_protect & 0xFF) == PAGE_READWRITE
+            {
+                let page_start = cur & !(PAGE_SIZE - 1);
+                let page_end = align_up(seg_end, PAGE_SIZE).unwrap_or(seg_end).min(region_end);
+                let commit_len = page_end.saturating_sub(page_start);
+                if commit_len == 0 {
+                    return false;
+                }
+                let p = unsafe {
+                    VirtualAlloc(page_start as *mut c_void, commit_len, MEM_COMMIT, PAGE_READWRITE)
+                };
+                if p.is_null() {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            cur = seg_end;
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = end;
+        true
+    }
+}
+
 impl Drop for GuestAllocator {
     fn drop(&mut self) {
         // 1. Liberar todas las asignaciones directas aun activas.

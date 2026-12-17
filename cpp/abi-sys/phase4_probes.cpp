@@ -128,9 +128,10 @@ std::uint64_t __cdecl jmprel_slot_bridge(std::uint32_t slot_index,
     }
 
     // Modo real: despacha la llamada al HleDispatcher de Rust por indice de slot.
-    // Incluimos los 2 primeros argumentos de pila SysV (`[guest_rsp+8]` y `[guest_rsp+16]`)
-    // para llamadas con >6 argumentos como `sceAmprAprCommandBufferReadFile`.
-    std::uint64_t full_args[8] = {};
+    // Incluimos hasta 6 argumentos de pila SysV (`[guest_rsp+8]` .. `[guest_rsp+48]`)
+    // para llamadas con >6 argumentos como `sceAmprAprCommandBufferReadFile` y los emisores
+    // PM4 de `libSceAgc` (`wr23dPKyWc0`, `WmAc2MEj6Io`, `-RnpfpxIhec`).
+    std::uint64_t full_args[12] = {};
     std::size_t arg_count = 0;
     if (args6 != nullptr) {
         for (int i = 0; i < 6; ++i) {
@@ -138,9 +139,12 @@ std::uint64_t __cdecl jmprel_slot_bridge(std::uint32_t slot_index,
         }
         arg_count = 6;
         if (guest_rsp != 0) {
-            std::memcpy(&full_args[6], reinterpret_cast<const void*>(guest_rsp + 8), sizeof(std::uint64_t));
-            std::memcpy(&full_args[7], reinterpret_cast<const void*>(guest_rsp + 16), sizeof(std::uint64_t));
-            arg_count = 8;
+            for (int s = 0; s < 6; ++s) {
+                std::memcpy(&full_args[6 + s],
+                            reinterpret_cast<const void*>(guest_rsp + 8ULL * (s + 1)),
+                            sizeof(std::uint64_t));
+            }
+            arg_count = 12;
         }
     }
     std::uint64_t value = 0;
@@ -772,7 +776,9 @@ bool run_boot_probe(YoteiRuntime* runtime,
                     bool lle_libc,
                     std::uint64_t max_hle_calls,
                     bool enable_threads,
-                    std::uint64_t timeout_ms) {
+                    std::uint64_t timeout_ms,
+                    std::uint64_t target_flips,
+                    const BootWindowHooks* window_hooks) {
     if (runtime == nullptr) {
         std::cerr << "[ERROR] run_boot_probe: runtime nulo\n";
         return false;
@@ -792,11 +798,12 @@ bool run_boot_probe(YoteiRuntime* runtime,
             return false;
         }
     }
-    std::cout << "--- Fase 7: sonda de arranque controlada (--boot-probe"
+    std::cout << "--- Fase 9: sonda de arranque controlada (--boot-probe"
               << (lle_libc ? " --lle-libc" : "")
               << (enable_threads ? " --threads" : " --no-threads")
               << ", max_hle_calls=" << max_hle_calls
-              << ", timeout_ms=" << timeout_ms << ") ---\n";
+              << ", timeout_ms=" << timeout_ms
+              << ", target_flips=" << target_flips << ") ---\n";
     std::cout << "  JMPREL slots eboot.bin: " << slot_count << "\n";
 
     // 1) PT_TLS real de eboot.bin (392 B, module_id = 1) -> TlsContext PS5 + DTV multimodulo.
@@ -1259,6 +1266,7 @@ bool run_boot_probe(YoteiRuntime* runtime,
     libc_bridge_ctx.stop_on_hle_limit.store(true, std::memory_order_release);
     yotei_runtime_set_hle_call_limit(runtime, max_hle_calls);
     yotei_runtime_set_timeout_ms(runtime, timeout_ms);
+    yotei_runtime_set_target_flips(runtime, target_flips);
     guard.reset_report();
     guard.set_guest_base(base_abs);
     guard.clear_guest_code_ranges();
@@ -1296,8 +1304,9 @@ bool run_boot_probe(YoteiRuntime* runtime,
     wd.thread_mgr = &thread_mgr;
     wd.guard = &guard;
     wd.main_win32_tid = GetCurrentThreadId();
+    const bool use_window_bridge = (window_hooks != nullptr && window_hooks->tick_fn != nullptr);
     HANDLE wd_thread = nullptr;
-    if (timeout_ms > 0) {
+    if (timeout_ms > 0 && !use_window_bridge) {
         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
                         &wd.main_thread_handle, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
                         FALSE, 0);
@@ -1336,8 +1345,81 @@ bool run_boot_probe(YoteiRuntime* runtime,
     }
 
     std::uint64_t entry_ret = 0;
-    const bool entry_returned =
-        guard.execute_guarded(&entry_call_callback, &entry_ctx, entry_ret);
+    bool entry_returned = false;
+    if (use_window_bridge) {
+        // Modo --boot-window (Fase 9): el codigo invitado (`e_entry`) corre en un hilo Win32
+        // dedicado bajo el VEH unico del proceso, dejando libre el hilo principal del host
+        // para bombear mensajes Win32 y presentar en el swapchain Vulkan 1.3 sin bloqueos.
+        struct GuestMainLaunch {
+            VehGuard* guard = nullptr;
+            EntryCallCtx* entry_ctx = nullptr;
+            std::atomic<bool> done{false};
+            std::atomic<bool> returned{false};
+            std::uint64_t ret_val = 0;
+        };
+        GuestMainLaunch launch{};
+        launch.guard = &guard;
+        launch.entry_ctx = &entry_ctx;
+        auto guest_main_proc = [](LPVOID param) -> DWORD {
+            auto* l = static_cast<GuestMainLaunch*>(param);
+            std::uint64_t r = 0;
+            const bool ok = l->guard->execute_guarded(&entry_call_callback, l->entry_ctx, r);
+            l->ret_val = r;
+            l->returned.store(ok, std::memory_order_release);
+            l->done.store(true, std::memory_order_release);
+            return 0;
+        };
+        constexpr SIZE_T kGuestMainHostStack = 2u * 1024u * 1024u;
+        DWORD guest_tid = 0;
+        HANDLE guest_main_handle = CreateThread(
+            nullptr, kGuestMainHostStack, guest_main_proc, &launch, STACK_SIZE_PARAM_IS_A_RESERVATION, &guest_tid);
+        if (guest_main_handle == nullptr) {
+            std::cerr << "[ERROR] boot-window: CreateThread fallo para hilo invitado principal\n";
+            yotei_runtime_request_stop(runtime);
+            thread_mgr.shutdown_and_join_all(1000);
+            yotei_runtime_set_thread_hooks(runtime, nullptr, false);
+            VirtualFree(stack_raw, 0, MEM_RELEASE);
+            VirtualFree(ep_page, 0, MEM_RELEASE);
+            cleanup_pools();
+            return false;
+        }
+
+        const std::uint64_t start_ms = GetTickCount64();
+        // Bucle principal de ventana Win32 + presentacion Vulkan 1.3.
+        while (!launch.done.load(std::memory_order_acquire)) {
+            const bool keep_going = window_hooks->tick_fn(runtime, window_hooks->user_ctx);
+            if (!keep_going) {
+                break;
+            }
+            if (timeout_ms > 0 && (GetTickCount64() - start_ms) >= timeout_ms) {
+                break;
+            }
+        }
+        // Presentamos un ultimo tick tras completar `target_flips` o salida del invitado para reflejar
+        // en pantalla y titulo el estado final antes de iniciar el apagado cooperativo.
+        if (launch.done.load(std::memory_order_acquire)) {
+            (void)window_hooks->tick_fn(runtime, window_hooks->user_ctx);
+        }
+
+        // Apagado cooperativo del hilo invitado principal antes de unir trabajadores.
+        yotei_runtime_request_stop(runtime);
+        thread_mgr.request_stop();
+        for (int i = 0; i < 20 && !launch.done.load(std::memory_order_acquire); ++i) {
+            Sleep(10);
+        }
+        for (int i = 0; i < 40 && !launch.done.load(std::memory_order_acquire); ++i) {
+            if (guard.try_force_cooperative_stop_thread(guest_main_handle, guest_tid)) {
+                break;
+            }
+            Sleep(15);
+        }
+        WaitForSingleObject(guest_main_handle, 3000);
+        CloseHandle(guest_main_handle);
+        entry_ret = launch.ret_val;
+        entry_returned = launch.returned.load(std::memory_order_acquire);
+    } else {
+        entry_returned = guard.execute_guarded(&entry_call_callback, &entry_ctx, entry_ret);
+    }
 
     wd.done.store(true, std::memory_order_release);
     if (wd_thread != nullptr) {
@@ -1501,6 +1583,93 @@ bool run_boot_probe(YoteiRuntime* runtime,
               << " cmd_bytes=" << post_report.agc_cmd_bytes
               << " pm4_pkts=" << post_report.agc_pm4_packets
               << " suspend_pts=" << post_report.agc_suspend_points << "\n";
+    // Fase 9: telemetria PM4 Type-3, snapshot de framebuffer VideoOut y auditoria de shaders reales.
+    YoteiPm4Report pm4_rep{};
+    if (yotei_runtime_pm4_report(runtime, &pm4_rep) == YoteiStatus::Ok) {
+        std::cout << "  PM4 RDNA2: total=" << pm4_rep.total_packets
+                  << " type3=" << pm4_rep.type3_packets
+                  << " type0=" << pm4_rep.type0_packets
+                  << " type2=" << pm4_rep.type2_packets
+                  << " nop=" << pm4_rep.nop_packets
+                  << " ib_followed=" << pm4_rep.ib_followed << "\n";
+        std::cout << "    regs: SET_CONTEXT=" << pm4_rep.set_context_reg_pkts
+                  << " (uniq=" << pm4_rep.unique_context_regs << ")"
+                  << " SET_SH=" << pm4_rep.set_sh_reg_pkts
+                  << " (uniq=" << pm4_rep.unique_sh_regs << ")"
+                  << " SET_UCONFIG=" << pm4_rep.set_uconfig_reg_pkts
+                  << " (uniq=" << pm4_rep.unique_uconfig_regs << ")"
+                  << " SET_CONFIG=" << pm4_rep.set_config_reg_pkts << "\n";
+        std::cout << "    sync/dma/exec: RELEASE_MEM=" << pm4_rep.release_mem_pkts
+                  << " WRITE_DATA=" << pm4_rep.write_data_pkts
+                  << " COPY_DATA=" << pm4_rep.copy_data_pkts
+                  << " DMA_FILL=" << pm4_rep.dma_fill_pkts
+                  << " DMA_COPY=" << pm4_rep.dma_copy_pkts
+                  << " DRAWS=" << pm4_rep.draw_count
+                  << " (sh_match=" << pm4_rep.matched_shader_draws << ")"
+                  << " DISPATCHES=" << pm4_rep.dispatch_count
+                  << " (sh_match=" << pm4_rep.matched_shader_dispatches << ")\n";
+        if (pm4_rep.last_cb0_base != 0 || pm4_rep.last_vs_pgm != 0 || pm4_rep.last_ps_pgm != 0 || pm4_rep.last_cs_pgm != 0) {
+            std::cout << "    state: CB0=0x" << std::hex << pm4_rep.last_cb0_base << std::dec
+                      << " (" << pm4_rep.last_cb0_width << "x" << pm4_rep.last_cb0_height << ")"
+                      << " VS=0x" << std::hex << pm4_rep.last_vs_pgm
+                      << " PS=0x" << pm4_rep.last_ps_pgm
+                      << " CS=0x" << pm4_rep.last_cs_pgm << std::dec << "\n";
+        }
+        std::uint32_t op_cnt = 0;
+        if (yotei_runtime_pm4_opcode_count(runtime, &op_cnt) == YoteiStatus::Ok && op_cnt > 0) {
+            std::cout << "    PM4 opcodes (" << op_cnt << " unicos):";
+            for (std::uint32_t i = 0; i < op_cnt && i < 16; ++i) {
+                YoteiPm4OpcodeEntry e{};
+                if (yotei_runtime_pm4_opcode_entry(runtime, i, &e) == YoteiStatus::Ok) {
+                    std::cout << " [0x" << std::hex << static_cast<unsigned>(e.opcode)
+                              << " " << e.name_utf8 << ":" << std::dec << e.count << "]";
+                }
+            }
+            std::cout << "\n";
+        }
+    }
+    YoteiVideoOutSnapshot vo_snap{};
+    if (yotei_runtime_video_out_snapshot(runtime, &vo_snap) == YoteiStatus::Ok && vo_snap.flip_seq > 0) {
+        std::cout << "  VideoOut FB snapshot: flip#" << vo_snap.flip_seq
+                  << " buf_idx=" << vo_snap.buffer_index
+                  << " addr=0x" << std::hex << vo_snap.buffer_addr << std::dec
+                  << " " << vo_snap.width << "x" << vo_snap.height
+                  << " pitch=" << vo_snap.pitch_in_pixels
+                  << " fmt=0x" << std::hex << vo_snap.pixel_format
+                  << " tiling=" << std::dec << vo_snap.tiling_mode
+                  << " readable=" << (vo_snap.readable ? "si" : "no")
+                  << " nonzero=" << (vo_snap.has_nonzero_pixels ? "si" : "no")
+                  << " (" << vo_snap.nonzero_bytes_sampled << "/" << vo_snap.sample_bytes_checked << " B"
+                  << ", flips_nz=" << vo_snap.flips_with_nonzero_pixels
+                  << ", fnv64=0x" << std::hex << vo_snap.checksum_fnv64
+                  << ", first_px=0x" << vo_snap.first_nonzero_pixel << std::dec << ")\n";
+    }
+    YoteiShaderAuditReport sh_audit{};
+    if (yotei_runtime_audit_captured_shaders(runtime, 256, &sh_audit) == YoteiStatus::Ok &&
+        sh_audit.catalog_count > 0) {
+        std::cout << "  Shader Lifter audit: catalog=" << sh_audit.catalog_count
+                  << " hdr_1234=" << sh_audit.valid_header_count
+                  << " audited=" << sh_audit.audited_count
+                  << " readable=" << sh_audit.readable_code_count
+                  << " lifted_ok=" << sh_audit.lifted_ok_count << "\n";
+        std::cout << "    ISA RDNA2: total_inst=" << sh_audit.total_instructions
+                  << " decoded=" << sh_audit.decoded_instructions
+                  << " unknown=" << sh_audit.unknown_opcodes
+                  << " (SOPP=" << sh_audit.sopp_count
+                  << " SOP=" << sh_audit.sop_count
+                  << " VOP=" << sh_audit.vop_count
+                  << " SMEM=" << sh_audit.smem_count
+                  << " EXP=" << sh_audit.exp_count
+                  << " MEM/IMG/DS/FLAT=" << sh_audit.mem_vbuf_mimg_ds_flat_count
+                  << " VINTRP=" << sh_audit.vintrp_count << ")\n";
+        std::cout << "    stages[0..7]:";
+        for (int st = 0; st < 8; ++st) {
+            if (sh_audit.stage_counts[st] > 0) {
+                std::cout << " [s" << st << "=" << sh_audit.stage_counts[st] << "]";
+            }
+        }
+        std::cout << "\n";
+    }
     std::cout << "  AudioOut2: contexts=" << post_report.audio_out2_contexts
               << " ports=" << post_report.audio_out2_ports
               << " pushes=" << post_report.audio_out2_pushes
@@ -1643,11 +1812,13 @@ bool run_boot_probe(YoteiRuntime* runtime,
                   << std::hex << fr.fault_rip_offset << std::dec << ".\n";
     } else if (fr.stop_reason == VehStopReason::HleCallLimit ||
                fr.stop_reason == VehStopReason::StopRequested) {
-        const char* why = (post_report.hle_timeout_reached || fr.stop_reason == VehStopReason::StopRequested)
-                              ? "timeout cooperativo (--timeout-ms) alcanzado"
-                              : (post_report.hle_loop_detected
-                                     ? "bucle sin progreso detectado"
-                                     : "limite max_hle_calls alcanzado");
+        const char* why = post_report.target_flips_reached
+                              ? "objetivo de flips (--target-flips) alcanzado"
+                              : ((post_report.hle_timeout_reached || fr.stop_reason == VehStopReason::StopRequested)
+                                     ? "timeout cooperativo (--timeout-ms) alcanzado"
+                                     : (post_report.hle_loop_detected
+                                            ? "bucle sin progreso detectado"
+                                            : "limite max_hle_calls alcanzado"));
         std::cout << "  Diagnostico: parada controlada HLE (" << why
                   << ") en offset 0x" << std::hex << fr.fault_rip_offset << std::dec << ".\n";
     } else if (fr.stop_reason == VehStopReason::Fault) {

@@ -45,16 +45,29 @@ std::uint64_t __cdecl libc_jmprel_slot_bridge(std::uint32_t slot_index,
 /// Ejecuta las pruebas deterministas de ABI/TLS/DTV/VEH/sysvec. Devuelve true si pasan todas.
 bool run_phase4_abi_self_tests();
 
+/// Hooks opcionales para el puente grafico vivo (`--boot-window` / `--boot-window-smoke`):
+/// cuando se suministran, `e_entry` corre en un hilo Win32 dedicado bajo `VehGuard` mientras
+/// el hilo principal del host bombea eventos Win32 y presenta frames en el swapchain Vulkan 1.3.
+struct BootWindowHooks {
+    /// Invocado en el hilo principal del host en cada iteracion del bucle de ventana.
+    /// Debe devolver `true` para continuar o `false` para solicitar apagado cooperativo limpio.
+    bool (*tick_fn)(YoteiRuntime* runtime, void* user_ctx) = nullptr;
+    void* user_ctx = nullptr;
+};
+
 /// Ejecuta la sonda de arranque controlada sobre el runtime ya mapeado:
 /// instala TLS + DTV multimodulo + VEH unico + sysvec + GuestThreadManager,
 /// enlaza los slots JMPREL (HLE o LLE `libc.prx` si `lle_libc == true`) y
-/// ejecuta `e_entry` con limite `max_hle_calls`, hilos reales (`enable_threads`)
-/// y timeout cooperativo (`timeout_ms`).
+/// ejecuta `e_entry` con limite `max_hle_calls`, hilos reales (`enable_threads`),
+/// timeout cooperativo (`timeout_ms`), objetivo de flips (`target_flips`) y
+/// opcionalmente el puente grafico vivo (`window_hooks`).
 bool run_boot_probe(YoteiRuntime* runtime,
                     bool verbose,
                     bool lle_libc = false,
                     std::uint64_t max_hle_calls = 1024,
                     bool enable_threads = true,
-                    std::uint64_t timeout_ms = 3000);
+                    std::uint64_t timeout_ms = 3000,
+                    std::uint64_t target_flips = 0,
+                    const BootWindowHooks* window_hooks = nullptr);
 
 } // namespace yotei::abi

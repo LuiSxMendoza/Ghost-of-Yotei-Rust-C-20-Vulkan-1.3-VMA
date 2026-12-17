@@ -651,7 +651,9 @@ struct EqueueRegisteredEvent {
     ident: u64,
     filter: i16,
     udata: u64,
-    triggered: bool,
+    /// Contador de disparos pendientes: evita perder eventos GPU/Display cuando varios
+    /// `SubmitDcb`/`SubmitAcb`/`SetFlip` ocurren antes del siguiente `sceKernelWaitEqueue`.
+    pending_triggers: u64,
 }
 
 #[derive(Debug, Default)]
@@ -693,7 +695,7 @@ impl GuestEqueue {
                 ident,
                 filter,
                 udata,
-                triggered: false,
+                pending_triggers: 0,
             },
         );
         SCE_OK
@@ -716,12 +718,12 @@ impl GuestEqueue {
                 ident,
                 filter,
                 udata,
-                triggered: false,
+                pending_triggers: 0,
             });
         if udata != 0 {
             entry.udata = udata;
         }
-        entry.triggered = true;
+        entry.pending_triggers = entry.pending_triggers.saturating_add(1);
         self.cv.notify_all();
         SCE_OK
     }
@@ -755,17 +757,17 @@ impl GuestEqueue {
         loop {
             let mut ready = Vec::new();
             for ev in g.events.values_mut() {
-                if ev.triggered && ready.len() < cap {
+                if ev.pending_triggers > 0 && ready.len() < cap {
                     ready.push(SceKernelEventRaw {
                         ident: ev.ident,
                         filter: ev.filter,
                         flags: 0,
                         fflags: 0,
-                        data: 0,
+                        data: ev.pending_triggers as i64,
                         udata: ev.udata,
                     });
-                    // Consumimos el disparo para evitar despertar en bucle infinito.
-                    ev.triggered = false;
+                    // Consumimos un disparo pendiente sin perder notificaciones acumuladas.
+                    ev.pending_triggers -= 1;
                 }
             }
             if !ready.is_empty() {
@@ -1531,8 +1533,9 @@ impl PendingBlockingOp {
                 let hooks = engine.host_hooks();
                 if let Some(join_fn) = hooks.join_fn {
                     let mut retval: u64 = 0;
-                    let ok = unsafe { join_fn(target_tid, &mut retval as *mut u64, hooks.user_ctx) };
-                    if ok != 0 {
+                    // Convencion C de `GuestThreadManager::ffi_join_callback`: `0` = exito, `< 0` = error.
+                    let rc = unsafe { join_fn(target_tid, &mut retval as *mut u64, hooks.user_ctx) };
+                    if rc == 0 {
                         engine.real_threads_joined.fetch_add(1, Ordering::Relaxed);
                         if out_retval_ptr != 0 {
                             unsafe {

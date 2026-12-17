@@ -26,6 +26,22 @@ namespace yotei::gpu {
 
 struct VkSwapchainConfig {
     bool prefer_mailbox = true;
+    /// Solicita `VK_IMAGE_USAGE_TRANSFER_DST_BIT` para permitir `vkCmdBlitImage` desde
+    /// framebuffers invitados en `--boot-window`.
+    bool enable_transfer_dst = false;
+};
+
+/// Datos de un frame invitado (`libSceVideoOut` + estado PM4) a presentar en el swapchain Vulkan 1.3.
+struct GuestFramePresentData {
+    /// Puntero opcional a pixeles RGBA8 contiguos (`width * height * 4` bytes).
+    /// Si es nulo o el framebuffer invitado no tiene pixeles no nulos, se usa `clear_rgba`.
+    const std::uint8_t* rgba_pixels = nullptr;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    /// Color de limpieza de respaldo (p. ej. `CB_COLOR0_CLEAR_WORD0` capturado por PM4).
+    float clear_rgba[4] = {0.03f, 0.06f, 0.11f, 1.0f};
+    /// Dibuja opcionalmente el triangulo/overlay RDNA2 cuando no hay imagen invitado no nula.
+    bool draw_lifted_overlay = false;
 };
 
 class VkSwapchain {
@@ -47,6 +63,14 @@ public:
     /// Recrea el swapchain automaticamente ante OUT_OF_DATE, SUBOPTIMAL o resize.
     bool render_frame(Win32Window& window, const VkLiftedPipeline* lifted_pipeline = nullptr);
 
+    /// Presenta un frame del puente grafico vivo (`--boot-window`): si recibe pixeles RGBA8
+    /// legibles del framebuffer de `libSceVideoOut` y el swapchain soporta `TRANSFER_DST`,
+    /// sube mediante staging VMA y hace `vkCmdBlitImage` lineal al tamano de la ventana;
+    /// en caso contrario limpia con el color PM4 / estado vivo mediante Dynamic Rendering.
+    bool render_guest_frame(Win32Window& window,
+                            const GuestFramePresentData& frame,
+                            const VkLiftedPipeline* overlay_pipeline = nullptr);
+
     /// Recrea swapchain e image views preservando la superficie.
     bool recreate(const Win32Window& window);
 
@@ -54,18 +78,33 @@ public:
     void shutdown() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return swapchain_ != VK_NULL_HANDLE; }
+    [[nodiscard]] bool supports_transfer_dst() const noexcept { return supports_transfer_dst_; }
     [[nodiscard]] VkFormat color_format() const noexcept { return format_; }
     [[nodiscard]] VkPresentModeKHR present_mode() const noexcept { return present_mode_; }
     [[nodiscard]] VkExtent2D extent() const noexcept { return extent_; }
     [[nodiscard]] std::uint32_t image_count() const noexcept { return static_cast<std::uint32_t>(images_.size()); }
     [[nodiscard]] std::uint64_t frames_presented() const noexcept { return frame_counter_; }
+    [[nodiscard]] std::uint64_t guest_blits_presented() const noexcept { return guest_blit_counter_; }
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
 private:
+    struct UploadSlot {
+        VkBuffer staging_buffer = VK_NULL_HANDLE;
+        VmaAllocation staging_alloc = nullptr;
+        void* staging_mapped = nullptr;
+        std::size_t staging_bytes = 0;
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation image_alloc = nullptr;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+    };
+
     bool create_swapchain_resources(const Win32Window& window, VkSwapchainKHR old_swapchain);
     void destroy_swapchain_resources() noexcept;
     bool create_frame_sync_and_commands();
     void destroy_frame_sync_and_commands() noexcept;
+    bool ensure_upload_slot(std::uint32_t slot_index, std::uint32_t width, std::uint32_t height);
+    void destroy_upload_resources() noexcept;
 
     const VkContext* ctx_ = nullptr;
     VkSwapchainConfig config_{};
@@ -91,9 +130,12 @@ private:
     std::array<VkCommandBuffer, kMaxFramesInFlight> command_buffers_{};
     std::array<VkSemaphore, kMaxFramesInFlight> image_available_semaphores_{};
     std::array<VkFence, kMaxFramesInFlight> in_flight_fences_{};
+    std::array<UploadSlot, kMaxFramesInFlight> upload_slots_{};
 
     std::uint32_t current_frame_ = 0;
     std::uint64_t frame_counter_ = 0;
+    std::uint64_t guest_blit_counter_ = 0;
+    bool supports_transfer_dst_ = false;
     bool needs_recreate_ = false;
     std::string last_error_;
 };

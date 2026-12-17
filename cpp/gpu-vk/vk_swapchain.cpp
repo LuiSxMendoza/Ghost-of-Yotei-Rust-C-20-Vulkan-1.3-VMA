@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace yotei::gpu {
@@ -72,6 +73,8 @@ bool VkSwapchain::initialize(const VkContext& ctx, const Win32Window& window, co
     config_ = config;
     current_frame_ = 0;
     frame_counter_ = 0;
+    guest_blit_counter_ = 0;
+    supports_transfer_dst_ = false;
     needs_recreate_ = false;
 
     VkWin32SurfaceCreateInfoKHR sci{};
@@ -221,7 +224,21 @@ bool VkSwapchain::create_swapchain_resources(const Win32Window& window, VkSwapch
     ci.imageColorSpace = chosen_fmt.colorSpace;
     ci.imageExtent = chosen_extent;
     ci.imageArrayLayers = 1;
-    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    // Fase 9: solicitamos TRANSFER_DST_BIT si la superficie y los formatos soportan blit
+    // para poder hacer `vkCmdBlitImage` directo del framebuffer invitado al swapchain.
+    VkFormatProperties src_fmt_props{};
+    VkFormatProperties dst_fmt_props{};
+    vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_R8G8B8A8_UNORM, &src_fmt_props);
+    vkGetPhysicalDeviceFormatProperties(phys, chosen_fmt.format, &dst_fmt_props);
+    const bool blit_formats_ok =
+        ((src_fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0) &&
+        ((src_fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0) &&
+        ((dst_fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0);
+    supports_transfer_dst_ =
+        config_.enable_transfer_dst &&
+        ((caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0) && blit_formats_ok;
+    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    (supports_transfer_dst_ ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u);
 
     const std::uint32_t queue_indices[2] = {ctx_->graphics_queue_family(), present_queue_family_};
     if (queue_indices[0] != queue_indices[1]) {
@@ -564,11 +581,429 @@ bool VkSwapchain::render_frame(Win32Window& window, const VkLiftedPipeline* lift
     return true;
 }
 
+bool VkSwapchain::ensure_upload_slot(std::uint32_t slot_index, std::uint32_t width, std::uint32_t height) {
+    if (ctx_ == nullptr || ctx_->allocator_handle() == nullptr || slot_index >= kMaxFramesInFlight) {
+        last_error_ = "VkContext/VMA no disponible para upload de framebuffer";
+        return false;
+    }
+    UploadSlot& slot = upload_slots_[slot_index];
+    const std::size_t bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
+    if (slot.image != VK_NULL_HANDLE && slot.staging_buffer != VK_NULL_HANDLE &&
+        slot.width == width && slot.height == height && slot.staging_bytes >= bytes) {
+        return true;
+    }
+
+    VmaAllocator alloc = ctx_->allocator_handle();
+    // El fence de `slot_index` ya fue esperado antes de entrar aqui, asi que es seguro recrear.
+    if (slot.image != VK_NULL_HANDLE) {
+        vmaDestroyImage(alloc, slot.image, slot.image_alloc);
+        slot.image = VK_NULL_HANDLE;
+        slot.image_alloc = nullptr;
+    }
+    if (slot.staging_buffer != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(alloc, slot.staging_buffer, slot.staging_alloc);
+        slot.staging_buffer = VK_NULL_HANDLE;
+        slot.staging_alloc = nullptr;
+        slot.staging_mapped = nullptr;
+        slot.staging_bytes = 0;
+    }
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = static_cast<VkDeviceSize>(bytes);
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo b_alloc_ci{};
+    b_alloc_ci.usage = VMA_MEMORY_USAGE_AUTO;
+    b_alloc_ci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+    VmaAllocationInfo b_info{};
+    if (vmaCreateBuffer(alloc, &bci, &b_alloc_ci, &slot.staging_buffer, &slot.staging_alloc, &b_info) != VK_SUCCESS) {
+        last_error_ = "vmaCreateBuffer fallo al crear staging RGBA8";
+        return false;
+    }
+    slot.staging_mapped = b_info.pMappedData;
+    slot.staging_bytes = bytes;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo i_alloc_ci{};
+    i_alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+
+    if (vmaCreateImage(alloc, &ici, &i_alloc_ci, &slot.image, &slot.image_alloc, nullptr) != VK_SUCCESS) {
+        vmaDestroyBuffer(alloc, slot.staging_buffer, slot.staging_alloc);
+        slot.staging_buffer = VK_NULL_HANDLE;
+        slot.staging_alloc = nullptr;
+        slot.staging_mapped = nullptr;
+        slot.staging_bytes = 0;
+        last_error_ = "vmaCreateImage fallo al crear textura RGBA8 de origen";
+        return false;
+    }
+    slot.width = width;
+    slot.height = height;
+    return true;
+}
+
+void VkSwapchain::destroy_upload_resources() noexcept {
+    if (ctx_ == nullptr || ctx_->allocator_handle() == nullptr) {
+        return;
+    }
+    VmaAllocator alloc = ctx_->allocator_handle();
+    for (auto& slot : upload_slots_) {
+        if (slot.image != VK_NULL_HANDLE) {
+            vmaDestroyImage(alloc, slot.image, slot.image_alloc);
+            slot.image = VK_NULL_HANDLE;
+            slot.image_alloc = nullptr;
+        }
+        if (slot.staging_buffer != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(alloc, slot.staging_buffer, slot.staging_alloc);
+            slot.staging_buffer = VK_NULL_HANDLE;
+            slot.staging_alloc = nullptr;
+            slot.staging_mapped = nullptr;
+            slot.staging_bytes = 0;
+        }
+        slot.width = 0;
+        slot.height = 0;
+    }
+}
+
+bool VkSwapchain::render_guest_frame(Win32Window& window,
+                                     const GuestFramePresentData& frame,
+                                     const VkLiftedPipeline* overlay_pipeline) {
+    if (ctx_ == nullptr || surface_ == VK_NULL_HANDLE) {
+        last_error_ = "VkSwapchain no esta inicializado";
+        return false;
+    }
+    if (window.width() == 0 || window.height() == 0) {
+        return true;
+    }
+    if (window.was_resized() || needs_recreate_ || swapchain_ == VK_NULL_HANDLE) {
+        window.clear_resized_flag();
+        if (!recreate(window)) {
+            return false;
+        }
+        if (swapchain_ == VK_NULL_HANDLE) {
+            return true;
+        }
+    }
+
+    const VkDevice dev = ctx_->device();
+    const VkFence frame_fence = in_flight_fences_[current_frame_];
+    if (vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, (std::numeric_limits<std::uint64_t>::max)()) != VK_SUCCESS) {
+        last_error_ = "vkWaitForFences fallo";
+        return false;
+    }
+
+    std::uint32_t image_index = 0;
+    const VkResult acq = vkAcquireNextImageKHR(
+        dev,
+        swapchain_,
+        (std::numeric_limits<std::uint64_t>::max)(),
+        image_available_semaphores_[current_frame_],
+        VK_NULL_HANDLE,
+        &image_index);
+
+    if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+        needs_recreate_ = true;
+        return recreate(window);
+    }
+    if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+        last_error_ = "vkAcquireNextImageKHR fallo (VkResult=" + std::to_string(static_cast<int>(acq)) + ")";
+        return false;
+    }
+
+    if (images_in_flight_[image_index] != VK_NULL_HANDLE && images_in_flight_[image_index] != frame_fence) {
+        vkWaitForFences(dev, 1, &images_in_flight_[image_index], VK_TRUE, (std::numeric_limits<std::uint64_t>::max)());
+    }
+    images_in_flight_[image_index] = frame_fence;
+
+    if (vkResetFences(dev, 1, &frame_fence) != VK_SUCCESS) {
+        last_error_ = "vkResetFences fallo";
+        return false;
+    }
+
+    const bool can_blit = frame.rgba_pixels != nullptr && frame.width > 0 && frame.height > 0 &&
+                          supports_transfer_dst_ && ensure_upload_slot(current_frame_, frame.width, frame.height);
+
+    const VkCommandBuffer cmd = command_buffers_[current_frame_];
+    if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) {
+        last_error_ = "vkResetCommandBuffer fallo";
+        return false;
+    }
+
+    VkCommandBufferBeginInfo begin_ci{};
+    begin_ci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_ci.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &begin_ci) != VK_SUCCESS) {
+        last_error_ = "vkBeginCommandBuffer fallo";
+        return false;
+    }
+
+    VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkPipelineStageFlags2 signal_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+    if (can_blit) {
+        // Ruta 1 (Fase 9): subida de framebuffer invitado RGBA8 por staging VMA y blit lineal al swapchain.
+        UploadSlot& slot = upload_slots_[current_frame_];
+        const std::size_t bytes = static_cast<std::size_t>(frame.width) * static_cast<std::size_t>(frame.height) * 4u;
+        std::memcpy(slot.staging_mapped, frame.rgba_pixels, bytes);
+        // VK_WHOLE_SIZE evita cualquier warning de validacion por alineacion `nonCoherentAtomSize`.
+        vmaFlushAllocation(ctx_->allocator_handle(), slot.staging_alloc, 0, VK_WHOLE_SIZE);
+
+        VkImageMemoryBarrier2 upload_to_dst{};
+        upload_to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        upload_to_dst.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        upload_to_dst.srcAccessMask = 0;
+        upload_to_dst.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        upload_to_dst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        upload_to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        upload_to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        upload_to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        upload_to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        upload_to_dst.image = slot.image;
+        upload_to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        VkDependencyInfo dep1{};
+        dep1.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep1.imageMemoryBarrierCount = 1;
+        dep1.pImageMemoryBarriers = &upload_to_dst;
+        vkCmdPipelineBarrier2(cmd, &dep1);
+
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {frame.width, frame.height, 1};
+        vkCmdCopyBufferToImage(cmd, slot.staging_buffer, slot.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+        VkImageMemoryBarrier2 prep_blit[2]{};
+        // Imagen de origen: TRANSFER_DST -> TRANSFER_SRC.
+        prep_blit[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        prep_blit[0].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        prep_blit[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        prep_blit[0].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+        prep_blit[0].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        prep_blit[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        prep_blit[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        prep_blit[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        prep_blit[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        prep_blit[0].image = slot.image;
+        prep_blit[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        // Imagen del swapchain: UNDEFINED -> TRANSFER_DST.
+        prep_blit[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        prep_blit[1].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+        prep_blit[1].srcAccessMask = 0;
+        prep_blit[1].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+        prep_blit[1].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        prep_blit[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        prep_blit[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        prep_blit[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        prep_blit[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        prep_blit[1].image = images_[image_index];
+        prep_blit[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        VkDependencyInfo dep2{};
+        dep2.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep2.imageMemoryBarrierCount = 2;
+        dep2.pImageMemoryBarriers = prep_blit;
+        vkCmdPipelineBarrier2(cmd, &dep2);
+
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[0] = {0, 0, 0};
+        blit.srcOffsets[1] = {static_cast<std::int32_t>(frame.width), static_cast<std::int32_t>(frame.height), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[0] = {0, 0, 0};
+        blit.dstOffsets[1] = {static_cast<std::int32_t>(extent_.width), static_cast<std::int32_t>(extent_.height), 1};
+        vkCmdBlitImage(
+            cmd,
+            slot.image,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            images_[image_index],
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1,
+            &blit,
+            VK_FILTER_LINEAR);
+
+        VkImageMemoryBarrier2 to_present{};
+        to_present.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        to_present.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+        to_present.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        to_present.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+        to_present.dstAccessMask = 0;
+        to_present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_present.image = images_[image_index];
+        to_present.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        VkDependencyInfo dep_present{};
+        dep_present.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep_present.imageMemoryBarrierCount = 1;
+        dep_present.pImageMemoryBarriers = &to_present;
+        vkCmdPipelineBarrier2(cmd, &dep_present);
+
+        wait_stage = VK_PIPELINE_STAGE_2_BLIT_BIT;
+        signal_stage = VK_PIPELINE_STAGE_2_BLIT_BIT;
+        ++guest_blit_counter_;
+    } else {
+        // Ruta 2: Dynamic Rendering con el color PM4 / estado vivo cuando el FB aun esta en negro/ceros.
+        VkImageMemoryBarrier2 to_color{};
+        to_color.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        to_color.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        to_color.srcAccessMask = 0;
+        to_color.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        to_color.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        to_color.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        to_color.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        to_color.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_color.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_color.image = images_[image_index];
+        to_color.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        VkDependencyInfo dep_to_color{};
+        dep_to_color.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep_to_color.imageMemoryBarrierCount = 1;
+        dep_to_color.pImageMemoryBarriers = &to_color;
+        vkCmdPipelineBarrier2(cmd, &dep_to_color);
+
+        VkRenderingAttachmentInfo color_att{};
+        color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        color_att.imageView = image_views_[image_index];
+        color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        color_att.clearValue.color.float32[0] = frame.clear_rgba[0];
+        color_att.clearValue.color.float32[1] = frame.clear_rgba[1];
+        color_att.clearValue.color.float32[2] = frame.clear_rgba[2];
+        color_att.clearValue.color.float32[3] = frame.clear_rgba[3];
+
+        VkRenderingInfo rendering_info{};
+        rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        rendering_info.renderArea = {{0, 0}, extent_};
+        rendering_info.layerCount = 1;
+        rendering_info.colorAttachmentCount = 1;
+        rendering_info.pColorAttachments = &color_att;
+
+        vkCmdBeginRendering(cmd, &rendering_info);
+        if (frame.draw_lifted_overlay && overlay_pipeline != nullptr && overlay_pipeline->is_initialized()) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay_pipeline->handle());
+            VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent_.width), static_cast<float>(extent_.height), 0.0f, 1.0f};
+            VkRect2D scissor{{0, 0}, extent_};
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(frame_counter_) * 0.08f);
+            const float aspect = (extent_.height > 0)
+                ? (static_cast<float>(extent_.width) / static_cast<float>(extent_.height))
+                : 1.0f;
+            LiftedPushConstants pc{};
+            pc.pulse = pulse;
+            pc.scale_x = (aspect > 1.0f) ? (1.0f / aspect) : 1.0f;
+            pc.offset_x = 0.0f;
+            pc.scale_y = 1.0f;
+            vkCmdPushConstants(
+                cmd,
+                overlay_pipeline->layout(),
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(LiftedPushConstants),
+                &pc);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
+        vkCmdEndRendering(cmd);
+
+        VkImageMemoryBarrier2 to_present{};
+        to_present.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        to_present.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        to_present.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        to_present.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+        to_present.dstAccessMask = 0;
+        to_present.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_present.image = images_[image_index];
+        to_present.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        VkDependencyInfo dep_to_present{};
+        dep_to_present.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep_to_present.imageMemoryBarrierCount = 1;
+        dep_to_present.pImageMemoryBarriers = &to_present;
+        vkCmdPipelineBarrier2(cmd, &dep_to_present);
+    }
+
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        last_error_ = "vkEndCommandBuffer fallo";
+        return false;
+    }
+
+    VkSemaphoreSubmitInfo wait_sem{};
+    wait_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    wait_sem.semaphore = image_available_semaphores_[current_frame_];
+    wait_sem.stageMask = wait_stage;
+
+    VkCommandBufferSubmitInfo cmd_info{};
+    cmd_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    cmd_info.commandBuffer = cmd;
+
+    VkSemaphoreSubmitInfo signal_sem{};
+    signal_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    signal_sem.semaphore = render_finished_semaphores_[image_index];
+    signal_sem.stageMask = signal_stage;
+
+    VkSubmitInfo2 submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    submit_info.waitSemaphoreInfoCount = 1;
+    submit_info.pWaitSemaphoreInfos = &wait_sem;
+    submit_info.commandBufferInfoCount = 1;
+    submit_info.pCommandBufferInfos = &cmd_info;
+    submit_info.signalSemaphoreInfoCount = 1;
+    submit_info.pSignalSemaphoreInfos = &signal_sem;
+
+    if (vkQueueSubmit2(ctx_->graphics_queue(), 1, &submit_info, frame_fence) != VK_SUCCESS) {
+        last_error_ = "vkQueueSubmit2 fallo";
+        return false;
+    }
+
+    VkSemaphore present_wait = render_finished_semaphores_[image_index];
+    VkPresentInfoKHR present_info{};
+    present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    present_info.waitSemaphoreCount = 1;
+    present_info.pWaitSemaphores = &present_wait;
+    present_info.swapchainCount = 1;
+    present_info.pSwapchains = &swapchain_;
+    present_info.pImageIndices = &image_index;
+
+    const VkResult pres = vkQueuePresentKHR(present_queue_, &present_info);
+    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || window.was_resized()) {
+        needs_recreate_ = true;
+    } else if (pres != VK_SUCCESS) {
+        last_error_ = "vkQueuePresentKHR fallo (VkResult=" + std::to_string(static_cast<int>(pres)) + ")";
+        return false;
+    }
+
+    current_frame_ = (current_frame_ + 1) % kMaxFramesInFlight;
+    ++frame_counter_;
+    return true;
+}
+
 void VkSwapchain::shutdown() noexcept {
     if (ctx_ == nullptr) {
         return;
     }
     ctx_->wait_idle();
+    destroy_upload_resources();
     destroy_swapchain_resources();
     destroy_frame_sync_and_commands();
 
@@ -578,6 +1013,7 @@ void VkSwapchain::shutdown() noexcept {
     }
     present_queue_ = VK_NULL_HANDLE;
     present_queue_family_ = 0;
+    supports_transfer_dst_ = false;
     needs_recreate_ = false;
     ctx_ = nullptr;
 }

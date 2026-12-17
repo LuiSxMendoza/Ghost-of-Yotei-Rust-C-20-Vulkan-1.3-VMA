@@ -124,6 +124,14 @@ void Win32Window::poll_events() noexcept {
     }
 }
 
+void Win32Window::set_title(const std::string& title_utf8) noexcept {
+    if (hwnd_ == nullptr) {
+        return;
+    }
+    const std::wstring wide = utf8_to_wide(title_utf8.c_str());
+    SetWindowTextW(hwnd_, wide.c_str());
+}
+
 LRESULT CALLBACK Win32Window::window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);

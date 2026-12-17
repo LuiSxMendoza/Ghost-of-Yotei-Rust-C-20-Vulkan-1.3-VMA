@@ -669,13 +669,21 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
         "sceGameLiveStreamingInitialize",
         stub_return_zero,
     ),
-    // libSceSaveData_native
-    entry(
-        "libSceSaveData_native",
-        "TywrFKCoLGY",
-        "sceSaveDataInitialize3",
-        stub_return_zero,
-    ),
+    // libSceSaveData_native (14 imports de eboot.bin; modo seguro sin escrituras en disco)
+    entry("libSceSaveData_native", "TywrFKCoLGY", "sceSaveDataInitialize3", stub_return_zero),
+    entry("libSceSaveData_native", "dyIhnXq-0SM", "sceSaveDataDirNameSearch", stub_return_zero),
+    entry("libSceSaveData_native", "oQySEUfgXRA", "sceSaveDataSetupSaveDataMemory2", stub_return_zero),
+    entry("libSceSaveData_native", "QwOO7vegnV8", "sceSaveDataGetSaveDataMemory2", stub_return_zero),
+    entry("libSceSaveData_native", "cduy9v4YmT4", "sceSaveDataSetSaveDataMemory2", stub_return_zero),
+    entry("libSceSaveData_native", "wiT9jeC7xPw", "sceSaveDataSyncSaveDataMemory", stub_return_zero),
+    entry("libSceSaveData_native", "ZP4e7rlzOUk", "sceSaveDataMount3", stub_return_zero),
+    entry("libSceSaveData_native", "uW4vfTwMQVo", "sceSaveDataUmount2", stub_return_zero),
+    entry("libSceSaveData_native", "S1GkePI17zQ", "sceSaveDataDelete", stub_return_zero),
+    entry("libSceSaveData_native", "85zul--eGXs", "sceSaveDataSetParam", stub_return_zero),
+    entry("libSceSaveData_native", "gjRZNnw0JPE", "sceSaveDataAux1_hle", stub_return_zero),
+    entry("libSceSaveData_native", "sDCBrmc61XU", "sceSaveDataAux2_hle", stub_return_zero),
+    entry("libSceSaveData_native", "ie7qhZ4X0Cc", "sceSaveDataAux3_hle", stub_return_zero),
+    entry("libSceSaveData_native", "lJUQuaKqoKY", "sceSaveDataAux4_hle", stub_return_zero),
     // libSceShare
     entry(
         "libSceShare",

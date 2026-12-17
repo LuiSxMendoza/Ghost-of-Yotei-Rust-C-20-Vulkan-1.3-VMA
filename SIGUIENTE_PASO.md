@@ -1,28 +1,27 @@
-# SIGUIENTE_PASO — Fase 9: Decodificación PM4 Real, Inspección de Frame 1 y Puente `libSceVideoOut` -> Vulkan 1.3
+# SIGUIENTE_PASO — Fase 10: `libSceVideodec2`, Primeros `DRAW_*`/`DISPATCH_*` Reales y Ejecución PM4 -> Vulkan 1.3
 
-## Punto de partida exacto (corte `pre-v0.09`, cierre de Fase 8)
+## Punto de partida exacto (cierre de Fase 9, pendiente de corte `pre-v0.10`)
 
-Tras resolver `BLK-016`..`BLK-019` (`2JtWUUiYBXs` 51 hashes, `sce::Agc::Shader` 512 B + validación de cabecera `"1234"`, pila principal de 4 MiB, `AudioOut2` con firmas PS5 reales, emisión PM4 + encadenado DCB `VEGu4dixjUg`/`xSAR0LTcRKM`/`i1jyy49AjXU`/`YUeqkyT7mEQ`), `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000` completa el primer frame GPU y el primer flip 4K:
+Tras completar el decodificador PM4 Type-3 (`rust/hle/src/pm4.rs`), los 25 emisores PM4 de `libSceAgc`, el contador `pending_triggers` en `GuestEqueue`, la inspección RGBA8 de framebuffers `VideoOut`, la auditoría real en `yotei-shader-lifter` y el puente gráfico vivo `--boot-window` / `--boot-window-smoke` (`BLK-020`..`BLK-022`), el estado verificado es:
 
-- **34 hilos reales activos** (`main` + 33 workers Win32, `fallos=0`, `0` en spin-wait).
-- **`31.330` despachos HLE** sobre **`221` NIDs únicos** (`0` fallbacks genéricos; `823` NIDs registrados / `709` handlers).
-- **Primer frame GPU y primer flip 4K:** `VideoOut: ports=1 reg_calls=4 buffers=8 flips=1 last_fb=3840x2160`, `AGC/AgcDriver: config_entries=51 shaders=1482 dcb_submits=1 acb_submits=2 cmd_bytes=448 pm4_pkts=606 suspend_pts=5`, `AudioOut2: contexts=1 ports=1`.
-- **VFS/APR solo lectura:** `15` aperturas (`12` únicos) y `26.906.034 B` leídos desde `/app0/` (`writes_rejected=0`).
-- **Parada limpia vigente:** timeout cooperativo (`--timeout-ms`) en `offset=0xe245b2` (`caller_offset=0xec76fa`) tras completar el primer flip.
+- **Avance determinista multi-flip (`--target-flips 5`):** `flips=5` (`3840x2160`, `readable=si`), **`3.782` paquetes PM4** (`13` opcodes), `dcb_submits=4`, `acb_submits=5`, `34` hilos Win32 (`fallos=0`, `joined_hle=1`), `0` fallbacks genéricos y `28.379.298 B` leídos en solo lectura desde `/app0/` (`writes_rejected=0`).
+- **Puente gráfico vivo (`--boot-window-smoke`):** `flips=5`, **`838` frames Vulkan 1.3 presentados** con título dinámico y **`0` warnings de `VK_LAYER_KHRONOS_validation`** (`BOOT WINDOW OK`, exit code `0`).
+- **Auditoría real de shaders:** `1.482` shaders AGC (`100%` cabecera `"1234"`), `256/256` levantados a SPIR-V 1.6 (`94.3%` de `164.487` instrucciones RDNA2 decodificadas).
+- **Frontera identificada en ráfaga extendida (`--target-flips 12`, `flips=11`, `10.154` PM4):** el framebuffer sigue todo ceros (`DRAWS=0`, `DISPATCHES=0`) y a partir de los flips 6..11 aparecen `5` fallbacks nuevos ligados a vídeo/sistema: `libSceSystemService::3RQ5aQfnstU` y `libSceVideodec2` (`CNNRoRYd8XI`, `RnDibcGCPKw`, `eD+X2SmxUt4`, `qqMCwlULR+E`).
 
-## Pasos concretos de Fase 9
+## Pasos concretos de Fase 10
 
-1. **Decodificador / desensamblador real de los 606 paquetes PM4 (`SubmitDcb` / `SubmitAcb`):**
-   - Decodificar e inspeccionar todos los paquetes PM4 Type-3 capturados en el primer DCB y los 2 ACB (`SET_CONTEXT_REG`, `SET_SH_REG`, `SET_UCONFIG_REG`, `DRAW_INDEX_*`, `DISPATCH_DIRECT`, `COPY_DATA`, `DMA_DATA`, `EVENT_WRITE`, `RELEASE_MEM`, `INDIRECT_BUFFER`).
-   - Generar un volcado estructurado/histograma de opcodes y registros escritos en el frame 1.
-2. **Identificación de render targets, shaders y draws emitidos en el frame 1:**
-   - Mapear los registros de color target (`CB_COLOR0_BASE` / dimensiones / formato), depth target, viewports y punteros de programa de shaders (cruzados con los `1.482` shaders AGC creados en `libSceAgc` con cabecera `"1234"`) emitidos antes del primer `setFlip`.
-   - Analizar la espera en `offset=0xe245b2` (`caller_offset=0xec76fa`) para sostener múltiples frames consecutivos (`dcb_submits > 1`, `flips > 1`) sin agotar presupuesto.
-3. **Puente en vivo `libSceVideoOut` (`3840x2160` + `setFlip`) + PM4 -> ventana Vulkan 1.3:**
-   - Conectar los buffers registrados de `libSceVideoOut` y el evento `setFlip` con el swapchain Vulkan 1.3 (`--window`) para ejecutar los primeros clears/draws reales del juego (o blit directo del render target) y mostrar los primeros píxeles reales en pantalla.
+1. **Desbloquear secuencia de arranque/intro más allá de `flip #11`:**
+   - Implementar `libSceSystemService::3RQ5aQfnstU` y los 4 NIDs observados de `libSceVideodec2` (`CNNRoRYd8XI`, `RnDibcGCPKw`, `eD+X2SmxUt4`, `qqMCwlULR+E`) con estado seguro y validación de rangos invitados.
+   - Inspeccionar en sondas extendidas (`--target-flips 30+`) el momento exacto en que el motor emite los primeros `DRAW_INDEX_*` / `DRAW_INDIRECT` / `DISPATCH_DIRECT` / `CB_COLOR0_BASE` no nulos.
+2. **Ejecución inicial de comandos PM4 -> Vulkan 1.3:**
+   - Traducir los primeros comandos `CLEAR` / `DMA_DATA` / `DISPATCH_DIRECT` / `DRAW_*` capturados por `Pm4Tracker` y sus shaders asociados en `yotei-shader-lifter` hacia colas y render passes Vulkan 1.3.
+   - Ampliar la decodificación ISA RDNA2 en `rust/shader-lifter` para cubrir el `5.7%` de instrucciones desconocidas (`9.318/164.487`) relevantes para los primeros draws.
+3. **Primeros píxeles reales en `--boot-window`:**
+   - Verificar `nonzero=si` y `guest_blits > 0` en `--boot-window` con `0` warnings de `VK_LAYER_KHRONOS_validation`.
 
-## Criterios de salida de Fase 9
+## Criterios de salida de Fase 10
 
-- Decodificador/desensamblador PM4 operativo sobre los `606+` paquetes reales con identificación de render targets, shaders y comandos clear/draw/compute del frame 1.
-- Puente `libSceVideoOut` (`setFlip`) + ejecución inicial de comandos PM4 acoplado a la ventana Vulkan 1.3 sin warnings ni errores de `VK_LAYER_KHRONOS_validation`.
-- Solo lectura estricta preservada en `/app0/`, tests unitarios ampliados en `cargo test --workspace`, informe `docs/phase9_*.md` y actualización append-only de `BLOQUEOS_SUPERADOS.md`.
+- `0` fallbacks nuevos en `libSceVideodec2` / `libSceSystemService` durante ráfagas multi-flip extendidas (`flips >= 15`).
+- Captura y ejecución inicial de los primeros draws/dispatches/clears reales del juego sobre el puente Vulkan 1.3 con `0` warnings de validación.
+- Solo lectura estricta preservada en `/app0/`, `cargo test --workspace` ampliado y en verde, informe `docs/phase10_*.md` y actualización append-only de `BLOQUEOS_SUPERADOS.md`.

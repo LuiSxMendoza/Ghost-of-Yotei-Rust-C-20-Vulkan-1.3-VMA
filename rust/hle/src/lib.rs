@@ -14,6 +14,7 @@ pub mod guest_heap;
 pub mod kernel;
 pub mod libc;
 pub mod libc_internal;
+pub mod pm4;
 pub mod psml;
 pub mod rtc;
 pub mod subsystems;
@@ -1339,7 +1340,9 @@ mod tests {
 
         let mut gpu_label: u64 = 0;
         let expected_val: u64 = 0x1234_5678_9ABC_DEF0;
-        // Emitimos RELEASE_MEM en chunk1 y encadenamos chunk0 -> chunk1 con INDIRECT_BUFFER.
+        let mut eop_label: u64 = 0;
+        let expected_eop: u64 = 0xCAFE_BABE_0000_0001;
+        // Emitimos WRITE_DATA + RELEASE_MEM (con int_sel=2) en chunk1 y encadenamos chunk0 -> chunk1 con INDIRECT_BUFFER.
         assert_ne!(
             disp.dispatch_nid(
                 "libSceAgc",
@@ -1351,6 +1354,28 @@ mod tests {
                     (&mut gpu_label as *mut u64) as usize as u64,
                     (&expected_val as *const u64) as usize as u64,
                     2,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_ne!(
+            disp.dispatch_nid(
+                "libSceAgc",
+                "wr23dPKyWc0",
+                &[
+                    cb1.as_mut_ptr() as usize as u64,
+                    0x28,
+                    0x200,
+                    1,
+                    0,
+                    (&mut eop_label as *mut u64) as usize as u64,
+                    2,
+                    expected_eop,
+                    0,
+                    1,
+                    2,
+                    0x42,
                 ],
             )
             .value,
@@ -1401,8 +1426,9 @@ mod tests {
             0
         );
         assert_eq!(gpu_label, expected_val);
+        assert_eq!(eop_label, expected_eop);
         assert_eq!(disp.state.agc.dcb_submits, 1);
-        assert!(disp.state.agc.pm4_packets_parsed >= 2);
+        assert!(disp.state.agc.pm4_packets_parsed >= 3);
 
         let (rc, evs) = eq.wait(4, &disp.state.sync, Some(Instant::now() + Duration::from_secs(1)));
         assert_eq!(rc, sync::SCE_OK);

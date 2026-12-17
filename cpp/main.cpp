@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -137,11 +138,16 @@ int main(int argc, char** argv) {
     std::optional<std::string> cli_game_root;
     bool keep_window_open = false;
     bool boot_probe_mode = false;
+    bool boot_window_mode = false;
+    bool boot_window_smoke_mode = false;
     bool lle_libc_mode = false;
     bool enable_threads = true;
     bool timeout_overridden = false;
+    bool max_hle_overridden = false;
     std::uint64_t max_hle_calls = 1024;
     std::uint64_t timeout_ms = 3000;
+    std::uint64_t target_flips = 0;
+    std::uint64_t max_flips = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (argv[i] == nullptr || argv[i][0] == '\0') continue;
@@ -150,6 +156,11 @@ int main(int argc, char** argv) {
             keep_window_open = true;
         } else if (arg == "--boot-probe") {
             boot_probe_mode = true;
+        } else if (arg == "--boot-window") {
+            boot_window_mode = true;
+        } else if (arg == "--boot-window-smoke") {
+            boot_window_mode = true;
+            boot_window_smoke_mode = true;
         } else if (arg == "--lle-libc") {
             lle_libc_mode = true;
         } else if (arg == "--threads") {
@@ -176,18 +187,47 @@ int main(int argc, char** argv) {
         } else if (arg == "--max-hle-calls" && i + 1 < argc) {
             try {
                 max_hle_calls = std::stoull(argv[++i]);
+                max_hle_overridden = true;
             } catch (...) {
                 std::cerr << "[WARN] --max-hle-calls invalido, usando " << max_hle_calls << "\n";
             }
         } else if (arg.starts_with("--max-hle-calls=")) {
             try {
                 max_hle_calls = std::stoull(std::string(arg.substr(16)));
+                max_hle_overridden = true;
             } catch (...) {
                 std::cerr << "[WARN] --max-hle-calls invalido, usando " << max_hle_calls << "\n";
+            }
+        } else if (arg == "--target-flips" && i + 1 < argc) {
+            try {
+                target_flips = std::stoull(argv[++i]);
+            } catch (...) {
+                std::cerr << "[WARN] --target-flips invalido, usando " << target_flips << "\n";
+            }
+        } else if (arg.starts_with("--target-flips=")) {
+            try {
+                target_flips = std::stoull(std::string(arg.substr(15)));
+            } catch (...) {
+                std::cerr << "[WARN] --target-flips invalido, usando " << target_flips << "\n";
+            }
+        } else if (arg == "--max-flips" && i + 1 < argc) {
+            try {
+                max_flips = std::stoull(argv[++i]);
+            } catch (...) {
+                std::cerr << "[WARN] --max-flips invalido, usando " << max_flips << "\n";
+            }
+        } else if (arg.starts_with("--max-flips=")) {
+            try {
+                max_flips = std::stoull(std::string(arg.substr(12)));
+            } catch (...) {
+                std::cerr << "[WARN] --max-flips invalido, usando " << max_flips << "\n";
             }
         } else if (!cli_game_root.has_value()) {
             cli_game_root = std::string(arg);
         }
+    }
+    if (target_flips == 0 && max_flips > 0) {
+        target_flips = max_flips;
     }
 
     std::string game_root;
@@ -202,7 +242,10 @@ int main(int argc, char** argv) {
     const std::filesystem::path cache_dir = resolve_cache_dir();
     const std::filesystem::path pipeline_cache_path = (cache_dir / "pipelines.vkcache").lexically_normal();
 
-    std::cout << "=== yotei_vk bootstrap " << (boot_probe_mode ? "boot-probe" : "smoke test") << " ===\n";
+    std::cout << "=== yotei_vk bootstrap "
+              << (boot_window_mode ? (boot_window_smoke_mode ? "boot-window-smoke" : "boot-window")
+                                   : (boot_probe_mode ? "boot-probe" : "smoke test"))
+              << " ===\n";
     std::cout << "Game root: " << game_root << "\n";
     std::cout << "Cache dir: " << cache_dir.lexically_normal().string() << "\n";
 
@@ -235,12 +278,17 @@ int main(int argc, char** argv) {
         }
 
         const bool ok = yotei::abi::run_boot_probe(
-            runtime, true, lle_libc_mode, max_hle_calls, enable_threads, timeout_ms);
+            runtime, true, lle_libc_mode, max_hle_calls, enable_threads, timeout_ms, target_flips);
         yotei_runtime_destroy(runtime);
         return ok ? 0 : 1;
     }
 
-    std::cout << "Window mode: " << (keep_window_open ? "interactive (--window)" : "smoke (3 frames)") << "\n";
+    std::cout << "Window mode: "
+              << (boot_window_mode
+                      ? (boot_window_smoke_mode ? "live guest boot-window-smoke (--boot-window-smoke)"
+                                                : "live guest boot-window (--boot-window)")
+                      : (keep_window_open ? "interactive (--window)" : "smoke (3 frames)"))
+              << "\n";
 
 #ifdef NDEBUG
     constexpr bool kEnableValidation = false;
@@ -360,6 +408,7 @@ int main(int argc, char** argv) {
     yotei::gpu::VkSwapchain swapchain;
     yotei::gpu::VkSwapchainConfig sc_cfg{};
     sc_cfg.prefer_mailbox = true;
+    sc_cfg.enable_transfer_dst = boot_window_mode;
 
     if (!swapchain.initialize(vk, window, sc_cfg)) {
         std::cerr << "[ERROR] VkSwapchain::initialize: " << swapchain.last_error() << "\n";
@@ -415,7 +464,7 @@ int main(int argc, char** argv) {
     YoteiConfig cfg{};
     cfg.game_root_utf8 = game_root.c_str();
     cfg.vram_budget_mb = vk.vram_budget_mb();
-    cfg.enable_async_shader_compile = true;
+    cfg.enable_async_shader_compile = !boot_window_mode;
 
     YoteiRuntime* runtime = yotei_runtime_create(&cfg);
     auto cleanup_all = [&]() {
@@ -447,6 +496,154 @@ int main(int argc, char** argv) {
     }
     std::cout << "\n";
     std::cout << "PRX/SPRX modules found: " << probe.prx_count << "\n";
+
+    // Modo --boot-window / --boot-window-smoke (Fase 9): puente grafico vivo que ejecuta
+    // eboot.bin con LLE libc.prx + hilos reales en un hilo dedicado bajo VEH mientras el hilo
+    // principal bombea Win32 y presenta en Vulkan 1.3 los flips de libSceVideoOut + estado PM4.
+    if (boot_window_mode) {
+        if (probe_status != YoteiStatus::Ok || !probe.root_exists || !probe.eboot_found) {
+            std::cerr << "[ERROR] --boot-window no encontro eboot.bin en " << game_root << "\n";
+            cleanup_all();
+            return 1;
+        }
+
+        const bool live_lle = true;
+        const std::uint64_t live_max_hle = max_hle_overridden ? max_hle_calls : (boot_window_smoke_mode ? 500000ULL : 0ULL);
+        const std::uint64_t live_target_flips = (target_flips > 0) ? target_flips : (boot_window_smoke_mode ? 5ULL : 0ULL);
+        const std::uint64_t live_timeout_ms = timeout_overridden ? timeout_ms : (boot_window_smoke_mode ? 15000ULL : 0ULL);
+
+        std::cout << "[BootWindow] transfer_dst=" << (swapchain.supports_transfer_dst() ? "yes" : "no")
+                  << " target_flips=" << live_target_flips
+                  << " timeout_ms=" << live_timeout_ms
+                  << " max_hle_calls=" << live_max_hle << "\n";
+
+        struct LiveBridgeState {
+            yotei::gpu::Win32Window* window = nullptr;
+            yotei::gpu::VkSwapchain* swapchain = nullptr;
+            const yotei::gpu::VkLiftedPipeline* overlay = nullptr;
+            std::uint32_t upload_w = 1280;
+            std::uint32_t upload_h = 720;
+            std::vector<std::uint8_t> rgba_buf;
+            std::uint64_t last_copied_flip = 0;
+            bool has_valid_guest_rgba = false;
+            std::uint64_t last_title_tick_ms = 0;
+            std::uint64_t last_title_flip = (std::numeric_limits<std::uint64_t>::max)();
+            std::uint64_t max_flips_limit = 0;
+            bool render_error = false;
+        };
+
+        LiveBridgeState live{};
+        live.window = &window;
+        live.swapchain = &swapchain;
+        live.overlay = &lifted_pipeline;
+        live.rgba_buf.resize(static_cast<std::size_t>(live.upload_w) * live.upload_h * 4u, 0u);
+        live.max_flips_limit = live_target_flips;
+
+        yotei::abi::BootWindowHooks hooks{};
+        hooks.user_ctx = &live;
+        hooks.tick_fn = [](YoteiRuntime* rt, void* user_ctx) -> bool {
+            auto* st = static_cast<LiveBridgeState*>(user_ctx);
+            st->window->poll_events();
+            if (st->window->should_close()) {
+                return false;
+            }
+
+            YoteiVideoOutSnapshot vo{};
+            YoteiPm4Report pm4{};
+            const bool have_vo = (yotei_runtime_video_out_snapshot(rt, &vo) == YoteiStatus::Ok);
+            const bool have_pm4 = (yotei_runtime_pm4_report(rt, &pm4) == YoteiStatus::Ok);
+
+            if (have_vo && vo.flip_seq > st->last_copied_flip) {
+                st->last_copied_flip = vo.flip_seq;
+                if (vo.readable && vo.has_nonzero_pixels) {
+                    bool copied = false;
+                    if (yotei_runtime_copy_last_frame_rgba8(
+                            rt, st->rgba_buf.data(), st->upload_w, st->upload_h, &copied) == YoteiStatus::Ok &&
+                        copied) {
+                        st->has_valid_guest_rgba = true;
+                    }
+                } else {
+                    st->has_valid_guest_rgba = false;
+                }
+            }
+
+            yotei::gpu::GuestFramePresentData frame{};
+            if (st->has_valid_guest_rgba) {
+                frame.rgba_pixels = st->rgba_buf.data();
+                frame.width = st->upload_w;
+                frame.height = st->upload_h;
+            } else {
+                if (have_pm4 && pm4.has_clear_color) {
+                    frame.clear_rgba[0] = pm4.clear_rgba[0];
+                    frame.clear_rgba[1] = pm4.clear_rgba[1];
+                    frame.clear_rgba[2] = pm4.clear_rgba[2];
+                    frame.clear_rgba[3] = 1.0f;
+                } else {
+                    const float phase = static_cast<float>((have_vo ? vo.flip_seq : 0ULL) % 16ULL) / 16.0f;
+                    frame.clear_rgba[0] = 0.02f + 0.04f * phase;
+                    frame.clear_rgba[1] = 0.05f + 0.10f * phase;
+                    frame.clear_rgba[2] = 0.10f + 0.14f * phase;
+                    frame.clear_rgba[3] = 1.0f;
+                }
+                frame.draw_lifted_overlay = true;
+            }
+
+            if (!st->swapchain->render_guest_frame(*st->window, frame, st->overlay)) {
+                std::cerr << "[ERROR] VkSwapchain::render_guest_frame: "
+                          << st->swapchain->last_error() << "\n";
+                st->render_error = true;
+                return false;
+            }
+
+            const std::uint64_t now_ms = GetTickCount64();
+            const std::uint64_t flips = have_vo ? vo.flip_seq : 0ULL;
+            if (flips != st->last_title_flip || (now_ms - st->last_title_tick_ms) >= 120ULL) {
+                st->last_title_flip = flips;
+                st->last_title_tick_ms = now_ms;
+                std::string title = "yotei-vk | Ghost of Yotei | Flips: " + std::to_string(flips);
+                if (have_pm4) {
+                    title += " | PM4: " + std::to_string(pm4.total_packets);
+                    title += " | Draws/Disp: " + std::to_string(pm4.draw_count) + "/" + std::to_string(pm4.dispatch_count);
+                }
+                if (have_vo && vo.width > 0 && vo.height > 0) {
+                    title += " | FB: " + std::to_string(vo.width) + "x" + std::to_string(vo.height);
+                    title += st->has_valid_guest_rgba ? " [LIVE]" : (vo.readable ? " [CLEAR]" : " [UNREAD]");
+                }
+                title += " | VK: " + std::to_string(st->swapchain->frames_presented());
+                st->window->set_title(title);
+            }
+
+            if (st->max_flips_limit > 0 && flips >= st->max_flips_limit) {
+                return false;
+            }
+            // Ceder unos milisegundos evita saturar un nucleo en MAILBOX mientras arranca eboot.bin.
+            Sleep(4);
+            return true;
+        };
+
+        const bool probe_ok = yotei::abi::run_boot_probe(
+            runtime, false, live_lle, live_max_hle, enable_threads, live_timeout_ms, live_target_flips, &hooks);
+
+        std::cout << "[BootWindow] Vulkan frames presented: " << swapchain.frames_presented()
+                  << " (guest_blits=" << swapchain.guest_blits_presented() << ")"
+                  << " | validation_msgs=" << vk.validation_message_count() << "\n";
+
+        const bool cache_saved = pipeline_cache.save();
+        std::cout << "Pipeline cache saved: " << (cache_saved ? "yes" : "no")
+                  << " (" << pipeline_cache.saved_bytes() << " bytes)\n";
+
+        const std::uint32_t val_msgs = vk.validation_message_count();
+        cleanup_all();
+
+        if (!probe_ok || live.render_error || val_msgs != 0) {
+            std::cerr << "[ERROR] --boot-window termino con errores (probe_ok=" << probe_ok
+                      << ", render_error=" << live.render_error
+                      << ", validation_msgs=" << val_msgs << ")\n";
+            return 1;
+        }
+        std::cout << "BOOT WINDOW OK\n";
+        return 0;
+    }
 
     // Fase 1: resumen real de eboot.bin (SELF + ELF64 + dinamico SCE).
     {

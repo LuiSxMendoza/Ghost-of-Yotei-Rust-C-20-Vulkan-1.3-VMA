@@ -45,6 +45,9 @@ public:
     /// Despacha todos los mensajes pendientes sin bloquear.
     void poll_events() noexcept;
 
+    /// Actualiza dinamicamente el titulo de la ventana Win32 (UTF-8 -> UTF-16).
+    void set_title(const std::string& title_utf8) noexcept;
+
     [[nodiscard]] bool is_valid() const noexcept { return hwnd_ != nullptr; }
     [[nodiscard]] bool should_close() const noexcept { return should_close_; }
     [[nodiscard]] bool was_resized() const noexcept { return resized_; }

@@ -660,7 +660,8 @@ fn hle_pthread_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
                 .as_ref()
                 .map(|s| s.as_ptr())
                 .unwrap_or(std::ptr::null());
-            let ok = unsafe {
+            // Convencion C de `GuestThreadManager::ffi_spawn_callback`: `0` = exito, `< 0` = error.
+            let rc = unsafe {
                 spawn_fn(
                     tid,
                     entry_rip,
@@ -670,7 +671,7 @@ fn hle_pthread_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
                     hooks.user_ctx,
                 )
             };
-            if ok != 0 {
+            if rc == 0 {
                 state
                     .sync
                     .real_threads_spawned

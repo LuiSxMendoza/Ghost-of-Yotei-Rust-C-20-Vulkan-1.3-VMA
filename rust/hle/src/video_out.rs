@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry};
-use crate::guest_heap::ensure_guest_range_writable;
+use crate::guest_heap::{ensure_guest_range_readable_commit_rw, ensure_guest_range_writable};
 use crate::sync::{GuestEqueue, SyncEngine};
 
 const MODULE: &str = "libSceVideoOut";
@@ -90,6 +90,154 @@ impl VideoOutPort {
     }
 }
 
+/// Snapshot forense en solo lectura del framebuffer presentado en el ultimo flip.
+///
+/// Se captura de forma segura mediante `ensure_guest_range_readable` al ejecutarse
+/// `sceVideoOutSubmitFlip`, `sceAgcDriverSetFlip` o `sce::Agc::Core::setFlip`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoOutFramebufferSnapshot {
+    pub flip_seq: u64,
+    pub port_handle: i32,
+    pub buffer_index: i32,
+    pub flip_arg: i64,
+    pub buffer_addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch_in_pixels: u32,
+    pub pixel_format: u32,
+    pub tiling_mode: u32,
+    pub total_bytes: u64,
+    pub readable: bool,
+    pub has_nonzero_pixels: bool,
+    pub nonzero_bytes_sampled: u64,
+    pub sample_bytes_checked: u64,
+    pub checksum_fnv64: u64,
+    pub first_nonzero_pixel: u32,
+}
+
+impl VideoOutPort {
+    /// Resuelve la direccion virtual y atributos del framebuffer asociado a `buffer_index`.
+    pub fn resolve_buffer(&self, buffer_index: i32) -> Option<(u64, VideoOutBufferAttr)> {
+        for set in self.buffer_sets.values() {
+            if buffer_index >= set.start_index {
+                let local_idx = (buffer_index - set.start_index) as usize;
+                if let Some(&addr) = set.buffer_addrs.get(local_idx) {
+                    return Some((addr, set.attr));
+                }
+            }
+        }
+        // Fallback: si el juego uso un indice relativo al primer set registrado.
+        if buffer_index >= 0 {
+            let idx = buffer_index as usize;
+            for set in self.buffer_sets.values() {
+                if let Some(&addr) = set.buffer_addrs.get(idx) {
+                    return Some((addr, set.attr));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Inspecciona de forma segura (solo lectura + muestreo acotado) un framebuffer invitado.
+///
+/// Toma hasta 64 bloques de 4 KiB distribuidos uniformemente a lo largo del buffer
+/// (maximo 256 KiB por flip) validando cada bloque con `ensure_guest_range_readable` para
+/// evitar cualquier Access Violation y mantener baja latencia incluso a 3840x2160.
+pub fn inspect_guest_framebuffer(
+    flip_seq: u64,
+    port_handle: i32,
+    buffer_index: i32,
+    flip_arg: i64,
+    buffer_addr: u64,
+    attr: VideoOutBufferAttr,
+) -> VideoOutFramebufferSnapshot {
+    let pitch = attr.pitch_in_pixels.max(attr.width).max(1);
+    let height = attr.height.max(1);
+    // Asumimos 4 bytes por pixel (RGBA8 / BGRA8 / A2R10G10B10) como cota base segura.
+    let total_bytes = (u64::from(pitch)).saturating_mul(u64::from(height)).saturating_mul(4);
+    let mut snap = VideoOutFramebufferSnapshot {
+        flip_seq,
+        port_handle,
+        buffer_index,
+        flip_arg,
+        buffer_addr,
+        width: attr.width,
+        height: attr.height,
+        pitch_in_pixels: pitch,
+        pixel_format: attr.pixel_format,
+        tiling_mode: attr.tiling_mode,
+        total_bytes,
+        readable: false,
+        has_nonzero_pixels: false,
+        nonzero_bytes_sampled: 0,
+        sample_bytes_checked: 0,
+        checksum_fnv64: 0xcbf2_9ce4_8422_2325,
+        first_nonzero_pixel: 0,
+    };
+    if buffer_addr < 0x10000 || total_bytes == 0 {
+        return snap;
+    }
+    const CHUNK_BYTES: usize = 4096;
+    const MAX_CHUNKS: usize = 64;
+    let total_usize = (total_bytes as usize).min(256 * 1024 * 1024);
+    let num_chunks = if total_usize <= CHUNK_BYTES * MAX_CHUNKS {
+        (total_usize + CHUNK_BYTES - 1) / CHUNK_BYTES
+    } else {
+        MAX_CHUNKS
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut any_readable = false;
+    let mut nonzero_bytes: u64 = 0;
+    let mut checked_bytes: u64 = 0;
+    let mut first_nz_px: u32 = 0;
+
+    for c in 0..num_chunks {
+        let offset = if num_chunks <= 1 {
+            0
+        } else {
+            let max_off = total_usize.saturating_sub(CHUNK_BYTES);
+            (max_off.saturating_mul(c)) / (num_chunks - 1)
+        };
+        let chunk_len = CHUNK_BYTES.min(total_usize.saturating_sub(offset));
+        if chunk_len == 0 {
+            continue;
+        }
+        let addr = buffer_addr.wrapping_add(offset as u64);
+        // Los framebuffers en direct memory (> 1 GiB) pueden seguir en MEM_RESERVE privada RW
+        // si la CPU aun no escribio en ellos; comprometemos de forma segura cada bloque muestreado.
+        if !ensure_guest_range_readable_commit_rw(addr, chunk_len) {
+            continue;
+        }
+        any_readable = true;
+        checked_bytes = checked_bytes.saturating_add(chunk_len as u64);
+        let slice = unsafe { std::slice::from_raw_parts(addr as usize as *const u8, chunk_len) };
+        for &b in slice {
+            if b != 0 {
+                nonzero_bytes = nonzero_bytes.saturating_add(1);
+            }
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        if first_nz_px == 0 {
+            for px in slice.chunks_exact(4) {
+                let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                if v != 0 {
+                    first_nz_px = v;
+                    break;
+                }
+            }
+        }
+    }
+    snap.readable = any_readable;
+    snap.sample_bytes_checked = checked_bytes;
+    snap.nonzero_bytes_sampled = nonzero_bytes;
+    snap.has_nonzero_pixels = nonzero_bytes > 0;
+    snap.checksum_fnv64 = hash;
+    snap.first_nonzero_pixel = first_nz_px;
+    snap
+}
+
 /// Estado global de `libSceVideoOut` dentro de `HleRuntimeState`.
 #[derive(Debug, Default)]
 pub struct VideoOutState {
@@ -98,6 +246,7 @@ pub struct VideoOutState {
     pub register_buffers_calls: u64,
     pub registered_buffers_total: u64,
     pub submits_flip_total: u64,
+    pub flips_with_nonzero_pixels: u64,
     pub flip_status_queries: u64,
     pub output_status_queries: u64,
     pub last_registered_width: u32,
@@ -105,10 +254,13 @@ pub struct VideoOutState {
     pub last_registered_format: u32,
     pub last_flip_buffer_index: i32,
     pub last_flip_arg: i64,
+    /// Snapshot forense del ultimo flip completado (para telemetria y puente Vulkan 1.3).
+    pub last_flip_snapshot: VideoOutFramebufferSnapshot,
 }
 
 impl VideoOutState {
-    /// Registra un flip completado sobre el puerto indicado y dispara eventos `GuestEqueue`.
+    /// Registra un flip completado sobre el puerto indicado, inspecciona en solo lectura el
+    /// framebuffer asociado y dispara eventos `EVFILT_DISPLAY` en `GuestEqueue`.
     pub fn record_flip(
         &mut self,
         port_handle: i32,
@@ -118,9 +270,10 @@ impl VideoOutState {
         sync: &SyncEngine,
     ) {
         self.submits_flip_total = self.submits_flip_total.saturating_add(1);
+        let flip_seq = self.submits_flip_total;
         self.last_flip_buffer_index = buffer_index;
         self.last_flip_arg = flip_arg;
-        if let Some(port) = self.ports.get_mut(&port_handle) {
+        let resolved = if let Some(port) = self.ports.get_mut(&port_handle) {
             port.flip_count = port.flip_count.saturating_add(1);
             port.last_buffer_index = buffer_index;
             port.last_flip_arg = flip_arg;
@@ -134,7 +287,89 @@ impl VideoOutState {
                     );
                 }
             }
+            port.resolve_buffer(buffer_index)
+        } else {
+            // Si el juego paso un handle distinto o implicito, buscar en el primer puerto activo.
+            self.ports
+                .values()
+                .next()
+                .and_then(|p| p.resolve_buffer(buffer_index))
+        };
+
+        if let Some((buf_addr, attr)) = resolved {
+            let snap = inspect_guest_framebuffer(
+                flip_seq,
+                port_handle,
+                buffer_index,
+                flip_arg,
+                buf_addr,
+                attr,
+            );
+            if snap.has_nonzero_pixels {
+                self.flips_with_nonzero_pixels = self.flips_with_nonzero_pixels.saturating_add(1);
+            }
+            self.last_flip_snapshot = snap;
+        } else {
+            self.last_flip_snapshot = VideoOutFramebufferSnapshot {
+                flip_seq,
+                port_handle,
+                buffer_index,
+                flip_arg,
+                width: self.last_registered_width,
+                height: self.last_registered_height,
+                pixel_format: self.last_registered_format,
+                ..VideoOutFramebufferSnapshot::default()
+            };
         }
+    }
+
+    /// Copia y reescala de forma segura el ultimo framebuffer invitado legible a un buffer RGBA8
+    /// del host (`dst_w * dst_h * 4` bytes) para subirlo al swapchain Vulkan 1.3.
+    ///
+    /// Devuelve `true` si el framebuffer invitado estaba legible y contenia pixeles no nulos.
+    pub fn copy_last_frame_to_rgba8(&self, dst: &mut [u8], dst_w: u32, dst_h: u32) -> bool {
+        let snap = self.last_flip_snapshot;
+        let needed = (dst_w as usize).saturating_mul(dst_h as usize).saturating_mul(4);
+        if !snap.readable
+            || !snap.has_nonzero_pixels
+            || snap.buffer_addr < 0x10000
+            || snap.width == 0
+            || snap.height == 0
+            || dst_w == 0
+            || dst_h == 0
+            || dst.len() < needed
+        {
+            return false;
+        }
+        let src_w = snap.width as usize;
+        let src_h = snap.height as usize;
+        let src_pitch = (snap.pitch_in_pixels.max(snap.width) as usize).max(src_w);
+        let row_bytes = src_w.saturating_mul(4);
+        let dst_w_us = dst_w as usize;
+        let dst_h_us = dst_h as usize;
+
+        for dy in 0..dst_h_us {
+            let sy = (dy.saturating_mul(src_h)) / dst_h_us;
+            let row_addr = snap
+                .buffer_addr
+                .wrapping_add((sy.saturating_mul(src_pitch).saturating_mul(4)) as u64);
+            if !ensure_guest_range_readable_commit_rw(row_addr, row_bytes) {
+                return false;
+            }
+            let src_row = unsafe { std::slice::from_raw_parts(row_addr as usize as *const u8, row_bytes) };
+            let dst_row = &mut dst[dy * dst_w_us * 4..(dy + 1) * dst_w_us * 4];
+            for dx in 0..dst_w_us {
+                let sx = (dx.saturating_mul(src_w)) / dst_w_us;
+                let s_off = sx * 4;
+                let d_off = dx * 4;
+                // Los framebuffers PS5 suelen ser BGRA8 o RGBA8; preservamos canales y forzamos alpha opaco.
+                dst_row[d_off] = src_row[s_off];
+                dst_row[d_off + 1] = src_row[s_off + 1];
+                dst_row[d_off + 2] = src_row[s_off + 2];
+                dst_row[d_off + 3] = if src_row[s_off + 3] == 0 { 0xFF } else { src_row[s_off + 3] };
+            }
+        }
+        true
     }
 
     /// Adjunta una `GuestEqueue` para recibir eventos de flip de un puerto VideoOut.
@@ -548,4 +783,72 @@ pub const VIDEO_OUT_ENTRIES: &[HleStubEntry] = &[
 /// Registra los 17 NIDs de `libSceVideoOut` y `libSceVideoOutVrrStatus` en el despachador HLE.
 pub fn register(dispatcher: &mut HleDispatcher) {
     dispatcher.register_entries(VIDEO_OUT_ENTRIES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspects_valid_framebuffer_and_downsamples_safely() {
+        let mut vo = VideoOutState::default();
+        let sync = SyncEngine::new();
+        let mut port = VideoOutPort::new(1, 0x1000_0001, 0);
+        let mut fb = vec![0u8; 64 * 64 * 4];
+        // Pintamos un patron RGBA no nulo en el framebuffer invitado.
+        for px in fb.chunks_exact_mut(4) {
+            px[0] = 0x20;
+            px[1] = 0x60;
+            px[2] = 0xA0;
+            px[3] = 0xFF;
+        }
+        let fb_addr = fb.as_ptr() as usize as u64;
+        port.buffer_sets.insert(
+            0,
+            VideoOutBufferSet {
+                set_index: 0,
+                start_index: 0,
+                buffer_addrs: vec![fb_addr],
+                attr: VideoOutBufferAttr {
+                    pixel_format: 0x8000_0000,
+                    tiling_mode: 0,
+                    width: 64,
+                    height: 64,
+                    pitch_in_pixels: 64,
+                },
+            },
+        );
+        vo.ports.insert(1, port);
+
+        vo.record_flip(1, 0, 77, 1000, &sync);
+        assert_eq!(vo.submits_flip_total, 1);
+        assert_eq!(vo.flips_with_nonzero_pixels, 1);
+        assert!(vo.last_flip_snapshot.readable);
+        assert!(vo.last_flip_snapshot.has_nonzero_pixels);
+        assert_eq!(vo.last_flip_snapshot.first_nonzero_pixel, 0xFF_A0_60_20);
+
+        let mut out = vec![0u8; 16 * 16 * 4];
+        assert!(vo.copy_last_frame_to_rgba8(&mut out, 16, 16));
+        assert_eq!(&out[0..4], &[0x20, 0x60, 0xA0, 0xFF]);
+    }
+
+    #[test]
+    fn invalid_framebuffer_pointer_never_panics() {
+        let snap = inspect_guest_framebuffer(
+            1,
+            1,
+            0,
+            0,
+            0x100,
+            VideoOutBufferAttr {
+                pixel_format: 0,
+                tiling_mode: 0,
+                width: 3840,
+                height: 2160,
+                pitch_in_pixels: 3840,
+            },
+        );
+        assert!(!snap.readable);
+        assert!(!snap.has_nonzero_pixels);
+    }
 }

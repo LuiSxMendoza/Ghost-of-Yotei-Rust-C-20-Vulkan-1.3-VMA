@@ -11,7 +11,7 @@
 //! se registran las metricas forenses en `HleRuntimeState.agc` y se disparan los eventos
 //! `EVFILT_GRAPHICS_CORE` en las `GuestEqueue` suscritas para evitar bloqueos por espera EOP.
 
-use crate::agc::{AgcCommandSubmitRecord, AgcEqEventBinding};
+use crate::agc::{AgcCommandSubmitRecord, AgcEqEventBinding, AgcState};
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_return_zero};
 use crate::guest_heap::ensure_guest_range_writable;
 use crate::sync::GuestEqueue;
@@ -19,104 +19,28 @@ use crate::sync::GuestEqueue;
 const MODULE: &str = "libSceAgcDriver";
 const SCE_OK: u64 = 0;
 
-/// Inspecciona un command buffer PM4 en memoria invitada y cuenta paquetes Type-3 validos.
-///
-/// En RDNA2/PS5 los paquetes PM4 Type-3 llevan `bits[31:30] == 0b11`, `bits[15:8] = IT_OPCODE`
-/// y `bits[29:16] = count` (numero de dwords de payload menos 1; tamano total = `count + 2` dwords).
-/// Tambien detecta paquetes `RELEASE_MEM` (`0x49`) y `WRITE_DATA` (`0x37`) cuando escriben un
-/// GPU label de 64 bits en memoria invitada valida, completandolo de inmediato para desbloquear
-/// spin-waits del motor sobre etiquetas de finalizacion GPU.
-fn inspect_pm4_command_buffer(cmd_addr: u64, size_bytes: u32) -> (u32, u8) {
-    let mut visited = std::collections::HashSet::new();
-    inspect_pm4_command_buffer_depth(cmd_addr, size_bytes, 0, &mut visited)
-}
-
-fn inspect_pm4_command_buffer_depth(
+/// Procesa un command buffer PM4 (DCB o ACB) usando el decodificador y maquina de estados
+/// RDNA2 (`crate::pm4::Pm4Tracker`), cruzando las direcciones de programa de shader con
+/// el catalogo real capturado en `AgcState`.
+fn process_pm4_submit(
+    state: &mut HleRuntimeState,
     cmd_addr: u64,
     size_bytes: u32,
-    depth: u32,
-    visited: &mut std::collections::HashSet<u64>,
-) -> (u32, u8) {
-    // Acotamos profundidad y total de chunks encadenados (128) evitando ciclos con `visited`.
-    if cmd_addr == 0 || size_bytes < 4 || depth > 128 || !visited.insert(cmd_addr) {
-        return (0, 0);
-    }
-    // Acotamos a 1 MiB por envio para no recorrer memoria corrupta en caso de argumento atipico.
-    let clamped_bytes = (size_bytes as usize).min(1024 * 1024) & !3;
-    if clamped_bytes < 4 || !ensure_guest_range_writable(cmd_addr, clamped_bytes) {
-        return (0, 0);
-    }
-    let dword_count = clamped_bytes / 4;
-    let base = cmd_addr as usize as *const u32;
-    let mut idx = 0usize;
-    let mut type3_packets = 0u32;
-    let mut first_opcode = 0u8;
-
-    while idx < dword_count {
-        let hdr = unsafe { std::ptr::read_unaligned(base.add(idx)) };
-        let pkt_type = hdr >> 30;
-        if pkt_type == 3 {
-            let opcode = ((hdr >> 8) & 0xff) as u8;
-            let payload_dwords = (((hdr >> 16) & 0x3fff) as usize) + 1;
-            let total_dwords = 1 + payload_dwords;
-            if first_opcode == 0 {
-                first_opcode = opcode;
-            }
-            type3_packets = type3_packets.saturating_add(1);
-            if idx + total_dwords > dword_count {
-                break;
-            }
-            // `INDIRECT_BUFFER` (0x3F): sigue cadenas de chunks DCB/ACB (hasta profundidad 128)
-            // para contabilizar paquetes PM4 y completar todos los `RELEASE_MEM` del frame.
-            if opcode == 0x3F && payload_dwords >= 3 {
-                let ib_lo = unsafe { std::ptr::read_unaligned(base.add(idx + 1)) } as u64;
-                let ib_hi = unsafe { std::ptr::read_unaligned(base.add(idx + 2)) } as u64;
-                let ib_dwords = unsafe { std::ptr::read_unaligned(base.add(idx + 3)) } & 0x000F_FFFF;
-                let ib_addr = (ib_hi << 32) | (ib_lo & !3u64);
-                let (sub_pkts, _) = inspect_pm4_command_buffer_depth(
-                    ib_addr,
-                    ib_dwords.saturating_mul(4),
-                    depth + 1,
-                    visited,
-                );
-                type3_packets = type3_packets.saturating_add(sub_pkts);
-            }
-            // Si es un `RELEASE_MEM` (0x49) con payload >= 6 dwords que escribe un label en memoria,
-            // completamos la escritura del label de 32/64 bits cuando la direccion destino es valida.
-            if opcode == 0x49 && payload_dwords >= 6 {
-                let data_sel = (unsafe { std::ptr::read_unaligned(base.add(idx + 2)) } >> 29) & 0x7;
-                let addr_lo = unsafe { std::ptr::read_unaligned(base.add(idx + 3)) } as u64;
-                let addr_hi = unsafe { std::ptr::read_unaligned(base.add(idx + 4)) } as u64;
-                let dst_addr = (addr_hi << 32) | (addr_lo & !3u64);
-                let data_lo = unsafe { std::ptr::read_unaligned(base.add(idx + 5)) } as u64;
-                let data_hi = if payload_dwords >= 7 {
-                    u64::from(unsafe { std::ptr::read_unaligned(base.add(idx + 6)) })
-                } else {
-                    0
-                };
-                if data_sel == 1 && ensure_guest_range_writable(dst_addr, 4) {
-                    unsafe {
-                        std::ptr::write_unaligned(dst_addr as usize as *mut u32, data_lo as u32);
-                    }
-                } else if data_sel == 2 && ensure_guest_range_writable(dst_addr, 8) {
-                    unsafe {
-                        std::ptr::write_unaligned(
-                            dst_addr as usize as *mut u64,
-                            (data_hi << 32) | data_lo,
-                        );
-                    }
-                }
-            }
-            idx += total_dwords;
-        } else if hdr == 0 {
-            // NOP de relleno (padding).
-            idx += 1;
-        } else {
-            // Tipo 0/2 o datos embebidos: avanzamos 1 dword de forma segura.
-            idx += 1;
-        }
-    }
-    (type3_packets, first_opcode)
+    is_async_compute: bool,
+) -> crate::pm4::Pm4SubmitSummary {
+    let elapsed_ticks = state.elapsed_micros();
+    let AgcState {
+        pm4,
+        shader_code_addrs,
+        ..
+    } = &mut state.agc;
+    pm4.process_guest_command_buffer(
+        cmd_addr,
+        size_bytes,
+        is_async_compute,
+        elapsed_ticks,
+        &|pgm_addr| shader_code_addrs.contains(&pgm_addr) || shader_code_addrs.contains(&(pgm_addr & !0xFFu64)),
+    )
 }
 
 /// Dispara todos los eventos `EVFILT_GRAPHICS_CORE` registrados en `GuestEqueue` tras un submit GPU.
@@ -204,7 +128,9 @@ fn hle_agc_driver_submit_dcb(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let arg0 = args.first().copied().unwrap_or(0);
     let arg1 = args.get(1).copied().unwrap_or(0);
     let (cmd_addr, size_bytes) = read_agc_submit_desc(arg0, arg1);
-    let (pm4_packets, first_opcode) = inspect_pm4_command_buffer(cmd_addr, size_bytes);
+    let summary = process_pm4_submit(state, cmd_addr, size_bytes, false);
+    let pm4_packets = summary.type3_packets;
+    let first_opcode = summary.first_opcode;
     state.agc.dcb_submits = state.agc.dcb_submits.saturating_add(1);
     state.agc.total_cmd_bytes = state.agc.total_cmd_bytes.saturating_add(u64::from(size_bytes));
     state.agc.pm4_packets_parsed = state.agc.pm4_packets_parsed.saturating_add(u64::from(pm4_packets));
@@ -218,7 +144,18 @@ fn hle_agc_driver_submit_dcb(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         pm4_type3_packets: pm4_packets,
         first_pm4_opcode: first_opcode,
     });
-    signal_agc_eop_events(state);
+    // Disparamos `EVFILT_GRAPHICS_CORE` una vez por cada `RELEASE_MEM` con `int_sel != 0`
+    // (si el submit no trajo paquetes PM4, mantenemos 1 senalizacion defensiva para tests).
+    let eop_count = if summary.eop_interrupts > 0 {
+        summary.eop_interrupts
+    } else if pm4_packets == 0 {
+        1
+    } else {
+        0
+    };
+    for _ in 0..eop_count {
+        signal_agc_eop_events(state);
+    }
     SCE_OK
 }
 
@@ -233,7 +170,9 @@ fn hle_agc_driver_submit_acb(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     } else {
         read_agc_submit_desc(arg0, arg1)
     };
-    let (pm4_packets, first_opcode) = inspect_pm4_command_buffer(cmd_addr, size_bytes);
+    let summary = process_pm4_submit(state, cmd_addr, size_bytes, true);
+    let pm4_packets = summary.type3_packets;
+    let first_opcode = summary.first_opcode;
     state.agc.acb_submits = state.agc.acb_submits.saturating_add(1);
     state.agc.total_cmd_bytes = state.agc.total_cmd_bytes.saturating_add(u64::from(size_bytes));
     state.agc.pm4_packets_parsed = state.agc.pm4_packets_parsed.saturating_add(u64::from(pm4_packets));
@@ -247,7 +186,16 @@ fn hle_agc_driver_submit_acb(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         pm4_type3_packets: pm4_packets,
         first_pm4_opcode: first_opcode,
     });
-    signal_agc_eop_events(state);
+    let eop_count = if summary.eop_interrupts > 0 {
+        summary.eop_interrupts
+    } else if pm4_packets == 0 {
+        1
+    } else {
+        0
+    };
+    for _ in 0..eop_count {
+        signal_agc_eop_events(state);
+    }
     SCE_OK
 }
 
@@ -259,7 +207,6 @@ fn hle_agc_driver_set_flip(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     state.flip_count = state.flip_count.saturating_add(1);
     let elapsed = state.elapsed_micros();
     state.video_out.record_flip(port_handle, buffer_index, flip_arg, elapsed, &state.sync);
-    signal_agc_eop_events(state);
     SCE_OK
 }
 

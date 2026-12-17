@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use yotei_hle::dispatcher::HleDispatcher;
+use yotei_hle::guest_heap::ensure_guest_range_readable;
 use yotei_hle::sync::{SyncEngine, ThreadHostHooks};
 use yotei_hle::HleContext;
 use yotei_loader::memory_map::{
@@ -27,6 +28,7 @@ use yotei_loader::{analyze_image_path, probe_game_root, GameRootSummary, ImageSu
 use yotei_shader_lifter::rdna2_asm::{
     sample_compute_rdna2, sample_triangle_fragment_rdna2, sample_triangle_vertex_rdna2,
 };
+use yotei_shader_lifter::rdna2_decode::{decode_rdna2, DecodedKind, InstFamily};
 use yotei_shader_lifter::{lift_rdna2_stage, lift_rdna2_to_spirv, ShaderStage, LIFTER_ABI_HASH};
 
 /// Codigo de estado plano devuelto por la API FFI.
@@ -475,6 +477,106 @@ pub struct YoteiBootProbeReport {
     pub audio_out2_ports: u64,
     pub audio_out2_pushes: u64,
     pub audio_out2_advances: u64,
+    /// Fase 9: `true` si la sonda alcanzo el numero objetivo `--target-flips`.
+    pub target_flips_reached: bool,
+}
+
+/// Fase 9: reporte plano de la maquina de estados y decodificador PM4 Type-3 RDNA2.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiPm4Report {
+    pub total_packets: u64,
+    pub type3_packets: u64,
+    pub type0_packets: u64,
+    pub type2_packets: u64,
+    pub nop_packets: u64,
+    pub ib_followed: u64,
+    pub set_context_reg_pkts: u64,
+    pub set_sh_reg_pkts: u64,
+    pub set_uconfig_reg_pkts: u64,
+    pub set_config_reg_pkts: u64,
+    pub release_mem_pkts: u64,
+    pub write_data_pkts: u64,
+    pub copy_data_pkts: u64,
+    pub dma_fill_pkts: u64,
+    pub dma_copy_pkts: u64,
+    pub draw_count: u64,
+    pub dispatch_count: u64,
+    pub matched_shader_draws: u64,
+    pub matched_shader_dispatches: u64,
+    pub unique_context_regs: u32,
+    pub unique_sh_regs: u32,
+    pub unique_uconfig_regs: u32,
+    pub last_cb0_base: u64,
+    pub last_cb0_width: u32,
+    pub last_cb0_height: u32,
+    pub last_vs_pgm: u64,
+    pub last_ps_pgm: u64,
+    pub last_cs_pgm: u64,
+    pub has_clear_color: bool,
+    pub clear_rgba: [f32; 4],
+}
+
+/// Fase 9: entrada del histograma de opcodes PM4 Type-3.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct YoteiPm4OpcodeEntry {
+    pub opcode: u8,
+    pub count: u64,
+    pub name_utf8: [c_char; 32],
+}
+
+impl Default for YoteiPm4OpcodeEntry {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// Fase 9: snapshot forense en solo lectura del ultimo framebuffer `libSceVideoOut`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiVideoOutSnapshot {
+    pub flip_seq: u64,
+    pub port_handle: i32,
+    pub buffer_index: i32,
+    pub flip_arg: i64,
+    pub buffer_addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch_in_pixels: u32,
+    pub pixel_format: u32,
+    pub tiling_mode: u32,
+    pub total_bytes: u64,
+    pub readable: bool,
+    pub has_nonzero_pixels: bool,
+    pub flips_with_nonzero_pixels: u64,
+    pub nonzero_bytes_sampled: u64,
+    pub sample_bytes_checked: u64,
+    pub checksum_fnv64: u64,
+    pub first_nonzero_pixel: u32,
+}
+
+/// Fase 9: reporte de auditoria en seco de los shaders reales `sce::Agc::Shader`
+/// capturados en `AgcState` contra `yotei-shader-lifter`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiShaderAuditReport {
+    pub catalog_count: u32,
+    pub valid_header_count: u32,
+    pub audited_count: u32,
+    pub readable_code_count: u32,
+    pub lifted_ok_count: u32,
+    pub total_instructions: u64,
+    pub decoded_instructions: u64,
+    pub unknown_opcodes: u64,
+    pub sopp_count: u64,
+    pub sop_count: u64,
+    pub vop_count: u64,
+    pub smem_count: u64,
+    pub exp_count: u64,
+    pub mem_vbuf_mimg_ds_flat_count: u64,
+    pub vintrp_count: u64,
+    pub stage_counts: [u32; 8],
 }
 
 impl Default for YoteiBootProbeReport {
@@ -1004,6 +1106,26 @@ pub unsafe extern "C" fn yotei_runtime_set_timeout_ms(
     }
     let runtime = &*runtime;
     runtime.sync.reset_probe_timing(timeout_ms);
+    YoteiStatus::Ok
+}
+
+/// Fase 9: configura el objetivo de flips VideoOut (`--target-flips`, 0 = sin limite)
+/// para detener cooperativamente la sonda al alcanzar el frame deseado.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_set_target_flips(
+    runtime: *mut YoteiRuntime,
+    target_flips: u64,
+) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    disp.state.target_flips = target_flips;
+    disp.state.target_flips_reached = false;
     YoteiStatus::Ok
 }
 
@@ -1544,7 +1666,292 @@ pub unsafe extern "C" fn yotei_runtime_boot_probe_stats(
         audio_out2_ports: disp.state.audio_out2.ports_created_total,
         audio_out2_pushes: disp.state.audio_out2.pushes_total,
         audio_out2_advances: disp.state.audio_out2.advances_total,
+        target_flips_reached: disp.state.target_flips_reached,
     };
+    YoteiStatus::Ok
+}
+
+/// Fase 9: devuelve la telemetria completa del decodificador y maquina de estados PM4 Type-3.
+///
+/// # Safety
+/// `runtime` y `out_report` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_report(
+    runtime: *mut YoteiRuntime,
+    out_report: *mut YoteiPm4Report,
+) -> YoteiStatus {
+    if runtime.is_null() || out_report.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let pm4 = &disp.state.agc.pm4;
+    let (has_clear_color, clear_rgba) = match pm4.last_clear_rgba {
+        Some(c) => (true, c),
+        None => (false, [0.0, 0.0, 0.0, 1.0]),
+    };
+    *out_report = YoteiPm4Report {
+        total_packets: pm4.total_packets,
+        type3_packets: pm4.type3_packets,
+        type0_packets: pm4.type0_packets,
+        type2_packets: pm4.type2_packets,
+        nop_packets: pm4.nop_packets,
+        ib_followed: pm4.ib_followed,
+        set_context_reg_pkts: pm4.set_context_reg_pkts,
+        set_sh_reg_pkts: pm4.set_sh_reg_pkts,
+        set_uconfig_reg_pkts: pm4.set_uconfig_reg_pkts,
+        set_config_reg_pkts: pm4.set_config_reg_pkts,
+        release_mem_pkts: pm4.release_mem_pkts,
+        write_data_pkts: pm4.write_data_pkts,
+        copy_data_pkts: pm4.copy_data_pkts,
+        dma_fill_pkts: pm4.dma_fill_pkts,
+        dma_copy_pkts: pm4.dma_copy_pkts,
+        draw_count: pm4.draw_count,
+        dispatch_count: pm4.dispatch_count,
+        matched_shader_draws: pm4.matched_shader_draws,
+        matched_shader_dispatches: pm4.matched_shader_dispatches,
+        unique_context_regs: pm4.unique_context_reg_count(),
+        unique_sh_regs: pm4.unique_sh_reg_count(),
+        unique_uconfig_regs: pm4.unique_uconfig_reg_count(),
+        last_cb0_base: pm4.last_cb0_base,
+        last_cb0_width: pm4.last_cb0_width,
+        last_cb0_height: pm4.last_cb0_height,
+        last_vs_pgm: pm4.last_vs_pgm,
+        last_ps_pgm: pm4.last_ps_pgm,
+        last_cs_pgm: pm4.last_cs_pgm,
+        has_clear_color,
+        clear_rgba,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 9: devuelve el numero de opcodes PM4 Type-3 distintos observados en los command buffers.
+///
+/// # Safety
+/// `runtime` y `out_count` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_opcode_count(
+    runtime: *mut YoteiRuntime,
+    out_count: *mut u32,
+) -> YoteiStatus {
+    if runtime.is_null() || out_count.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    *out_count = disp.state.agc.pm4.opcode_histogram.len() as u32;
+    YoteiStatus::Ok
+}
+
+/// Fase 9: devuelve la entrada `index` del histograma de opcodes PM4 ordenado por frecuencia.
+///
+/// # Safety
+/// `runtime` y `out_entry` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_opcode_entry(
+    runtime: *mut YoteiRuntime,
+    index: u32,
+    out_entry: *mut YoteiPm4OpcodeEntry,
+) -> YoteiStatus {
+    if runtime.is_null() || out_entry.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let hist = disp.state.agc.pm4.sorted_opcode_histogram();
+    let Some(&(opcode, count, name)) = hist.get(index as usize) else {
+        *out_entry = YoteiPm4OpcodeEntry::default();
+        return YoteiStatus::NotFound;
+    };
+    let mut entry = YoteiPm4OpcodeEntry {
+        opcode,
+        count,
+        name_utf8: [0; 32],
+    };
+    copy_str_to_c_buf(&mut entry.name_utf8, name);
+    *out_entry = entry;
+    YoteiStatus::Ok
+}
+
+/// Fase 9: devuelve el snapshot forense del ultimo framebuffer presentado en `libSceVideoOut`.
+///
+/// # Safety
+/// `runtime` y `out_snapshot` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_video_out_snapshot(
+    runtime: *mut YoteiRuntime,
+    out_snapshot: *mut YoteiVideoOutSnapshot,
+) -> YoteiStatus {
+    if runtime.is_null() || out_snapshot.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let vo = &disp.state.video_out;
+    let snap = vo.last_flip_snapshot;
+    *out_snapshot = YoteiVideoOutSnapshot {
+        flip_seq: snap.flip_seq,
+        port_handle: snap.port_handle,
+        buffer_index: snap.buffer_index,
+        flip_arg: snap.flip_arg,
+        buffer_addr: snap.buffer_addr,
+        width: snap.width,
+        height: snap.height,
+        pitch_in_pixels: snap.pitch_in_pixels,
+        pixel_format: snap.pixel_format,
+        tiling_mode: snap.tiling_mode,
+        total_bytes: snap.total_bytes,
+        readable: snap.readable,
+        has_nonzero_pixels: snap.has_nonzero_pixels,
+        flips_with_nonzero_pixels: vo.flips_with_nonzero_pixels,
+        nonzero_bytes_sampled: snap.nonzero_bytes_sampled,
+        sample_bytes_checked: snap.sample_bytes_checked,
+        checksum_fnv64: snap.checksum_fnv64,
+        first_nonzero_pixel: snap.first_nonzero_pixel,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 9: copia de forma segura el ultimo framebuffer invitado legible a un buffer RGBA8
+/// del host (`dst_w * dst_h * 4` bytes) para presentarlo en el swapchain Vulkan 1.3.
+///
+/// `*out_copied` es `true` solo si el framebuffer tenia pixeles no nulos y pudo leerse.
+///
+/// # Safety
+/// `runtime` y `out_copied` deben ser validos; `dst_rgba` debe tener `dst_w * dst_h * 4` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_copy_last_frame_rgba8(
+    runtime: *mut YoteiRuntime,
+    dst_rgba: *mut u8,
+    dst_w: u32,
+    dst_h: u32,
+    out_copied: *mut bool,
+) -> YoteiStatus {
+    if runtime.is_null() || out_copied.is_null() || dst_rgba.is_null() || dst_w == 0 || dst_h == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    let Some(byte_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return YoteiStatus::InvalidArg;
+    };
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let dst = std::slice::from_raw_parts_mut(dst_rgba, byte_len);
+    *out_copied = disp.state.video_out.copy_last_frame_to_rgba8(dst, dst_w, dst_h);
+    YoteiStatus::Ok
+}
+
+/// Fase 9: audita en seco hasta `max_shaders` del catalogo real `sce::Agc::Shader` capturado
+/// en `AgcState` usando `yotei-shader-lifter` (`decode_rdna2` + `lift_rdna2_stage`).
+///
+/// Valida cada buffer de bytecode RDNA2 con `ensure_guest_range_readable` antes de leerlo.
+///
+/// # Safety
+/// `runtime` y `out_report` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_audit_captured_shaders(
+    runtime: *mut YoteiRuntime,
+    max_shaders: u32,
+    out_report: *mut YoteiShaderAuditReport,
+) -> YoteiStatus {
+    if runtime.is_null() || out_report.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    // Copiamos los metadatos de shaders bajo el lock y liberamos el Mutex antes de decodificar.
+    let catalog = {
+        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        disp.state.agc.shader_catalog.clone()
+    };
+    let mut rep = YoteiShaderAuditReport {
+        catalog_count: catalog.len() as u32,
+        ..YoteiShaderAuditReport::default()
+    };
+    let limit = if max_shaders == 0 {
+        catalog.len()
+    } else {
+        (max_shaders as usize).min(catalog.len())
+    };
+    for sh in &catalog {
+        if sh.valid_agc_header {
+            rep.valid_header_count = rep.valid_header_count.saturating_add(1);
+        }
+        let st_idx = (sh.stage as usize).min(7);
+        rep.stage_counts[st_idx] = rep.stage_counts[st_idx].saturating_add(1);
+    }
+    for sh in catalog.iter().take(limit) {
+        rep.audited_count = rep.audited_count.saturating_add(1);
+        // Acotamos a 64 KiB por shader para la auditoria en seco.
+        let code_len = (sh.code_size as usize).clamp(4, 65536) & !3;
+        if sh.code_ptr < 0x10000 || code_len < 4 || !ensure_guest_range_readable(sh.code_ptr, code_len) {
+            continue;
+        }
+        rep.readable_code_count = rep.readable_code_count.saturating_add(1);
+        let bytes = std::slice::from_raw_parts(sh.code_ptr as usize as *const u8, code_len);
+        let decoded = decode_rdna2(bytes);
+        rep.total_instructions = rep
+            .total_instructions
+            .saturating_add(decoded.instructions.len() as u64);
+        rep.unknown_opcodes = rep
+            .unknown_opcodes
+            .saturating_add(u64::from(decoded.stats.unknown_opcodes));
+        for inst in &decoded.instructions {
+            match inst.kind {
+                DecodedKind::Sopp { .. } => {
+                    rep.sopp_count = rep.sopp_count.saturating_add(1);
+                    rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);
+                }
+                DecodedKind::Sop1 { .. }
+                | DecodedKind::Sop2 { .. }
+                | DecodedKind::Sopk { .. }
+                | DecodedKind::Sopc { .. } => {
+                    rep.sop_count = rep.sop_count.saturating_add(1);
+                    rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);
+                }
+                DecodedKind::Vop1 { .. }
+                | DecodedKind::Vop2 { .. }
+                | DecodedKind::Vop3 { .. }
+                | DecodedKind::Vopc { .. } => {
+                    rep.vop_count = rep.vop_count.saturating_add(1);
+                    rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);
+                }
+                DecodedKind::Smem { .. } => {
+                    rep.smem_count = rep.smem_count.saturating_add(1);
+                    rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);
+                }
+                DecodedKind::Exp { .. } => {
+                    rep.exp_count = rep.exp_count.saturating_add(1);
+                    rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);
+                }
+                DecodedKind::Unknown { family, .. } => match family {
+                    InstFamily::Mubuf
+                    | InstFamily::Mtbuf
+                    | InstFamily::Mimg
+                    | InstFamily::Ds
+                    | InstFamily::Flat => {
+                        rep.mem_vbuf_mimg_ds_flat_count =
+                            rep.mem_vbuf_mimg_ds_flat_count.saturating_add(1);
+                    }
+                    InstFamily::Vintrp => {
+                        rep.vintrp_count = rep.vintrp_count.saturating_add(1);
+                    }
+                    _ => {}
+                },
+            }
+        }
+        // Mapeo aproximado de `m_stage` AGC a `ShaderStage` (PS suele ser 2, CS 0 o 6, VS 1/3).
+        let stage = match sh.stage {
+            2 => ShaderStage::Fragment,
+            1 | 3 | 4 | 5 => ShaderStage::Vertex,
+            _ => ShaderStage::Compute,
+        };
+        if lift_rdna2_stage(stage, bytes).is_ok() {
+            rep.lifted_ok_count = rep.lifted_ok_count.saturating_add(1);
+        }
+    }
+    *out_report = rep;
     YoteiStatus::Ok
 }
 
@@ -2677,6 +3084,142 @@ mod tests {
         assert!(report.libc_lle_loaded);
         assert_eq!(report.libc_tls_memsz, 1128);
         assert_eq!(report.libc_module_id, 2);
+
+        unsafe { yotei_runtime_destroy(rt) };
+    }
+
+    #[test]
+    fn fase9_ffi_pm4_videoout_snapshot_y_shader_audit() {
+        let root = std::ffi::CString::new("Z:/ruta/inexistente/yotei").unwrap();
+        let cfg = YoteiConfig {
+            game_root_utf8: root.as_ptr(),
+            vram_budget_mb: 0,
+            enable_async_shader_compile: false,
+        };
+        let rt = unsafe { yotei_runtime_create(&cfg) };
+        assert!(!rt.is_null());
+
+        // 1) Registrar un shader real ensamblado (cabecera "1234" + bytecode RDNA2).
+        let mut hdr = [0u8; 0x60];
+        hdr[0..4].copy_from_slice(b"1234");
+        let sample_cs = sample_compute_rdna2();
+        hdr[0x44..0x48].copy_from_slice(&(sample_cs.len() as u32).to_le_bytes());
+        hdr[0x5a] = 0; // Compute
+        let mut out_shader_ptr: u64 = 0;
+        let mod_agc = std::ffi::CString::new("libSceAgc").unwrap();
+        let nid_create_sh = std::ffi::CString::new("f3dg2CSgRKY").unwrap();
+        let sh_args = [
+            (&mut out_shader_ptr as *mut u64) as usize as u64,
+            hdr.as_ptr() as usize as u64,
+            sample_cs.as_ptr() as usize as u64,
+        ];
+        let mut ret_v: u64 = 99;
+        assert_eq!(
+            unsafe {
+                yotei_runtime_dispatch_nid(
+                    rt,
+                    mod_agc.as_ptr(),
+                    nid_create_sh.as_ptr(),
+                    sh_args.as_ptr(),
+                    sh_args.len(),
+                    &mut ret_v,
+                )
+            },
+            YoteiStatus::Ok
+        );
+        assert_eq!(ret_v, 0);
+        assert_ne!(out_shader_ptr, 0);
+
+        let mut audit = YoteiShaderAuditReport::default();
+        assert_eq!(
+            unsafe { yotei_runtime_audit_captured_shaders(rt, 32, &mut audit) },
+            YoteiStatus::Ok
+        );
+        assert_eq!(audit.catalog_count, 1);
+        assert_eq!(audit.valid_header_count, 1);
+        assert_eq!(audit.readable_code_count, 1);
+        assert_eq!(audit.lifted_ok_count, 1);
+        assert!(audit.decoded_instructions > 0);
+
+        // 2) Enviar un ACB con SET_SH_REG + DISPATCH_DIRECT via libSceAgcDriver.
+        let cs_addr = sample_cs.as_ptr() as usize as u64;
+        let pm4_words: Vec<u32> = vec![
+            (3u32 << 30) | (2u32 << 16) | (0x76u32 << 8),
+            0x2E03 - 0x2C00,
+            (cs_addr >> 8) as u32,
+            (cs_addr >> 40) as u32,
+            (3u32 << 30) | (3u32 << 16) | (0x15u32 << 8),
+            4,
+            2,
+            1,
+            0x21,
+        ];
+        #[repr(C)]
+        struct SubmitDesc {
+            ptr: u64,
+            dwords: u32,
+            flag: u32,
+        }
+        let desc = SubmitDesc {
+            ptr: pm4_words.as_ptr() as usize as u64,
+            dwords: pm4_words.len() as u32,
+            flag: 0,
+        };
+        let mod_drv = std::ffi::CString::new("libSceAgcDriver").unwrap();
+        let nid_acb = std::ffi::CString::new("gSRnr79F8tQ").unwrap();
+        let acb_args = [0u64, (&desc as *const SubmitDesc) as usize as u64];
+        assert_eq!(
+            unsafe {
+                yotei_runtime_dispatch_nid(
+                    rt,
+                    mod_drv.as_ptr(),
+                    nid_acb.as_ptr(),
+                    acb_args.as_ptr(),
+                    acb_args.len(),
+                    &mut ret_v,
+                )
+            },
+            YoteiStatus::Ok
+        );
+        let mut pm4_rep = YoteiPm4Report::default();
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_report(rt, &mut pm4_rep) },
+            YoteiStatus::Ok
+        );
+        assert_eq!(pm4_rep.type3_packets, 2);
+        assert_eq!(pm4_rep.dispatch_count, 1);
+        assert_eq!(pm4_rep.set_sh_reg_pkts, 1);
+        let mut op_count = 0u32;
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_opcode_count(rt, &mut op_count) },
+            YoteiStatus::Ok
+        );
+        assert_eq!(op_count, 2);
+        let mut op0 = YoteiPm4OpcodeEntry::default();
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_opcode_entry(rt, 0, &mut op0) },
+            YoteiStatus::Ok
+        );
+        assert_eq!(op0.count, 1);
+
+        // 3) Target flips + VideoOut snapshot + copia RGBA8.
+        assert_eq!(
+            unsafe { yotei_runtime_set_target_flips(rt, 3) },
+            YoteiStatus::Ok
+        );
+        let mut vo_snap = YoteiVideoOutSnapshot::default();
+        assert_eq!(
+            unsafe { yotei_runtime_video_out_snapshot(rt, &mut vo_snap) },
+            YoteiStatus::Ok
+        );
+        assert_eq!(vo_snap.flip_seq, 0);
+        let mut rgba = vec![0u8; 8 * 8 * 4];
+        let mut copied = true;
+        assert_eq!(
+            unsafe { yotei_runtime_copy_last_frame_rgba8(rt, rgba.as_mut_ptr(), 8, 8, &mut copied) },
+            YoteiStatus::Ok
+        );
+        assert!(!copied);
 
         unsafe { yotei_runtime_destroy(rt) };
     }

@@ -76,6 +76,10 @@ pub struct HleRuntimeState {
     pub last_fallback: Option<(String, String)>,
     /// Limite maximo de despachos HLE permitidos durante una sonda de arranque (0 = sin limite).
     pub max_hle_calls: u64,
+    /// Fase 9: numero objetivo de flips VideoOut tras el cual la sonda se detiene limpiamente (0 = sin limite).
+    pub target_flips: u64,
+    /// Fase 9: `true` si la sonda alcanzo `target_flips`.
+    pub target_flips_reached: bool,
     /// Traza circular acotada de los ultimos despachos por slot (`(slot_index, modulo, nid, valor)`).
     pub slot_trace: VecDeque<(u32, String, String, u64)>,
     /// Bufer circular (ring buffer) con las ultimas N llamadas detalladas antes de detenerse.
@@ -159,6 +163,8 @@ impl Default for HleRuntimeState {
             fallback_dispatches: 0,
             last_fallback: None,
             max_hle_calls: 0,
+            target_flips: 0,
+            target_flips_reached: false,
             slot_trace: VecDeque::with_capacity(DEFAULT_RING_TRACE_CAPACITY),
             slot_trace_detailed: VecDeque::with_capacity(DEFAULT_RING_TRACE_CAPACITY),
             max_trace_entries: DEFAULT_RING_TRACE_CAPACITY,
@@ -288,6 +294,7 @@ impl HleRuntimeState {
         self.hle_call_limit_reached = false;
         self.loop_detected = false;
         self.timeout_reached = false;
+        self.target_flips_reached = false;
         self.slot_trace.clear();
         self.slot_trace_detailed.clear();
         self.trace_seq_counter = 0;
@@ -686,6 +693,13 @@ impl HleDispatcher {
             // Limpia racha de repeticion en este hilo tras una espera real del SO.
             self.state.last_call_sig_by_tid.remove(&guest_tid);
         }
+        if self.state.target_flips > 0
+            && self.state.video_out.submits_flip_total >= self.state.target_flips
+        {
+            self.state.target_flips_reached = true;
+            self.state.hle_call_limit_reached = true;
+            self.state.sync.request_stop();
+        }
         let nid = normalize_nid(nid_or_full).to_owned();
         let mut args6 = [0u64; 6];
         for (i, slot) in args6.iter_mut().enumerate() {
@@ -713,6 +727,8 @@ impl HleDispatcher {
         nid_or_full: &str,
         args: &[u64],
     ) -> Option<DispatchOutcome> {
+        let flips_hit = self.state.target_flips > 0
+            && self.state.video_out.submits_flip_total >= self.state.target_flips;
         let stop_hit = self.state.sync.should_stop();
         let limit_hit =
             self.state.max_hle_calls > 0 && self.probe_dispatches >= self.state.max_hle_calls;
@@ -723,12 +739,15 @@ impl HleDispatcher {
                 .get(&guest_tid)
                 .map(|&(_, streak)| streak >= 64)
                 .unwrap_or(false);
-        if stop_hit || limit_hit || loop_hit {
+        if stop_hit || limit_hit || loop_hit || flips_hit {
             self.state.hle_call_limit_reached = true;
+            if flips_hit {
+                self.state.target_flips_reached = true;
+            }
             if loop_hit {
                 self.state.loop_detected = true;
             }
-            if stop_hit && !limit_hit && !loop_hit {
+            if stop_hit && !limit_hit && !loop_hit && !flips_hit && !self.state.target_flips_reached {
                 self.state.timeout_reached = true;
             }
             self.state.sync.request_stop();

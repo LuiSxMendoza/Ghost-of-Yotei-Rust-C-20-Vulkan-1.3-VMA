@@ -27,6 +27,9 @@
 | [BLK-017](#blk-017) | 2026-12-16 | `libSceAudioOut2` + `libSceAgc`/`AgcDriver` (PM4) | Polling infinito en `sceAudioOut2PortGetState` (`0x344bcc`) y spin-wait GPU label (`0x15ca51e`/`0x15cad12`) por PM4 omitidos | (Fase 8) |
 | [BLK-018](#blk-018) | 2026-12-16 | `libSceAgc` (`Shader`/`Register`) + `libSceAudioOut2` + Pila 4 MiB / `VehGuard` | AVs por `m_stage` ausente (`0xa74fd4`), `sce::Agc::Register` sin inicializar, handles u64 de `AudioOut2` y desbordamiento de pila principal en `0xb50714` | (Fase 8) |
 | [BLK-019](#blk-019) | 2026-12-16 | `libSceAgc` / `libSceAgcDriver` (Encadenado DCB PM4 + Flip) | Spin-wait de GPU label en `0x15cad12` y `0xd62b02` por `VEGu4dixjUg`/`xSAR0LTcRKM`/`i1jyy49AjXU`/`YUeqkyT7mEQ` en `stub0` | (Fase 8) |
+| [BLK-020](#blk-020) | 2026-12-17 | `SyncEngine` (`GuestEqueue` + `ThreadJoin`) / `libSceAgcDriver` | Bloqueo tras flip #2 por colapso booleano de `EVFILT_GRAPHICS_CORE`, EOP espurios y verificación invertida de `rc == 0` en `ThreadJoin`/`spawn` | (Fase 9) |
+| [BLK-021](#blk-021) | 2026-12-17 | `GuestAllocator` + ABI `jmprel_slot_bridge` + `libSceAgc` | Framebuffers `MEM_RESERVE` ilegibles en `VideoOut` y truncado a 6 argumentos SysV en emisores PM4 de `libSceAgc` | (Fase 9) |
+| [BLK-022](#blk-022) | 2026-12-17 | Vulkan 1.3 WSI (`VkSwapchain` + VMA + `--boot-window`) | Validación `VUID-VkSwapchainCreateInfoKHR-imageFormat-01778` y `nonCoherentAtomSize` al añadir `TRANSFER_DST` + staging RGBA8 | (Fase 9) |
 
 ---
 
@@ -259,3 +262,39 @@
 - **Solución:** añadido respaldo de escritura segura del GPU label cuando `emit_pm4_dwords` detecta `CommandBuffer` sin chunk, implementados `VEGu4dixjUg` (`16`), `xSAR0LTcRKM` (`INDIRECT_BUFFER` `0x3F`), `i1jyy49AjXU` (`RELEASE_MEM` `0x49`), `57labkp+rSQ`/`aJf+j5yntiU` (`NOP` `0x10`) y `YUeqkyT7mEQ` (acoplado a `VideoOutState::record_flip` y `EVFILT_DISPLAY`), y ampliado el recorrido anti-ciclos de `INDIRECT_BUFFER` en `rust/hle/src/agc_driver.rs` hasta profundidad `128`.
 - **Archivos afectados:** `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`.
 - **Verificación:** `cargo test --workspace` (`47/47`) y `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000` completan el primer frame GPU (`dcb_submits=1`, `acb_submits=2`, `pm4_pkts=606`), registran el primer flip real (`VideoOut: flips=1`, `3840x2160`, `8` buffers), desbloquean los `33` workers (`fallos=0`) y avanzan hasta `caller_offset=0xec76fa` con `BOOT PROBE OK` y exit code `0`.
+
+### [BLK-020] Bloqueo tras flip #2 por colapso booleano de `EVFILT_GRAPHICS_CORE`, EOP espurios y convención `rc == 0` en `ThreadJoin`/`spawn`
+
+- **ID:** `BLK-020`
+- **Fecha:** 2026-12-17
+- **Categoría:** `SyncEngine` (`GuestEqueue` + `ThreadJoin`) / `libSceAgcDriver`
+- **Commit:** (Fase 9)
+- **Síntoma:** al pedir `--target-flips 5`, el motor se quedaba detenido tras `flips=2` con el hilo `ProxySetSync` dormido indefinidamente en `sceKernelWaitEqueue(0x40000005)` y `joined_hle=0`.
+- **Causa raíz:** (1) `GuestEqueue` modelaba los eventos pendientes como un booleano en lugar de un contador, colapsando múltiples señales `EVFILT_GRAPHICS_CORE` en una sola; (2) `SetFlip` disparaba EOP de gráficos indebidamente y `SubmitDcb`/`SubmitAcb` no contabilizaban los `RELEASE_MEM` con `int_sel != 0`; (3) `PendingBlockingOp::ThreadJoin` y `hle_pthread_create` comprobaban `rc != 0` en lugar de `rc == 0` respecto a la convención C de `GuestThreadManager`.
+- **Solución:** se migró `GuestEqueue` a `pending_triggers: u64`, se propagó `int_sel`/`int_ctxid` en `libSceAgc::wr23dPKyWc0` para que `agc_driver.rs` dispare `EVFILT_GRAPHICS_CORE` exactamente según `Pm4SubmitSummary.eop_interrupts` (sin EOP en `SetFlip`), y se corrigió la comprobación `rc == 0` en `sync.rs` y `kernel.rs`.
+- **Archivos afectados:** `rust/hle/src/sync.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`, `rust/hle/src/pm4.rs`.
+- **Verificación:** `cargo test --workspace` (`53/53`) y `--boot-probe --lle-libc --threads --target-flips 5` completan determinísticamente `flips=5` (`3.782` paquetes PM4, `joined_hle=1`, `fallos=0`) y hasta `flips=11` (`10.154` PM4) en ráfaga `--target-flips 12`.
+
+### [BLK-021] Framebuffers `MEM_RESERVE` ilegibles en `libSceVideoOut` y truncado a 6 argumentos SysV en emisores PM4 de `libSceAgc`
+
+- **ID:** `BLK-021`
+- **Fecha:** 2026-12-17
+- **Categoría:** `GuestAllocator` + ABI `jmprel_slot_bridge` + `libSceAgc`
+- **Commit:** (Fase 9)
+- **Síntoma:** los buffers registrados en `libSceVideoOut` (`0x5005160000`, `3840x2160`) fallaban la comprobación de lectura directa por estar en páginas `MEM_RESERVE` aún no tocadas por CPU; además, emisores de `libSceAgc` con >6 argumentos SysV (`wr23dPKyWc0`, `DMA_DATA`, `LOAD_*_REG_INDEX`) perdían los parámetros de pila.
+- **Causa raíz:** `ensure_guest_range_readable` solo comprobaba páginas ya comprometidas sin realizar `VirtualAlloc(..., MEM_COMMIT, PAGE_READWRITE)` sobre reservas privadas de `GuestAllocator`, y `jmprel_slot_bridge` solo copiaba los 6 registros `rdi..r9`.
+- **Solución:** se añadió `ensure_guest_range_readable_commit_rw` en `rust/hle/src/guest_heap.rs` (usado por `inspect_guest_framebuffer` y `copy_last_frame_to_rgba8`), se amplió `jmprel_slot_bridge` en `cpp/abi-sys/phase4_probes.cpp` a `12` argumentos (`args6` + 6 slots de pila SysV) y se implementaron los 25 emisores/parcheadores PM4 de `libSceAgc`.
+- **Archivos afectados:** `rust/hle/src/guest_heap.rs`, `rust/hle/src/video_out.rs`, `rust/hle/src/agc.rs`, `cpp/abi-sys/phase4_probes.cpp`.
+- **Verificación:** `VideoOut FB snapshot` reporta `readable=si` en `0x5005160000` (`3840x2160`), `0` stubs activos de `libSceAgc` y `13` opcodes PM4 decodificados en `--target-flips 5`.
+
+### [BLK-022] Validación Vulkan 1.3 (`VUID-VkSwapchainCreateInfoKHR-imageFormat-01778` y `nonCoherentAtomSize`) al añadir `TRANSFER_DST` + staging RGBA8 en `--boot-window`
+
+- **ID:** `BLK-022`
+- **Fecha:** 2026-12-17
+- **Categoría:** Vulkan 1.3 WSI (`VkSwapchain` + VMA + `--boot-window`)
+- **Commit:** (Fase 9)
+- **Síntoma:** al solicitar `VK_IMAGE_USAGE_TRANSFER_DST_BIT` en el swapchain `VK_FORMAT_B8G8R8A8_SRGB` para el puente gráfico `--boot-window`, la validación Vulkan podía disparar `VUID-VkSwapchainCreateInfoKHR-imageFormat-01778` en combinación con capas implícitas externas (`VK_LAYER_RTSS`) o formatos sin soporte blit.
+- **Causa raíz:** faltaba comprobar explícitamente `VK_FORMAT_FEATURE_BLIT_SRC_BIT`/`SAMPLED_IMAGE_FILTER_LINEAR_BIT`/`BLIT_DST_BIT` antes de habilitar `TRANSFER_DST_BIT`, usar `VK_WHOLE_SIZE` en `vmaFlushAllocation` y acotar la solicitud de `TRANSFER_DST_BIT` al modo `--boot-window`.
+- **Solución:** se incorporó la comprobación de propiedades de formato blit en `VkSwapchain::create_swapchain_resources`, se acotó `TRANSFER_DST_BIT` mediante `VkSwapchainConfig::enable_transfer_dst` (solo activo en `--boot-window`), y se usó `VK_WHOLE_SIZE` en `vmaFlushAllocation` para evitar warnings de alineación.
+- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`.
+- **Verificación:** con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`, tanto `scripts\build.cmd --run` (`SMOKE TEST OK`) como `build\yotei_vk.exe --boot-window-smoke` (`BOOT WINDOW OK`, `838` frames Vulkan presentados) finalizan con exit code `0` y `0` warnings/errores de `VK_LAYER_KHRONOS_validation`.
