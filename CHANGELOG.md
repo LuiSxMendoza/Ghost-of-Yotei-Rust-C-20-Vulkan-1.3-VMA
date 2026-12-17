@@ -2,6 +2,33 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.11] - 2026-12-17
+
+Undécimo corte: **primeros visuales reales del juego en Vulkan 1.3** mediante `libSceVideodec2` (9/9 NIDs) + Windows Media Foundation MFT nativo decodificando `/app0/movies/cutscene/v_splash_america.bsf` (10 cuadros reales H.264 `1920x1080`, `1.797` blits `[VIDEO]` en `--boot-window-smoke` con `0` warnings de validación), cierre total de fallbacks del arranque (**847 NIDs / 759 handlers, `fallbacks=0`**) y avance multi-flip hasta `20` flips estables (`37` flips / `33.958` paquetes PM4 en sonda extendida).
+
+### Primeros visuales reales en Vulkan 1.3 (`docs/phase10_videodec2_first_visuals_report.md`)
+
+- Apertura real de `/app0/movies/cutscene/v_splash_america.bsf` en el hilo `MovieDecoder`, decodificación real de `10` cuadros H.264 `1920x1080` (`fnv64=0x982e13d2d03903ed`) y presentación en vivo en `--boot-window-smoke` (`2.642` frames Vulkan, `1.797` blits `[VIDEO]`, `validation_msgs=0`).
+
+### `libSceVideodec2` 9/9 NIDs y Windows Media Foundation MFT nativo (`rust/hle/src/videodec2.rs`, `cpp/media/mft_video_decoder.{hpp,cpp}`)
+
+- Resueltos por SHA-1 e implementados los 9 NIDs de `libSceVideodec2` (`RnDibcGCPKw`, `eD+X2SmxUt4`, `UvtA3FAiF4Y`, `qqMCwlULR+E`, `CNNRoRYd8XI`, `jwImxXRGSKA`, `wJXikG6QFN8`, `852F5+q6+iM`, `l1hXwscLuCY`) con parser Annex-B/SPS, mapeo correcto `SCE_VIDEODEC2_TYPE_AVC = 1` vs `HEVC`, `maxFrameBufferSize` alineado a 64 KiB (resolviendo la excepción `#DE` `div r15d` en `0xeb242a`) y conversión NV12 -> RGBA8 ITU-R BT.709.
+- Decodificador nativo Windows MFT con carga dinámica de `mfplat.dll`/`ole32.dll` y GUIDs estáticos (sin `mfuuid.dll` ni FFmpeg), respetando `MF_MT_MINIMUM_DISPLAY_APERTURE` (`1920x1080`) y ejecutado de forma asíncrona fuera de `Mutex<HleDispatcher>` mediante `PendingBlockingOp::Videodec2Decode`.
+
+### Cierre total de fallbacks del arranque (`847` NIDs / `759` handlers, `fallbacks=0`)
+
+- Implementados `libSceSystemService::3RQ5aQfnstU` (`bool *out_skip_splash = 0` en `rust/hle/src/subsystems.rs`), `libkernel::tU5e3f9gSiU` (`sceKernelIsTrinityMode = 0` en `rust/hle/src/kernel.rs`) y `libSceAmpr::j0+3uJMxYJY` (`rust/hle/src/ampr.rs`).
+
+### Puente `--boot-window` y sonda multi-flip ampliada (`cpp/main.cpp`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/phase4_probes.cpp`)
+
+- Prioridad de presentación `[LIVE] > [VIDEO] > [CLEAR]` en `render_guest_frame`, retención interactiva de la ventana abierta en `"[PAUSED - ESC/X]"` hasta pulsar `ESC` o cerrar, y conservación del cierre determinista en `--boot-window-smoke` y `--auto-close`.
+- Avance multi-flip ampliado a `20` flips / `17.500` paquetes PM4 en modo controlado y hasta `37` flips / `33.958` paquetes PM4 (`203.381` despachos, `34` hilos, `0` fallos) en sonda extendida.
+
+### Bloqueos superados y verificación
+
+- **Bloqueos superados:** `BLK-023`, `BLK-024` y `BLK-025` en `BLOQUEOS_SUPERADOS.md`.
+- **Verificación:** `55/55` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 (`scripts\build.cmd --run`) y `--boot-window-smoke` (`2.642` frames, `1.797` blits `[VIDEO]`) en exit code `0` con `0` warnings de `VK_LAYER_KHRONOS_validation`.
+
 ## [pre-v0.10] - 2026-12-17
 
 Décimo corte: decodificador PM4 Type-3 y máquina de estados RDNA2 (`24+` opcodes), 25 emisores/parcheadores PM4 reales de `libSceAgc` sobre puente SysV de 12 argumentos (`0` `stub0` activos), desbloqueo multi-flip determinista (`5` flips estables / `11` flips y `10.154` PM4 en ráfaga extendida), auditoría de `256/256` shaders reales del juego levantados a SPIR-V 1.6 (`94.3%` ISA RDNA2) y **puente gráfico vivo `--boot-window`** conectado a `libSceVideoOut` + Vulkan 1.3 (`838` frames presentados y `0` warnings de `VK_LAYER_KHRONOS_validation`).

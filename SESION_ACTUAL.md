@@ -1,24 +1,35 @@
-# SESION_ACTUAL — Punto de partida Fase 11 (PM4 -> Vulkan 1.3 `[LIVE]` y Menú)
+# SESION_ACTUAL — Fase 11 (Reproducción Continua del Splash y Primeros `DRAW_*`/`DISPATCH_*` PM4)
 
 > Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 11`.
 
-## Estado tras cierre limpio de Fase 10
+## Propósito
 
-- **Completadas:** Fases `0` a `9` publicadas (`pre-v0.01`..`pre-v0.10`) + **Fase 10** completada y commiteada localmente (pendiente de aprobación explícita para corte/push `pre-v0.11`).
-- **Hito de Fase 10 verificado:**
-  - `libSceSystemService::3RQ5aQfnstU` (`out_skip_splash=0`), **`libSceVideodec2` (9/9 NIDs)** fuera de `Mutex<HleDispatcher>` (`PendingBlockingOp::Videodec2Decode`), decodificador nativo **Windows Media Foundation MFT** (`cpp/media/mft_video_decoder.{hpp,cpp}`), `libkernel::tU5e3f9gSiU` (`sceKernelIsTrinityMode`) y `libSceAmpr::j0+3uJMxYJY` (**847 NIDs / 759 handlers**, `0` fallbacks).
-  - `--boot-probe --lle-libc --threads --target-flips 20 --timeout-ms 25000 --max-hle-calls 1500000`: **`flips=20`**, `116.473` despachos, `17.500` PM4 (`13` opcodes), `53.545.122 B` leídos en solo lectura (`/app0/movies/cutscene/v_splash_america.bsf`), **`10` cuadros H.264 reales `1920x1080`** vía MFT (`fnv64=0x982e13d2d03903ed`), `34` hilos sin fallos, `0` fallbacks.
-  - Sonda extendida (`--target-flips 60`): **`flips=37`**, `33.958` PM4, `0` fallos.
-  - `--boot-window-smoke` (con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`): **`2.642` frames Vulkan presentados (`1.797` blits `[VIDEO]`)**, **`validation_msgs=0`**, `BOOT WINDOW OK`, exit code `0`.
-  - `cargo test --workspace`: **55/55** tests en verde; `scripts\build.cmd --run`: `SMOKE TEST OK`.
+Iniciar **Fase 11** tras el cierre y publicación de **Fase 10 (`pre-v0.11`)**: diagnosticar por qué `frames_decoded` se estabiliza en `10` cuadros en `v_splash_america.bsf` y por qué `DRAWS`/`DISPATCHES` siguen en `0` tras `37` flips y `33.958` paquetes PM4, desbloquear la reproducción continua del splash y localizar/ejecutar los primeros `DRAW_*`/`DISPATCH_*` reales hacia Vulkan 1.3 (`[LIVE]`).
 
-## Próximo objetivo (Fase 11)
+## Mapa de fases
 
-Ver `SIGUIENTE_PASO.md`: ejecutar comandos PM4 reales (`DMA_COPY`/shaders/draws/dispatches) sobre Vulkan 1.3 para producir los primeros píxeles `[LIVE]` en framebuffers `VideoOut`, cubrir el `5.7%` de instrucciones RDNA2 pendientes y avanzar hacia el menú principal.
+- **Completadas:** Fases `0` a `10` (`pre-v0.01` .. `pre-v0.11`).
+- **Activa / siguiente:** **Fase 11** (reproducción continua de vídeo, auditoría PM4 y primeros `DRAW_*`/`DISPATCH_*` en Vulkan 1.3).
 
-## Barandillas vigentes
+## Activo en este momento
 
-- Solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg` (`writes_rejected=0`).
-- Cachés y temporales solo en `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\`.
-- Validar Vulkan con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS` (`0` warnings `VK_LAYER_KHRONOS_validation`).
-- Prohibido `git push` o tags sin aprobación explícita (`AGENTS.md` §5).
+Esperando arranque de **Fase 11** en nueva sesión limpia.
+
+## Datos clave vigentes
+
+- **HLE / ABI / Multihilo:** `847` NIDs registrados / `759` handlers implementados (`0` fallbacks), `34` hilos Win32 reales (`fallos=0`), `55/55` tests Rust en verde.
+- **VFS/APR solo lectura:** `13` archivos únicos / `53.545.122 B` leídos desde `/app0/` (incluyendo `/app0/movies/cutscene/v_splash_america.bsf`; `writes_rejected=0`).
+- **Vídeo real:** `libSceVideodec2` 9/9 + Windows Media Foundation MFT (`mfplat.dll` dinámico, sin FFmpeg) decodificando H.264 `1920x1080` real (`NV12 -> RGBA8 BT.709`).
+- **Puente visual Vulkan 1.3:** `--boot-window-smoke` OK (`2.642` frames Vulkan, `1.797` blits `[VIDEO]`, `0` warnings de `VK_LAYER_KHRONOS_validation`); modo interactivo con pausa `[PAUSED - ESC/X]`.
+- **Frontera actual:** `37` flips / `33.958` paquetes PM4 en sonda extendida con `frames_decoded=10` y `DRAWS=0` / `DISPATCHES=0` (`VideoOut` `nonzero=no`).
+
+## Probado y visto
+
+Limpio (pendiente de iniciar Fase 11).
+
+## Descartado y barandillas vigentes
+
+- Mantener **solo lectura estricta** en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg`; cachés solo en `_yotei_vk_cache\`.
+- Ejecutar siempre `PendingBlockingOp` fuera de `Mutex<HleDispatcher>` (incluyendo `Videodec2Decode`) y validar rangos invitados con `ensure_guest_range_readable`/`writable`.
+- Mantener carga dinámica de `mfplat.dll`/`ole32.dll` con GUIDs estáticos (sin `mfuuid.dll` ni dependencias externas).
+- Validar Vulkan con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`; prohibido `git push`/tags sin aprobación explícita.
