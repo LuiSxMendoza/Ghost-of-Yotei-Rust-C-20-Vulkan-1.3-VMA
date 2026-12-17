@@ -1,6 +1,6 @@
 # SIGUIENTE_PASO — Fase 10: `libSceVideodec2`, Primeros `DRAW_*`/`DISPATCH_*` Reales y Ejecución PM4 -> Vulkan 1.3
 
-## Punto de partida exacto (cierre de Fase 9, pendiente de corte `pre-v0.10`)
+## Punto de partida exacto (corte `pre-v0.10`, cierre de Fase 9)
 
 Tras completar el decodificador PM4 Type-3 (`rust/hle/src/pm4.rs`), los 25 emisores PM4 de `libSceAgc`, el contador `pending_triggers` en `GuestEqueue`, la inspección RGBA8 de framebuffers `VideoOut`, la auditoría real en `yotei-shader-lifter` y el puente gráfico vivo `--boot-window` / `--boot-window-smoke` (`BLK-020`..`BLK-022`), el estado verificado es:
 
@@ -12,8 +12,8 @@ Tras completar el decodificador PM4 Type-3 (`rust/hle/src/pm4.rs`), los 25 emiso
 ## Pasos concretos de Fase 10
 
 1. **Desbloquear secuencia de arranque/intro más allá de `flip #11`:**
-   - Implementar `libSceSystemService::3RQ5aQfnstU` y los 4 NIDs observados de `libSceVideodec2` (`CNNRoRYd8XI`, `RnDibcGCPKw`, `eD+X2SmxUt4`, `qqMCwlULR+E`) con estado seguro y validación de rangos invitados.
-   - Inspeccionar en sondas extendidas (`--target-flips 30+`) el momento exacto en que el motor emite los primeros `DRAW_INDEX_*` / `DRAW_INDIRECT` / `DISPATCH_DIRECT` / `CB_COLOR0_BASE` no nulos.
+   - Resolver e implementar `libSceSystemService::3RQ5aQfnstU` y los 4 NIDs observados de `libSceVideodec2` (`CNNRoRYd8XI`, `RnDibcGCPKw`, `eD+X2SmxUt4`, `qqMCwlULR+E`) con estado seguro y validación de rangos invitados para capturar/decodificar los primeros cuadros de vídeo de intro o avanzar sin bloqueos hacia el menú principal.
+   - Inspeccionar en sondas extendidas (`--target-flips 30+`) el momento exacto en que el motor emite los primeros `DRAW_INDEX_*` / `DRAW_INDIRECT` / `DISPATCH_DIRECT` / `CB_COLOR0_BASE` no nulos y presentarlos en vivo en `--boot-window`.
 2. **Ejecución inicial de comandos PM4 -> Vulkan 1.3:**
    - Traducir los primeros comandos `CLEAR` / `DMA_DATA` / `DISPATCH_DIRECT` / `DRAW_*` capturados por `Pm4Tracker` y sus shaders asociados en `yotei-shader-lifter` hacia colas y render passes Vulkan 1.3.
    - Ampliar la decodificación ISA RDNA2 en `rust/shader-lifter` para cubrir el `5.7%` de instrucciones desconocidas (`9.318/164.487`) relevantes para los primeros draws.

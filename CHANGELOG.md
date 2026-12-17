@@ -2,6 +2,36 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.10] - 2026-12-17
+
+Décimo corte: decodificador PM4 Type-3 y máquina de estados RDNA2 (`24+` opcodes), 25 emisores/parcheadores PM4 reales de `libSceAgc` sobre puente SysV de 12 argumentos (`0` `stub0` activos), desbloqueo multi-flip determinista (`5` flips estables / `11` flips y `10.154` PM4 en ráfaga extendida), auditoría de `256/256` shaders reales del juego levantados a SPIR-V 1.6 (`94.3%` ISA RDNA2) y **puente gráfico vivo `--boot-window`** conectado a `libSceVideoOut` + Vulkan 1.3 (`838` frames presentados y `0` warnings de `VK_LAYER_KHRONOS_validation`).
+
+### Decodificador PM4 Type-3 y máquina de estados RDNA2 (`rust/hle/src/pm4.rs`, `agc_driver.rs`)
+
+- Nuevo decodificador PM4 Type-3/0/2 y máquina de estados `Pm4Tracker`/`Pm4QueueState` con soporte para `24+` opcodes (`NOP`, `SET_BASE`, `COND_EXEC`, `SET_CONTEXT_REG`, `SET_SH_REG`, `SET_SH_REG_INDEX`, `SET_UCONFIG_REG`, `LOAD_CONTEXT_REG_INDEX`, `LOAD_SH_REG_INDEX`, `DMA_DATA`, `RELEASE_MEM`, `INDIRECT_BUFFER` recursivo anti-ciclos, `DRAW_*`, `DISPATCH_*`, `WRITE_DATA`, `COPY_DATA`, `PFP_SYNC_ME`, `EVENT_WRITE`, `WAIT_REG_MEM64`).
+- Reconstrucción 64-bit LO/HI de render targets (`CB_COLOR0_*`) y punteros de programa de shaders (`SPI_SHADER_PGM_*`, `COMPUTE_PGM_LO=0x2E00`), cruce con el catálogo de `1.482` shaders AGC y conteo real de interrupciones EOP (`RELEASE_MEM` con `int_sel != 0`) disparando `EVFILT_GRAPHICS_CORE` sin EOP espurios en `SetFlip`.
+
+### Emisores PM4 completos, desbloqueo multi-flip y `libSceSaveData_native` (`rust/hle/src/{agc,sync,kernel,subsystems,dispatcher}.rs`, `cpp/abi-sys/phase4_probes.cpp`)
+
+- Ampliado `jmprel_slot_bridge` a **12 argumentos SysV** (`6` registros + `6` slots de pila) e implementados los **25 emisores/parcheadores PM4 reales** de `libSceAgc` (eliminando el `100%` de los `stub0` activos del módulo).
+- Migrado `GuestEqueue` a contador acumulado `pending_triggers: u64` (evitando colapso de ráfagas EOP en `ProxySetSync`), corregida la convención `rc == 0` en `PendingBlockingOp::ThreadJoin` y `hle_pthread_create` (`joined_hle=1`), añadidos los `14` NIDs de `libSceSaveData_native` (subiendo a **836 NIDs registrados / 747 handlers implementados**) e incorporada la parada cooperativa `--target-flips`.
+
+### Inspección de framebuffers 4K y auditoría real de shaders (`rust/hle/src/{video_out,guest_heap}.rs`, `rust/ffi/src/lib.rs`)
+
+- Añadido `ensure_guest_range_readable_commit_rw` para comprometer páginas `MEM_RESERVE` privadas y validar en vivo framebuffers `3840x2160` (`VideoOutFramebufferSnapshot`, `copy_last_frame_to_rgba8`, `readable=si`).
+- Añadidas APIs FFI Fase 9 (`yotei_runtime_pm4_report`, `yotei_runtime_pm4_opcode_entry`, `yotei_runtime_video_out_snapshot`, `yotei_runtime_copy_last_frame_rgba8`, `yotei_runtime_audit_captured_shaders`): auditoría de **`256/256` shaders reales** levantados a SPIR-V 1.6 con **`94.3%` de cobertura ISA RDNA2** (`155.169/164.487` instrucciones decodificadas).
+
+### Puente gráfico vivo `--boot-window` (`cpp/gpu-vk/{vk_swapchain,win32_window}`, `cpp/abi-sys/phase4_probes`, `cpp/main.cpp`)
+
+- Presentación en tiempo real de flips de `libSceVideoOut` sobre Vulkan 1.3 mediante `VkSwapchain::render_guest_frame` (staging VMA con `VK_WHOLE_SIZE` + `vkCmdBlitImage` lineal sobre `VK_IMAGE_USAGE_TRANSFER_DST_BIT` condicionado a `enable_transfer_dst`, con fallback a `Dynamic Rendering` + clear PM4 / overlay levantado) y `Win32Window::set_title` con telemetría viva.
+- Nuevas banderas CLI `--boot-window`, `--boot-window-smoke`, `--max-flips` y `--target-flips` ejecutando `e_entry` en hilo Win32 dedicado bajo `VehGuard` con apagado cooperativo `shutdown_and_join_all`.
+
+### Frontera extendida, bloqueos y verificación
+
+- **Frontera extendida (`docs/phase9_pm4_vulkan_bridge_report.md`):** `11` flips y `10.154` paquetes PM4 en ráfaga `--target-flips 12`, alcanzando `libSceVideodec2` (`CNNRoRYd8XI`, `RnDibcGCPKw`, `eD+X2SmxUt4`, `qqMCwlULR+E`) y `libSceSystemService::3RQ5aQfnstU` en la entrada al vídeo de intro.
+- **Bloqueos superados:** `BLK-020`, `BLK-021` y `BLK-022` en `BLOQUEOS_SUPERADOS.md`.
+- **Verificación:** `53/53` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 (`scripts\build.cmd --run`) y `--boot-window-smoke` (`838` frames, `5` flips) con `0` warnings de `VK_LAYER_KHRONOS_validation` y exit code `0`.
+
 ## [pre-v0.09] - 2026-12-16
 
 Noveno corte: resolución de `offset=0x16c2884` y construcción real de AGC/PM4 (`51` hashes reales, `sce::Agc::Shader` de `512 B` con cabecera `"1234"`, emisión `RELEASE_MEM`/`INDIRECT_BUFFER`/`NOP` y recorrido recursivo en `SubmitDcb`/`SubmitAcb`), subsistemas PS5 con estado real (`823` NIDs / `709` handlers, `0` fallbacks genéricos), pila principal invitada de `4 MiB` + blindaje de `VehGuard`, y consecución del **primer frame GPU completo y primer flip 4K (`3840x2160`)** en `--boot-probe --lle-libc --threads` (`606` paquetes PM4, `34` hilos con `0` fallos, `31.330` despachos hasta parada cooperativa limpia en `offset=0xe245b2`).
