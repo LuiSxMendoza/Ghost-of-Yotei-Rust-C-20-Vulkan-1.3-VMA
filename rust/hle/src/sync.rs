@@ -1424,6 +1424,8 @@ pub enum PendingBlockingOp {
         engine: Arc<SyncEngine>,
         retval: u64,
     },
+    /// Fase 10: decodificacion H.264/HEVC (`libSceVideodec2`) fuera de `Mutex<HleDispatcher>`.
+    Videodec2Decode(crate::videodec2::Videodec2DecodeJob),
 }
 
 impl PendingBlockingOp {
@@ -1570,6 +1572,7 @@ impl PendingBlockingOp {
                 }
                 retval
             }
+            Self::Videodec2Decode(job) => job.execute(),
         }
     }
 }

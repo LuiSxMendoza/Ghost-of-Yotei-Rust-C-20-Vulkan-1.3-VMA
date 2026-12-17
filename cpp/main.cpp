@@ -140,6 +140,7 @@ int main(int argc, char** argv) {
     bool boot_probe_mode = false;
     bool boot_window_mode = false;
     bool boot_window_smoke_mode = false;
+    bool auto_close_mode = false;
     bool lle_libc_mode = false;
     bool enable_threads = true;
     bool timeout_overridden = false;
@@ -161,6 +162,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--boot-window-smoke") {
             boot_window_mode = true;
             boot_window_smoke_mode = true;
+            auto_close_mode = true;
+        } else if (arg == "--auto-close") {
+            auto_close_mode = true;
         } else if (arg == "--lle-libc") {
             lle_libc_mode = true;
         } else if (arg == "--threads") {
@@ -526,8 +530,17 @@ int main(int argc, char** argv) {
             std::vector<std::uint8_t> rgba_buf;
             std::uint64_t last_copied_flip = 0;
             bool has_valid_guest_rgba = false;
+            // Fase 10: buffer RGBA8 del ultimo cuadro decodificado por `libSceVideodec2` (MFT -> NV12 -> BT.709).
+            std::uint32_t video_w = 0;
+            std::uint32_t video_h = 0;
+            std::vector<std::uint8_t> video_rgba_buf;
+            std::uint64_t last_copied_video_seq = 0;
+            bool has_valid_video_rgba = false;
+            float last_clear_rgba[4] = {0.02f, 0.05f, 0.10f, 1.0f};
+            std::string last_title = "yotei-vk | Ghost of Yotei";
             std::uint64_t last_title_tick_ms = 0;
             std::uint64_t last_title_flip = (std::numeric_limits<std::uint64_t>::max)();
+            std::uint64_t last_title_video_seq = (std::numeric_limits<std::uint64_t>::max)();
             std::uint64_t max_flips_limit = 0;
             bool render_error = false;
         };
@@ -538,6 +551,42 @@ int main(int argc, char** argv) {
         live.overlay = &lifted_pipeline;
         live.rgba_buf.resize(static_cast<std::size_t>(live.upload_w) * live.upload_h * 4u, 0u);
         live.max_flips_limit = live_target_flips;
+
+        // Construye el payload visual respetando la prioridad estricta de Fase 10:
+        // 1) [LIVE] framebuffer `libSceVideoOut` no nulo
+        // 2) [VIDEO] cuadro decodificado `libSceVideodec2` (NV12 -> RGBA8 BT.709) con blit lineal
+        // 3) [CLEAR] fallback Dynamic Rendering + clear color PM4 + overlay RDNA2
+        auto build_present_frame = [](const LiveBridgeState& st,
+                                      bool have_pm4,
+                                      const YoteiPm4Report& pm4,
+                                      std::uint64_t flip_seq) -> yotei::gpu::GuestFramePresentData {
+            yotei::gpu::GuestFramePresentData frame{};
+            if (st.has_valid_guest_rgba) {
+                frame.rgba_pixels = st.rgba_buf.data();
+                frame.width = st.upload_w;
+                frame.height = st.upload_h;
+            } else if (st.has_valid_video_rgba && st.video_w > 0 && st.video_h > 0 &&
+                       st.video_rgba_buf.size() >= static_cast<std::size_t>(st.video_w) * st.video_h * 4u) {
+                frame.rgba_pixels = st.video_rgba_buf.data();
+                frame.width = st.video_w;
+                frame.height = st.video_h;
+            } else {
+                if (have_pm4 && pm4.has_clear_color) {
+                    frame.clear_rgba[0] = pm4.clear_rgba[0];
+                    frame.clear_rgba[1] = pm4.clear_rgba[1];
+                    frame.clear_rgba[2] = pm4.clear_rgba[2];
+                    frame.clear_rgba[3] = 1.0f;
+                } else {
+                    const float phase = static_cast<float>(flip_seq % 16ULL) / 16.0f;
+                    frame.clear_rgba[0] = 0.02f + 0.04f * phase;
+                    frame.clear_rgba[1] = 0.05f + 0.10f * phase;
+                    frame.clear_rgba[2] = 0.10f + 0.14f * phase;
+                    frame.clear_rgba[3] = 1.0f;
+                }
+                frame.draw_lifted_overlay = true;
+            }
+            return frame;
+        };
 
         yotei::abi::BootWindowHooks hooks{};
         hooks.user_ctx = &live;
@@ -550,8 +599,10 @@ int main(int argc, char** argv) {
 
             YoteiVideoOutSnapshot vo{};
             YoteiPm4Report pm4{};
+            YoteiVideodec2Report vd2{};
             const bool have_vo = (yotei_runtime_video_out_snapshot(rt, &vo) == YoteiStatus::Ok);
             const bool have_pm4 = (yotei_runtime_pm4_report(rt, &pm4) == YoteiStatus::Ok);
+            const bool have_vd2 = (yotei_runtime_videodec2_report(rt, &vd2) == YoteiStatus::Ok);
 
             if (have_vo && vo.flip_seq > st->last_copied_flip) {
                 st->last_copied_flip = vo.flip_seq;
@@ -567,11 +618,40 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Si llego un nuevo cuadro decodificado de `libSceVideodec2`, lo copiamos en su resolucion nativa.
+            if (have_vd2 && vd2.last_frame_seq > st->last_copied_video_seq &&
+                vd2.last_width >= 16 && vd2.last_height >= 16) {
+                const std::uint32_t vw = vd2.last_width;
+                const std::uint32_t vh = vd2.last_height;
+                const std::size_t needed = static_cast<std::size_t>(vw) * static_cast<std::size_t>(vh) * 4u;
+                if (st->video_rgba_buf.size() < needed) {
+                    st->video_rgba_buf.resize(needed, 0u);
+                }
+                std::uint64_t seq = 0;
+                std::uint32_t sw = 0;
+                std::uint32_t sh = 0;
+                bool copied = false;
+                if (yotei_runtime_copy_last_video_frame_rgba8(
+                        rt, st->video_rgba_buf.data(), vw, vh, &seq, &sw, &sh, &copied) == YoteiStatus::Ok &&
+                    copied) {
+                    st->video_w = vw;
+                    st->video_h = vh;
+                    st->last_copied_video_seq = seq;
+                    st->has_valid_video_rgba = true;
+                }
+            }
+
+            const std::uint64_t flips = have_vo ? vo.flip_seq : 0ULL;
             yotei::gpu::GuestFramePresentData frame{};
             if (st->has_valid_guest_rgba) {
                 frame.rgba_pixels = st->rgba_buf.data();
                 frame.width = st->upload_w;
                 frame.height = st->upload_h;
+            } else if (st->has_valid_video_rgba && st->video_w > 0 && st->video_h > 0 &&
+                       st->video_rgba_buf.size() >= static_cast<std::size_t>(st->video_w) * st->video_h * 4u) {
+                frame.rgba_pixels = st->video_rgba_buf.data();
+                frame.width = st->video_w;
+                frame.height = st->video_h;
             } else {
                 if (have_pm4 && pm4.has_clear_color) {
                     frame.clear_rgba[0] = pm4.clear_rgba[0];
@@ -579,12 +659,13 @@ int main(int argc, char** argv) {
                     frame.clear_rgba[2] = pm4.clear_rgba[2];
                     frame.clear_rgba[3] = 1.0f;
                 } else {
-                    const float phase = static_cast<float>((have_vo ? vo.flip_seq : 0ULL) % 16ULL) / 16.0f;
+                    const float phase = static_cast<float>(flips % 16ULL) / 16.0f;
                     frame.clear_rgba[0] = 0.02f + 0.04f * phase;
                     frame.clear_rgba[1] = 0.05f + 0.10f * phase;
                     frame.clear_rgba[2] = 0.10f + 0.14f * phase;
                     frame.clear_rgba[3] = 1.0f;
                 }
+                std::memcpy(st->last_clear_rgba, frame.clear_rgba, sizeof(frame.clear_rgba));
                 frame.draw_lifted_overlay = true;
             }
 
@@ -596,20 +677,31 @@ int main(int argc, char** argv) {
             }
 
             const std::uint64_t now_ms = GetTickCount64();
-            const std::uint64_t flips = have_vo ? vo.flip_seq : 0ULL;
-            if (flips != st->last_title_flip || (now_ms - st->last_title_tick_ms) >= 120ULL) {
+            const std::uint64_t vid_seq = have_vd2 ? vd2.last_frame_seq : 0ULL;
+            if (flips != st->last_title_flip ||
+                vid_seq != st->last_title_video_seq ||
+                (now_ms - st->last_title_tick_ms) >= 120ULL) {
                 st->last_title_flip = flips;
+                st->last_title_video_seq = vid_seq;
                 st->last_title_tick_ms = now_ms;
+                const char* mode_tag = st->has_valid_guest_rgba
+                    ? " [LIVE]"
+                    : (st->has_valid_video_rgba ? " [VIDEO]" : " [CLEAR]");
                 std::string title = "yotei-vk | Ghost of Yotei | Flips: " + std::to_string(flips);
                 if (have_pm4) {
                     title += " | PM4: " + std::to_string(pm4.total_packets);
                     title += " | Draws/Disp: " + std::to_string(pm4.draw_count) + "/" + std::to_string(pm4.dispatch_count);
                 }
+                if (have_vd2 && vd2.frames_decoded > 0) {
+                    title += " | Vid: " + std::to_string(vd2.frames_decoded) + " (" +
+                             std::to_string(vd2.last_width) + "x" + std::to_string(vd2.last_height) + ")";
+                }
                 if (have_vo && vo.width > 0 && vo.height > 0) {
                     title += " | FB: " + std::to_string(vo.width) + "x" + std::to_string(vo.height);
-                    title += st->has_valid_guest_rgba ? " [LIVE]" : (vo.readable ? " [CLEAR]" : " [UNREAD]");
                 }
+                title += mode_tag;
                 title += " | VK: " + std::to_string(st->swapchain->frames_presented());
+                st->last_title = title;
                 st->window->set_title(title);
             }
 
@@ -623,6 +715,32 @@ int main(int argc, char** argv) {
 
         const bool probe_ok = yotei::abi::run_boot_probe(
             runtime, false, live_lle, live_max_hle, enable_threads, live_timeout_ms, live_target_flips, &hooks);
+
+        // Fase 10 UX interactiva: en `--boot-window` sin `--boot-window-smoke` ni `--auto-close`,
+        // mantenemos la ventana abierta con el ultimo cuadro fijo y `[PAUSED - ESC/X]` en el titulo
+        // hasta que el usuario pulse ESC o cierre la ventana con X.
+        if (!auto_close_mode && !boot_window_smoke_mode && !live.render_error && !window.should_close()) {
+            YoteiPm4Report final_pm4{};
+            const bool have_final_pm4 = (yotei_runtime_pm4_report(runtime, &final_pm4) == YoteiStatus::Ok);
+            const yotei::gpu::GuestFramePresentData paused_frame =
+                build_present_frame(live, have_final_pm4, final_pm4, live.last_copied_flip);
+            window.set_title(live.last_title + " [PAUSED - ESC/X]");
+            std::cout << "[BootWindow] Hilo invitado finalizado; ventana en pausa ([PAUSED - ESC/X]). "
+                         "Pulsa ESC o cierra la ventana para salir.\n";
+            while (!window.should_close()) {
+                window.poll_events();
+                if (window.should_close()) {
+                    break;
+                }
+                if (!swapchain.render_guest_frame(window, paused_frame, &lifted_pipeline)) {
+                    std::cerr << "[ERROR] VkSwapchain::render_guest_frame (pausa): "
+                              << swapchain.last_error() << "\n";
+                    live.render_error = true;
+                    break;
+                }
+                Sleep(16);
+            }
+        }
 
         std::cout << "[BootWindow] Vulkan frames presented: " << swapchain.frames_presented()
                   << " (guest_blits=" << swapchain.guest_blits_presented() << ")"

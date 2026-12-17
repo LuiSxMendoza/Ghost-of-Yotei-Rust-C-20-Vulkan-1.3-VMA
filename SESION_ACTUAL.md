@@ -1,34 +1,24 @@
-# SESION_ACTUAL — Inicio limpio de Fase 10 (tras corte `pre-v0.10`)
+# SESION_ACTUAL — Punto de partida Fase 11 (PM4 -> Vulkan 1.3 `[LIVE]` y Menú)
 
-> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 10`.
+> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 11`.
 
-## Propósito
+## Estado tras cierre limpio de Fase 10
 
-Iniciar **Fase 10**: resolver e implementar `libSceVideodec2` (4 NIDs) y `libSceSystemService::3RQ5aQfnstU` detectados en el flip #11 para desbloquear la secuencia de vídeo/intro y/o los primeros `DRAW_*` reales en `--boot-window`, tras el cierre de Fase 9 (`pre-v0.10`).
+- **Completadas:** Fases `0` a `9` publicadas (`pre-v0.01`..`pre-v0.10`) + **Fase 10** completada y commiteada localmente (pendiente de aprobación explícita para corte/push `pre-v0.11`).
+- **Hito de Fase 10 verificado:**
+  - `libSceSystemService::3RQ5aQfnstU` (`out_skip_splash=0`), **`libSceVideodec2` (9/9 NIDs)** fuera de `Mutex<HleDispatcher>` (`PendingBlockingOp::Videodec2Decode`), decodificador nativo **Windows Media Foundation MFT** (`cpp/media/mft_video_decoder.{hpp,cpp}`), `libkernel::tU5e3f9gSiU` (`sceKernelIsTrinityMode`) y `libSceAmpr::j0+3uJMxYJY` (**847 NIDs / 759 handlers**, `0` fallbacks).
+  - `--boot-probe --lle-libc --threads --target-flips 20 --timeout-ms 25000 --max-hle-calls 1500000`: **`flips=20`**, `116.473` despachos, `17.500` PM4 (`13` opcodes), `53.545.122 B` leídos en solo lectura (`/app0/movies/cutscene/v_splash_america.bsf`), **`10` cuadros H.264 reales `1920x1080`** vía MFT (`fnv64=0x982e13d2d03903ed`), `34` hilos sin fallos, `0` fallbacks.
+  - Sonda extendida (`--target-flips 60`): **`flips=37`**, `33.958` PM4, `0` fallos.
+  - `--boot-window-smoke` (con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`): **`2.642` frames Vulkan presentados (`1.797` blits `[VIDEO]`)**, **`validation_msgs=0`**, `BOOT WINDOW OK`, exit code `0`.
+  - `cargo test --workspace`: **55/55** tests en verde; `scripts\build.cmd --run`: `SMOKE TEST OK`.
 
-## Mapa de fases
+## Próximo objetivo (Fase 11)
 
-- **Completadas:** Fases `0` a `9` (`pre-v0.01` .. `pre-v0.10`).
-- **Activa / siguiente:** **Fase 10** (`libSceVideodec2`, primeros `DRAW_*`/`DISPATCH_*` reales y ejecución PM4 -> Vulkan 1.3).
+Ver `SIGUIENTE_PASO.md`: ejecutar comandos PM4 reales (`DMA_COPY`/shaders/draws/dispatches) sobre Vulkan 1.3 para producir los primeros píxeles `[LIVE]` en framebuffers `VideoOut`, cubrir el `5.7%` de instrucciones RDNA2 pendientes y avanzar hacia el menú principal.
 
-## Activo en este momento
+## Barandillas vigentes
 
-Esperando arranque de **Fase 10** en nueva sesión limpia.
-
-## Datos clave vigentes
-
-- **HLE:** `836` NIDs registrados / `747` handlers implementados (`0` fallbacks genéricos, `0` `stub0` activos en `libSceAgc`; `libkernel::tU5e3f9gSiU` sin marcar implementado).
-- **PM4 y multi-flip:** decodificador PM4 Type-3/0/2 activo (`3.782` paquetes en `5` flips estables; `10.154` paquetes en `11` flips de ráfaga extendida).
-- **Puente Vulkan 1.3 (`--boot-window-smoke`):** OK (`838` frames Vulkan presentados, `5` flips vivos, `0` warnings de `VK_LAYER_KHRONOS_validation`, `53/53` tests en verde).
-- **Shaders reales:** `256/256` levantados a SPIR-V 1.6 (`94.3%` ISA RDNA2: `155.169/164.487` instrucciones sobre los `1.482` shaders AGC capturados).
-- **Frontera en flip #11:** `libSceSystemService::3RQ5aQfnstU` y 4 NIDs de `libSceVideodec2` (`CNNRoRYd8XI`, `RnDibcGCPKw`, `eD+X2SmxUt4`, `qqMCwlULR+E`).
-
-## Probado y visto
-
-Limpio (pendiente de iniciar Fase 10).
-
-## Descartado y barandillas vigentes
-
-- Mantener solo lectura estricta en `/app0/` (`H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt`, `.pkg`).
-- Mantener `PendingBlockingOp` fuera de `Mutex<HleDispatcher>`, `ensure_guest_range_readable`/`writable` en todo acceso invitado y contador acumulado `pending_triggers` en `GuestEqueue`.
-- Usar `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS` al validar `0` warnings de `VK_LAYER_KHRONOS_validation`; no hacer `git push` ni tags sin aprobación explícita.
+- Solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg` (`writes_rejected=0`).
+- Cachés y temporales solo en `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\`.
+- Validar Vulkan con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS` (`0` warnings `VK_LAYER_KHRONOS_validation`).
+- Prohibido `git push` o tags sin aprobación explícita (`AGENTS.md` §5).

@@ -66,6 +66,12 @@ fn hle_ampr_cmdbuf_get_num_commands(state: &mut HleRuntimeState, args: &[u64]) -
     state.vfs.apr_cmdbuf_num_commands(cmd_buf) as u64
 }
 
+/// Operacion auxiliar sobre command buffer AMPR (`j0+3uJMxYJY`, invocada con `rcx = 0|1`
+/// en los wrappers de `eboot.bin` @ `0xf2940`/`0xf29e0`): acepta el comando sin efectos secundarios.
+fn hle_ampr_cmdbuf_noop(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    SCE_OK
+}
+
 /// `sceAmprAprCommandBufferReadFile(cmd_buf, state_a, state_b, file_id, dst, len, file_offset)`:
 /// Encola una lectura solo lectura sobre `SceAprFileId` que se ejecutara al enviar el
 /// command buffer via `sceKernelAprSubmitCommandBuffer*`.
@@ -95,6 +101,7 @@ pub const AMPR_ENTRIES: &[HleStubEntry] = &[
     entry("tZDDEo2tE5k", "sceAmprCommandBufferGetSize", hle_ampr_cmdbuf_get_size),
     entry("GnxKOHEawhk", "sceAmprCommandBufferGetCurrentOffset", hle_ampr_cmdbuf_get_current_offset),
     entry("gzndltBEzWc", "sceAmprCommandBufferGetNumCommands", hle_ampr_cmdbuf_get_num_commands),
+    entry("j0+3uJMxYJY", "sceAmprCommandBufferAuxOp_hle", hle_ampr_cmdbuf_noop),
     entry("a8uLzYY--tM", "sceAmprAprCommandBufferConstructor", hle_ampr_cmdbuf_ctor),
     entry("Qs1xtplKo0U", "sceAmprAprCommandBufferDestructor", hle_ampr_cmdbuf_dtor),
     entry("mQ16-QdKv7k", "sceAmprAprCommandBufferReadFile", hle_ampr_apr_read_file),

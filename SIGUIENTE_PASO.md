@@ -1,27 +1,26 @@
-# SIGUIENTE_PASO — Fase 10: `libSceVideodec2`, Primeros `DRAW_*`/`DISPATCH_*` Reales y Ejecución PM4 -> Vulkan 1.3
+# SIGUIENTE_PASO — Fase 11: Ejecución Real PM4 -> Vulkan 1.3 (`[LIVE]`), Cobertura RDNA2 y Avance al Menú
 
-## Punto de partida exacto (corte `pre-v0.10`, cierre de Fase 9)
+## Punto de partida exacto (cierre local de Fase 10)
 
-Tras completar el decodificador PM4 Type-3 (`rust/hle/src/pm4.rs`), los 25 emisores PM4 de `libSceAgc`, el contador `pending_triggers` en `GuestEqueue`, la inspección RGBA8 de framebuffers `VideoOut`, la auditoría real en `yotei-shader-lifter` y el puente gráfico vivo `--boot-window` / `--boot-window-smoke` (`BLK-020`..`BLK-022`), el estado verificado es:
+Tras implementar `libSceSystemService::3RQ5aQfnstU`, `libSceVideodec2` completo (9/9 NIDs) con decodificación real H.264/HEVC mediante Windows Media Foundation MFT (`cpp/media/mft_video_decoder.{hpp,cpp}`), `sceKernelIsTrinityMode` (`tU5e3f9gSiU`), `libSceAmpr::j0+3uJMxYJY` y el puente visual `[LIVE]` > `[VIDEO]` > `[CLEAR]` con pausa interactiva en `--boot-window` (`BLK-023`..`BLK-025`), el estado verificado es:
 
-- **Avance determinista multi-flip (`--target-flips 5`):** `flips=5` (`3840x2160`, `readable=si`), **`3.782` paquetes PM4** (`13` opcodes), `dcb_submits=4`, `acb_submits=5`, `34` hilos Win32 (`fallos=0`, `joined_hle=1`), `0` fallbacks genéricos y `28.379.298 B` leídos en solo lectura desde `/app0/` (`writes_rejected=0`).
-- **Puente gráfico vivo (`--boot-window-smoke`):** `flips=5`, **`838` frames Vulkan 1.3 presentados** con título dinámico y **`0` warnings de `VK_LAYER_KHRONOS_validation`** (`BOOT WINDOW OK`, exit code `0`).
-- **Auditoría real de shaders:** `1.482` shaders AGC (`100%` cabecera `"1234"`), `256/256` levantados a SPIR-V 1.6 (`94.3%` de `164.487` instrucciones RDNA2 decodificadas).
-- **Frontera identificada en ráfaga extendida (`--target-flips 12`, `flips=11`, `10.154` PM4):** el framebuffer sigue todo ceros (`DRAWS=0`, `DISPATCHES=0`) y a partir de los flips 6..11 aparecen `5` fallbacks nuevos ligados a vídeo/sistema: `libSceSystemService::3RQ5aQfnstU` y `libSceVideodec2` (`CNNRoRYd8XI`, `RnDibcGCPKw`, `eD+X2SmxUt4`, `qqMCwlULR+E`).
+- **Decodificación y avance multi-flip (`--target-flips 20`):** `flips=20` (`3840x2160`, `readable=si`), **`17.500` paquetes PM4** (`13` opcodes), `0` fallbacks, `34` hilos Win32 (`fallos=0`), `53.545.122 B` leídos en solo lectura (`writes_rejected=0`, último `/app0/movies/cutscene/v_splash_america.bsf`) y **`10` cuadros H.264 reales `1920x1080`** vía MFT (`fnv64=0x982e13d2d03903ed`). En sonda extendida (`--target-flips 60`) alcanza **`flips=37`** y **`33.958` paquetes PM4** sin fallos.
+- **Primeros visuales reales en `--boot-window-smoke`:** **`2.642` frames Vulkan 1.3 presentados (`1.797` blits `[VIDEO]` reales)** y **`validation_msgs=0`** (`BOOT WINDOW OK`, exit code `0`).
+- **Frontera actual:** el motor aún presenta `DRAWS=0`, `DISPATCHES=0` y `nonzero=no` en el framebuffer `VideoOut` durante el arranque/intro, y `rust/shader-lifter` tiene un `5.7%` de instrucciones RDNA2 desconocidas (`9.318/164.487`) sobre los 256 shaders auditados.
 
-## Pasos concretos de Fase 10
+## Pasos concretos de Fase 11
 
-1. **Desbloquear secuencia de arranque/intro más allá de `flip #11`:**
-   - Resolver e implementar `libSceSystemService::3RQ5aQfnstU` y los 4 NIDs observados de `libSceVideodec2` (`CNNRoRYd8XI`, `RnDibcGCPKw`, `eD+X2SmxUt4`, `qqMCwlULR+E`) con estado seguro y validación de rangos invitados para capturar/decodificar los primeros cuadros de vídeo de intro o avanzar sin bloqueos hacia el menú principal.
-   - Inspeccionar en sondas extendidas (`--target-flips 30+`) el momento exacto en que el motor emite los primeros `DRAW_INDEX_*` / `DRAW_INDIRECT` / `DISPATCH_DIRECT` / `CB_COLOR0_BASE` no nulos y presentarlos en vivo en `--boot-window`.
-2. **Ejecución inicial de comandos PM4 -> Vulkan 1.3:**
-   - Traducir los primeros comandos `CLEAR` / `DMA_DATA` / `DISPATCH_DIRECT` / `DRAW_*` capturados por `Pm4Tracker` y sus shaders asociados en `yotei-shader-lifter` hacia colas y render passes Vulkan 1.3.
-   - Ampliar la decodificación ISA RDNA2 en `rust/shader-lifter` para cubrir el `5.7%` de instrucciones desconocidas (`9.318/164.487`) relevantes para los primeros draws.
-3. **Primeros píxeles reales en `--boot-window`:**
-   - Verificar `nonzero=si` y `guest_blits > 0` en `--boot-window` con `0` warnings de `VK_LAYER_KHRONOS_validation`.
+1. **Alcanzar los primeros `DRAW_*` / `DISPATCH_*` reales de `eboot.bin`:**
+   - Perfilar la transición completa del vídeo `v_splash_america.bsf` (reproducción completa hasta EOF / `sceVideodec2Flush` o salto por input `libScePad`) para observar en qué flip el motor pasa a emitir `DRAW_INDEX_*` / `DRAW_INDIRECT` / `DISPATCH_DIRECT` y `CB_COLOR0_BASE` no nulos.
+   - Auditar los paquetes `DMA_DATA` (`DMA_COPY=152..296`) y registros `SET_SH_REG`/`SET_CONTEXT_REG` ya emitidos para detectar copias de recursos/constantes hacia buffers GPU.
+2. **Ejecución real de comandos PM4 -> Vulkan 1.3 (`[LIVE]`):**
+   - Conectar los primeros `CLEAR`/`DMA_DATA`/`DISPATCH_DIRECT`/`DRAW_*` capturados por `Pm4Tracker` con pipelines levantados por `yotei-shader-lifter` en `VkContext`/`VkSwapchain`, reflejando el resultado en el framebuffer `VideoOut` (`nonzero=si`, transición `[VIDEO]` -> `[LIVE]`).
+   - Ampliar la decodificación ISA RDNA2 en `rust/shader-lifter` para reducir el `5.7%` de instrucciones desconocidas en los shaders activos de la escena de intro/menú.
+3. **Entrada interactiva básica (`libScePad`) en `--boot-window`:**
+   - Mapear teclado/control en `--boot-window` a `libScePad` para poder saltar la cinemática de intro y navegar el menú inicial.
 
-## Criterios de salida de Fase 10
+## Criterios de salida de Fase 11
 
-- `0` fallbacks nuevos en `libSceVideodec2` / `libSceSystemService` durante ráfagas multi-flip extendidas (`flips >= 15`).
-- Captura y ejecución inicial de los primeros draws/dispatches/clears reales del juego sobre el puente Vulkan 1.3 con `0` warnings de validación.
-- Solo lectura estricta preservada en `/app0/`, `cargo test --workspace` ampliado y en verde, informe `docs/phase10_*.md` y actualización append-only de `BLOQUEOS_SUPERADOS.md`.
+- Captura y ejecución inicial de los primeros `DRAW_*`/`DISPATCH_*` reales de `eboot.bin` sobre Vulkan 1.3 con `0` warnings de `VK_LAYER_KHRONOS_validation`.
+- Transición verificada de `[VIDEO]` a `[LIVE]` (`nonzero=si`) en `--boot-window-smoke`.
+- Cobertura ampliada en `rust/shader-lifter`, `cargo test --workspace` en verde, solo lectura preservada en `/app0/`, informe `docs/phase11_*.md` y actualización append-only de `BLOQUEOS_SUPERADOS.md`.

@@ -111,6 +111,7 @@ add_executable(yotei_vk
   cpp/gpu-vk/vk_swapchain.cpp
   cpp/gpu-vk/win32_window.cpp
   cpp/gpu-vk/vma_impl.cpp
+  cpp/media/mft_video_decoder.cpp
   cpp/vk-cache/pipeline_cache.cpp
   cpp/futex_shim.cpp
 )

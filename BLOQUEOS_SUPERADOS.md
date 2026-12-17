@@ -30,6 +30,9 @@
 | [BLK-020](#blk-020) | 2026-12-17 | `SyncEngine` (`GuestEqueue` + `ThreadJoin`) / `libSceAgcDriver` | Bloqueo tras flip #2 por colapso booleano de `EVFILT_GRAPHICS_CORE`, EOP espurios y verificación invertida de `rc == 0` en `ThreadJoin`/`spawn` | (Fase 9) |
 | [BLK-021](#blk-021) | 2026-12-17 | `GuestAllocator` + ABI `jmprel_slot_bridge` + `libSceAgc` | Framebuffers `MEM_RESERVE` ilegibles en `VideoOut` y truncado a 6 argumentos SysV en emisores PM4 de `libSceAgc` | (Fase 9) |
 | [BLK-022](#blk-022) | 2026-12-17 | Vulkan 1.3 WSI (`VkSwapchain` + VMA + `--boot-window`) | Validación `VUID-VkSwapchainCreateInfoKHR-imageFormat-01778` y `nonCoherentAtomSize` al añadir `TRANSFER_DST` + staging RGBA8 | (Fase 9) |
+| [BLK-023](#blk-023) | 2026-12-17 | `libSceVideodec2` + `MovieDecoder` (`eboot.bin`) | Excepción `0xc0000094` (`div r15d`) en `0xeb242a` por `maxFrameBufferSize = 0` e inversión lógica en `3RQ5aQfnstU` | (Fase 10) |
+| [BLK-024](#blk-024) | 2026-12-17 | `libSceVideodec2` + Windows MFT (`mft_video_decoder.cpp`) | `codec=HEVC` y `frames_decoded=0` por mapeo invertido de `SCE_VIDEODEC2_TYPE_AVC = 1` y ausencia de `mfuuid.dll` | (Fase 10) |
+| [BLK-025](#blk-025) | 2026-12-17 | HLE `libkernel` / `libSceAmpr` + Capas Vulkan implícitas | Fallbacks `libkernel::tU5e3f9gSiU` (`sceKernelIsTrinityMode`) y `libSceAmpr::j0+3uJMxYJY` tras activar `MovieDecoder` | (Fase 10) |
 
 ---
 
@@ -298,3 +301,39 @@
 - **Solución:** se incorporó la comprobación de propiedades de formato blit en `VkSwapchain::create_swapchain_resources`, se acotó `TRANSFER_DST_BIT` mediante `VkSwapchainConfig::enable_transfer_dst` (solo activo en `--boot-window`), y se usó `VK_WHOLE_SIZE` en `vmaFlushAllocation` para evitar warnings de alineación.
 - **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`.
 - **Verificación:** con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`, tanto `scripts\build.cmd --run` (`SMOKE TEST OK`) como `build\yotei_vk.exe --boot-window-smoke` (`BOOT WINDOW OK`, `838` frames Vulkan presentados) finalizan con exit code `0` y `0` warnings/errores de `VK_LAYER_KHRONOS_validation`.
+
+### [BLK-023] Excepción `0xc0000094` (`div r15d`) en `MovieDecoder` por `maxFrameBufferSize = 0` e inversión de `3RQ5aQfnstU`
+
+- **ID:** `BLK-023`
+- **Fecha:** 2026-12-17
+- **Categoría:** `libSceVideodec2` + `MovieDecoder` (`eboot.bin`)
+- **Commit:** (Fase 10)
+- **Síntoma:** al superar `flip #11`, (a) escribir `1` en `libSceSystemService::3RQ5aQfnstU` provocaba `inc esi` en `0x14757c2..0x1475884` saltándose la carga de `v_splash_america.bsf`; (b) con el vídeo activo, el hilo `MovieDecoder` sufría división por cero (`0xc0000094`, `div r15d` en `0xeb242a`) al repartir el pool de framebuffers NV12.
+- **Causa raíz:** `3RQ5aQfnstU` devuelve `bool *out_skip_splash` (`0` para reproducir intro), y `sceVideodec2QueryDecoderMemoryInfo` (`qqMCwlULR+E`) no rellenaba `+0x38 maxFrameBufferSize` ni `+0x40 frameBufferAlignment` en `SceVideodec2DecoderMemoryInfo` (`thisSize = 0x48`).
+- **Solución:** corregido `hle_sysservice_query_splash_status` en `rust/hle/src/subsystems.rs` para escribir `0u8`, e implementado `rust/hle/src/videodec2.rs` con los 9/9 NIDs verificados por SHA-1, cálculo alineado a 64 KiB de `maxFrameBufferSize` y ejecución de decodificación fuera de `Mutex<HleDispatcher>` mediante `PendingBlockingOp::Videodec2Decode`.
+- **Archivos afectados:** `rust/hle/src/subsystems.rs`, `rust/hle/src/videodec2.rs`, `rust/hle/src/sync.rs`, `rust/hle/src/dispatcher.rs`.
+- **Verificación:** `MovieDecoder` abre `/app0/movies/cutscene/v_splash_america.bsf` y ejecuta llamadas `sceVideodec2Decode` con `0` fallos en los `34` hilos Win32.
+
+### [BLK-024] `codec=HEVC` y `frames_decoded=0` por mapeo invertido de `SCE_VIDEODEC2_TYPE_AVC = 1` y carga dinámica MFT sin `mfuuid.dll`
+
+- **ID:** `BLK-024`
+- **Fecha:** 2026-12-17
+- **Categoría:** `libSceVideodec2` + Windows MFT (`mft_video_decoder.cpp`)
+- **Commit:** (Fase 10)
+- **Síntoma:** en la primera corrida con MFT activo, `MovieDecoder` envió `582` Access Units de `v_splash_america.bsf` (H.264 Annex-B High@L4.2) pero `Videodec2` reportó `codec=HEVC` y `frames_decoded=0`. Además, `mfuuid.dll` no existe como DLL en `System32` en Windows 11.
+- **Causa raíz:** `parse_decoder_config` mapeaba `codec_raw == 1` a `VIDEODEC2_CODEC_HEVC`, cuando en el SDK PS4/PS5 `SCE_VIDEODEC2_TYPE_AVC == 1` y HEVC usa `2`/`0x100`. En el lado C++, enlazar `mfuuid` dinámicamente fallaba sin definir los GUIDs estáticamente.
+- **Solución:** corregido `parse_decoder_config` en `rust/hle/src/videodec2.rs` (`codec_raw == 2 || 0x100` -> `HEVC`, `1` -> `AVC`), implementados GUIDs estáticos verificados contra Windows SDK `10.0.26100` con carga dinámica de `mfplat.dll`/`ole32.dll` en `cpp/media/mft_video_decoder.{hpp,cpp}`, y compactado NV12 respetando `MF_MT_MINIMUM_DISPLAY_APERTURE`.
+- **Archivos afectados:** `rust/hle/src/videodec2.rs`, `cpp/media/mft_video_decoder.hpp`, `cpp/media/mft_video_decoder.cpp`, `CMakeLists.txt`.
+- **Verificación:** `--boot-probe --lle-libc --threads --target-flips 20` y `--boot-window-smoke` decodifican **`10` cuadros reales H.264 a `1920x1080`** (`MFT=activo, codec=H.264, fnv64=0x982e13d2d03903ed`) y presentan **`1.797` blits `[VIDEO]`** en Vulkan 1.3 con `validation_msgs=0`.
+
+### [BLK-025] Fallbacks `libkernel::tU5e3f9gSiU` (`sceKernelIsTrinityMode`) y `libSceAmpr::j0+3uJMxYJY` tras activar `MovieDecoder`
+
+- **ID:** `BLK-025`
+- **Fecha:** 2026-12-17
+- **Categoría:** HLE `libkernel` / `libSceAmpr` + Capas Vulkan implícitas
+- **Commit:** (Fase 10)
+- **Síntoma:** al superar `flip #11` y abrir `v_splash_america.bsf` + `noloc.larc`, la auditoría de fallbacks registró `libkernel::tU5e3f9gSiU x2 [stub0]` y `libSceAmpr::j0+3uJMxYJY x64 [fallback]`.
+- **Causa raíz:** `tU5e3f9gSiU` (resuelto por SHA-1 a `sceKernelIsTrinityMode`, invocado desde `0x8f46a7`) seguía como `stub_entry`, y `libSceAmpr::j0+3uJMxYJY` (invocado en los wrappers `0xf2940`/`0xf29e0`) no estaba registrado en `rust/hle/src/ampr.rs`.
+- **Solución:** promovido `libkernel::tU5e3f9gSiU` a handler implementado `sceKernelIsTrinityMode` (`0` = PS5 base) en `rust/hle/src/kernel.rs` y añadido `libSceAmpr::j0+3uJMxYJY` en `rust/hle/src/ampr.rs`, cubiertos por tests unitarios en `rust/hle/src/lib.rs`.
+- **Archivos afectados:** `rust/hle/src/kernel.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/lib.rs`.
+- **Verificación:** `cargo test --workspace` (`55/55`), `--boot-probe --target-flips 20` y `--boot-window-smoke` finalizan con **`Fallbacks/stubs no implementados invocados: 0`** y exit code `0`.

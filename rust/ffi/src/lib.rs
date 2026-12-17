@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use yotei_hle::dispatcher::HleDispatcher;
 use yotei_hle::guest_heap::ensure_guest_range_readable;
 use yotei_hle::sync::{SyncEngine, ThreadHostHooks};
+use yotei_hle::videodec2::{Videodec2HostHooks, Videodec2Shared};
 use yotei_hle::HleContext;
 use yotei_loader::memory_map::{
     diagnose_lle_module_path, map_and_relocate_image_path,
@@ -579,6 +580,58 @@ pub struct YoteiShaderAuditReport {
     pub stage_counts: [u32; 8],
 }
 
+/// Fase 10: callbacks C++ del decodificador nativo Windows Media Foundation MFT para `libSceVideodec2`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct YoteiVideodec2Hooks {
+    pub create_fn: Option<
+        unsafe extern "C" fn(
+            codec_type: u32,
+            max_width: u32,
+            max_height: u32,
+            user_ctx: *mut c_void,
+        ) -> *mut c_void,
+    >,
+    pub destroy_fn: Option<unsafe extern "C" fn(instance: *mut c_void, user_ctx: *mut c_void)>,
+    pub reset_fn: Option<unsafe extern "C" fn(instance: *mut c_void, user_ctx: *mut c_void)>,
+    pub decode_fn: Option<
+        unsafe extern "C" fn(
+            instance: *mut c_void,
+            au_ptr: *const u8,
+            au_size: usize,
+            pts: u64,
+            nv12_out: *mut u8,
+            nv12_capacity: usize,
+            out_width: *mut u32,
+            out_height: *mut u32,
+            out_stride: *mut u32,
+            out_written_bytes: *mut usize,
+            user_ctx: *mut c_void,
+        ) -> i32,
+    >,
+    pub user_ctx: *mut c_void,
+}
+
+/// Fase 10: telemetria consolidada de `libSceVideodec2` (MFT H.264/HEVC + snapshots RGBA8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiVideodec2Report {
+    pub compute_queues_created: u64,
+    pub decoders_created: u64,
+    pub decoders_active: u32,
+    pub decode_calls: u64,
+    pub flush_calls: u64,
+    pub reset_calls: u64,
+    pub frames_decoded: u64,
+    pub annex_b_aus_parsed: u64,
+    pub host_mft_active: bool,
+    pub last_width: u32,
+    pub last_height: u32,
+    pub last_codec_type: u32,
+    pub last_frame_seq: u64,
+    pub last_frame_checksum: u64,
+}
+
 impl Default for YoteiBootProbeReport {
     fn default() -> Self {
         // SAFETY: Todos los campos son primitivos numericos, booleanos o arrays de c_char.
@@ -597,6 +650,8 @@ pub struct YoteiRuntime {
     dispatcher: Mutex<HleDispatcher>,
     /// Referencia directa al `SyncEngine` para consultar/activar `stop_requested` sin bloquear.
     sync: Arc<SyncEngine>,
+    /// Fase 10: referencia directa a `Videodec2Shared` para hooks MFT y copias RGBA8 sin bloquear HLE.
+    videodec2_shared: Arc<Videodec2Shared>,
     probe: Option<GameRootSummary>,
     mapped_image: Option<MappedImage>,
     /// Modulo LLE `sce_module/libc.prx` mapeado con `module_id = 2` (Fase 5).
@@ -660,6 +715,7 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
         .state
         .set_game_root_dir(Path::new(&game_root).to_path_buf());
     let sync = Arc::clone(&dispatcher.state.sync);
+    let videodec2_shared = Arc::clone(&dispatcher.state.videodec2.shared);
 
     let runtime = Box::new(YoteiRuntime {
         game_root: Some(game_root),
@@ -668,6 +724,7 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
         hle,
         dispatcher: Mutex::new(dispatcher),
         sync,
+        videodec2_shared,
         probe: None,
         mapped_image: None,
         libc_module: None,
@@ -1840,6 +1897,119 @@ pub unsafe extern "C" fn yotei_runtime_copy_last_frame_rgba8(
     let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
     let dst = std::slice::from_raw_parts_mut(dst_rgba, byte_len);
     *out_copied = disp.state.video_out.copy_last_frame_to_rgba8(dst, dst_w, dst_h);
+    YoteiStatus::Ok
+}
+
+/// Fase 10: registra o desregistra los callbacks del decodificador nativo MFT (`libSceVideodec2`).
+/// Al pasar `hooks == NULL`, libera todas las instancias activas antes de que el host cierre MFT.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido; `hooks` puede ser nulo o apuntar a una tabla valida.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_set_videodec2_hooks(
+    runtime: *mut YoteiRuntime,
+    hooks: *const YoteiVideodec2Hooks,
+) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    if hooks.is_null() {
+        runtime.videodec2_shared.release_all_decoders();
+        runtime
+            .videodec2_shared
+            .set_host_hooks(Videodec2HostHooks::default());
+    } else {
+        let h = *hooks;
+        runtime.videodec2_shared.set_host_hooks(Videodec2HostHooks {
+            create_fn: h.create_fn,
+            destroy_fn: h.destroy_fn,
+            reset_fn: h.reset_fn,
+            decode_fn: h.decode_fn,
+            user_ctx: h.user_ctx,
+        });
+    }
+    YoteiStatus::Ok
+}
+
+/// Fase 10: consulta telemetria consolidada de `libSceVideodec2` sin bloquear `Mutex<HleDispatcher>`.
+///
+/// # Safety
+/// `runtime` y `out_report` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_videodec2_report(
+    runtime: *mut YoteiRuntime,
+    out_report: *mut YoteiVideodec2Report,
+) -> YoteiStatus {
+    if runtime.is_null() || out_report.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let t = runtime.videodec2_shared.telemetry();
+    *out_report = YoteiVideodec2Report {
+        compute_queues_created: t.compute_queues_created,
+        decoders_created: t.decoders_created,
+        decoders_active: t.decoders_active,
+        decode_calls: t.decode_calls,
+        flush_calls: t.flush_calls,
+        reset_calls: t.reset_calls,
+        frames_decoded: t.frames_decoded,
+        annex_b_aus_parsed: t.annex_b_aus_parsed,
+        host_mft_active: t.host_mft_active,
+        last_width: t.last_width,
+        last_height: t.last_height,
+        last_codec_type: t.last_codec_type,
+        last_frame_seq: t.last_frame_seq,
+        last_frame_checksum: t.last_frame_checksum,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 10: copia el ultimo cuadro RGBA8 (convertido de NV12 BT.709) producido por `libSceVideodec2`
+/// para su presentacion directa `[VIDEO]` en Vulkan 1.3.
+///
+/// # Safety
+/// `runtime`, `dst_rgba` y `out_copied` deben ser punteros validos; `dst_rgba` debe tener
+/// al menos `dst_w * dst_h * 4` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_copy_last_video_frame_rgba8(
+    runtime: *mut YoteiRuntime,
+    dst_rgba: *mut u8,
+    dst_w: u32,
+    dst_h: u32,
+    out_frame_seq: *mut u64,
+    out_src_w: *mut u32,
+    out_src_h: *mut u32,
+    out_copied: *mut bool,
+) -> YoteiStatus {
+    if runtime.is_null() || out_copied.is_null() || dst_rgba.is_null() || dst_w == 0 || dst_h == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    let Some(byte_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return YoteiStatus::InvalidArg;
+    };
+    let runtime = &*runtime;
+    let dst = std::slice::from_raw_parts_mut(dst_rgba, byte_len);
+    if let Some((seq, sw, sh)) = runtime
+        .videodec2_shared
+        .copy_last_frame_rgba8(dst, dst_w, dst_h)
+    {
+        if !out_frame_seq.is_null() {
+            *out_frame_seq = seq;
+        }
+        if !out_src_w.is_null() {
+            *out_src_w = sw;
+        }
+        if !out_src_h.is_null() {
+            *out_src_h = sh;
+        }
+        *out_copied = true;
+    } else {
+        *out_copied = false;
+    }
     YoteiStatus::Ok
 }
 

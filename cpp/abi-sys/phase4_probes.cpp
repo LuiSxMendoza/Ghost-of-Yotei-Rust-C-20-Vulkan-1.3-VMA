@@ -5,6 +5,7 @@
 #include "sysvec.hpp"
 #include "tls_context.hpp"
 #include "veh_guard.hpp"
+#include "media/mft_video_decoder.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -1260,6 +1261,16 @@ bool run_boot_probe(YoteiRuntime* runtime,
     thread_hooks.user_ctx = &thread_mgr;
     yotei_runtime_set_thread_hooks(runtime, &thread_hooks, enable_threads);
 
+    // Fase 10: registrar decodificador nativo Windows Media Foundation MFT para `libSceVideodec2`.
+    yotei::media::MftVideoDecoderManager mft_mgr;
+    YoteiVideodec2Hooks vd2_hooks{};
+    vd2_hooks.create_fn = &yotei::media::MftVideoDecoderManager::ffi_create;
+    vd2_hooks.destroy_fn = &yotei::media::MftVideoDecoderManager::ffi_destroy;
+    vd2_hooks.reset_fn = &yotei::media::MftVideoDecoderManager::ffi_reset;
+    vd2_hooks.decode_fn = &yotei::media::MftVideoDecoderManager::ffi_decode;
+    vd2_hooks.user_ctx = &mft_mgr;
+    yotei_runtime_set_videodec2_hooks(runtime, &vd2_hooks);
+
     bridge_ctx.thread_manager = &thread_mgr;
     libc_bridge_ctx.thread_manager = &thread_mgr;
     bridge_ctx.stop_on_hle_limit.store(true, std::memory_order_release);
@@ -1377,6 +1388,8 @@ bool run_boot_probe(YoteiRuntime* runtime,
             std::cerr << "[ERROR] boot-window: CreateThread fallo para hilo invitado principal\n";
             yotei_runtime_request_stop(runtime);
             thread_mgr.shutdown_and_join_all(1000);
+            yotei_runtime_set_videodec2_hooks(runtime, nullptr);
+            mft_mgr.shutdown();
             yotei_runtime_set_thread_hooks(runtime, nullptr, false);
             VirtualFree(stack_raw, 0, MEM_RELEASE);
             VirtualFree(ep_page, 0, MEM_RELEASE);
@@ -1434,6 +1447,9 @@ bool run_boot_probe(YoteiRuntime* runtime,
     // hilos trabajadores Win32 ANTES de leer reportes finales o liberar pilas/VEH/TLS/runtime.
     yotei_runtime_request_stop(runtime);
     thread_mgr.shutdown_and_join_all(1000);
+    // Libera instancias MFT vivas antes de cerrar Media Foundation (preserva telemetria y snapshot RGBA8).
+    yotei_runtime_set_videodec2_hooks(runtime, nullptr);
+    mft_mgr.shutdown();
     yotei_runtime_set_thread_hooks(runtime, nullptr, false);
     bridge_ctx.thread_manager = nullptr;
     libc_bridge_ctx.thread_manager = nullptr;
@@ -1643,6 +1659,28 @@ bool run_boot_probe(YoteiRuntime* runtime,
                   << ", flips_nz=" << vo_snap.flips_with_nonzero_pixels
                   << ", fnv64=0x" << std::hex << vo_snap.checksum_fnv64
                   << ", first_px=0x" << vo_snap.first_nonzero_pixel << std::dec << ")\n";
+    }
+    // Fase 10: telemetria de decodificacion H.264/HEVC (`libSceVideodec2` + Windows MFT).
+    YoteiVideodec2Report vd2_rep{};
+    if (yotei_runtime_videodec2_report(runtime, &vd2_rep) == YoteiStatus::Ok &&
+        (vd2_rep.compute_queues_created > 0 || vd2_rep.decoders_created > 0 || vd2_rep.decode_calls > 0)) {
+        std::cout << "  Videodec2 (MFT=" << (vd2_rep.host_mft_active ? "activo" : "fallback")
+                  << ", codec=" << (vd2_rep.last_codec_type == 1 ? "HEVC" : "H.264")
+                  << "): queues=" << vd2_rep.compute_queues_created
+                  << " decoders=" << vd2_rep.decoders_created
+                  << " decode_calls=" << vd2_rep.decode_calls
+                  << " flush=" << vd2_rep.flush_calls
+                  << " reset=" << vd2_rep.reset_calls
+                  << " aus=" << vd2_rep.annex_b_aus_parsed
+                  << " frames_decoded=" << vd2_rep.frames_decoded;
+        if (vd2_rep.last_width > 0 && vd2_rep.last_height > 0) {
+            std::cout << " last_res=" << vd2_rep.last_width << "x" << vd2_rep.last_height;
+        }
+        if (vd2_rep.last_frame_seq > 0) {
+            std::cout << " seq#" << vd2_rep.last_frame_seq
+                      << " fnv64=0x" << std::hex << vd2_rep.last_frame_checksum << std::dec;
+        }
+        std::cout << "\n";
     }
     YoteiShaderAuditReport sh_audit{};
     if (yotei_runtime_audit_captured_shaders(runtime, 256, &sh_audit) == YoteiStatus::Ok &&

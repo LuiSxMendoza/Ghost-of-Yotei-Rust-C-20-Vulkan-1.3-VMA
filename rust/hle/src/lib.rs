@@ -22,6 +22,7 @@ pub mod sync;
 pub mod sysmodule;
 pub mod vfs;
 pub mod video_out;
+pub mod videodec2;
 
 use std::collections::BTreeMap;
 
@@ -379,7 +380,7 @@ mod tests {
             let _ = disp.dispatch_slot(20, "libSceDesconocido", "FakeNidFase6", &[i]);
         }
         for i in 0..2u64 {
-            let _ = disp.dispatch_slot(30, "libkernel", "tU5e3f9gSiU", &[i]);
+            let _ = disp.dispatch_slot(30, "libkernel", "NH6xARDOVv8", &[i]);
         }
 
         assert_eq!(
@@ -403,7 +404,7 @@ mod tests {
         assert!(!unimpl[0].known_in_table); // fallback generico
         assert!(!unimpl[0].implemented);
         assert_eq!(unimpl[1].module, "libkernel");
-        assert_eq!(unimpl[1].nid, "tU5e3f9gSiU");
+        assert_eq!(unimpl[1].nid, "NH6xARDOVv8");
         assert_eq!(unimpl[1].count, 2);
         assert!(unimpl[1].known_in_table); // stub0 conocido
         assert!(!unimpl[1].implemented);
@@ -1445,5 +1446,241 @@ mod tests {
         );
         assert_eq!(disp.state.video_out.submits_flip_total, 1);
         assert_eq!(disp.state.video_out.last_flip_arg, 7);
+    }
+
+    #[test]
+    fn fase10_sysservice_3rq5aqfnstu_trinity_y_ampr_aux() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+
+        // 1. libSceSystemService::3RQ5aQfnstU(bool *out_skip_splash) escribe 0u8 para habilitar intro/splash.
+        let mut flag: u8 = 0xFF;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceSystemService",
+                "3RQ5aQfnstU",
+                &[(&mut flag as *mut u8) as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_eq!(flag, 0);
+
+        // 2. libkernel::tU5e3f9gSiU (sceKernelIsTrinityMode) devuelve 0 (PS5 base) sin contar fallback.
+        assert_eq!(disp.dispatch_nid("libkernel", "tU5e3f9gSiU", &[]).value, 0);
+        // 3. libSceAmpr::j0+3uJMxYJY (auxiliar command buffer) devuelve 0 sin fallback.
+        assert_eq!(disp.dispatch_nid("libSceAmpr", "j0+3uJMxYJY", &[0, 0, 0, 1]).value, 0);
+        assert!(disp.unimplemented_summary().is_empty());
+    }
+
+    #[test]
+    fn fase10_videodec2_ciclo_completo_y_nv12_bt709() {
+        use std::ffi::c_void;
+
+        unsafe extern "C" fn mock_create(
+            _codec: u32,
+            _w: u32,
+            _h: u32,
+            _ctx: *mut c_void,
+        ) -> *mut c_void {
+            0x1234usize as *mut c_void
+        }
+        unsafe extern "C" fn mock_destroy(_inst: *mut c_void, _ctx: *mut c_void) {}
+        unsafe extern "C" fn mock_reset(_inst: *mut c_void, _ctx: *mut c_void) {}
+        unsafe extern "C" fn mock_decode(
+            _inst: *mut c_void,
+            au_ptr: *const u8,
+            au_size: usize,
+            _pts: u64,
+            nv12_out: *mut u8,
+            nv12_cap: usize,
+            out_w: *mut u32,
+            out_h: *mut u32,
+            out_stride: *mut u32,
+            out_written: *mut usize,
+            _ctx: *mut c_void,
+        ) -> i32 {
+            if au_ptr.is_null() || au_size == 0 {
+                return 0;
+            }
+            let w = 16usize;
+            let h = 16usize;
+            let need = w * h * 3 / 2;
+            if nv12_cap < need {
+                return -1;
+            }
+            unsafe {
+                // Plano Y = 235 (blanco BT.709), plano UV = 128 (acromatico).
+                std::ptr::write_bytes(nv12_out, 235, w * h);
+                std::ptr::write_bytes(nv12_out.add(w * h), 128, w * h / 2);
+                *out_w = w as u32;
+                *out_h = h as u32;
+                *out_stride = w as u32;
+                *out_written = need;
+            }
+            1
+        }
+
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+        disp.state.videodec2.shared.set_host_hooks(videodec2::Videodec2HostHooks {
+            create_fn: Some(mock_create),
+            destroy_fn: Some(mock_destroy),
+            reset_fn: Some(mock_reset),
+            decode_fn: Some(mock_decode),
+            user_ctx: std::ptr::null_mut(),
+        });
+
+        // 1. QueryComputeMemoryInfo + AllocateComputeQueue.
+        let mut comp_mem = [0u64; 3];
+        comp_mem[0] = 0x18;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceVideodec2",
+                "RnDibcGCPKw",
+                &[0, comp_mem.as_mut_ptr() as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert!(comp_mem[1] >= 64 * 1024);
+
+        let mut queue_h: u64 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceVideodec2",
+                "eD+X2SmxUt4",
+                &[
+                    0,
+                    comp_mem.as_ptr() as usize as u64,
+                    (&mut queue_h as *mut u64) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_ne!(queue_h, 0);
+
+        // 2. QueryDecoderMemoryInfo (SCE_VIDEODEC2_TYPE_AVC = 1, 1920x1080) -> maxFrameBufferSize > 0.
+        let mut cfg = [0u8; 0x30];
+        cfg[0x00..0x08].copy_from_slice(&0x30u64.to_le_bytes());
+        cfg[0x0C..0x10].copy_from_slice(&1u32.to_le_bytes()); // AVC
+        cfg[0x10..0x14].copy_from_slice(&1920u32.to_le_bytes());
+        cfg[0x14..0x18].copy_from_slice(&1080u32.to_le_bytes());
+        let mut dec_mem = [0u8; 0x48];
+        dec_mem[0x00..0x08].copy_from_slice(&0x48u64.to_le_bytes());
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceVideodec2",
+                "qqMCwlULR+E",
+                &[cfg.as_ptr() as usize as u64, dec_mem.as_mut_ptr() as usize as u64],
+            )
+            .value,
+            0
+        );
+        let max_fb = u64::from_le_bytes(dec_mem[0x38..0x40].try_into().unwrap());
+        let fb_align = u64::from_le_bytes(dec_mem[0x40..0x48].try_into().unwrap());
+        assert!(max_fb >= 1920 * 1080 * 3 / 2);
+        assert!(fb_align.is_power_of_two() && fb_align >= 256);
+
+        // 3. CreateDecoder + Reset.
+        let mut dec_h: u64 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceVideodec2",
+                "CNNRoRYd8XI",
+                &[
+                    cfg.as_ptr() as usize as u64,
+                    dec_mem.as_ptr() as usize as u64,
+                    (&mut dec_h as *mut u64) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_ne!(dec_h, 0);
+        assert_eq!(disp.state.videodec2.shared.telemetry().last_codec_type, videodec2::VIDEODEC2_CODEC_AVC);
+        assert_eq!(disp.dispatch_nid("libSceVideodec2", "wJXikG6QFN8", &[dec_h]).value, 0);
+
+        // 4. Decode: prepara PendingBlockingOp fuera del lock y escribe NV12 + OutputInfo + RGBA8.
+        let au = [0x00u8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
+        let mut input_data = [0u64; 6];
+        input_data[0] = 0x30;
+        input_data[1] = au.as_ptr() as usize as u64;
+        input_data[2] = au.len() as u64;
+        input_data[3] = 1000; // pts
+        input_data[4] = 900;  // dts
+        input_data[5] = 0x55AA;
+
+        let mut guest_nv12 = vec![0u8; 4096];
+        let mut fb_desc = [0u64; 4];
+        fb_desc[0] = 0x20;
+        fb_desc[1] = guest_nv12.as_mut_ptr() as usize as u64;
+        fb_desc[2] = guest_nv12.len() as u64;
+
+        let mut out_info = [0u8; 0x50];
+        out_info[0x00..0x08].copy_from_slice(&0x50u64.to_le_bytes());
+
+        let (decode_outcome, pending) = disp.dispatch_nid_deferred(
+            "libSceVideodec2",
+            "852F5+q6+iM",
+            &[
+                dec_h,
+                input_data.as_ptr() as usize as u64,
+                fb_desc.as_ptr() as usize as u64,
+                out_info.as_mut_ptr() as usize as u64,
+            ],
+        );
+        assert_eq!(decode_outcome.value, 0);
+        match pending.expect("PendingBlockingOp::Videodec2Decode") {
+            sync::PendingBlockingOp::Videodec2Decode(job) => assert_eq!(job.execute(), 0),
+            _ => panic!("Se esperaba PendingBlockingOp::Videodec2Decode"),
+        }
+        assert_eq!(out_info[0x08], 1); // isValid == 1
+        assert_eq!(guest_nv12[0], 235); // plano Y escrito en memoria invitada
+        let tel = disp.state.videodec2.shared.telemetry();
+        assert_eq!(tel.frames_decoded, 1);
+        assert_eq!((tel.last_width, tel.last_height), (16, 16));
+        assert!(tel.host_mft_active);
+        let mut snap_rgba = vec![0u8; 16 * 16 * 4];
+        let (seq, sw, sh) = disp
+            .state
+            .videodec2
+            .shared
+            .copy_last_frame_rgba8(&mut snap_rgba, 16, 16)
+            .expect("snapshot RGBA8");
+        assert_eq!((seq, sw, sh), (1, 16, 16));
+        assert_eq!(&snap_rgba[0..4], &[255, 255, 255, 255]);
+
+        // 5. Flush + DeleteDecoder + ReleaseComputeQueue.
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceVideodec2",
+                "l1hXwscLuCY",
+                &[dec_h, fb_desc.as_ptr() as usize as u64, out_info.as_mut_ptr() as usize as u64],
+            )
+            .value,
+            0
+        );
+        if let Some(sync::PendingBlockingOp::Videodec2Decode(job)) = disp.state.pending_blocking_op.take() {
+            assert_eq!(job.execute(), 0);
+        }
+        assert_eq!(disp.dispatch_nid("libSceVideodec2", "jwImxXRGSKA", &[dec_h]).value, 0);
+        assert_eq!(disp.dispatch_nid("libSceVideodec2", "UvtA3FAiF4Y", &[queue_h]).value, 0);
+        assert_eq!(disp.state.videodec2.shared.telemetry().decoders_active, 0);
+
+        // 6. Verificacion directa de matriz BT.709 NV12 -> RGBA8 (negro, blanco y croma).
+        let mut nv12_black = vec![16u8; 4 * 4];
+        nv12_black.extend_from_slice(&[128u8; 4 * 2]);
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        videodec2::nv12_bt709_to_rgba8(&nv12_black, 4, 4, 4, &mut rgba);
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+
+        // Rojo aproximado en BT.709 (Y=63, U=102, V=240 -> R alto, G/B bajos).
+        let mut nv12_red = vec![63u8; 4 * 4];
+        for _ in 0..(4 * 2 / 2) {
+            nv12_red.push(102);
+            nv12_red.push(240);
+        }
+        videodec2::nv12_bt709_to_rgba8(&nv12_red, 4, 4, 4, &mut rgba);
+        assert!(rgba[0] > 220 && rgba[1] < 30 && rgba[2] < 30 && rgba[3] == 255);
     }
 }

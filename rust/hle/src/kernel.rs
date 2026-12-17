@@ -1555,7 +1555,11 @@ pub const KERNEL_ENTRIES: &[HleStubEntry] = &[
         "sceKernelConfiguredFlexibleMemorySize",
         hle_configured_flexible_memory_size,
     ),
-    stub_entry("tU5e3f9gSiU"),
+    implemented_entry(
+        "tU5e3f9gSiU",
+        "sceKernelIsTrinityMode",
+        stub_return_zero,
+    ),
     implemented_entry("pO96TwzOm5E", "sceKernelGetDirectMemorySize", hle_get_direct_memory_size),
     implemented_entry("rTXw65xmLIA", "sceKernelAllocateDirectMemory", hle_allocate_direct_memory),
     stub_entry("NH6xARDOVv8"),

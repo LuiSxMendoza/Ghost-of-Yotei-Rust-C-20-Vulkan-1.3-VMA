@@ -157,6 +157,22 @@ fn hle_sysservice_hide_splash(state: &mut HleRuntimeState, _args: &[u64]) -> u64
     0
 }
 
+/// `libSceSystemService::3RQ5aQfnstU(bool *out_skip_splash)` (verificado en
+/// `eboot.bin` @ `0x14757c2..0x1475884`).
+/// Cuando escribe `1`, la maquina de estados de arranque ejecuta `inc state` y
+/// omite la reproduccion de `v_splash_america.bsf` (p. ej. reanudacion rapida /
+/// Activity Card en PS5). Con `0` sigue la rama de arranque completo (`0x1475846`)
+/// que abre y decodifica el video de intro via `MovieDecoder` y `libSceVideodec2`.
+fn hle_sysservice_query_splash_status(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let out_ptr = args.first().copied().unwrap_or(0);
+    if out_ptr != 0 && crate::guest_heap::ensure_guest_range_writable(out_ptr, 1) {
+        unsafe {
+            std::ptr::write_unaligned(out_ptr as usize as *mut u8, 0u8);
+        }
+    }
+    0
+}
+
 /// `sceSystemServiceGetStatus(SceSystemServiceStatus *status)`:
 /// Rellena la struct con la aplicacion en primer plano y sin eventos pendientes.
 fn hle_sysservice_get_status(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
@@ -561,12 +577,18 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
     entry("libScePad", "rIZnR6eSpvk", "scePadResetOrientation", stub_return_zero),
     entry("libScePad", "W2G-yoyMF5U", "scePadSetVibrationMode", stub_return_zero),
     entry("libScePad", "2JgFB2n9oUM", "scePadSetTriggerEffect", stub_return_zero),
-    // libSceSystemService (7 resueltos)
+    // libSceSystemService (8 resueltos)
     entry(
         "libSceSystemService",
         "Vo5V8KAwCmk",
         "sceSystemServiceHideSplashScreen",
         hle_sysservice_hide_splash,
+    ),
+    entry(
+        "libSceSystemService",
+        "3RQ5aQfnstU",
+        "sceSystemServiceIsSplashScreenHidden",
+        hle_sysservice_query_splash_status,
     ),
     entry(
         "libSceSystemService",

@@ -22,6 +22,7 @@ use crate::guest_heap::GuestAllocator;
 use crate::sync::{PendingBlockingOp, SyncEngine};
 use crate::vfs::ReadOnlyVfs;
 use crate::video_out::VideoOutState;
+use crate::videodec2::Videodec2State;
 
 /// Capacidad por defecto del bufer circular de traza HLE.
 ///
@@ -126,6 +127,8 @@ pub struct HleRuntimeState {
     pub video_out: VideoOutState,
     /// Fase 8: estado real de usuarios, contextos y puertos de `libSceAudioOut2`.
     pub audio_out2: AudioOut2State,
+    /// Fase 10: estado real de `libSceVideodec2` (colas compute, decodificadores H.264/HEVC, snapshots RGBA8).
+    pub videodec2: Videodec2State,
     /// Fase 6: conjunto real de IDs de modulos cargados por `libSceSysmodule`.
     pub loaded_sysmodules: BTreeSet<u32>,
     /// Fase 6: VFS estrictamente de solo lectura (`/app0/` -> `game_root_dir`).
@@ -186,6 +189,7 @@ impl Default for HleRuntimeState {
             agc: AgcState::default(),
             video_out: VideoOutState::default(),
             audio_out2: AudioOut2State::default(),
+            videodec2: Videodec2State::default(),
             loaded_sysmodules: BTreeSet::new(),
             vfs: ReadOnlyVfs::default(),
             common_dialog_initialized: false,
@@ -402,6 +406,7 @@ impl HleDispatcher {
         crate::psml::register(&mut d);
         crate::video_out::register(&mut d);
         crate::audio_out2::register(&mut d);
+        crate::videodec2::register(&mut d);
         crate::rtc::register(&mut d);
         crate::kernel::register(&mut d);
         crate::sysmodule::register(&mut d);
