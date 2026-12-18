@@ -11,12 +11,15 @@
 //! - Tabla DTV por `module_id` sincronizada con `TlsContext` para `__tls_get_addr`.
 //! - Detector de bucles sin progreso para sondas `--boot-probe` acotadas.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::agc::AgcState;
+use crate::ajm::AjmState;
 use crate::audio_out2::AudioOut2State;
 use crate::guest_heap::GuestAllocator;
 use crate::sync::{PendingBlockingOp, SyncEngine};
@@ -40,9 +43,9 @@ pub struct SlotTraceEntry {
     /// Identificador `guest_tid` del hilo invitado que realizo la llamada.
     pub guest_tid: u64,
     pub slot_index: u32,
-    pub module: String,
-    pub nid: String,
-    pub symbol_name: String,
+    pub module: Cow<'static, str>,
+    pub nid: Cow<'static, str>,
+    pub symbol_name: Cow<'static, str>,
     /// Argumentos SysV capturados (RDI, RSI, RDX, RCX, R8, R9).
     pub args6: [u64; 6],
     pub value: u64,
@@ -60,6 +63,22 @@ pub struct NidUsageSummary {
     pub count: u64,
     pub known_in_table: bool,
     pub implemented: bool,
+}
+
+/// Estado de solicitudes AIO de `libkernel` (`id -> estado`).
+#[derive(Debug)]
+pub struct KernelAioState {
+    pub next_id: i32,
+    pub requests: BTreeMap<i32, i32>,
+}
+
+impl Default for KernelAioState {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            requests: BTreeMap::new(),
+        }
+    }
 }
 
 /// Estado runtime compartido entre todos los handlers HLE.
@@ -82,7 +101,7 @@ pub struct HleRuntimeState {
     /// Fase 9: `true` si la sonda alcanzo `target_flips`.
     pub target_flips_reached: bool,
     /// Traza circular acotada de los ultimos despachos por slot (`(slot_index, modulo, nid, valor)`).
-    pub slot_trace: VecDeque<(u32, String, String, u64)>,
+    pub slot_trace: VecDeque<(u32, Cow<'static, str>, Cow<'static, str>, u64)>,
     /// Bufer circular (ring buffer) con las ultimas N llamadas detalladas antes de detenerse.
     /// Al alcanzar `max_trace_entries`, `pop_front()` descarta la entrada mas antigua para
     /// garantizar visibilidad forense inmediata de la ventana previa a cualquier fallo.
@@ -127,6 +146,10 @@ pub struct HleRuntimeState {
     pub video_out: VideoOutState,
     /// Fase 8: estado real de usuarios, contextos y puertos de `libSceAudioOut2`.
     pub audio_out2: AudioOut2State,
+    /// Fase 11: estado real de `libSceAjm` (instancias y lotes de decodificacion de audio).
+    pub ajm: AjmState,
+    /// Fase 11: solicitudes AIO de `libkernel` (`sceKernelAio*`, drenaje SCREAM).
+    pub aio: KernelAioState,
     /// Fase 10: estado real de `libSceVideodec2` (colas compute, decodificadores H.264/HEVC, snapshots RGBA8).
     pub videodec2: Videodec2State,
     /// Fase 6: conjunto real de IDs de modulos cargados por `libSceSysmodule`.
@@ -189,6 +212,8 @@ impl Default for HleRuntimeState {
             agc: AgcState::default(),
             video_out: VideoOutState::default(),
             audio_out2: AudioOut2State::default(),
+            ajm: AjmState::default(),
+            aio: KernelAioState::default(),
             videodec2: Videodec2State::default(),
             loaded_sysmodules: BTreeSet::new(),
             vfs: ReadOnlyVfs::default(),
@@ -296,6 +321,7 @@ impl HleRuntimeState {
     /// Reinicia contadores de sonda y traza sin destruir el heap ni la DTV.
     pub fn reset_probe_counters(&mut self) {
         self.hle_call_limit_reached = false;
+        self.sync.hle_limit_reached.store(false, Ordering::Release);
         self.loop_detected = false;
         self.timeout_reached = false;
         self.target_flips_reached = false;
@@ -372,17 +398,19 @@ pub struct DispatchOutcome {
     pub used_fallback: bool,
     pub is_implemented: bool,
     pub symbol_name: &'static str,
+    pub module_static: Option<&'static str>,
+    pub nid_static: Option<&'static str>,
 }
 
 /// Registro central y despachador HLE por `(modulo, nid)`.
 #[derive(Debug, Default)]
 pub struct HleDispatcher {
-    /// Mapa `modulo -> (nid_11_chars -> HleStubEntry)`.
-    tables: BTreeMap<String, BTreeMap<String, HleStubEntry>>,
+    /// Mapa `modulo -> (nid_11_chars -> HleStubEntry)` con claves `&'static str` (0 allocs en lookup).
+    tables: BTreeMap<&'static str, BTreeMap<&'static str, HleStubEntry>>,
     /// Conteo acumulado global de llamadas por `(modulo, nid)` (nunca se pierde al rotar el ring buffer).
-    call_counts: BTreeMap<(String, String), u64>,
+    call_counts: BTreeMap<(Cow<'static, str>, Cow<'static, str>), u64>,
     /// Conteo de llamadas de la ventana de sonda actual para histograma especifico del arranque.
-    probe_call_counts: BTreeMap<(String, String), u64>,
+    probe_call_counts: BTreeMap<(Cow<'static, str>, Cow<'static, str>), u64>,
     /// Total de despachos realizados por `dispatch_nid`.
     total_dispatches: u64,
     /// Despachos realizados en la sonda actual (reiniciable con `reset_probe_window`).
@@ -406,6 +434,7 @@ impl HleDispatcher {
         crate::psml::register(&mut d);
         crate::video_out::register(&mut d);
         crate::audio_out2::register(&mut d);
+        crate::ajm::register(&mut d);
         crate::videodec2::register(&mut d);
         crate::rtc::register(&mut d);
         crate::kernel::register(&mut d);
@@ -418,9 +447,9 @@ impl HleDispatcher {
 
     /// Registra una entrada `HleStubEntry` (si se repite `(modulo, nid)`, la mas reciente prevalece).
     pub fn register_entry(&mut self, entry: HleStubEntry) {
-        let nid = normalize_nid(entry.nid).to_owned();
+        let nid = normalize_nid(entry.nid);
         self.tables
-            .entry(entry.module.to_owned())
+            .entry(entry.module)
             .or_default()
             .insert(nid, entry);
     }
@@ -474,9 +503,10 @@ impl HleDispatcher {
         self.tables.get(module).map(BTreeMap::len).unwrap_or(0)
     }
 
-    /// Total de llamadas despachadas por `dispatch_nid`.
+    /// Total de llamadas despachadas por `dispatch_nid` (incluyendo el fast-path lock-free).
     pub fn total_dispatches(&self) -> u64 {
         self.total_dispatches
+            .saturating_add(self.state.sync.fast_dispatches_total.load(Ordering::Relaxed))
     }
 
     /// Numero de llamadas unicas `(modulo, nid)` invocadas hasta ahora.
@@ -495,6 +525,7 @@ impl HleDispatcher {
         self.probe_dispatches = 0;
         self.probe_call_counts.clear();
         self.state.max_hle_calls = max_calls;
+        self.state.sync.set_fast_path_allowed(max_calls == 0);
         self.state.reset_probe_counters();
     }
 
@@ -534,10 +565,10 @@ impl HleDispatcher {
         let mut items: Vec<NidUsageSummary> = source
             .iter()
             .map(|((module, nid), &count)| {
-                if let Some(entry) = self.lookup(module, nid) {
+                if let Some(entry) = self.lookup(module.as_ref(), nid.as_ref()) {
                     NidUsageSummary {
-                        module: module.clone(),
-                        nid: nid.clone(),
+                        module: module.as_ref().to_owned(),
+                        nid: nid.as_ref().to_owned(),
                         symbol_name: entry.symbol_name.to_owned(),
                         count,
                         known_in_table: true,
@@ -545,8 +576,8 @@ impl HleDispatcher {
                     }
                 } else {
                     NidUsageSummary {
-                        module: module.clone(),
-                        nid: nid.clone(),
+                        module: module.as_ref().to_owned(),
+                        nid: nid.as_ref().to_owned(),
                         symbol_name: String::new(),
                         count,
                         known_in_table: false,
@@ -567,8 +598,15 @@ impl HleDispatcher {
     /// Llamadas recibidas por un `(modulo, nid)` concreto.
     pub fn call_count(&self, module: &str, nid_or_full: &str) -> u64 {
         let nid = normalize_nid(nid_or_full);
+        if let Some(entry) = self.tables.get(module).and_then(|m| m.get(nid)) {
+            let key = (
+                Cow::Borrowed(entry.module),
+                Cow::Borrowed(normalize_nid(entry.nid)),
+            );
+            return self.call_counts.get(&key).copied().unwrap_or(0);
+        }
         self.call_counts
-            .get(&(module.to_owned(), nid.to_owned()))
+            .get(&(Cow::Owned(module.to_owned()), Cow::Owned(nid.to_owned())))
             .copied()
             .unwrap_or(0)
     }
@@ -582,28 +620,32 @@ impl HleDispatcher {
         nid_or_full: &str,
         args: &[u64],
     ) -> (DispatchOutcome, Option<PendingBlockingOp>) {
-        let nid = normalize_nid(nid_or_full).to_owned();
+        let nid_slice = normalize_nid(nid_or_full);
         let tid = self.state.current_guest_tid();
         self.total_dispatches = self.total_dispatches.saturating_add(1);
         self.probe_dispatches = self.probe_dispatches.saturating_add(1);
         *self.state.per_thread_dispatches.entry(tid).or_insert(0) += 1;
-        *self
-            .call_counts
-            .entry((module.to_owned(), nid.clone()))
-            .or_insert(0) += 1;
-        *self
-            .probe_call_counts
-            .entry((module.to_owned(), nid.clone()))
-            .or_insert(0) += 1;
 
         self.state.pending_blocking_op = None;
 
-        if let Some(entry) = self.tables.get(module).and_then(|m| m.get(&nid)).copied() {
+        if let Some(entry) = self.tables.get(module).and_then(|m| m.get(nid_slice)).copied() {
+            let mod_static = entry.module;
+            let nid_static = normalize_nid(entry.nid);
+            // Camino caliente sin asignaciones heap: `Cow::Borrowed` sobre `&'static str`.
+            *self
+                .call_counts
+                .entry((Cow::Borrowed(mod_static), Cow::Borrowed(nid_static)))
+                .or_insert(0) += 1;
+            *self
+                .probe_call_counts
+                .entry((Cow::Borrowed(mod_static), Cow::Borrowed(nid_static)))
+                .or_insert(0) += 1;
+
             if !entry.implemented {
                 let rec = self
                     .state
                     .unimplemented_calls
-                    .entry((module.to_owned(), nid.clone()))
+                    .entry((mod_static.to_owned(), nid_static.to_owned()))
                     .or_insert_with(|| (0, true, entry.symbol_name.to_owned()));
                 rec.0 = rec.0.saturating_add(1);
             }
@@ -615,24 +657,38 @@ impl HleDispatcher {
                     used_fallback: false,
                     is_implemented: entry.implemented,
                     symbol_name: entry.symbol_name,
+                    module_static: Some(mod_static),
+                    nid_static: Some(nid_static),
                 },
                 pending,
             )
         } else {
+            let mod_owned = module.to_owned();
+            let nid_owned = nid_slice.to_owned();
+            *self
+                .call_counts
+                .entry((Cow::Owned(mod_owned.clone()), Cow::Owned(nid_owned.clone())))
+                .or_insert(0) += 1;
+            *self
+                .probe_call_counts
+                .entry((Cow::Owned(mod_owned.clone()), Cow::Owned(nid_owned.clone())))
+                .or_insert(0) += 1;
             self.state.fallback_dispatches = self.state.fallback_dispatches.saturating_add(1);
             let rec = self
                 .state
                 .unimplemented_calls
-                .entry((module.to_owned(), nid.clone()))
+                .entry((mod_owned.clone(), nid_owned.clone()))
                 .or_insert_with(|| (0, false, String::new()));
             rec.0 = rec.0.saturating_add(1);
-            self.state.last_fallback = Some((module.to_owned(), nid));
+            self.state.last_fallback = Some((mod_owned, nid_owned));
             (
                 DispatchOutcome {
                     value: 0,
                     used_fallback: true,
                     is_implemented: false,
                     symbol_name: "",
+                    module_static: None,
+                    nid_static: None,
                 },
                 None,
             )
@@ -691,6 +747,7 @@ impl HleDispatcher {
             }
             if entry.1 >= 64 {
                 self.state.hle_call_limit_reached = true;
+                self.state.sync.hle_limit_reached.store(true, Ordering::Release);
                 self.state.loop_detected = true;
                 self.state.sync.request_stop();
             }
@@ -703,9 +760,17 @@ impl HleDispatcher {
         {
             self.state.target_flips_reached = true;
             self.state.hle_call_limit_reached = true;
+            self.state.sync.hle_limit_reached.store(true, Ordering::Release);
             self.state.sync.request_stop();
         }
-        let nid = normalize_nid(nid_or_full).to_owned();
+        let mod_cow = match outcome.module_static {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(module.to_owned()),
+        };
+        let nid_cow = match outcome.nid_static {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(normalize_nid(nid_or_full).to_owned()),
+        };
         let mut args6 = [0u64; 6];
         for (i, slot) in args6.iter_mut().enumerate() {
             *slot = args.get(i).copied().unwrap_or(0);
@@ -714,9 +779,9 @@ impl HleDispatcher {
             call_seq: 0,
             guest_tid,
             slot_index,
-            module: module.to_owned(),
-            nid,
-            symbol_name: outcome.symbol_name.to_owned(),
+            module: mod_cow,
+            nid: nid_cow,
+            symbol_name: Cow::Borrowed(outcome.symbol_name),
             args6,
             value: outcome.value,
             used_fallback: outcome.used_fallback,
@@ -746,6 +811,7 @@ impl HleDispatcher {
                 .unwrap_or(false);
         if stop_hit || limit_hit || loop_hit || flips_hit {
             self.state.hle_call_limit_reached = true;
+            self.state.sync.hle_limit_reached.store(true, Ordering::Release);
             if flips_hit {
                 self.state.target_flips_reached = true;
             }
@@ -756,11 +822,20 @@ impl HleDispatcher {
                 self.state.timeout_reached = true;
             }
             self.state.sync.request_stop();
-            let nid = normalize_nid(nid_or_full).to_owned();
-            let sym_name = self
-                .lookup(module, &nid)
-                .map(|e| e.symbol_name.to_owned())
-                .unwrap_or_default();
+            let nid_slice = normalize_nid(nid_or_full);
+            let (mod_cow, nid_cow, sym_cow) = if let Some(entry) = self.lookup(module, nid_slice) {
+                (
+                    Cow::Borrowed(entry.module),
+                    Cow::Borrowed(normalize_nid(entry.nid)),
+                    Cow::Borrowed(entry.symbol_name),
+                )
+            } else {
+                (
+                    Cow::Owned(module.to_owned()),
+                    Cow::Owned(nid_slice.to_owned()),
+                    Cow::Borrowed(""),
+                )
+            };
             let mut args6 = [0u64; 6];
             for (i, slot) in args6.iter_mut().enumerate() {
                 *slot = args.get(i).copied().unwrap_or(0);
@@ -769,9 +844,9 @@ impl HleDispatcher {
                 call_seq: 0,
                 guest_tid,
                 slot_index,
-                module: module.to_owned(),
-                nid,
-                symbol_name: sym_name,
+                module: mod_cow,
+                nid: nid_cow,
+                symbol_name: sym_cow,
                 args6,
                 value: 0,
                 used_fallback: true,
@@ -782,6 +857,8 @@ impl HleDispatcher {
                 used_fallback: true,
                 is_implemented: false,
                 symbol_name: "",
+                module_static: None,
+                nid_static: None,
             });
         }
         None
@@ -816,6 +893,92 @@ impl HleDispatcher {
         outcome
     }
 
+    /// Camino rapido sin `Mutex<HleDispatcher>` para los NIDs de mayor frecuencia (~70% de los
+    /// despachos en ejecucion continua con `--threads` y `max_hle_calls == 0`):
+    /// `scePthreadMutexLock`/`Trylock`/`Unlock`, `sceKernelReadTsc`, `sceKernelGetTscFrequency`,
+    /// `scePthreadSelf` y `scePthreadGetthreadid`.
+    ///
+    /// Evita que hilos ruidosos (`ScreamWorker1/2`) serialicen contra el hilo principal o
+    /// `MovieDecoder`. Si `should_stop()` esta activo o `max_hle_calls > 0`, devuelve `None`
+    /// para continuar por `dispatch_slot_concurrent` con trazabilidad y parada determinista.
+    pub fn try_fast_path_concurrent(
+        sync: &SyncEngine,
+        module: &str,
+        nid_or_full: &str,
+        args: &[u64],
+    ) -> Option<u64> {
+        if !sync.fast_path_allowed() || sync.should_stop() {
+            return None;
+        }
+        if !matches!(module, "libkernel" | "libkernel_sys" | "libkernel_web" | "libc") {
+            return None;
+        }
+        const MAIN_TID_FALLBACK: u64 = 0x5053_3500_0000_0001;
+        let nid = normalize_nid(nid_or_full);
+        let value = match nid {
+            // `scePthreadMutexLock` / `pthread_mutex_lock`
+            "9UK1vLZQft4" | "7H0iTOciTLo" => {
+                let key = crate::sync::resolve_sync_object_key(args.first().copied().unwrap_or(0));
+                if key == 0 {
+                    crate::sync::SCE_KERNEL_ERROR_EINVAL
+                } else {
+                    let tid = sync.current_guest_tid(MAIN_TID_FALLBACK);
+                    let mutex = sync.get_or_create_mutex(key);
+                    let rc = if mutex.try_lock(tid) == crate::sync::SCE_OK {
+                        crate::sync::SCE_OK
+                    } else {
+                        mutex.lock(tid, sync, None)
+                    };
+                    if rc == crate::sync::SCE_OK {
+                        sync.mutex_locks_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                    rc
+                }
+            }
+            // `scePthreadMutexUnlock` / `pthread_mutex_unlock`
+            "tn3VlD0hG60" | "2Z+PpY6CaJg" => {
+                let key = crate::sync::resolve_sync_object_key(args.first().copied().unwrap_or(0));
+                if key == 0 {
+                    crate::sync::SCE_KERNEL_ERROR_EINVAL
+                } else {
+                    let tid = sync.current_guest_tid(MAIN_TID_FALLBACK);
+                    let mutex = sync.get_or_create_mutex(key);
+                    mutex.unlock(tid)
+                }
+            }
+            // `scePthreadMutexTrylock` / `pthread_mutex_trylock`
+            "upoVrzMHFeE" | "K-jXhbt2gn4" => {
+                let key = crate::sync::resolve_sync_object_key(args.first().copied().unwrap_or(0));
+                if key == 0 {
+                    crate::sync::SCE_KERNEL_ERROR_EINVAL
+                } else {
+                    let tid = sync.current_guest_tid(MAIN_TID_FALLBACK);
+                    let mutex = sync.get_or_create_mutex(key);
+                    let rc = mutex.try_lock(tid);
+                    if rc == crate::sync::SCE_OK {
+                        sync.mutex_locks_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                    rc
+                }
+            }
+            // `sceKernelReadTsc` (~3.5 GHz monotono)
+            "-2IRUCO--PM" => sync.elapsed_micros().saturating_mul(3_500),
+            // `sceKernelGetTscFrequency`
+            "1j3S3n-tTW4" => 3_500_000_000u64,
+            // `scePthreadSelf`
+            "aI+OeCz8xrQ" => sync.current_guest_tid(MAIN_TID_FALLBACK),
+            // `scePthreadGetthreadid`
+            "EI-5-jlq2dE" => {
+                let tid = sync.current_guest_tid(MAIN_TID_FALLBACK);
+                let low = (tid & 0x7FFF_FFFF) as u32;
+                u64::from(if low == 0 { 1 } else { low })
+            }
+            _ => return None,
+        };
+        sync.fast_dispatches_total.fetch_add(1, Ordering::Relaxed);
+        Some(value)
+    }
+
     /// Despacha una llamada HLE de forma 100% segura para multiples hilos invitados.
     ///
     /// Regla clave anti-deadlock (Fase 7):
@@ -831,6 +994,9 @@ impl HleDispatcher {
         nid_or_full: &str,
         args: &[u64],
     ) -> DispatchOutcome {
+        // Camino rapido sin doble adquisicion de `Mutex<HleDispatcher>`: si el handler no encola
+        // una `PendingBlockingOp`, registramos la finalizacion en el mismo lock reduciendo a la
+        // mitad la contencion entre los 36 hilos invitados.
         let (guest_tid, mut outcome, pending) = {
             let mut disp = dispatcher_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let guest_tid = disp.state.current_guest_tid();
@@ -840,10 +1006,21 @@ impl HleDispatcher {
                 return blocked;
             }
             let (outcome, pending) = disp.dispatch_nid_deferred(module, nid_or_full, args);
+            if pending.is_none() {
+                disp.record_slot_completion(
+                    guest_tid,
+                    slot_index,
+                    module,
+                    nid_or_full,
+                    args,
+                    &outcome,
+                    false,
+                );
+                return outcome;
+            }
             (guest_tid, outcome, pending)
         }; // <-- Lock de HleDispatcher liberado aqui antes de cualquier espera bloqueante.
 
-        let was_blocking = pending.is_some();
         if let Some(op) = pending {
             outcome.value = op.execute();
         }
@@ -856,7 +1033,7 @@ impl HleDispatcher {
             nid_or_full,
             args,
             &outcome,
-            was_blocking,
+            true,
         );
         outcome
     }

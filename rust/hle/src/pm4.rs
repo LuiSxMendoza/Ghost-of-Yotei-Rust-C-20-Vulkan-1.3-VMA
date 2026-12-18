@@ -69,7 +69,12 @@ pub const IT_LOAD_UCONFIG_REG: u8 = 0x5E;
 pub const IT_LOAD_SH_REG: u8 = 0x5F;
 pub const IT_LOAD_CONFIG_REG: u8 = 0x60;
 pub const IT_LOAD_CONTEXT_REG: u8 = 0x61;
-pub const IT_LOAD_CONTEXT_REG_INDEX: u8 = 0x63;
+// En RDNA2 / GFX10.3 (PS5 / libSceAgc.sprx):
+//   0x63 = LOAD_SH_REG_INDEX (`PM4_SH_REG_BASE = 0x2C00`, programas VS/PS/CS)
+//   0x64 = LOAD_UCONFIG_REG_INDEX (`PM4_UCONFIG_REG_BASE = 0xC000`)
+//   0x9F = LOAD_CONTEXT_REG_INDEX (`PM4_CONTEXT_REG_BASE = 0xA000`, CB/VP/SC)
+pub const IT_LOAD_SH_REG_INDEX: u8 = 0x63;
+pub const IT_LOAD_UCONFIG_REG_INDEX: u8 = 0x64;
 pub const IT_SET_CONFIG_REG: u8 = 0x68;
 pub const IT_SET_CONTEXT_REG: u8 = 0x69;
 pub const IT_SET_SH_REG: u8 = 0x76;
@@ -78,7 +83,7 @@ pub const IT_SET_QUEUE_REG: u8 = 0x78;
 pub const IT_SET_UCONFIG_REG: u8 = 0x79;
 pub const IT_SET_SH_REG_INDEX: u8 = 0x7A;
 pub const IT_WAIT_REG_MEM64: u8 = 0x93;
-pub const IT_LOAD_SH_REG_INDEX: u8 = 0x9F;
+pub const IT_LOAD_CONTEXT_REG_INDEX: u8 = 0x9F;
 pub const IT_SET_CONTEXT_REG_INDEX: u8 = 0xA0;
 
 // --- Bases de espacio de registros RDNA2 / GFX10.3 ---
@@ -89,6 +94,21 @@ pub const PM4_UCONFIG_REG_BASE: u32 = 0xC000;
 
 // --- Offsets de registros GFX10.3 (RDNA2) para reconstruccion de estado ---
 // Render Target 0 (CB_COLOR0_* en espacio CONTEXT):
+// Offsets PS5 Oberon verificados en traza PM4 real (`[PM4-CX]`):
+//   CB0_BASE = 0xA04B, CB1_BASE = 0xA05A (stride 0x0F), CB2_BASE = 0xA069
+//   SCISSOR/VP BR = 0xA02F / 0xA034 / 0xA039 (`0x0870_0F00` = 3840x2160)
+//   DB_Z / HTILE = 0xA027 / 0xA028 / 0xA031
+// Se conservan ademas los offsets GFX10.3 estandar como respaldo para tests y otras colas.
+pub const REG_CB_COLOR0_BASE_OBERON: u32 = 0xA04B;
+pub const REG_CB_COLOR1_BASE_OBERON: u32 = 0xA05A;
+pub const REG_CB_COLOR2_BASE_OBERON: u32 = 0xA069;
+pub const REG_PA_SC_VPORT_SCISSOR_0_BR_OBERON: u32 = 0xA02F;
+pub const REG_PA_SC_GENERIC_SCISSOR_BR_OBERON: u32 = 0xA034;
+pub const REG_PA_SC_SCREEN_SCISSOR_BR_OBERON: u32 = 0xA039;
+pub const REG_DB_Z_READ_BASE_OBERON: u32 = 0xA027;
+pub const REG_DB_Z_WRITE_BASE_OBERON: u32 = 0xA028;
+pub const REG_DB_HTILE_BASE_OBERON: u32 = 0xA031;
+
 pub const REG_PA_SC_SCREEN_SCISSOR_TL: u32 = 0xA00C;
 pub const REG_PA_SC_SCREEN_SCISSOR_BR: u32 = 0xA00D;
 pub const REG_PA_SC_GENERIC_SCISSOR_BR: u32 = 0xA091;
@@ -109,23 +129,29 @@ pub const REG_DB_Z_READ_BASE_EXT: u32 = 0xA01A;
 pub const REG_DB_Z_WRITE_BASE_EXT: u32 = 0xA01C;
 pub const REG_VGT_PRIMITIVE_TYPE: u32 = 0xC242;
 
-// Programas de shader en espacio SH (en RDNA2 las direcciones de programa estan alineadas a 256 B):
-pub const REG_SPI_SHADER_PGM_LO_PS: u32 = 0x2C08;
-pub const REG_SPI_SHADER_PGM_HI_PS: u32 = 0x2C09;
-pub const REG_SPI_SHADER_PGM_LO_VS: u32 = 0x2C48;
-pub const REG_SPI_SHADER_PGM_HI_VS: u32 = 0x2C49;
-pub const REG_SPI_SHADER_PGM_LO_GS: u32 = 0x2C88;
-pub const REG_SPI_SHADER_PGM_HI_GS: u32 = 0x2C89;
-pub const REG_SPI_SHADER_PGM_LO_ES: u32 = 0x2CC8;
-pub const REG_SPI_SHADER_PGM_HI_ES: u32 = 0x2CC9;
-pub const REG_SPI_SHADER_PGM_LO_HS: u32 = 0x2D08;
-pub const REG_SPI_SHADER_PGM_HI_HS: u32 = 0x2D09;
+// Programas de shader en espacio SH (offsets reales AMD RDNA2 / GFX10.3 verificados en
+// `libSceAgc.sprx`; las direcciones de programa estan alineadas a 256 B, `addr >> 8`):
+//   VS: 0x2C08/0x2C09 (off SH 0x008), HS: 0x2C88/0x2C89 (off 0x088),
+//   PS: 0x2CC8/0x2CC9 (off 0x0C8), ES: 0x2D08/0x2D09 (off 0x108),
+//   GS: 0x2D48/0x2D49 (off 0x148), CS: 0x2E0C/0x2E0D (off 0x20C).
+pub const REG_SPI_SHADER_PGM_LO_VS: u32 = 0x2C08;
+pub const REG_SPI_SHADER_PGM_HI_VS: u32 = 0x2C09;
+pub const REG_SPI_SHADER_PGM_LO_HS: u32 = 0x2C88;
+pub const REG_SPI_SHADER_PGM_HI_HS: u32 = 0x2C89;
+pub const REG_SPI_SHADER_PGM_LO_PS: u32 = 0x2CC8;
+pub const REG_SPI_SHADER_PGM_HI_PS: u32 = 0x2CC9;
+pub const REG_SPI_SHADER_PGM_LO_ES: u32 = 0x2D08;
+pub const REG_SPI_SHADER_PGM_HI_ES: u32 = 0x2D09;
+pub const REG_SPI_SHADER_PGM_LO_GS: u32 = 0x2D48;
+pub const REG_SPI_SHADER_PGM_HI_GS: u32 = 0x2D49;
 pub const REG_SPI_SHADER_PGM_LO_LS: u32 = 0x2D48;
 pub const REG_SPI_SHADER_PGM_HI_LS: u32 = 0x2D49;
-pub const REG_COMPUTE_PGM_LO: u32 = 0x2E00;
-pub const REG_COMPUTE_PGM_HI: u32 = 0x2E01;
-pub const REG_COMPUTE_PGM_LO_ALT: u32 = 0x2E03;
-pub const REG_COMPUTE_PGM_HI_ALT: u32 = 0x2E04;
+pub const REG_COMPUTE_PGM_LO: u32 = 0x2E0C;
+pub const REG_COMPUTE_PGM_HI: u32 = 0x2E0D;
+pub const REG_COMPUTE_PGM_LO_ALT: u32 = 0x2E00;
+pub const REG_COMPUTE_PGM_HI_ALT: u32 = 0x2E01;
+pub const REG_COMPUTE_PGM_LO_ALT2: u32 = 0x2E03;
+pub const REG_COMPUTE_PGM_HI_ALT2: u32 = 0x2E04;
 pub const REG_COMPUTE_NUM_THREAD_X: u32 = 0x2E07;
 pub const REG_COMPUTE_NUM_THREAD_Y: u32 = 0x2E08;
 pub const REG_COMPUTE_NUM_THREAD_Z: u32 = 0x2E09;
@@ -183,6 +209,7 @@ pub fn pm4_opcode_name(opcode: u8) -> &'static str {
         IT_LOAD_CONFIG_REG => "LOAD_CONFIG_REG",
         IT_LOAD_CONTEXT_REG => "LOAD_CONTEXT_REG",
         IT_LOAD_CONTEXT_REG_INDEX => "LOAD_CONTEXT_REG_INDEX",
+        IT_LOAD_UCONFIG_REG_INDEX => "LOAD_UCONFIG_REG_INDEX",
         IT_SET_CONFIG_REG => "SET_CONFIG_REG",
         IT_SET_CONTEXT_REG => "SET_CONTEXT_REG",
         IT_SET_SH_REG => "SET_SH_REG",
@@ -270,8 +297,14 @@ impl Pm4QueueState {
         }
     }
 
-    /// Reconstruye la direccion base de `CB_COLOR0` (`BASE` + `BASE_EXT`).
+    /// Reconstruye la direccion base de `CB_COLOR0` priorizando el offset PS5 Oberon
+    /// (`0xA04B`, direccion 40-bit en unidades de 256 B) con respaldo GFX10.3 (`0xA318` + `0xA394`).
     pub fn cb0_base_addr(&self) -> u64 {
+        if let Some(&lo_oberon) = self.context_regs.get(&REG_CB_COLOR0_BASE_OBERON) {
+            if lo_oberon != 0 {
+                return combine_shifted_addr_256(lo_oberon, 0);
+            }
+        }
         let Some(&lo) = self.context_regs.get(&REG_CB_COLOR0_BASE) else {
             return 0;
         };
@@ -286,7 +319,36 @@ impl Pm4QueueState {
         combine_shifted_addr_256(lo, hi)
     }
 
-    /// Reconstruye dimensiones `(width, height)` activas desde `CB_COLOR0_ATTRIB2` o scissor.
+    /// Reconstruye la direccion base de Depth Buffer (`DB_Z`) priorizando offsets PS5 Oberon
+    /// (`0xA028`/`0xA027`/`0xA031`) con respaldo GFX10.3 (`0xA012`/`0xA010`).
+    pub fn db_z_base_addr(&self) -> u64 {
+        for &reg in &[
+            REG_DB_Z_WRITE_BASE_OBERON,
+            REG_DB_Z_READ_BASE_OBERON,
+            REG_DB_HTILE_BASE_OBERON,
+        ] {
+            if let Some(&lo) = self.context_regs.get(&reg) {
+                if lo != 0 {
+                    return combine_shifted_addr_256(lo, 0);
+                }
+            }
+        }
+        for &(lo_reg, hi_reg) in &[
+            (REG_DB_Z_WRITE_BASE, REG_DB_Z_WRITE_BASE_EXT),
+            (REG_DB_Z_READ_BASE, REG_DB_Z_READ_BASE_EXT),
+        ] {
+            if let Some(&lo) = self.context_regs.get(&lo_reg) {
+                if lo != 0 {
+                    let hi = self.context_regs.get(&hi_reg).copied().unwrap_or(0);
+                    return combine_shifted_addr_256(lo, hi);
+                }
+            }
+        }
+        0
+    }
+
+    /// Reconstruye dimensiones `(width, height)` activas desde `CB_COLOR0_ATTRIB2` o scissor
+    /// (priorizando offsets PS5 Oberon `0xA02F`/`0xA034`/`0xA039` y respaldo GFX10.3).
     pub fn cb0_dimensions(&self) -> (u32, u32) {
         // En GFX10+, `CB_COLOR0_ATTRIB2` codifica `MIP0_HEIGHT[27:14]` y `MIP0_WIDTH[13:0]` (menos 1).
         if let Some(&attr2) = self.context_regs.get(&REG_CB_COLOR0_ATTRIB2) {
@@ -296,8 +358,11 @@ impl Pm4QueueState {
                 return (w, h);
             }
         }
-        // Fallback: `PA_SC_SCREEN_SCISSOR_BR` o `PA_SC_VPORT_SCISSOR_0_BR` (`BR_Y[30:16]`, `BR_X[14:0]`).
+        // Scissor/viewport `BR_Y[30:16]`, `BR_X[14:0]` en PS5 Oberon y GFX10.3.
         for &reg in &[
+            REG_PA_SC_VPORT_SCISSOR_0_BR_OBERON,
+            REG_PA_SC_GENERIC_SCISSOR_BR_OBERON,
+            REG_PA_SC_SCREEN_SCISSOR_BR_OBERON,
             REG_PA_SC_VPORT_SCISSOR_0_BR,
             REG_PA_SC_GENERIC_SCISSOR_BR,
             REG_PA_SC_SCREEN_SCISSOR_BR,
@@ -344,9 +409,13 @@ impl Pm4QueueState {
     pub fn cs_pgm(&self) -> u64 {
         let primary = self.shader_pgm_addr(REG_COMPUTE_PGM_LO, REG_COMPUTE_PGM_HI);
         if primary != 0 {
-            primary
+            return primary;
+        }
+        let alt = self.shader_pgm_addr(REG_COMPUTE_PGM_LO_ALT, REG_COMPUTE_PGM_HI_ALT);
+        if alt != 0 {
+            alt
         } else {
-            self.shader_pgm_addr(REG_COMPUTE_PGM_LO_ALT, REG_COMPUTE_PGM_HI_ALT)
+            self.shader_pgm_addr(REG_COMPUTE_PGM_LO_ALT2, REG_COMPUTE_PGM_HI_ALT2)
         }
     }
 
@@ -372,6 +441,14 @@ pub struct Pm4SubmitSummary {
     pub eop_interrupts: u32,
 }
 
+/// Espacio de registros RDNA2 destino para `LOAD_*_REG_INDEX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pm4RegSpace {
+    Context,
+    Sh,
+    UConfig,
+}
+
 /// Maquina de estados y telemetria PM4 global compartida por DCB y ACB dentro de `AgcState`.
 #[derive(Debug, Default)]
 pub struct Pm4Tracker {
@@ -393,6 +470,11 @@ pub struct Pm4Tracker {
     pub copy_data_pkts: u64,
     pub dma_fill_pkts: u64,
     pub dma_copy_pkts: u64,
+    pub cond_exec_pkts: u64,
+    pub cond_exec_skipped: u64,
+    pub event_write_pkts: u64,
+    pub acquire_mem_pkts: u64,
+    pub context_control_pkts: u64,
     pub draw_count: u64,
     pub dispatch_count: u64,
     pub matched_shader_draws: u64,
@@ -567,6 +649,33 @@ impl Pm4Tracker {
                     }
                     *self.opcode_histogram.entry(opcode).or_insert(0) += 1;
 
+                    // Evaluacion de `IT_COND_EXEC (0x22)` en RDNA2:
+                    // payload = [addr_lo, addr_hi, reserved, exec_count].
+                    // Si el dword condicional en memoria invitada vale 0, se omiten los
+                    // `exec_count` dwords siguientes del mismo stream de comandos; si la lectura
+                    // no es segura, ejecutamos el bloque para no perder draws ni sincronizacion.
+                    if opcode == IT_COND_EXEC && payload.len() >= 4 {
+                        self.cond_exec_pkts = self.cond_exec_pkts.saturating_add(1);
+                        let cond_addr =
+                            (u64::from(payload[1]) << 32) | (u64::from(payload[0]) & !3u64);
+                        let exec_count = (payload[3] & 0x3FFF) as usize;
+                        let skip_block = if cond_addr >= 0x10000
+                            && ensure_guest_range_readable(cond_addr, 4)
+                        {
+                            unsafe {
+                                std::ptr::read_unaligned(cond_addr as usize as *const u32) == 0
+                            }
+                        } else {
+                            false
+                        };
+                        idx += total_dwords;
+                        if skip_block {
+                            self.cond_exec_skipped = self.cond_exec_skipped.saturating_add(1);
+                            idx = idx.saturating_add(exec_count).min(len);
+                        }
+                        continue;
+                    }
+
                     self.execute_type3(
                         hdr,
                         opcode,
@@ -689,11 +798,24 @@ impl Pm4Tracker {
             }
             IT_LOAD_CONTEXT_REG_INDEX => {
                 self.set_context_reg_pkts = self.set_context_reg_pkts.saturating_add(1);
-                self.apply_load_reg_index(payload, is_async_compute, true);
+                self.apply_load_reg_index(payload, is_async_compute, Pm4RegSpace::Context);
+            }
+            IT_LOAD_UCONFIG_REG_INDEX => {
+                self.set_uconfig_reg_pkts = self.set_uconfig_reg_pkts.saturating_add(1);
+                self.apply_load_reg_index(payload, is_async_compute, Pm4RegSpace::UConfig);
             }
             IT_LOAD_SH_REG_INDEX => {
                 self.set_sh_reg_pkts = self.set_sh_reg_pkts.saturating_add(1);
-                self.apply_load_reg_index(payload, is_async_compute, false);
+                self.apply_load_reg_index(payload, is_async_compute, Pm4RegSpace::Sh);
+            }
+            IT_CONTEXT_CONTROL => {
+                self.context_control_pkts = self.context_control_pkts.saturating_add(1);
+            }
+            IT_EVENT_WRITE => {
+                self.event_write_pkts = self.event_write_pkts.saturating_add(1);
+            }
+            IT_ACQUIRE_MEM => {
+                self.acquire_mem_pkts = self.acquire_mem_pkts.saturating_add(1);
             }
             IT_SET_UCONFIG_REG => {
                 self.set_uconfig_reg_pkts = self.set_uconfig_reg_pkts.saturating_add(1);
@@ -801,14 +923,15 @@ impl Pm4Tracker {
         }
     }
 
-    /// Decodifica `LOAD_CONTEXT_REG_INDEX` (`0x63`) y `LOAD_SH_REG_INDEX` (`0x9F`) usados por
-    /// `libSceAgc` (`StateBuffer` / `Shader`) para cargar tablas de registros `{offset, data}`
-    /// desde memoria invitada, actualizando `Pm4QueueState` y reconstruyendo direcciones 64-bit.
+    /// Decodifica `LOAD_SH_REG_INDEX` (`0x63`), `LOAD_UCONFIG_REG_INDEX` (`0x64`) y
+    /// `LOAD_CONTEXT_REG_INDEX` (`0x9F`) usados por `libSceAgc` (`StateBuffer` / `Shader`) para cargar
+    /// tablas de registros `{offset, data}` desde memoria invitada, actualizando `Pm4QueueState`
+    /// y reconstruyendo direcciones 64-bit.
     fn apply_load_reg_index(
         &mut self,
         payload: &[u32],
         is_async_compute: bool,
-        is_context: bool,
+        space: Pm4RegSpace,
     ) {
         if payload.len() < 4 {
             return;
@@ -820,6 +943,11 @@ impl Pm4Tracker {
             return;
         }
         let is_direct_pairs = (direct_or_off & 0x8000_0000) != 0;
+        let base = match space {
+            Pm4RegSpace::Context => PM4_CONTEXT_REG_BASE,
+            Pm4RegSpace::Sh => PM4_SH_REG_BASE,
+            Pm4RegSpace::UConfig => PM4_UCONFIG_REG_BASE,
+        };
         if is_direct_pairs {
             // Modo lista de pares `sce::Agc::Register { u32 m_offset, u32 m_data }` (8 B cada uno).
             let bytes = num_entries.saturating_mul(8);
@@ -834,16 +962,11 @@ impl Pm4Tracker {
                     pairs.len(),
                 );
             }
-            let base = if is_context {
-                PM4_CONTEXT_REG_BASE
-            } else {
-                PM4_SH_REG_BASE
-            };
             let q = self.queue_mut(is_async_compute);
-            let regs = if is_context {
-                &mut q.context_regs
-            } else {
-                &mut q.sh_regs
+            let regs = match space {
+                Pm4RegSpace::Context => &mut q.context_regs,
+                Pm4RegSpace::Sh => &mut q.sh_regs,
+                Pm4RegSpace::UConfig => &mut q.uconfig_regs,
             };
             for i in 0..num_entries {
                 let raw_off = pairs[i * 2];
@@ -871,43 +994,63 @@ impl Pm4Tracker {
             }
             let reg_off = direct_or_off & 0xFFFF;
             let q = self.queue_mut(is_async_compute);
-            if is_context {
-                Pm4QueueState::write_regs(&mut q.context_regs, PM4_CONTEXT_REG_BASE, reg_off, &vals);
-            } else {
-                Pm4QueueState::write_regs(&mut q.sh_regs, PM4_SH_REG_BASE, reg_off, &vals);
+            match space {
+                Pm4RegSpace::Context => {
+                    Pm4QueueState::write_regs(
+                        &mut q.context_regs,
+                        PM4_CONTEXT_REG_BASE,
+                        reg_off,
+                        &vals,
+                    );
+                }
+                Pm4RegSpace::Sh => {
+                    Pm4QueueState::write_regs(&mut q.sh_regs, PM4_SH_REG_BASE, reg_off, &vals);
+                }
+                Pm4RegSpace::UConfig => {
+                    Pm4QueueState::write_regs(
+                        &mut q.uconfig_regs,
+                        PM4_UCONFIG_REG_BASE,
+                        reg_off,
+                        &vals,
+                    );
+                }
             }
         }
 
         // Sincronizar punteros reconstruidos de render target y programas de shader.
-        if is_context {
-            let (cb0, (w, h), clr) = {
-                let q = self.queue_mut(is_async_compute);
-                (q.cb0_base_addr(), q.cb0_dimensions(), q.cb0_clear_color_rgba())
-            };
-            if cb0 != 0 {
-                self.last_cb0_base = cb0;
+        match space {
+            Pm4RegSpace::Context => {
+                let (cb0, (w, h), clr) = {
+                    let q = self.queue_mut(is_async_compute);
+                    (q.cb0_base_addr(), q.cb0_dimensions(), q.cb0_clear_color_rgba())
+                };
+                if cb0 != 0 {
+                    self.last_cb0_base = cb0;
+                }
+                if w > 0 && h > 0 {
+                    self.last_cb0_width = w;
+                    self.last_cb0_height = h;
+                }
+                if let Some(clr) = clr {
+                    self.last_clear_rgba = Some(clr);
+                }
             }
-            if w > 0 && h > 0 {
-                self.last_cb0_width = w;
-                self.last_cb0_height = h;
+            Pm4RegSpace::Sh => {
+                let (vs, ps, cs) = {
+                    let q = self.queue_mut(is_async_compute);
+                    (q.vs_pgm(), q.ps_pgm(), q.cs_pgm())
+                };
+                if vs != 0 {
+                    self.last_vs_pgm = vs;
+                }
+                if ps != 0 {
+                    self.last_ps_pgm = ps;
+                }
+                if cs != 0 {
+                    self.last_cs_pgm = cs;
+                }
             }
-            if let Some(clr) = clr {
-                self.last_clear_rgba = Some(clr);
-            }
-        } else {
-            let (vs, ps, cs) = {
-                let q = self.queue_mut(is_async_compute);
-                (q.vs_pgm(), q.ps_pgm(), q.cs_pgm())
-            };
-            if vs != 0 {
-                self.last_vs_pgm = vs;
-            }
-            if ps != 0 {
-                self.last_ps_pgm = ps;
-            }
-            if cs != 0 {
-                self.last_cs_pgm = cs;
-            }
+            Pm4RegSpace::UConfig => {}
         }
     }
 

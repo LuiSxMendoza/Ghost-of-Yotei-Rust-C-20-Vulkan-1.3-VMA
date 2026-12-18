@@ -127,6 +127,14 @@ public:
                                           void* user_ctx);
     static std::int32_t ffi_detach_callback(std::uint64_t guest_tid,
                                             void* user_ctx);
+    /// Fase 11: invoca una funcion invitada SysV AMD64 (`entry_rip(rdi, rsi, rdx, rcx)`)
+    /// desde el hilo actual mediante `AbiTrampolinePool::call_sysv` (siempre fuera de locks Rust).
+    static std::uint64_t ffi_call_sysv_callback(std::uint64_t entry_rip,
+                                                std::uint64_t rdi,
+                                                std::uint64_t rsi,
+                                                std::uint64_t rdx,
+                                                std::uint64_t rcx,
+                                                void* user_ctx);
 
 private:
     struct ThreadEntry {

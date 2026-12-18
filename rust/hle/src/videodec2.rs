@@ -518,6 +518,13 @@ impl Videodec2DecodeJob {
             self.shared
                 .publish_rgba_frame(out_w, out_h, codec, self.pts, rgba);
 
+            // Compas del ring buffer de `MovieDecoder` con PTS/DTS y flips:
+            // El motor de reproduccion acopla los cuadros NV12 del ring buffer al reloj maestro
+            // de `NCA::PumpThread` (granos de 48 kHz / 256 muestras en `libSceAudioOut2`) y a
+            // los flips de `libSceVideoOut`. Devolver exactamente los `pts`/`dts`/`user_data`
+            // recibidos en `SceVideodec2OutputInfo` (con `isValid=1`) permite que `MovieDecoder`
+            // libere el slot consumido del ring buffer y avance al siguiente Access Unit sin
+            // atascarse en el tope inicial de 10 cuadros pre-buffereados.
             write_output_info_valid(
                 self.output_info_ptr,
                 self.output_info_size,

@@ -52,28 +52,46 @@ public:
         YoteiLiftStats* out_stats,
         std::string& out_error);
 
-    /// Destruye VkPipeline y VkPipelineLayout.
+    /// Fase 11: compila y retiene el Compute Pipeline RDNA2 levantado para despachar
+    /// `DISPATCH_*` reales capturados en PM4 dentro del puente Vulkan 1.3.
+    bool initialize_compute_from_rdna2(
+        VkDevice device,
+        VkPipelineCache cache,
+        YoteiLiftStats* out_cs_stats = nullptr);
+
+    /// Destruye VkPipeline y VkPipelineLayout (graficos y computo).
     void shutdown() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept {
         return pipeline_ != VK_NULL_HANDLE && layout_ != VK_NULL_HANDLE;
     }
+    [[nodiscard]] bool is_compute_initialized() const noexcept {
+        return compute_pipeline_ != VK_NULL_HANDLE && compute_layout_ != VK_NULL_HANDLE;
+    }
     [[nodiscard]] VkPipeline handle() const noexcept { return pipeline_; }
     [[nodiscard]] VkPipelineLayout layout() const noexcept { return layout_; }
+    [[nodiscard]] VkPipeline compute_handle() const noexcept { return compute_pipeline_; }
+    [[nodiscard]] VkPipelineLayout compute_layout() const noexcept { return compute_layout_; }
     [[nodiscard]] const YoteiLiftStats& vs_stats() const noexcept { return vs_stats_; }
     [[nodiscard]] const YoteiLiftStats& fs_stats() const noexcept { return fs_stats_; }
+    [[nodiscard]] const YoteiLiftStats& cs_stats() const noexcept { return cs_stats_; }
     [[nodiscard]] std::size_t vs_spirv_words() const noexcept { return vs_spirv_words_; }
     [[nodiscard]] std::size_t fs_spirv_words() const noexcept { return fs_spirv_words_; }
+    [[nodiscard]] std::size_t cs_spirv_words() const noexcept { return cs_spirv_words_; }
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
 private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
+    VkPipeline compute_pipeline_ = VK_NULL_HANDLE;
     YoteiLiftStats vs_stats_{};
     YoteiLiftStats fs_stats_{};
+    YoteiLiftStats cs_stats_{};
     std::size_t vs_spirv_words_ = 0;
     std::size_t fs_spirv_words_ = 0;
+    std::size_t cs_spirv_words_ = 0;
     std::string last_error_;
 };
 

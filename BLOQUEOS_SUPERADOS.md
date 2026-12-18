@@ -33,6 +33,12 @@
 | [BLK-023](#blk-023) | 2026-12-17 | `libSceVideodec2` + `MovieDecoder` (`eboot.bin`) | Excepción `0xc0000094` (`div r15d`) en `0xeb242a` por `maxFrameBufferSize = 0` e inversión lógica en `3RQ5aQfnstU` | (Fase 10) |
 | [BLK-024](#blk-024) | 2026-12-17 | `libSceVideodec2` + Windows MFT (`mft_video_decoder.cpp`) | `codec=HEVC` y `frames_decoded=0` por mapeo invertido de `SCE_VIDEODEC2_TYPE_AVC = 1` y ausencia de `mfuuid.dll` | (Fase 10) |
 | [BLK-025](#blk-025) | 2026-12-17 | HLE `libkernel` / `libSceAmpr` + Capas Vulkan implícitas | Fallbacks `libkernel::tU5e3f9gSiU` (`sceKernelIsTrinityMode`) y `libSceAmpr::j0+3uJMxYJY` tras activar `MovieDecoder` | (Fase 10) |
+| [BLK-026](#blk-026) | 2026-12-17 | `libSceAudioOut2` + `libkernel` (`DirectMemory`) + `MovieDecoder` | Techo de 10 cuadros en `MovieDecoder` por pila pisada en `sceAudioOut2ContextQueryMemory` y alineación <2 MiB en `MapNamedDirectMemory` | (Fase 11) |
+| [BLK-027](#blk-027) | 2026-12-18 | `libSceAgc` + PM4 RDNA2 (`pm4.rs`, `agc.rs`, `guest_threads.cpp`) | `DRAWS=0`/`DISPATCHES=0`, `SET_UCONFIG uniq=0` y `VS=0x6600`/`PS=0x0` por `CommandBuffer` sin expandir e intercambio de opcodes `0x63`/`0x64`/`0x9F` | (Fase 11) |
+| [BLK-028](#blk-028) | 2026-12-18 | PM4 Oberon + MT Win32 (`veh_guard.cpp`, `guest_threads.cpp`) + MFT + HLE Lock-Free | `CB0=0x0`, deadlock ocasional en `SuspendThread`/UAF al cerrar hilos, DPB de 38 AUs en MFT y contención global en `Mutex<HleDispatcher>` | (Fase 11) |
+| [BLK-029](#blk-029) | 2026-12-18 | HLE `libSceAjm` (`ajm.rs`, `subsystems.rs`) | `libSceAjm` con 17 NIDs en `stub_return_zero` y `AxoDrINp4J8` devolviendo handle en `RAX` en vez de escribir `*pInstance` | (Fase 11) |
+| [BLK-030](#blk-030) | 2026-12-18 | HLE `libkernel` AIO + `libSceAmpr` (`vfs.rs`, `ampr.rs`, `kernel.rs`) | Anillo APR de SCREAM bloqueado (`vidx=-1`, `play_t=0`) por AIO en stub y falta de `sceAmprCommandBufferWriteAddress_04_00` ordenado | (Fase 11) |
+| [BLK-031](#blk-031) | 2026-12-18 | Escáner `syscall` (`rust/ffi/src/lib.rs`) + `libSceAjm` (`ajm.rs`) | Falsos positivos `0F 05` corrompiendo `call 0x313550` (`#UD` en `ScreamWorker1`) y `numChannels`/alineación en `RunSplit` (`AV` en `ScreamWorker2`) | (Fase 11) |
 
 ---
 
@@ -337,3 +343,75 @@
 - **Solución:** promovido `libkernel::tU5e3f9gSiU` a handler implementado `sceKernelIsTrinityMode` (`0` = PS5 base) en `rust/hle/src/kernel.rs` y añadido `libSceAmpr::j0+3uJMxYJY` en `rust/hle/src/ampr.rs`, cubiertos por tests unitarios en `rust/hle/src/lib.rs`.
 - **Archivos afectados:** `rust/hle/src/kernel.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/lib.rs`.
 - **Verificación:** `cargo test --workspace` (`55/55`), `--boot-probe --target-flips 20` y `--boot-window-smoke` finalizan con **`Fallbacks/stubs no implementados invocados: 0`** y exit code `0`.
+
+### [BLK-026] Techo de 10 cuadros en `MovieDecoder` por corrupción de pila en `AudioOut2` y alineación `< 2 MiB` en `MapNamedDirectMemory`
+
+- **ID:** `BLK-026`
+- **Fecha:** 2026-12-17
+- **Categoría:** `libSceAudioOut2` + `libkernel` (`DirectMemory`) + `MovieDecoder`
+- **Commit:** (Fase 11)
+- **Síntoma:** tras decodificar los 10 primeros cuadros de `/app0/movies/cutscene/v_splash_america.bsf`, `MovieDecoder` quedaba esperando indefinidamente en `scePthreadCondWait` mientras `AudioOut2` reportaba `pushes=0, advances=0` y `NCA::PumpThread` nunca arrancaba.
+- **Causa raíz:** (1) `hle_audio2_context_query_memory` escribía 16 bytes en `args[1]` (`u64 *outSize`), sobrescribiendo `SceAudioOut2ContextParam` contiguo en la pila del llamador (`[rbp-70h]`); (2) `hle_map_direct_memory` solo alineaba a 64 KiB ignorando `maxPageSize = 2 MiB` (`0x20_0000`) pedido por el motor de audio; (3) `libSceAcm::ZIXln2K3XMk` y `8fe55ktlNVo` estaban sin implementación con estado.
+- **Solución:** corregido `hle_audio2_context_query_memory` en `rust/hle/src/audio_out2.rs` para escribir exactamente 8 bytes (`64 * 1024`), añadida alineación de hasta 2 MiB en `hle_map_direct_memory` (`rust/hle/src/kernel.rs`) e implementados `hle_acm_context_create`/`hle_acm_submit_job` en `rust/hle/src/subsystems.rs`.
+- **Archivos afectados:** `rust/hle/src/audio_out2.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/subsystems.rs`.
+- **Verificación:** `NCA::PumpThread` (`entry_off=0x348380`) arranca en `--boot-probe --lle-libc --threads`, `AudioOut2` sube a `contexts=2 ports=43 pushes=201 advances=201`, `VFS` alcanza `14` archivos (`noloc.larc`) y `Videodec2` supera el techo de 10 cuadros (`frames_decoded=11`).
+
+### [BLK-027] `DRAWS=0`/`DISPATCHES=0`, `SET_UCONFIG uniq=0` y `VS=0x6600`/`PS=0x0` por `CommandBuffer` sin expandir e intercambio de opcodes `0x63`/`0x64`/`0x9F`
+
+- **ID:** `BLK-027`
+- **Fecha:** 2026-12-18
+- **Categoría:** `libSceAgc` + PM4 RDNA2 (`pm4.rs`, `agc.rs`, `guest_threads.cpp`)
+- **Commit:** (Fase 11)
+- **Síntoma:** tras `37` flips y `33.958` paquetes PM4, los command buffers reportaban `DRAWS=0` y `DISPATCHES=0`; y al activar la expansión SysV aparecían `DRAWS=457 (sh_match=0)`, `SET_UCONFIG uniq=0`, `VS=0x6600` y `PS=0x0`.
+- **Causa raíz:** (1) los emisores de `libSceAgc` no invocaban el callback `outOfSpace` SysV de `CommandBuffer` al llenarse el chunk, descartando los paquetes `DRAW_*`/`DISPATCH_*` reales; (2) `pm4.rs` y `agc.rs` tenían intercambiados los opcodes RDNA2 `0x63` (`IT_LOAD_SH_REG_INDEX`) y `0x9F` (`IT_LOAD_CONTEXT_REG_INDEX`), y faltaban los parcheadores `6lNcCp+fxi4`/`vRoArM9zaIk` para `0x64` (`IT_LOAD_UCONFIG_REG_INDEX`).
+- **Solución:** añadida expansión SysV fuera de `Mutex<HleDispatcher>` mediante `PendingBlockingOp::AgcExpandAndEmit` (`SyncEngine::call_sysv` -> `GuestThreadManager::ffi_call_sysv_callback`), corregidos los opcodes `0x63`/`0x64`/`0x9F` en `rust/hle/src/pm4.rs` y `rust/hle/src/agc.rs`, e implementados los parcheadores `6lNcCp+fxi4`/`vRoArM9zaIk`.
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/agc.rs`, `rust/hle/src/dispatcher.rs`, `rust/hle/src/sync.rs`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/guest_threads.{hpp,cpp}`, `cpp/abi-sys/phase4_probes.cpp`.
+- **Verificación:** `cargo test --workspace` (`55/55`) y sonda real de 25 s (`probe_pm4fix.out`) alcanzan **`DRAWS=413 (sh_match=413)`**, **`DISPATCHES=2114 (sh_match=2114)`**, **`SET_UCONFIG=429 (uniq=4)`**, `VS=0x80003f9b00`, `PS=0x8000416a00` y `CS=0x2098d80ad00`.
+
+### [BLK-028] `CB0=0x0`, deadlock en `SuspendThread`/UAF al cerrar hilos, DPB de 38 AUs en MFT y contención global en `Mutex<HleDispatcher>`
+
+- **ID:** `BLK-028`
+- **Fecha:** 2026-12-18
+- **Categoría:** PM4 Oberon + MT Win32 (`veh_guard.cpp`, `guest_threads.cpp`) + MFT + HLE Lock-Free
+- **Commit:** (Fase 11)
+- **Síntoma:** (1) `CB0` aparecía en `0x0` pese a `DRAWS > 0`; (2) cierres multihilo podían bloquearse en `SuspendThread` o sufrir UAF si algún worker no completaba `WaitForSingleObject`; (3) Windows MFT retenía 38 AUs en su DPB antes de entregar el primer cuadro; (4) `Mutex<HleDispatcher>` serializaba operaciones de sincronización de alta frecuencia (`ScreamWorker1/2` y `AudioOut2`).
+- **Causa raíz:** (1) `pm4.rs` solo mapeaba offsets GFX10.3 (`CB_COLOR0_BASE=0xA318`) y no los offsets PS5 Oberon (`0xA04B` con stride `0xF`); (2) `try_force_cooperative_stop_thread` consultaba contenedores compartidos tras `SuspendThread` y `shutdown_and_join_all` liberaba pilas/TLS de hilos no unidos; (3) faltaba `CODECAPI_AVLowLatencyMode` y mapeo de `NO_PTS` en MFT; (4) todos los despachos HLE tomaban el `Mutex<HleDispatcher>` global.
+- **Solución:** añadidos offsets Oberon prioritarios en `rust/hle/src/pm4.rs`, copiado en pila previo a `SuspendThread` y comprobación `WAIT_OBJECT_0` en `cpp/abi-sys/veh_guard.cpp`, liberación condicional `joined[i]` en `cpp/abi-sys/guest_threads.cpp`, activado `CODECAPI_AVLowLatencyMode` + reloj sintético `NO_PTS` en `cpp/media/mft_video_decoder.cpp`, y añadido `mutexes: RwLock` + fast-path lock-free `HleDispatcher::try_fast_path_concurrent` (`sync.rs`, `dispatcher.rs`, `rust/ffi/src/lib.rs`).
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/guest_threads.cpp`, `cpp/media/mft_video_decoder.cpp`, `rust/hle/src/sync.rs`, `rust/hle/src/dispatcher.rs`, `rust/ffi/src/lib.rs`.
+- **Verificación:** sonda Release de 50 flips (`probe_p11_rel75.out`, `EXIT=0`, `fallbacks=0`) alcanza `flips=50`, `DRAWS=1201 (sh_match=1201)`, `DISPATCHES=5535 (sh_match=5535)`, **`CB0=0x5056b90000 (3840x2160)`**, MFT reduce DPB de 38 a **2 AUs**, y `35` hilos cierran con `fallos=0`.
+
+### [BLK-029] `libSceAjm` con 17 NIDs en `stub_return_zero` y `AxoDrINp4J8` devolviendo handle en `RAX` en vez de escribir `*pInstance`
+
+- **ID:** `BLK-029`
+- **Fecha:** 2026-12-18
+- **Categoría:** HLE `libSceAjm` (`ajm.rs`, `subsystems.rs`, `dispatcher.rs`)
+- **Commit:** (Fase 11)
+- **Síntoma:** los 17 NIDs de `libSceAjm` importados por `eboot.bin` (instancias, parser ATRAC9, `BatchInitialize`, `BatchJobControl`, `BatchJobRunSplit`, `BatchStart`, `BatchWait`) estaban en `stub_return_zero` dentro de `subsystems.rs`; en particular `sceAjmInstanceCreate` (`AxoDrINp4J8`) devolvía el handle en `RAX` en vez de escribir `*pInstance` y retornar `0`, y `ScreamWorker2`/`ScreamWorker1` invocaban `sceAjmBatchInitialize`, `sceAjmBatchJobStatistics`, `sceAcmBatchWait` y `sceAcmSubmitJob_hle` sin obtener estado real del lado HLE.
+- **Causa raíz:** `libSceAjm` no tenía módulo dedicado ni estado (`AjmState`/`AjmInstance`); los stubs no implementaban el parser ATRAC9 ni el drenaje PCM S16LE hacia el buffer de salida, y la firma convencional de `AxoDrINp4J8` se interpretó como retorno por valor.
+- **Solución:** creado módulo dedicado `rust/hle/src/ajm.rs` con los 17 handlers reales (instancias, parser ATRAC9, `BatchInitialize`, `BatchJobControl`, `BatchJobRunSplit` con sideband y silencio PCM S16LE, `BatchStart`, `BatchWait`), corregido `sceAjmInstanceCreate` para escribir `*pInstance` y devolver `0`, registrado el módulo en `rust/hle/src/lib.rs` y `rust/hle/src/dispatcher.rs` y retirado de `subsystems.rs`.
+- **Archivos afectados:** `rust/hle/src/ajm.rs`, `rust/hle/src/lib.rs`, `rust/hle/src/dispatcher.rs`, `rust/hle/src/subsystems.rs`.
+- **Verificación:** `cargo test --workspace` (`8+23+16+8` tests) y sonda Release (`probe_ajm3.out`, `EXIT=0`) con llamadas HLE reales a `libSceAjm`/`libSceAcm` (`sceAjmBatchInitialize`, `sceAjmBatchJobStatistics`, `sceAcmBatchWait`, `sceAcmSubmitJob_hle`).
+
+### [BLK-030] Anillo APR de SCREAM bloqueado (`vidx=-1`, `play_t=0`) por AIO en stub y falta de `sceAmprCommandBufferWriteAddress_04_00` ordenado
+
+- **ID:** `BLK-030`
+- **Fecha:** 2026-12-18
+- **Categoría:** HLE `libkernel` AIO + `libSceAmpr` (`vfs.rs`, `ampr.rs`, `kernel.rs`, `dispatcher.rs`)
+- **Commit:** (Fase 11)
+- **Síntoma:** tras implementar `libSceAjm`, el reloj de SCREAM seguía congelado (`play_t=0`, `audio_t=0`, `vidx=-1`) porque el anillo de lectura asíncrona de `stream[0/1]` nunca recibía los marcadores de finalización de lectura.
+- **Causa raíz:** (1) `libkernel` AIO (`HgX7+AORI58` `sceKernelAioSubmitReadCommands`, `2pOuoWoCxdk` `sceKernelAioPollRequest`, `5TgME6AYty4` `sceKernelAioDeleteRequest`) devolvían `0` sin leer ni completar peticiones; (2) `libSceAmpr::j0+3uJMxYJY` (`sceAmprCommandBufferWriteAddress_04_00`) no encolaba escrituras de marcadores de 64 bits en orden con las lecturas APR.
+- **Solución:** implementados los 3 NIDs de `libkernel` AIO sobre `ReadOnlyVfs::pread` con `KernelAioState` en `dispatcher.rs`, y reemplazada la cola `reads` de `AprCommandBufferState` por `Vec<AprCmd>` (`Read` + `WriteU64`) en `rust/hle/src/vfs.rs` + `rust/hle/src/ampr.rs` para ejecutar lecturas y escrituras atómicas `Release` de 64 bits en orden estricto.
+- **Archivos afectados:** `rust/hle/src/vfs.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/dispatcher.rs`.
+- **Verificación:** en `probe_ampr1.out` (`EXIT=0`), el anillo APR de SCREAM se drena completamente (`flags[c=0,d=2]`, `sslot[0..3]` con `q0=0..3` y `0x100000000..3`) y SCREAM asigna voces activas (`vidx=0`, `vidx=1`).
+
+### [BLK-031] Falsos positivos `0F 05` corrompiendo `call 0x313550` (`#UD` en `ScreamWorker1`) y `numChannels`/alineación en `libSceAjm::RunSplit` (`AV` en `ScreamWorker2`)
+
+- **ID:** `BLK-031`
+- **Fecha:** 2026-12-18
+- **Categoría:** Escáner `syscall` (`rust/ffi/src/lib.rs`) + `libSceAjm` (`ajm.rs`)
+- **Commit:** (Fase 11)
+- **Síntoma:** al activarse las voces de SCREAM, `ScreamWorker1` fallaba con `STATUS_ILLEGAL_INSTRUCTION` (`0xc000001d`) en `eboot+0xbcf250` (`caller=0x2b439d`), y al corregir ese fallo `ScreamWorker2` sufría un AV `0xc0000005` (`rsi=0`) en `eboot+0x342381` (`0x351280`).
+- **Causa raíz:** (1) `yotei_runtime_collect_syscall_sites` escaneaba cualquier par de bytes `0F 05` en `.text` y parcheaba a `CC 90` 36 falsos positivos dentro de operandos, corrompiendo `call 0x313550` (`e8 84 0f 05 00`) en `0x2c25c7` hacia `call 0xbcf250` (mitad de una instrucción `je`); (2) `eboot+0x34fee1..0x34fefc` codifica `numChannels` en `flags & 0x7F` (`12` canales para `inst=1`, `2` para `inst=2`), pero `ajm.rs` fijaba `channels=2`, produciendo `iSizeProduced` desalineado respecto a `24 B/muestra` y fragmentando el ring buffer PCM de 64 B hasta agotar la lista libre.
+- **Solución:** restringido `yotei_runtime_collect_syscall_sites` en `rust/ffi/src/lib.rs` al patrón canónico PS5/FreeBSD `mov r10, rcx; syscall` (`49 89 CA 0F 05` / `4C 8B D1 0F 05`), y actualizado `rust/hle/src/ajm.rs` para leer `numChannels = flags & 0x7F` y alinear `samples_out` a múltiplos de 32 muestras (garantizando `iSizeProduced` múltiplo de 64 B).
+- **Archivos afectados:** `rust/ffi/src/lib.rs`, `rust/hle/src/ajm.rs`.
+- **Verificación:** en `probe_ampr5.out` (`EXIT=0`, `0` fallos en `ScreamWorker1/2`), SCREAM avanza en tiempo real (`audio_t=1.91s`), **`Videodec2` desbloquea la reproducción continua (`frames_decoded=20`, `cur_frame=19`, `aus=22`)**, `DRAWS=237 (sh_match=237)`, `DISPATCHES=1291 (sh_match=1291)` y `CB0=0x5056b90000 3840x2160`.

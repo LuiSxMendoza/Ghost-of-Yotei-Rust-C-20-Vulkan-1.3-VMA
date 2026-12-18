@@ -13,12 +13,115 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Rebanada maxima de espera cooperativa antes de reevaluar `stop_requested` / timeout.
 const WAIT_SLICE: Duration = Duration::from_millis(5);
+
+#[cfg(windows)]
+mod win_hires_timer {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 0x0000_0001;
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *mut c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn SetWaitableTimer(
+            h_timer: *mut c_void,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *mut c_void,
+            lp_arg_to_completion_routine: *mut c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct ThreadTimerHandle(*mut c_void);
+
+    impl Drop for ThreadTimerHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    thread_local! {
+        // Un temporizador de alta resolucion por hilo evita el redondeo de 15.625 ms de `Sleep()`
+        // en Windows, permitiendo que `NCA::PumpThread` (granos de 5.33 ms) y `MovieDecoder`
+        // mantengan el compas real de audio/video con PTS/DTS y flips.
+        static THREAD_TIMER: ThreadTimerHandle = unsafe {
+            let h = CreateWaitableTimerExW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            ThreadTimerHandle(h)
+        };
+    }
+
+    /// Duerme con resolucion sub-milisegundo cuando el SO soporta timers de alta resolucion.
+    pub fn sleep_precise(dur: Duration) {
+        if dur.is_zero() {
+            std::thread::yield_now();
+            return;
+        }
+        let used_hires = THREAD_TIMER.with(|holder| {
+            if holder.0.is_null() {
+                return false;
+            }
+            // Tiempo relativo negativo en intervalos de 100 ns.
+            let ticks_100ns = (dur.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64;
+            let due_time = -ticks_100ns;
+            let ok = unsafe {
+                SetWaitableTimer(
+                    holder.0,
+                    &due_time,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if ok != 0 {
+                unsafe {
+                    WaitForSingleObject(holder.0, INFINITE);
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if !used_hires {
+            std::thread::sleep(dur);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_hires_timer {
+    use std::time::Duration;
+    pub fn sleep_precise(dur: Duration) {
+        std::thread::sleep(dur);
+    }
+}
 
 /// Codigos de error SCE/FreeBSD relevantes para primitivas de sincronizacion.
 pub const SCE_OK: u64 = 0;
@@ -82,6 +185,19 @@ pub struct ThreadHostHooks {
     pub current_errno_fn: Option<unsafe extern "C" fn(user_ctx: *mut c_void) -> u64>,
     pub current_dtv_fn: Option<unsafe extern "C" fn(module_id: u64, user_ctx: *mut c_void) -> u64>,
     pub exit_thread_fn: Option<unsafe extern "C" fn(retval: u64, user_ctx: *mut c_void)>,
+    /// Fase 11: invoca una funcion invitada SysV AMD64 (`entry_rip(rdi, rsi, rdx, rcx)`)
+    /// desde el hilo actual a traves de `AbiTrampolinePool::call_sysv`, siempre FUERA de
+    /// `Mutex<HleDispatcher>` (p. ej. callbacks de expansion de `CommandBuffer` en `libSceAgc`).
+    pub call_sysv_fn: Option<
+        unsafe extern "C" fn(
+            entry_rip: u64,
+            rdi: u64,
+            rsi: u64,
+            rdx: u64,
+            rcx: u64,
+            user_ctx: *mut c_void,
+        ) -> u64,
+    >,
     pub user_ctx: *mut c_void,
 }
 
@@ -96,6 +212,7 @@ impl std::fmt::Debug for ThreadHostHooks {
             .field("has_spawn", &self.spawn_fn.is_some())
             .field("has_join", &self.join_fn.is_some())
             .field("has_tid", &self.current_tid_fn.is_some())
+            .field("has_call_sysv", &self.call_sysv_fn.is_some())
             .finish()
     }
 }
@@ -816,20 +933,30 @@ fn compute_wait_slice(deadline: Option<Instant>) -> Duration {
 pub struct SyncEngine {
     /// Bandera atomica de apagado cooperativo (`--timeout-ms`, limite HLE o cierre del host).
     pub stop_requested: AtomicBool,
+    /// Fase 11: bandera atomica lock-free para consultar `hle_call_limit_reached` desde
+    /// `yotei_runtime_hle_limit_reached` sin readquirir `Mutex<HleDispatcher>` en el camino caliente.
+    pub hle_limit_reached: AtomicBool,
     /// Timeout maximo en milisegundos para la sonda actual (`0` = sin timeout).
     timeout_ms: AtomicU64,
-    /// Instante de inicio de la sonda actual para evaluar `timeout_ms`.
-    probe_start: Mutex<Instant>,
+    /// Epoca monotona inmutable para calcular expiracion de `--timeout-ms` sin mutex.
+    epoch: Instant,
+    /// Deadline de la sonda en nanosegundos desde `epoch` (`0` = sin timeout).
+    probe_deadline_ns: AtomicU64,
     /// `true` cuando el host habilito hilos Win32 reales (`--threads`).
     threads_enabled: AtomicBool,
+    /// `true` cuando `max_hle_calls == 0` y se permite despachar NIDs calientes sin `Mutex<HleDispatcher>`.
+    fast_path_allowed: AtomicBool,
     /// Siguiente `guest_tid` unico para hilos secundarios (`0x5053_3500_0000_0002`, ...).
     next_guest_tid: AtomicU64,
     /// Siguiente handle sintetico para Eflag/Sema (`0x4000_0001`, ...).
     next_sync_handle: AtomicU64,
     /// Hooks FFI del host C++ para lanzar/unir hilos y consultar TLS/TID por hilo.
     host_hooks: Mutex<ThreadHostHooks>,
-    /// Mapas de primitivas reales por direccion/handle invitado.
-    mutexes: Mutex<BTreeMap<u64, Arc<GuestMutex>>>,
+    /// Copias atomicas lock-free de `current_tid_fn` y `user_ctx` para el camino caliente HLE.
+    fast_current_tid_fn: AtomicUsize,
+    fast_user_ctx: AtomicUsize,
+    /// Mapas de primitivas reales por direccion/handle invitado (`RwLock` en mutexes para lecturas paralelas).
+    mutexes: RwLock<BTreeMap<u64, Arc<GuestMutex>>>,
     mutex_attr_types: Mutex<BTreeMap<u64, MutexKind>>,
     conds: Mutex<BTreeMap<u64, Arc<GuestCond>>>,
     rwlocks: Mutex<BTreeMap<u64, Arc<GuestRwLock>>>,
@@ -848,6 +975,7 @@ pub struct SyncEngine {
     pub eflag_waits_total: AtomicU64,
     pub sema_waits_total: AtomicU64,
     pub sleeps_total: AtomicU64,
+    pub fast_dispatches_total: AtomicU64,
 }
 
 impl Default for SyncEngine {
@@ -862,13 +990,18 @@ impl SyncEngine {
         names.insert(0x5053_3500_0000_0001, "yotei_main".to_owned());
         Self {
             stop_requested: AtomicBool::new(false),
+            hle_limit_reached: AtomicBool::new(false),
             timeout_ms: AtomicU64::new(0),
-            probe_start: Mutex::new(Instant::now()),
+            epoch: Instant::now(),
+            probe_deadline_ns: AtomicU64::new(0),
             threads_enabled: AtomicBool::new(false),
+            fast_path_allowed: AtomicBool::new(false),
             next_guest_tid: AtomicU64::new(0x5053_3500_0000_0002),
             next_sync_handle: AtomicU64::new(0x4000_0001),
             host_hooks: Mutex::new(ThreadHostHooks::default()),
-            mutexes: Mutex::new(BTreeMap::new()),
+            fast_current_tid_fn: AtomicUsize::new(0),
+            fast_user_ctx: AtomicUsize::new(0),
+            mutexes: RwLock::new(BTreeMap::new()),
             mutex_attr_types: Mutex::new(BTreeMap::new()),
             conds: Mutex::new(BTreeMap::new()),
             rwlocks: Mutex::new(BTreeMap::new()),
@@ -885,12 +1018,18 @@ impl SyncEngine {
             eflag_waits_total: AtomicU64::new(0),
             sema_waits_total: AtomicU64::new(0),
             sleeps_total: AtomicU64::new(0),
+            fast_dispatches_total: AtomicU64::new(0),
         }
     }
 
     pub fn set_host_hooks(&self, hooks: ThreadHostHooks, enable_threads: bool) {
         let mut g = self.host_hooks.lock().unwrap_or_else(|e| e.into_inner());
         *g = hooks;
+        let tid_fn_addr = hooks.current_tid_fn.map(|f| f as usize).unwrap_or(0);
+        self.fast_user_ctx
+            .store(hooks.user_ctx as usize, Ordering::Release);
+        self.fast_current_tid_fn
+            .store(tid_fn_addr, Ordering::Release);
         self.threads_enabled
             .store(enable_threads && hooks.spawn_fn.is_some(), Ordering::Release);
     }
@@ -903,15 +1042,42 @@ impl SyncEngine {
         self.threads_enabled.load(Ordering::Acquire)
     }
 
+    /// Habilita el fast-path lock-free para NIDs calientes cuando `max_hle_calls == 0` y `--threads`.
+    pub fn set_fast_path_allowed(&self, allowed: bool) {
+        self.fast_path_allowed.store(allowed, Ordering::Release);
+    }
+
+    pub fn fast_path_allowed(&self) -> bool {
+        self.fast_path_allowed.load(Ordering::Acquire) && self.threads_enabled()
+    }
+
+    /// Microsegundos monotonos desde el arranque del `SyncEngine` (100% lock-free).
+    pub fn elapsed_micros(&self) -> u64 {
+        self.epoch.elapsed().as_micros().min(u64::MAX as u128) as u64
+    }
+
     pub fn reset_probe_timing(&self, timeout_ms: u64) {
         self.stop_requested.store(false, Ordering::Release);
+        self.hle_limit_reached.store(false, Ordering::Release);
         self.timeout_ms.store(timeout_ms, Ordering::Release);
-        let mut start = self.probe_start.lock().unwrap_or_else(|e| e.into_inner());
-        *start = Instant::now();
+        let deadline_ns = if timeout_ms > 0 {
+            let now_ns = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            now_ns.saturating_add(timeout_ms.saturating_mul(1_000_000))
+        } else {
+            0
+        };
+        self.probe_deadline_ns.store(deadline_ns, Ordering::Release);
     }
 
     pub fn set_timeout_ms(&self, timeout_ms: u64) {
         self.timeout_ms.store(timeout_ms, Ordering::Release);
+        let deadline_ns = if timeout_ms > 0 {
+            let now_ns = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            now_ns.saturating_add(timeout_ms.saturating_mul(1_000_000))
+        } else {
+            0
+        };
+        self.probe_deadline_ns.store(deadline_ns, Ordering::Release);
     }
 
     /// Activa `stop_requested` y despierta inmediatamente todas las primitivas en espera.
@@ -920,18 +1086,15 @@ impl SyncEngine {
         self.wake_all_waiters();
     }
 
-    /// Comprueba si se solicito apagado cooperativo o si expiro `--timeout-ms`.
+    /// Comprueba si se solicito apagado cooperativo o si expiro `--timeout-ms` (100% lock-free).
     pub fn should_stop(&self) -> bool {
         if self.stop_requested.load(Ordering::Acquire) {
             return true;
         }
-        let limit_ms = self.timeout_ms.load(Ordering::Acquire);
-        if limit_ms > 0 {
-            let elapsed_ms = {
-                let start = self.probe_start.lock().unwrap_or_else(|e| e.into_inner());
-                start.elapsed().as_millis() as u64
-            };
-            if elapsed_ms >= limit_ms {
+        let deadline_ns = self.probe_deadline_ns.load(Ordering::Acquire);
+        if deadline_ns > 0 {
+            let now_ns = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            if now_ns >= deadline_ns {
                 self.request_stop();
                 return true;
             }
@@ -943,7 +1106,7 @@ impl SyncEngine {
     pub fn wake_all_waiters(&self) {
         for m in self
             .mutexes
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
         {
@@ -991,16 +1154,42 @@ impl SyncEngine {
         }
     }
 
-    /// Consulta el `guest_tid` del hilo actual mediante el hook de `VehGuard` (o `fallback`).
+    /// Consulta el `guest_tid` del hilo actual mediante el hook de `VehGuard` (100% lock-free).
     pub fn current_guest_tid(&self, fallback: u64) -> u64 {
-        let hooks = self.host_hooks();
-        if let Some(f) = hooks.current_tid_fn {
-            let tid = unsafe { f(hooks.user_ctx) };
+        let fn_addr = self.fast_current_tid_fn.load(Ordering::Acquire);
+        if fn_addr != 0 {
+            let f: unsafe extern "C" fn(*mut c_void) -> u64 = unsafe { std::mem::transmute(fn_addr) };
+            let user_ctx = self.fast_user_ctx.load(Ordering::Acquire) as *mut c_void;
+            let tid = unsafe { f(user_ctx) };
             if tid != 0 {
                 return tid;
             }
         }
         fallback
+    }
+
+    /// Indica si el host registro un hook `call_sysv_fn` capaz de expandir chunks AGC.
+    #[inline]
+    pub fn has_call_sysv(&self) -> bool {
+        self.host_hooks().call_sysv_fn.is_some()
+    }
+
+    /// Invoca una funcion invitada SysV AMD64 (`entry_rip(rdi, rsi, rdx, rcx)`) usando el
+    /// hook `call_sysv_fn` del host. Debe llamarse SIEMPRE fuera de `Mutex<HleDispatcher>`.
+    pub fn call_sysv(
+        &self,
+        entry_rip: u64,
+        rdi: u64,
+        rsi: u64,
+        rdx: u64,
+        rcx: u64,
+    ) -> Option<u64> {
+        let hooks = self.host_hooks();
+        let f = hooks.call_sysv_fn?;
+        if entry_rip < 0x10000 {
+            return None;
+        }
+        Some(unsafe { f(entry_rip, rdi, rsi, rdx, rcx, hooks.user_ctx) })
     }
 
     /// Consulta la direccion de `errno` privado (`fs:[0x30]`) del hilo actual.
@@ -1140,14 +1329,26 @@ impl SyncEngine {
     pub fn create_mutex(&self, key: u64, kind: MutexKind) -> Arc<GuestMutex> {
         let m = Arc::new(GuestMutex::new(kind));
         self.mutexes
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, Arc::clone(&m));
         m
     }
 
+    pub fn get_mutex(&self, key: u64) -> Option<Arc<GuestMutex>> {
+        self.mutexes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
     pub fn get_or_create_mutex(&self, key: u64) -> Arc<GuestMutex> {
-        let mut map = self.mutexes.lock().unwrap_or_else(|e| e.into_inner());
+        // Camino rapido de solo lectura: evita bloqueo exclusivo entre los 36 hilos invitados.
+        if let Some(existing) = self.get_mutex(key) {
+            return existing;
+        }
+        let mut map = self.mutexes.write().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             map.entry(key)
                 .or_insert_with(|| Arc::new(GuestMutex::new(MutexKind::Normal))),
@@ -1157,7 +1358,7 @@ impl SyncEngine {
     pub fn destroy_mutex(&self, key: u64) {
         if let Some(m) = self
             .mutexes
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key)
         {
@@ -1335,7 +1536,7 @@ impl SyncEngine {
             }
             let rem = deadline - now;
             let step = rem.min(WAIT_SLICE);
-            std::thread::sleep(step);
+            win_hires_timer::sleep_precise(step);
         }
     }
 }
@@ -1426,6 +1627,9 @@ pub enum PendingBlockingOp {
     },
     /// Fase 10: decodificacion H.264/HEVC (`libSceVideodec2`) fuera de `Mutex<HleDispatcher>`.
     Videodec2Decode(crate::videodec2::Videodec2DecodeJob),
+    /// Fase 11: expansion de chunk de `sce::Agc::CommandBuffer` via callback SysV `[cmdbuf+0x20]`
+    /// y escritura diferida del paquete PM4, siempre FUERA de `Mutex<HleDispatcher>` (BLK-015).
+    AgcExpandAndEmit(crate::agc::AgcExpandJob),
 }
 
 impl PendingBlockingOp {
@@ -1573,6 +1777,7 @@ impl PendingBlockingOp {
                 retval
             }
             Self::Videodec2Decode(job) => job.execute(),
+            Self::AgcExpandAndEmit(job) => job.execute(),
         }
     }
 }

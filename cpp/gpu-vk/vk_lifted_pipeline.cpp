@@ -256,8 +256,71 @@ bool VkLiftedPipeline::precompile_sample_compute(
     return true;
 }
 
+bool VkLiftedPipeline::initialize_compute_from_rdna2(
+    VkDevice device,
+    VkPipelineCache cache,
+    YoteiLiftStats* out_cs_stats) {
+    last_error_.clear();
+    if (device == VK_NULL_HANDLE) {
+        last_error_ = "VkDevice nulo en initialize_compute_from_rdna2";
+        return false;
+    }
+    if (device_ == VK_NULL_HANDLE) {
+        device_ = device;
+    }
+    if (compute_pipeline_ != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device_, compute_pipeline_, nullptr);
+        compute_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (compute_layout_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(device_, compute_layout_, nullptr);
+        compute_layout_ = VK_NULL_HANDLE;
+    }
+
+    VkShaderModule cs_mod = VK_NULL_HANDLE;
+    if (!lift_sample_module(device_, YoteiShaderStage::Compute, cs_mod, cs_stats_, cs_spirv_words_, last_error_)) {
+        return false;
+    }
+    if (out_cs_stats != nullptr) {
+        *out_cs_stats = cs_stats_;
+    }
+
+    VkPipelineLayoutCreateInfo layout_ci{};
+    layout_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    if (vkCreatePipelineLayout(device_, &layout_ci, nullptr, &compute_layout_) != VK_SUCCESS) {
+        vkDestroyShaderModule(device_, cs_mod, nullptr);
+        last_error_ = "vkCreatePipelineLayout (compute) fallo";
+        return false;
+    }
+
+    VkComputePipelineCreateInfo cp_ci{};
+    cp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp_ci.stage.module = cs_mod;
+    cp_ci.stage.pName = "main";
+    cp_ci.layout = compute_layout_;
+
+    const VkResult r = vkCreateComputePipelines(device_, cache, 1, &cp_ci, nullptr, &compute_pipeline_);
+    vkDestroyShaderModule(device_, cs_mod, nullptr);
+    if (r != VK_SUCCESS) {
+        vkDestroyPipelineLayout(device_, compute_layout_, nullptr);
+        compute_layout_ = VK_NULL_HANDLE;
+        compute_pipeline_ = VK_NULL_HANDLE;
+        last_error_ = "vkCreateComputePipelines fallo con codigo " + std::to_string(static_cast<int>(r));
+        return false;
+    }
+    return true;
+}
+
 void VkLiftedPipeline::shutdown() noexcept {
     if (device_ != VK_NULL_HANDLE) {
+        if (compute_pipeline_ != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device_, compute_pipeline_, nullptr);
+        }
+        if (compute_layout_ != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device_, compute_layout_, nullptr);
+        }
         if (pipeline_ != VK_NULL_HANDLE) {
             vkDestroyPipeline(device_, pipeline_, nullptr);
         }
@@ -265,6 +328,8 @@ void VkLiftedPipeline::shutdown() noexcept {
             vkDestroyPipelineLayout(device_, layout_, nullptr);
         }
     }
+    compute_pipeline_ = VK_NULL_HANDLE;
+    compute_layout_ = VK_NULL_HANDLE;
     pipeline_ = VK_NULL_HANDLE;
     layout_ = VK_NULL_HANDLE;
     device_ = VK_NULL_HANDLE;

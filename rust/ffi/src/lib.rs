@@ -386,6 +386,18 @@ pub struct YoteiThreadHooks {
     pub current_errno_fn: Option<unsafe extern "C" fn(user_ctx: *mut c_void) -> u64>,
     pub current_dtv_fn: Option<unsafe extern "C" fn(module_id: u64, user_ctx: *mut c_void) -> u64>,
     pub exit_thread_fn: Option<unsafe extern "C" fn(retval: u64, user_ctx: *mut c_void)>,
+    /// Fase 11: invoca una funcion invitada SysV AMD64 (`entry_rip(rdi, rsi, rdx, rcx)`)
+    /// desde el hilo actual fuera de `Mutex<HleDispatcher>`.
+    pub call_sysv_fn: Option<
+        unsafe extern "C" fn(
+            entry_rip: u64,
+            rdi: u64,
+            rsi: u64,
+            rdx: u64,
+            rcx: u64,
+            user_ctx: *mut c_void,
+        ) -> u64,
+    >,
     pub user_ctx: *mut c_void,
 }
 
@@ -531,6 +543,39 @@ impl Default for YoteiPm4OpcodeEntry {
     fn default() -> Self {
         unsafe { std::mem::zeroed() }
     }
+}
+
+/// Fase 11: ultimo evento `DRAW_*` PM4 RDNA2/Oberon decodificado del DCB invitado.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiPm4DrawEvent {
+    pub submit_seq: u64,
+    pub opcode: u8,
+    pub matched_vs_shader: bool,
+    pub matched_ps_shader: bool,
+    pub count: u32,
+    pub instance_count: u32,
+    pub cb0_base: u64,
+    pub cb0_width: u32,
+    pub cb0_height: u32,
+    pub vs_pgm: u64,
+    pub ps_pgm: u64,
+    pub gs_pgm: u64,
+    pub hs_pgm: u64,
+}
+
+/// Fase 11: ultimo evento `DISPATCH_*` PM4 RDNA2/Oberon decodificado de DCB/ACB.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiPm4DispatchEvent {
+    pub submit_seq: u64,
+    pub is_async_compute: bool,
+    pub opcode: u8,
+    pub matched_cs_shader: bool,
+    pub groups_x: u32,
+    pub groups_y: u32,
+    pub groups_z: u32,
+    pub cs_pgm: u64,
 }
 
 /// Fase 9: snapshot forense en solo lectura del ultimo framebuffer `libSceVideoOut`.
@@ -1141,6 +1186,7 @@ pub unsafe extern "C" fn yotei_runtime_set_thread_hooks(
             current_errno_fn: h.current_errno_fn,
             current_dtv_fn: h.current_dtv_fn,
             exit_thread_fn: h.exit_thread_fn,
+            call_sysv_fn: h.call_sysv_fn,
             user_ctx: h.user_ctx,
         }
     };
@@ -1231,12 +1277,10 @@ pub unsafe extern "C" fn yotei_runtime_hle_limit_reached(
         return YoteiStatus::InvalidArg;
     }
     let runtime = &*runtime;
-    if runtime.sync.should_stop() {
-        *out_reached = true;
-        return YoteiStatus::Ok;
-    }
-    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
-    *out_reached = disp.state.hle_call_limit_reached;
+    // Fase 11: consulta 100% lock-free para evitar doble adquisicion de `Mutex<HleDispatcher>`
+    // tras cada despacho HLE en `jmprel_slot_bridge`.
+    *out_reached =
+        runtime.sync.should_stop() || runtime.sync.hle_limit_reached.load(Ordering::Acquire);
     YoteiStatus::Ok
 }
 
@@ -1628,6 +1672,12 @@ pub unsafe extern "C" fn yotei_runtime_dispatch_jmprel_slot(
     } else {
         std::slice::from_raw_parts(args6, arg_count)
     };
+    if let Some(fast_val) =
+        HleDispatcher::try_fast_path_concurrent(&runtime.sync, &slot.module, &slot.nid, args)
+    {
+        *out_value = fast_val;
+        return YoteiStatus::Ok;
+    }
     let outcome = HleDispatcher::dispatch_slot_concurrent(
         &runtime.dispatcher,
         slot_index,
@@ -1827,6 +1877,73 @@ pub unsafe extern "C" fn yotei_runtime_pm4_opcode_entry(
     };
     copy_str_to_c_buf(&mut entry.name_utf8, name);
     *out_entry = entry;
+    YoteiStatus::Ok
+}
+
+/// Fase 11: devuelve el ultimo evento `DRAW_*` PM4 capturado (o `NotFound` si aun no hay draws).
+///
+/// # Safety
+/// `runtime` y `out_draw` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_last_draw(
+    runtime: *mut YoteiRuntime,
+    out_draw: *mut YoteiPm4DrawEvent,
+) -> YoteiStatus {
+    if runtime.is_null() || out_draw.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ev) = disp.state.agc.pm4.recent_draws.last() else {
+        *out_draw = YoteiPm4DrawEvent::default();
+        return YoteiStatus::NotFound;
+    };
+    *out_draw = YoteiPm4DrawEvent {
+        submit_seq: ev.submit_seq,
+        opcode: ev.opcode,
+        matched_vs_shader: ev.matched_vs_shader,
+        matched_ps_shader: ev.matched_ps_shader,
+        count: ev.count,
+        instance_count: ev.instance_count,
+        cb0_base: ev.cb0_base,
+        cb0_width: ev.cb0_width,
+        cb0_height: ev.cb0_height,
+        vs_pgm: ev.vs_pgm,
+        ps_pgm: ev.ps_pgm,
+        gs_pgm: ev.gs_pgm,
+        hs_pgm: ev.hs_pgm,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 11: devuelve el ultimo evento `DISPATCH_*` PM4 capturado (o `NotFound` si aun no hay dispatches).
+///
+/// # Safety
+/// `runtime` y `out_dispatch` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_last_dispatch(
+    runtime: *mut YoteiRuntime,
+    out_dispatch: *mut YoteiPm4DispatchEvent,
+) -> YoteiStatus {
+    if runtime.is_null() || out_dispatch.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ev) = disp.state.agc.pm4.recent_dispatches.last() else {
+        *out_dispatch = YoteiPm4DispatchEvent::default();
+        return YoteiStatus::NotFound;
+    };
+    *out_dispatch = YoteiPm4DispatchEvent {
+        submit_seq: ev.submit_seq,
+        is_async_compute: ev.is_async_compute,
+        opcode: ev.opcode,
+        matched_cs_shader: ev.matched_cs_shader,
+        groups_x: ev.groups_x,
+        groups_y: ev.groups_y,
+        groups_z: ev.groups_z,
+        cs_pgm: ev.cs_pgm,
+    };
     YoteiStatus::Ok
 }
 
@@ -2374,6 +2491,12 @@ pub unsafe extern "C" fn yotei_runtime_dispatch_libc_jmprel_slot(
     } else {
         std::slice::from_raw_parts(args6, arg_count)
     };
+    if let Some(fast_val) =
+        HleDispatcher::try_fast_path_concurrent(&runtime.sync, &slot.module, &slot.nid, args)
+    {
+        *out_value = fast_val;
+        return YoteiStatus::Ok;
+    }
     let outcome = HleDispatcher::dispatch_slot_concurrent(
         &runtime.dispatcher,
         slot_index.saturating_add(1_000_000),
@@ -2464,7 +2587,12 @@ pub unsafe extern "C" fn yotei_runtime_collect_syscall_sites(
         }
     };
 
+    // En PS5/FreeBSD x86-64, toda invocacion `syscall` (0F 05) real va precedida por
+    // `mov r10, rcx` (`49 89 CA` o `4C 8B D1`) porque `syscall` sobreescribe RCX.
+    // Filtrar por ese prefijo evita parchear falsos positivos `0F 05` dentro de
+    // desplazamientos `rel32` (como `e8 84 0f 05 00` = `call 0x313550` en SCREAM).
     const BLOCK_BYTES: u64 = 256 * 1024;
+    const PREFIX_OVERLAP: u64 = 3;
     let mut total: u32 = 0;
     let mut written: u32 = 0;
     for seg in img.load_segments() {
@@ -2475,19 +2603,30 @@ pub unsafe extern "C" fn yotei_runtime_collect_syscall_sites(
         while offset < seg.memsz {
             let remaining = seg.memsz - offset;
             let block = remaining.min(BLOCK_BYTES);
-            // Un byte extra de solape para detectar un par `0F 05` partido entre bloques.
-            let read_len = (block + 1).min(remaining) as usize;
-            if let Some(bytes) = img.read_bytes_at_vaddr(seg.vaddr + offset, read_len) {
-                let limit = block as usize;
-                for i in 0..limit {
+            let back = offset.min(PREFIX_OVERLAP);
+            let read_start = offset - back;
+            // Incluimos 3 bytes previos de contexto y 1 extra al final para bordes de bloque.
+            let read_len = (back + block + 1).min(seg.memsz - read_start) as usize;
+            if let Some(bytes) = img.read_bytes_at_vaddr(seg.vaddr + read_start, read_len) {
+                let start_i = back as usize;
+                let end_i = (back + block) as usize;
+                for i in start_i..end_i {
                     if i + 1 >= read_len {
                         break;
                     }
-                    if bytes[i] == 0x0F && bytes[i + 1] == 0x05 {
+                    if bytes[i] == 0x0F && bytes[i + 1] == 0x05 && i >= 3 {
+                        let p0 = bytes[i - 3];
+                        let p1 = bytes[i - 2];
+                        let p2 = bytes[i - 1];
+                        let is_mov_r10_rcx = (p0 == 0x49 && p1 == 0x89 && p2 == 0xCA)
+                            || (p0 == 0x4C && p1 == 0x8B && p2 == 0xD1);
+                        if !is_mov_r10_rcx {
+                            continue;
+                        }
                         let addr = img
                             .base_addr()
                             .wrapping_add(seg.vaddr)
-                            .wrapping_add(offset)
+                            .wrapping_add(read_start)
                             .wrapping_add(i as u64);
                         total = total.saturating_add(1);
                         if !out_addrs.is_null() && written < capacity {
@@ -2985,14 +3124,15 @@ mod tests {
             YoteiStatus::Ok
         );
 
-        // 1) Escaneo de sitios `syscall` (`0F 05`) en segmentos ejecutables de eboot.bin.
+        // 1) Escaneo de sitios `syscall` canonicos (`mov r10, rcx; syscall`) en eboot.bin:
+        //    no debe reportar falsos positivos `0F 05` dentro de operandos rel32/inmediatos.
         let mut site_count: u32 = 0;
         assert_eq!(
             unsafe { yotei_runtime_collect_syscall_sites(rt, false, ptr::null_mut(), 0, &mut site_count) },
             YoteiStatus::Ok
         );
-        assert!(site_count > 0);
-        let mut sites = vec![0u64; site_count as usize];
+        assert_eq!(site_count, 0);
+        let mut sites = vec![0u64; site_count.max(1) as usize];
         let mut site_count2: u32 = 0;
         assert_eq!(
             unsafe {
@@ -3000,14 +3140,13 @@ mod tests {
                     rt,
                     false,
                     sites.as_mut_ptr(),
-                    site_count,
+                    sites.len() as u32,
                     &mut site_count2,
                 )
             },
             YoteiStatus::Ok
         );
         assert_eq!(site_count2, site_count);
-        assert!(sites[0] > map.mapped_base);
 
         // 2) Registro DTV de modulo 2 y resolucion via `__tls_get_addr` (`libkernel::vNe1w4diLCs`).
         assert_eq!(

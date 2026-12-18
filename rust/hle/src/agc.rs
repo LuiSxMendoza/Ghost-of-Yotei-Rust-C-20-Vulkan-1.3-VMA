@@ -19,10 +19,12 @@
 //! centinelas invalidos y `0x16c2884` acceda siempre dentro del array sombra del contexto.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_return_zero};
 use crate::guest_heap::{ensure_guest_range_readable, ensure_guest_range_writable};
 use crate::pm4::Pm4Tracker;
+use crate::sync::{PendingBlockingOp, SyncEngine};
 
 const MODULE: &str = "libSceAgc";
 
@@ -80,6 +82,8 @@ pub struct AgcState {
     pub pm4_packets_parsed: u64,
     /// Numero de invocaciones a `sceAgcSuspendPoint` (`h9z6+0hEydk`).
     pub suspend_points: u64,
+    /// Fase 11: numero de expansiones de chunks `CommandBuffer` disparadas via `[cmdbuf+0x20]`.
+    pub cmdbuf_expansions: u64,
     /// Colas `GuestEqueue` suscritas a eventos EOP/GPU via `sceAgcDriverAddEqEvent`.
     pub eq_event_bindings: Vec<AgcEqEventBinding>,
     /// Historial acotado (ultimos 32) de command buffers enviados para diagnostico forense.
@@ -239,21 +243,255 @@ fn hle_agc_init_runtime(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     0
 }
 
-/// `libSceAgc::f3dg2CSgRKY(Shader** outShader, const void* header, const void* code)`:
-/// Aloja un descriptor `sce::Agc::Shader` (512 B alineados a 16) en `GuestAllocator` con
-/// sub-estructuras validas verificadas en `eboot.bin` (`0x16b4e19` y `0x16c9c30..0x16c9d45`):
-/// - `[shader + 0x00]`: puntero `header` (`rsi`)
-/// - `[shader + 0x08]`: puntero `m_specials` (`+0x100` del bloque), donde `*[m_specials+0x00]`
-///   apunta a `m_specials_meta` (`+0x180`, con `0xffff` en `+0x10` y `+0x14`) y `+0x28` es `u16`.
-/// - `[shader + 0x10]`: puntero `code` (`rdx`)
-/// - `[shader + 0x18]` / `[shader + 0x20]`: arrays vacios de registros SH/CX (`+0x5b/+0x5c = 0`)
-/// - `[shader + 0x28]`: puntero `m_stage_info` (`+0x140`, `u16` en `+0x14` y `+0x16`)
-/// - `[shader + 0x30]`: puntero auxiliar (`+0x1c0`)
-/// - `[shader + 0x44]`: `u32` tamano del binario de shader (`256`)
+/// Escritura defensiva opcional si un paquete critico (`WRITE_DATA` / `RELEASE_MEM`) no pudo
+/// emitirse ni siquiera tras invocar el expansor de chunks `[cmdbuf + 0x20]`.
+#[derive(Debug, Clone)]
+pub enum AgcEmitFallback {
+    None,
+    WriteDwords {
+        dst_addr: u64,
+        words: Vec<u32>,
+    },
+    WriteU32 {
+        dst_addr: u64,
+        value: u32,
+    },
+    WriteU64 {
+        dst_addr: u64,
+        value: u64,
+    },
+}
+
+impl AgcEmitFallback {
+    fn apply(&self) {
+        match self {
+            Self::None => {}
+            Self::WriteDwords { dst_addr, words } => {
+                let bytes = words.len().saturating_mul(4);
+                if *dst_addr >= 0x10000
+                    && bytes > 0
+                    && ensure_guest_range_writable(*dst_addr, bytes)
+                {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            words.as_ptr(),
+                            *dst_addr as usize as *mut u32,
+                            words.len(),
+                        );
+                    }
+                }
+            }
+            Self::WriteU32 { dst_addr, value } => {
+                if *dst_addr >= 0x10000 && ensure_guest_range_writable(*dst_addr, 4) {
+                    unsafe {
+                        std::ptr::write_unaligned(*dst_addr as usize as *mut u32, *value);
+                    }
+                }
+            }
+            Self::WriteU64 { dst_addr, value } => {
+                if *dst_addr >= 0x10000 && ensure_guest_range_writable(*dst_addr, 8) {
+                    unsafe {
+                        std::ptr::write_unaligned(*dst_addr as usize as *mut u64, *value);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fase 11 (`BLK-015`): trabajo diferido fuera de `Mutex<HleDispatcher>` para expandir un
+/// `sce::Agc::CommandBuffer` invocando su callback SysV `[cmdbuf + 0x20](cmdbuf, required, udata)`
+/// y emitir a continuacion el paquete PM4 pendiente en el nuevo chunk.
+#[derive(Debug)]
+pub struct AgcExpandJob {
+    pub engine: Arc<SyncEngine>,
+    pub cmdbuf_ptr: u64,
+    pub expand_fn: u64,
+    pub required_dwords: u32,
+    pub expand_udata: u64,
+    pub dwords: Vec<u32>,
+    pub fallback: AgcEmitFallback,
+    pub return_zero: bool,
+}
+
+impl AgcExpandJob {
+    /// Ejecuta el callback de expansion en ABI SysV (fuera de todo lock Rust) y escribe los dwords
+    /// PM4 en el nuevo chunk de `CommandBuffer`.
+    pub fn execute(self) -> u64 {
+        let ok = self
+            .engine
+            .call_sysv(
+                self.expand_fn,
+                self.cmdbuf_ptr,
+                u64::from(self.required_dwords),
+                self.expand_udata,
+                0,
+            )
+            .map(|r| (r & 0xFF) != 0)
+            .unwrap_or(false);
+        let emitted = if ok {
+            try_emit_pm4_dwords_direct(self.cmdbuf_ptr, &self.dwords, false)
+        } else {
+            0
+        };
+        if emitted == 0 {
+            self.fallback.apply();
+        }
+        if self.return_zero { 0 } else { emitted }
+    }
+}
+
+/// Relocaliza in-place un bloque `sce::Agc::Shader` real (magic `"1234"`), replicando la rutina
+/// `0xf5b0..0xf683` de `libSceAgc.sprx` y parcheando `PGM_LO`/`PGM_HI` con `code_ptr >> 8`.
+fn relocate_agc_shader_in_place(header_ptr: u64, code_ptr: u64) -> Option<(u8, u32)> {
+    if header_ptr < 0x10000 || !ensure_guest_range_writable(header_ptr, 0x60) {
+        return None;
+    }
+    unsafe {
+        let base = header_ptr as usize as *mut u8;
+        let magic = std::ptr::read_unaligned(base as *const u32);
+        if magic != 0x3433_3231 {
+            return None;
+        }
+        let existing_code = std::ptr::read_unaligned(base.add(0x10) as *const u64);
+        let raw_specials = std::ptr::read_unaligned(base.add(0x08) as *const u64);
+        let raw_sh_regs = std::ptr::read_unaligned(base.add(0x20) as *const u64);
+        let raw_stage_info = std::ptr::read_unaligned(base.add(0x28) as *const u64);
+        // Si la cabecera solo contiene el magic `"1234"` sin offsets internos reales
+        // (p. ej. cabeceras sinteticas de test), delegamos al fallback seguro.
+        if existing_code == 0 && raw_specials == 0 && raw_sh_regs == 0 && raw_stage_info == 0 {
+            return None;
+        }
+        let stage = std::ptr::read_unaligned(base.add(0x5a));
+        let raw_code_sz = std::ptr::read_unaligned(base.add(0x44) as *const u32);
+        let code_size = if raw_code_sz > 0 && raw_code_sz <= 16 * 1024 * 1024 {
+            raw_code_sz
+        } else {
+            256
+        };
+
+        // Si `[header + 0x10]` ya fue poblado, el shader ya estaba relocalizado (ruta rapida
+        // `0xf130` de `libSceAgc::f3dg2CSgRKY`).
+        if existing_code == 0 {
+            let reloc_field = |addr: u64| -> u64 {
+                if !ensure_guest_range_writable(addr, 8) {
+                    return 0;
+                }
+                let p = addr as usize as *mut u64;
+                let rel = std::ptr::read_unaligned(p);
+                // Solo sumamos offsets relativos positivos acotados (< 64 MiB) para evitar
+                // doble relocalizacion sobre direcciones ya absolutas.
+                if rel != 0 && rel < 0x0400_0000 {
+                    let abs = addr.wrapping_add(rel);
+                    std::ptr::write_unaligned(p, abs);
+                    abs
+                } else {
+                    rel
+                }
+            };
+
+            let specials_ptr = reloc_field(header_ptr + 0x08);
+            let _ = reloc_field(header_ptr + 0x28);
+            let _ = reloc_field(header_ptr + 0x18);
+            let sh_regs_ptr = reloc_field(header_ptr + 0x20);
+            let _ = reloc_field(header_ptr + 0x30);
+            let _ = reloc_field(header_ptr + 0x38);
+
+            if specials_ptr >= 0x10000 && ensure_guest_range_writable(specials_ptr, 0x28) {
+                for off in [0x00u64, 0x08, 0x10, 0x18, 0x20] {
+                    let _ = reloc_field(specials_ptr + off);
+                }
+            }
+
+            std::ptr::write_unaligned(base.add(0x10) as *mut u64, code_ptr);
+
+            // Parcheo real de `SPI_SHADER_PGM_LO/HI_*` y `COMPUTE_PGM_LO/HI` (offsets RDNA2
+            // absolutos `0x2C00+off` o relativos SH `off`) en el array `[shader + 0x20]`.
+            let sh_count = std::ptr::read_unaligned(base.add(0x5c)) as usize;
+            if code_ptr >= 0x10000
+                && sh_regs_ptr >= 0x10000
+                && sh_count > 0
+                && sh_count <= 256
+                && ensure_guest_range_writable(sh_regs_ptr, sh_count * 8)
+            {
+                let expected_lo_pair: Option<(u32, u32)> = match stage {
+                    0 => Some((0x2E0C, 0x020C)), // CS: COMPUTE_PGM_LO
+                    1 => Some((0x2C08, 0x0008)), // VS: SPI_SHADER_PGM_LO_VS
+                    2 => Some((0x2CC8, 0x00C8)), // PS: SPI_SHADER_PGM_LO_PS
+                    3 => Some((0x2D48, 0x0148)), // GS: SPI_SHADER_PGM_LO_GS
+                    6 => Some((0x2C88, 0x0088)), // HS: SPI_SHADER_PGM_LO_HS
+                    7 => Some((0x2D08, 0x0108)), // ES/LS: SPI_SHADER_PGM_LO_ES
+                    _ => None,
+                };
+                let pgm_lo_val = (code_ptr >> 8) as u32;
+                let pgm_hi_val = (code_ptr >> 40) as u32;
+                let regs = sh_regs_ptr as usize as *mut u32;
+                for i in 0..sh_count {
+                    let off = std::ptr::read_unaligned(regs.add(i * 2));
+                    let matches = match expected_lo_pair {
+                        Some((abs_o, rel_o)) => off == abs_o || off == rel_o,
+                        None => matches!(
+                            off,
+                            0x2E0C | 0x020C
+                                | 0x2C08 | 0x0008
+                                | 0x2CC8 | 0x00C8
+                                | 0x2D48 | 0x0148
+                                | 0x2C88 | 0x0088
+                                | 0x2D08 | 0x0108
+                        ),
+                    };
+                    if matches {
+                        std::ptr::write_unaligned(regs.add(i * 2 + 1), pgm_lo_val);
+                        if i + 1 < sh_count {
+                            let next_off = std::ptr::read_unaligned(regs.add((i + 1) * 2));
+                            if next_off == off.wrapping_add(1) {
+                                std::ptr::write_unaligned(regs.add((i + 1) * 2 + 1), pgm_hi_val);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Some((stage, code_size))
+    }
+}
+
+/// `libSceAgc::f3dg2CSgRKY(Shader** outShader, void* header, const void* code)`:
+/// En Fase 11 relocaliza in-place las cabeceras AGC reales (`"1234"`) mediante la rutina
+/// `0xf5b0` de `libSceAgc.sprx` y parchea `PGM_LO`/`PGM_HI` en el array de registros SH.
+/// Si `header` no es una cabecera AGC escribible, usa un descriptor sintetico seguro de 512 B.
 fn hle_agc_create_shader(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_shader_ptr = args.first().copied().unwrap_or(0);
     let header_ptr = args.get(1).copied().unwrap_or(0);
     let code_ptr = args.get(2).copied().unwrap_or(0);
+
+    // Ruta real (Fase 11): relocalizacion in-place de `sce::Agc::Shader` con sus registros SH/CX.
+    if let Some((shader_stage, code_size)) = relocate_agc_shader_in_place(header_ptr, code_ptr) {
+        if ensure_guest_range_writable(out_shader_ptr, 8) {
+            unsafe {
+                std::ptr::write_unaligned(out_shader_ptr as usize as *mut u64, header_ptr);
+            }
+        }
+        state.agc.shaders_created = state.agc.shaders_created.saturating_add(1);
+        if state.agc.shader_catalog.len() < 4096 {
+            state.agc.shader_catalog.push(AgcShaderRecord {
+                shader_obj: header_ptr,
+                header_ptr,
+                code_ptr,
+                code_size,
+                stage: shader_stage,
+                valid_agc_header: true,
+            });
+        }
+        if code_ptr >= 0x10000 {
+            state.agc.shader_code_addrs.insert(code_ptr);
+            state.agc.shader_code_addrs.insert(code_ptr & !0xFFu64);
+        }
+        return 0;
+    }
+
+    // Fallback seguro para tests sinteticos o cabeceras no escribibles.
     let shader_obj = state.guest_heap.alloc(512, 16);
     if shader_obj == 0 {
         return 0x8A6C_0001;
@@ -262,9 +500,6 @@ fn hle_agc_create_shader(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let stage_info_ptr = shader_obj + 0x140;
     let specials_meta_ptr = shader_obj + 0x180;
     let aux_ptr = shader_obj + 0x1c0;
-    // Extraemos `m_stage` (+0x5a) y `m_codeSize` (+0x44) de la cabecera real AGC (`"1234"`)
-    // cuando `header_ptr` es legible. Sin `m_stage` real (p. ej. `2` para PS), el motor salta
-    // `libSceAgc::D9sr1xGUriE` en `0xa74f9a` y pasa basura de pila a `StateBuffer::setState`.
     let mut shader_stage: u8 = 0;
     let mut code_size: u32 = 256;
     let mut valid_agc_header = false;
@@ -293,10 +528,7 @@ fn hle_agc_create_shader(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         std::ptr::write_unaligned(base.add(0x30) as *mut u64, aux_ptr);
         std::ptr::write_unaligned(base.add(0x44) as *mut u32, code_size);
         std::ptr::write_unaligned(base.add(0x5a), shader_stage);
-        // `m_specials`: +0x00 apunta a `specials_meta_ptr`, +0x28 = 0.
         std::ptr::write_unaligned(base.add(0x100) as *mut u64, specials_meta_ptr);
-        // `specials_meta` (+0x180..+0x1c0): todos los offsets u16 de user-data/SRT/CB/SRV/UAV
-        // inicializados a `0xffff` (centinela AGC de slot ausente; evita AV en 0x16bd0a6 y 0x16c9c80).
         std::ptr::write_bytes(base.add(0x180), 0xff, 64);
         if ensure_guest_range_writable(out_shader_ptr, 8) {
             std::ptr::write_unaligned(out_shader_ptr as usize as *mut u64, shader_obj);
@@ -327,26 +559,33 @@ fn hle_agc_suspend_point(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     0
 }
 
-/// Auxiliar para reservar y escribir dwords PM4 en un `sce::Agc::CommandBuffer` invitado.
-/// Devuelve la direccion de inicio del paquete emitido (o `0` si el buffer no es valido).
+/// Intenta escribir `dwords` directamente en el chunk actual de un `sce::Agc::CommandBuffer`.
 ///
 /// Layout verificado en `eboot.bin` (`0xb32bb8..0xb32c75`) y `libSceAgc.sprx`:
 /// - `[cmdbuf + 0x00]`: `begin_ptr`
 /// - `[cmdbuf + 0x08]`: `end_ptr` / cabecera auxiliar
 /// - `[cmdbuf + 0x10]`: `curr_ptr` (cursor de escritura alineado a 4 B)
 /// - `[cmdbuf + 0x18]`: `limit_ptr` (fin del chunk actual)
+/// - `[cmdbuf + 0x20]`: `expand_fn` (`bool (*)(CommandBuffer*, u32 required_dwords, void* udata)`)
+/// - `[cmdbuf + 0x28]`: `expand_udata`
 /// - `[cmdbuf + 0x30]`: `reserved_dwords` (`u32`)
-fn emit_pm4_dwords(cmdbuf_ptr: u64, dwords: &[u32]) -> u64 {
+fn try_emit_pm4_dwords_direct(cmdbuf_ptr: u64, dwords: &[u32], respect_reserved: bool) -> u64 {
     if dwords.is_empty() || !ensure_guest_range_writable(cmdbuf_ptr, 32) {
         return 0;
     }
-    let bytes = dwords.len().saturating_mul(4) as u64;
+    let needed_dwords = dwords.len() as u64;
+    let bytes = needed_dwords.saturating_mul(4);
     unsafe {
         let p = cmdbuf_ptr as usize as *mut u64;
         let begin_ptr = std::ptr::read_unaligned(p.add(0));
         let end_ptr = std::ptr::read_unaligned(p.add(1));
         let raw_curr = std::ptr::read_unaligned(p.add(2));
         let limit_ptr = std::ptr::read_unaligned(p.add(3));
+        let reserved_dwords = if respect_reserved && ensure_guest_range_readable(cmdbuf_ptr, 52) {
+            std::ptr::read_unaligned((cmdbuf_ptr + 0x30) as usize as *const u32) as u64
+        } else {
+            0
+        };
         let curr_ptr = (raw_curr.wrapping_add(3)) & !3u64;
         let bound = if limit_ptr >= curr_ptr {
             limit_ptr
@@ -356,9 +595,11 @@ fn emit_pm4_dwords(cmdbuf_ptr: u64, dwords: &[u32]) -> u64 {
         if curr_ptr < 0x10000
             || (begin_ptr != 0 && curr_ptr < begin_ptr)
             || bound < curr_ptr
-            || bound - curr_ptr < bytes
-            || !ensure_guest_range_writable(curr_ptr, bytes as usize)
         {
+            return 0;
+        }
+        let avail_dwords = ((bound - curr_ptr) >> 2).saturating_sub(reserved_dwords);
+        if avail_dwords < needed_dwords || !ensure_guest_range_writable(curr_ptr, bytes as usize) {
             return 0;
         }
         let dst = curr_ptr as usize as *mut u32;
@@ -368,6 +609,55 @@ fn emit_pm4_dwords(cmdbuf_ptr: u64, dwords: &[u32]) -> u64 {
         std::ptr::write_unaligned(p.add(2), curr_ptr + bytes);
         curr_ptr
     }
+}
+
+/// Emite `dwords` en `cmdbuf_ptr`; si el chunk actual no tiene espacio suficiente (descontando
+/// `[cmdbuf + 0x30]` `reserved_dwords`) y existe un callback de expansion en `[cmdbuf + 0x20]`,
+/// programa `PendingBlockingOp::AgcExpandAndEmit` para ejecutar la expansion fuera de
+/// `Mutex<HleDispatcher>` (`BLK-015`).
+fn emit_pm4_or_expand(
+    state: &mut HleRuntimeState,
+    cmdbuf_ptr: u64,
+    dwords: &[u32],
+    fallback: AgcEmitFallback,
+    return_zero: bool,
+) -> u64 {
+    let emitted = try_emit_pm4_dwords_direct(cmdbuf_ptr, dwords, true);
+    if emitted != 0 {
+        return if return_zero { 0 } else { emitted };
+    }
+    if !dwords.is_empty() && ensure_guest_range_readable(cmdbuf_ptr, 56) {
+        let (expand_fn, expand_udata, reserved_dwords) = unsafe {
+            let expand_fn = std::ptr::read_unaligned((cmdbuf_ptr + 0x20) as usize as *const u64);
+            let expand_udata = std::ptr::read_unaligned((cmdbuf_ptr + 0x28) as usize as *const u64);
+            let reserved_dwords =
+                std::ptr::read_unaligned((cmdbuf_ptr + 0x30) as usize as *const u32);
+            (expand_fn, expand_udata, reserved_dwords)
+        };
+        if expand_fn >= 0x10000 && state.sync.has_call_sysv() {
+            let required_dwords = reserved_dwords.saturating_add(dwords.len() as u32);
+            state.agc.cmdbuf_expansions = state.agc.cmdbuf_expansions.saturating_add(1);
+            state.pending_blocking_op = Some(PendingBlockingOp::AgcExpandAndEmit(AgcExpandJob {
+                engine: Arc::clone(&state.sync),
+                cmdbuf_ptr,
+                expand_fn,
+                required_dwords,
+                expand_udata,
+                dwords: dwords.to_vec(),
+                fallback,
+                return_zero,
+            }));
+            return 0;
+        }
+    }
+    // Sin expansor valido: reintentar ignorando `reserved_dwords` por si el llamador reservo el
+    // espacio completo en tests sinteticos; si aun falla, aplicar fallback defensivo.
+    let emitted_relaxed = try_emit_pm4_dwords_direct(cmdbuf_ptr, dwords, false);
+    if emitted_relaxed != 0 {
+        return if return_zero { 0 } else { emitted_relaxed };
+    }
+    fallback.apply();
+    0
 }
 
 /// Codigo de error AGC estandar cuando un parcheador recibe un paquete con opcode inesperado.
@@ -380,7 +670,7 @@ const SCE_AGC_ERROR_INVALID_PACKET: u64 = 0x8A6C_000C;
 /// - `dw1`: control con `dst_sel = 5` (memory_sync) en bits `[11:8]` y `wr_confirm = 1` en bit `20`
 /// - `dw2..dw3` (`pkt+0x08`): direccion destino de 64 bits (parcheable por `fPSCdQxgpSw`)
 /// - `dw4..`: `num_dwords` palabras copiadas desde `src_ptr`.
-fn hle_agc_emit_write_data(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_write_data(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let dst_addr = args.get(3).copied().unwrap_or(0);
     let src_ptr = args.get(4).copied().unwrap_or(0);
@@ -414,30 +704,21 @@ fn hle_agc_emit_write_data(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     pkt.push((dst_addr >> 32) as u32);
     pkt.extend_from_slice(&payload_words);
 
-    let emitted = emit_pm4_dwords(cmdbuf_ptr, &pkt);
-    // Fallback defensivo si el CommandBuffer no tiene chunk valido pero la direccion destino
-    // ya es conocida: evitamos dejar spin-waits bloqueados en CPU.
-    if emitted == 0 && dst_addr >= 0x10000 && ensure_guest_range_writable(dst_addr, src_bytes) {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                payload_words.as_ptr(),
-                dst_addr as usize as *mut u32,
-                num_dwords,
-            );
-        }
-    }
-    emitted
+    emit_pm4_or_expand(
+        state,
+        cmdbuf_ptr,
+        &pkt,
+        AgcEmitFallback::WriteDwords {
+            dst_addr,
+            words: payload_words,
+        },
+        false,
+    )
 }
 
 /// `libSceAgc::wr23dPKyWc0(cmdbuf, event_type, cache_op, ..., dst_addr, data_sel, value64, ..., int_sel, int_ctxid)`:
 /// Emite un paquete PM4 Type-3 `RELEASE_MEM` (`IT_OPCODE = 0x49`, 8 dwords) verificado en
 /// `libSceAgc.sprx` (`0x02700..0x028b0`) y `eboot.bin` (`0x8fea9d`, `0x11c07bc`, `0x16c47bb`).
-/// - `dw2` (`pkt+0x08`): `data_sel` en bits `[31:29]` e `int_sel` en bits `[26:24]`.
-/// - `dw3..dw4` (`pkt+0x0C..+0x10`): direccion del GPU label (parcheable por `0fWWK5uG9rQ`).
-/// - `args[6]` (`stack[0]`): `data_sel` (`1` = 32-bit, `2` = 64-bit, `3` = timestamp).
-/// - `args[7]` (`stack[1]`): valor inmediato de 32/64 bits.
-/// - `args[10]` (`stack[4]`): `int_sel` (`0` = sin interrupcion, `2` = EOP tras confirmar escritura).
-/// - `args[11]` (`stack[5]`): `int_ctxid` guardado en `dw7` (`pkt+0x1C`).
 fn hle_agc_emit_release_mem_direct(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let event_type = args.get(1).copied().unwrap_or(0x28) as u32;
@@ -457,31 +738,28 @@ fn hle_agc_emit_release_mem_direct(state: &mut HleRuntimeState, args: &[u64]) ->
         (value64 >> 32) as u32,
         int_ctxid,
     ];
-    let emitted = emit_pm4_dwords(cmdbuf_ptr, &pkt);
-    if emitted == 0 && label_ptr >= 0x10000 {
-        match data_sel {
-            1 if ensure_guest_range_writable(label_ptr, 4) => unsafe {
-                std::ptr::write_unaligned(label_ptr as usize as *mut u32, value64 as u32);
-            },
-            2 if ensure_guest_range_writable(label_ptr, 8) => unsafe {
-                std::ptr::write_unaligned(label_ptr as usize as *mut u64, value64);
-            },
-            3 | 4 if ensure_guest_range_writable(label_ptr, 8) => unsafe {
-                std::ptr::write_unaligned(
-                    label_ptr as usize as *mut u64,
-                    state.elapsed_micros(),
-                );
-            },
-            _ => {}
-        }
-    }
-    emitted
+    let fallback = match data_sel {
+        1 => AgcEmitFallback::WriteU32 {
+            dst_addr: label_ptr,
+            value: value64 as u32,
+        },
+        2 => AgcEmitFallback::WriteU64 {
+            dst_addr: label_ptr,
+            value: value64,
+        },
+        3 | 4 => AgcEmitFallback::WriteU64 {
+            dst_addr: label_ptr,
+            value: state.elapsed_micros(),
+        },
+        _ => AgcEmitFallback::None,
+    };
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, fallback, false)
 }
 
 /// `libSceAgc::-HOOCn0JY48(cmdbuf, regs_addr, num_regs)`:
-/// Emite `LOAD_CONTEXT_REG_INDEX` (`0x63`, 5 dwords, modo directo de pares `{offset, data}`)
-/// y devuelve el puntero al paquete emitido en `CommandBuffer` (verificado en `libSceAgc.sprx` `0x04d10`).
-fn hle_agc_emit_load_cx_reg_index(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+/// Emite `LOAD_SH_REG_INDEX` (`0x63`, 5 dwords, modo directo de pares `{offset, data}`)
+/// y devuelve el puntero al paquete emitido en `CommandBuffer` (verificado en `libSceAgc.sprx` `0x04c90`).
+fn hle_agc_emit_load_cx_reg_index(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let regs_addr = args.get(1).copied().unwrap_or(0);
     let num_regs = (args.get(2).copied().unwrap_or(0) as u32) & 0x3FFF;
@@ -492,13 +770,13 @@ fn hle_agc_emit_load_cx_reg_index(_state: &mut HleRuntimeState, args: &[u64]) ->
         0x8000_0000,
         num_regs,
     ];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::ZvwO9euwYzc(cmdbuf, regs_addr, num_regs)`:
-/// Emite `LOAD_SH_REG_INDEX` (`0x9F`, 5 dwords, modo directo de pares `{offset, data}`)
-/// y devuelve el puntero al paquete emitido en `CommandBuffer` (verificado en `libSceAgc.sprx` `0x041a0`).
-fn hle_agc_emit_load_sh_reg_index(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+/// Emite `LOAD_CONTEXT_REG_INDEX` (`0x9F`, 5 dwords, modo directo de pares `{offset, data}`)
+/// y devuelve el puntero al paquete emitido en `CommandBuffer` (verificado en `libSceAgc.sprx` `0x04120`).
+fn hle_agc_emit_load_sh_reg_index(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let regs_addr = args.get(1).copied().unwrap_or(0);
     let num_regs = (args.get(2).copied().unwrap_or(0) as u32) & 0x3FFF;
@@ -509,11 +787,28 @@ fn hle_agc_emit_load_sh_reg_index(_state: &mut HleRuntimeState, args: &[u64]) ->
         0x8000_0000,
         num_regs,
     ];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
-/// Auxiliar comun para `Qrj4c+61z4A` (`0x63`) y `vcmNN+AAXnY` (`0x9F`): actualiza la direccion
-/// de 64 bits de la tabla de registros en `pkt+0x04..+0x08`.
+/// `libSceAgc::hvUfkUIQcOE(cmdbuf, regs_addr, num_regs, mode)`:
+/// Emite `LOAD_UCONFIG_REG_INDEX` (`0x64`, 5 dwords, verificado en `libSceAgc.sprx` `0x04d60`).
+fn hle_agc_emit_load_uconfig_reg_index(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let regs_addr = args.get(1).copied().unwrap_or(0);
+    let num_regs = (args.get(2).copied().unwrap_or(0) as u32) & 0x3FFF;
+    let mode = (args.get(3).copied().unwrap_or(0) as u32) & 0x1;
+    let pkt: [u32; 5] = [
+        0xC003_6400 | (mode << 2),
+        (regs_addr & 0xFFFF_FFFC) as u32,
+        (regs_addr >> 32) as u32,
+        0x8000_0000,
+        num_regs,
+    ];
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// Auxiliar comun para `Qrj4c+61z4A` (`0x63` SH), `vcmNN+AAXnY` (`0x9F` CX) y `6lNcCp+fxi4`
+/// (`0x64` UCONFIG): actualiza la direccion de 64 bits de la tabla de registros en `pkt+0x04..+0x08`.
 fn patch_load_reg_index_addr(pkt_ptr: u64, new_addr: u64, expected_opcode: u8) -> u64 {
     if !ensure_guest_range_writable(pkt_ptr, 12) {
         return SCE_AGC_ERROR_INVALID_PACKET;
@@ -532,8 +827,8 @@ fn patch_load_reg_index_addr(pkt_ptr: u64, new_addr: u64, expected_opcode: u8) -
     0
 }
 
-/// Auxiliar comun para `z2duB-hHQSM` (`0x63`) y `d-6uF9sZDIU` (`0x9F`): suma `delta` al
-/// numero de registros del paquete `LOAD_*_REG_INDEX` en `pkt+0x10`.
+/// Auxiliar comun para `z2duB-hHQSM` (`0x63` SH), `d-6uF9sZDIU` (`0x9F` CX) y `vRoArM9zaIk`
+/// (`0x64` UCONFIG): suma `delta` al numero de registros del paquete `LOAD_*_REG_INDEX` en `pkt+0x10`.
 fn patch_load_reg_index_count(pkt_ptr: u64, delta: u32, expected_opcode: u8) -> u64 {
     if !ensure_guest_range_writable(pkt_ptr, 20) {
         return SCE_AGC_ERROR_INVALID_PACKET;
@@ -555,7 +850,7 @@ fn hle_agc_patch_cx_reg_addr(_state: &mut HleRuntimeState, args: &[u64]) -> u64 
     patch_load_reg_index_addr(
         args.first().copied().unwrap_or(0),
         args.get(1).copied().unwrap_or(0),
-        crate::pm4::IT_LOAD_CONTEXT_REG_INDEX,
+        crate::pm4::IT_LOAD_SH_REG_INDEX,
     )
 }
 
@@ -563,7 +858,7 @@ fn hle_agc_patch_cx_reg_count(_state: &mut HleRuntimeState, args: &[u64]) -> u64
     patch_load_reg_index_count(
         args.first().copied().unwrap_or(0),
         args.get(1).copied().unwrap_or(0) as u32,
-        crate::pm4::IT_LOAD_CONTEXT_REG_INDEX,
+        crate::pm4::IT_LOAD_SH_REG_INDEX,
     )
 }
 
@@ -571,7 +866,7 @@ fn hle_agc_patch_sh_reg_addr(_state: &mut HleRuntimeState, args: &[u64]) -> u64 
     patch_load_reg_index_addr(
         args.first().copied().unwrap_or(0),
         args.get(1).copied().unwrap_or(0),
-        crate::pm4::IT_LOAD_SH_REG_INDEX,
+        crate::pm4::IT_LOAD_CONTEXT_REG_INDEX,
     )
 }
 
@@ -579,14 +874,32 @@ fn hle_agc_patch_sh_reg_count(_state: &mut HleRuntimeState, args: &[u64]) -> u64
     patch_load_reg_index_count(
         args.first().copied().unwrap_or(0),
         args.get(1).copied().unwrap_or(0) as u32,
-        crate::pm4::IT_LOAD_SH_REG_INDEX,
+        crate::pm4::IT_LOAD_CONTEXT_REG_INDEX,
+    )
+}
+
+/// `libSceAgc::6lNcCp+fxi4(pkt, new_addr)`: actualiza direccion en `LOAD_UCONFIG_REG_INDEX` (`0x64`, `0xcd50`).
+fn hle_agc_patch_uconfig_reg_addr(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    patch_load_reg_index_addr(
+        args.first().copied().unwrap_or(0),
+        args.get(1).copied().unwrap_or(0),
+        crate::pm4::IT_LOAD_UCONFIG_REG_INDEX,
+    )
+}
+
+/// `libSceAgc::vRoArM9zaIk(pkt, delta)`: suma `delta` al contador de `LOAD_UCONFIG_REG_INDEX` (`0x64`, `0xcdc0`).
+fn hle_agc_patch_uconfig_reg_count(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    patch_load_reg_index_count(
+        args.first().copied().unwrap_or(0),
+        args.get(1).copied().unwrap_or(0) as u32,
+        crate::pm4::IT_LOAD_UCONFIG_REG_INDEX,
     )
 }
 
 /// `libSceAgc::UZbQjYAwwXM(cmdbuf, regs_ptr, num_regs)`:
 /// Emite paquetes `SET_SH_REG` (`0x76`) directos en el `CommandBuffer` a partir de un array
 /// de pares `sce::Agc::Register { u32 offset, u32 data }` (verificado en `libSceAgc.sprx` `0x02ab0`).
-fn hle_agc_emit_set_sh_registers_direct(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_set_sh_registers_direct(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let regs_ptr = args.get(1).copied().unwrap_or(0);
     let num_regs = (args.get(2).copied().unwrap_or(0) as usize).min(256);
@@ -606,8 +919,9 @@ fn hle_agc_emit_set_sh_registers_direct(_state: &mut HleRuntimeState, args: &[u6
             *slot = (off, val);
         }
     }
-    // Agrupar registros contiguos en paquetes SET_SH_REG (`0x76`).
-    let mut first_pkt = 0u64;
+    // Agrupamos registros contiguos en paquetes SET_SH_REG (`0x76`) dentro de un unico bloque
+    // para que una sola expansion de `CommandBuffer` emita la secuencia completa atomicamente.
+    let mut combined = Vec::with_capacity(num_regs * 3);
     let mut idx = 0usize;
     while idx < pairs.len() {
         let base_off = pairs[idx].0;
@@ -618,26 +932,47 @@ fn hle_agc_emit_set_sh_registers_direct(_state: &mut HleRuntimeState, args: &[u6
             run_end += 1;
         }
         let run_len = run_end - idx;
-        // count = (1 + run_len) - 1 = run_len; dw0 = 0xC000_7600 | (run_len << 16).
-        let mut pkt = Vec::with_capacity(2 + run_len);
-        pkt.push(0xC000_7600 | (((run_len as u32) & 0x3FFF) << 16));
-        pkt.push(base_off & 0xFFFF);
+        combined.push(0xC000_7600 | (((run_len as u32) & 0x3FFF) << 16));
+        combined.push(base_off & 0xFFFF);
         for &(_, v) in &pairs[idx..run_end] {
-            pkt.push(v);
-        }
-        let emitted = emit_pm4_dwords(cmdbuf_ptr, &pkt);
-        if first_pkt == 0 {
-            first_pkt = emitted;
+            combined.push(v);
         }
         idx = run_end;
     }
-    first_pkt
+    emit_pm4_or_expand(state, cmdbuf_ptr, &combined, AgcEmitFallback::None, false)
+}
+
+/// `libSceAgc::n2fD4A+pb+g(cmdbuf, reg_off, values_ptr, count)`:
+/// Emite un paquete `SET_SH_REG` (`0x76`, `2 + count` dwords) copiando `count` dwords desde
+/// `values_ptr` (verificado en `libSceAgc.sprx` `0x028d0`).
+fn hle_agc_emit_set_sh_reg_array(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let reg_off = (args.get(1).copied().unwrap_or(0) as u32) & 0xFFFF;
+    let values_ptr = args.get(2).copied().unwrap_or(0);
+    let count = (args.get(3).copied().unwrap_or(0) as usize).min(256);
+    if count == 0 {
+        return 0;
+    }
+    let mut pkt = Vec::with_capacity(2 + count);
+    pkt.push(0xC000_7600 | (((count as u32) & 0x3FFF) << 16));
+    pkt.push(reg_off);
+    if values_ptr >= 0x10000 && ensure_guest_range_readable(values_ptr, count * 4) {
+        unsafe {
+            let src = values_ptr as usize as *const u32;
+            for i in 0..count {
+                pkt.push(std::ptr::read_unaligned(src.add(i)));
+            }
+        }
+    } else {
+        pkt.resize(2 + count, 0);
+    }
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::LtTouSCZjHM(cmdbuf, num_dwords)` (`allocateNop`):
 /// Reserva un paquete PM4 `NOP` (`0x10`) de `num_dwords` palabras dentro del `CommandBuffer`
 /// (usado por `eboot+0x16c4758` para alojar GPU labels inline). Verificado en `libSceAgc.sprx` `0x02640`.
-fn hle_agc_emit_nop_reserve(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_nop_reserve(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let num_dwords = (args.get(1).copied().unwrap_or(0) as usize).min(4096);
     if num_dwords == 0 {
@@ -646,7 +981,7 @@ fn hle_agc_emit_nop_reserve(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let mut pkt = vec![0u32; num_dwords];
     let count_field = ((num_dwords as u32).wrapping_sub(2) & 0x3FFF) << 16;
     pkt[0] = 0xC000_1000 | count_field;
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::V++UgBtQhn0(out_data_ptr, nop_pkt_ptr, align_8)`:
@@ -757,7 +1092,7 @@ fn hle_agc_patch_wait_reg_mem_addr(_state: &mut HleRuntimeState, args: &[u64]) -
 /// `libSceAgc::htn36gPnBk4` y `VmW0Tdpy420`:
 /// Emiten un paquete PM4 `WAIT_REG_MEM64` (`0x93`, 9 dwords) sobre un GPU label en memoria
 /// y devuelven el puntero al paquete (parcheable por `3KDcnM3lrcU`).
-fn hle_agc_emit_wait_reg_mem64(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_wait_reg_mem64(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let func = (args.get(2).copied().unwrap_or(3) as u32) & 0x7;
     let addr = args.get(4).copied().unwrap_or(0);
@@ -774,20 +1109,20 @@ fn hle_agc_emit_wait_reg_mem64(_state: &mut HleRuntimeState, args: &[u64]) -> u6
         (mask_val >> 32) as u32,
         0x0000_0010,
     ];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::u2T2DiA5hRI(cmdbuf)`:
 /// Emite `PFP_SYNC_ME` (`0x42`, 2 dwords) verificado en `libSceAgc.sprx` (`0x06d70`).
-fn hle_agc_emit_pfp_sync_me(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_pfp_sync_me(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let pkt: [u32; 2] = [0xC000_4200, 0];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::RmaJwLtc8rY(cmdbuf, base_index, addr)`:
 /// Emite `SET_BASE` (`0x11`, 4 dwords) verificado en `libSceAgc.sprx` (`0x069b0`).
-fn hle_agc_emit_set_base(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_set_base(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let base_index = (args.get(1).copied().unwrap_or(0) as u32) & 0xF;
     let addr = args.get(2).copied().unwrap_or(0);
@@ -797,103 +1132,183 @@ fn hle_agc_emit_set_base(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         (addr & 0xFFFF_FFF8) as u32,
         (addr >> 32) as u32,
     ];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::-KRzWekV120(cmdbuf, ...)`:
 /// Emite `SET_SH_REG_INDEX` (`0x7A`, 3 dwords) verificado en `libSceAgc.sprx` (`0x06b50`).
-fn hle_agc_emit_set_sh_reg_index(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_set_sh_reg_index(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let reg_off = (args.get(1).copied().unwrap_or(0) as u32) & 0xFFFF;
     let val = args.get(2).copied().unwrap_or(0) as u32;
     let pkt: [u32; 3] = [0xC001_7A00, 0x2000_0243 | (reg_off & 0xFFFF), val];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
-/// `libSceAgc::-RnpfpxIhec` (`DMA_DATA` fill, 7 dwords) y `WmAc2MEj6Io` (`DMA_DATA` copy, 7 dwords).
-/// Emiten un paquete PM4 `DMA_DATA` (`0x50`) valido en el `CommandBuffer` y devuelven su puntero.
-fn hle_agc_emit_dma_fill(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+/// `libSceAgc::-RnpfpxIhec` (`DMA_DATA` fill, 7 dwords, `0xC0055000`).
+/// Layout exacto verificado en `libSceAgc.sprx` (`0x00740..0x008d4`):
+/// - `rdi` (`args[0]`): `cmdbuf_ptr`
+/// - `esi` (`args[1]`): `dst_cache` (bits[1:0] -> `dw1[21:20]`, bit 2 -> `dw6[27]`, bit 3 -> `dw6[29]`)
+/// - `edx` (`args[2]`): `src_cache` (bits[1:0] -> `dw1[26:25]`)
+/// - `rcx` (`args[3]`): `dst_addr` (`dw4..dw5`)
+/// - `r8d` (`args[4]`): `src_sel`/policy (bits[1:0] -> `dw1[30:29]`, bit 2 -> `dw6[26]`, bit 3 -> `dw6[28]`)
+/// - `r9d` (`args[5]`): `engine` (bits[1:0] -> `dw1[14:13]`)
+/// - `[rbp+0x10]` (`args[6]`): `fill_data` (`dw2..dw3`)
+/// - `[rbp+0x18]` (`args[7]`): `byte_count` (`dw6[25:0]`)
+/// - `[rbp+0x20]` (`args[8]`): `dis_wc` (`dw6[30]`)
+/// - `[rbp+0x28]` (`args[9]`): `cp_sync` (`dw6[31]`)
+fn hle_agc_emit_dma_fill(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
-    let dst_addr = args.get(2).copied().unwrap_or(0);
-    let fill_val = args.get(3).copied().unwrap_or(0) as u32;
-    let byte_count = (args.get(5).copied().unwrap_or(0) as u32) & 0x03FF_FFFF;
-    // `src_sel = 2` (data fill en bits[30:29]), `dst_sel = 0` (memoria).
+    let si = args.get(1).copied().unwrap_or(0) as u32;
+    let dl = args.get(2).copied().unwrap_or(0) as u32;
+    let dst_addr = args.get(3).copied().unwrap_or(0);
+    let r8 = args.get(4).copied().unwrap_or(0) as u32;
+    let r9 = args.get(5).copied().unwrap_or(0) as u32;
+    let fill_data = args.get(6).copied().unwrap_or(0);
+    let byte_count = (args.get(7).copied().unwrap_or(0) as u32) & 0x03FF_FFFF;
+    let dis_wc = (args.get(8).copied().unwrap_or(0) as u32) & 1;
+    let cp_sync = (args.get(9).copied().unwrap_or(0) as u32) & 1;
+
+    let dw1 = ((r8 & 3) << 29) | ((dl & 3) << 25) | ((si & 3) << 20) | ((r9 & 3) << 13);
+    let dw6 = (cp_sync << 31)
+        | (dis_wc << 30)
+        | ((si & 8) << 26)
+        | ((si & 4) << 25)
+        | ((r8 & 8) << 25)
+        | ((r8 & 4) << 24)
+        | byte_count;
     let pkt: [u32; 7] = [
         0xC005_5000,
-        2u32 << 29,
-        fill_val,
-        0,
+        dw1,
+        fill_data as u32,
+        (fill_data >> 32) as u32,
         dst_addr as u32,
         (dst_addr >> 32) as u32,
-        byte_count,
+        dw6,
     ];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
-fn hle_agc_emit_dma_copy(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+/// `libSceAgc::WmAc2MEj6Io` (`DMA_DATA` copy, 7 dwords, `0xC0055000`).
+/// Layout exacto verificado en `libSceAgc.sprx` (`0x047d0..0x0499a`):
+/// - `rdi` (`args[0]`): `cmdbuf_ptr`
+/// - `esi` (`args[1]`): `engine` (`dw1[0]`)
+/// - `edx` (`args[2]`): `dst_cache` (bits[1:0] -> `dw1[21:20]`, bit 2 -> `dw6[27]`, bit 3 -> `dw6[29]`)
+/// - `ecx` (`args[3]`): `src_cache` (bits[1:0] -> `dw1[26:25]`)
+/// - `r8`  (`args[4]`): `dst_addr` (`dw4..dw5`)
+/// - `r9d` (`args[5]`): `src_sel`/policy (bits[1:0] -> `dw1[30:29]`, bit 2 -> `dw6[26]`, bit 3 -> `dw6[28]`)
+/// - `[rbp+0x10]` (`args[6]`): `command` (bits[1:0] -> `dw1[14:13]`)
+/// - `[rbp+0x18]` (`args[7]`): `src_addr` (`dw2..dw3`)
+/// - `[rbp+0x20]` (`args[8]`): `byte_count` (`dw6[25:0]`)
+/// - `[rbp+0x28]` (`args[9]`): `dis_wc` (`dw6[30]`)
+/// - `[rbp+0x30]` (`args[10]`): `cp_sync` (`dw6[31]`)
+/// - `[rbp+0x38]` (`args[11]`): `sas` (`dw1[31]`)
+fn hle_agc_emit_dma_copy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
-    let dst_addr = args.get(2).copied().unwrap_or(0);
-    let src_addr = args.get(3).copied().unwrap_or(0);
-    let byte_count = (args.get(5).copied().unwrap_or(0) as u32) & 0x03FF_FFFF;
-    // `src_sel = 0` (memoria), `dst_sel = 0` (memoria).
+    let si = (args.get(1).copied().unwrap_or(0) as u32) & 1;
+    let dx = args.get(2).copied().unwrap_or(0) as u32;
+    let cx = args.get(3).copied().unwrap_or(0) as u32;
+    let dst_addr = args.get(4).copied().unwrap_or(0);
+    let r9 = args.get(5).copied().unwrap_or(0) as u32;
+    let cmd = args.get(6).copied().unwrap_or(0) as u32;
+    let src_addr = args.get(7).copied().unwrap_or(0);
+    let byte_count = (args.get(8).copied().unwrap_or(0) as u32) & 0x03FF_FFFF;
+    let dis_wc = (args.get(9).copied().unwrap_or(0) as u32) & 1;
+    let cp_sync = (args.get(10).copied().unwrap_or(0) as u32) & 1;
+    let sas = (args.get(11).copied().unwrap_or(0) as u32) & 1;
+
+    let dw1 = (sas << 31)
+        | ((r9 & 3) << 29)
+        | ((cx & 3) << 25)
+        | ((dx & 3) << 20)
+        | ((cmd & 3) << 13)
+        | si;
+    let dw6 = (cp_sync << 31)
+        | (dis_wc << 30)
+        | ((dx & 8) << 26)
+        | ((dx & 4) << 25)
+        | ((r9 & 8) << 25)
+        | ((r9 & 4) << 24)
+        | byte_count;
     let pkt: [u32; 7] = [
         0xC005_5000,
-        0,
+        dw1,
         src_addr as u32,
         (src_addr >> 32) as u32,
         dst_addr as u32,
         (dst_addr >> 32) as u32,
-        byte_count,
+        dw6,
     ];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// Auxiliar RDNA2 para calcular la base de user SGPR (`0x8C` o `0x10C`) segun `draw_flags`.
+#[inline]
+fn decode_draw_user_sgpr_base(draw_flags: u64) -> u32 {
+    let stage = ((draw_flags as u32) >> 29).wrapping_add(0xFFFF_FFFD);
+    if (stage & 0xFFFF_FFFD) == 0 {
+        0x10C
+    } else {
+        0x8C
+    }
+}
+
+/// Auxiliar para extraer un campo de 5 bits `(draw_flags >> shift) & 0x1F`.
+#[inline]
+fn decode_draw_loc(draw_flags: u64, enable_mask: u64, shift: u32, base: u32) -> u32 {
+    if (draw_flags & enable_mask) != 0 {
+        base + (((draw_flags as u32) >> shift) & 0x1F)
+    } else {
+        0x280
+    }
 }
 
 /// `libSceAgc::k3GhuSNmBLU(cmdbuf, dim_x, dim_y, dim_z, flags)`:
 /// Emite un paquete PM4 `DISPATCH_DIRECT` (`0x15`, 5 dwords) verificado en `libSceAgc.sprx` (`0x02370`).
-fn hle_agc_emit_dispatch_direct(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_dispatch_direct(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let dim_x = args.get(1).copied().unwrap_or(0) as u32;
     let dim_y = args.get(2).copied().unwrap_or(0) as u32;
     let dim_z = args.get(3).copied().unwrap_or(0) as u32;
     let initiator = ((args.get(4).copied().unwrap_or(0) as u32) & 0x0000_A038) | 0x41;
     let pkt: [u32; 5] = [0xC003_1500, dim_x, dim_y, dim_z, initiator];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::CtB+A9-VxO0(cmdbuf, data_offset, flags)`:
 /// Emite `DISPATCH_INDIRECT` con offset de 32 bits (`0x16`, 3 dwords) verificado en `libSceAgc.sprx` (`0x05180`).
-fn hle_agc_emit_dispatch_indirect_offset(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_dispatch_indirect_offset(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let data_offset = args.get(1).copied().unwrap_or(0) as u32;
     let initiator = ((args.get(2).copied().unwrap_or(0) as u32) & 0x0000_A038) | 0x41;
     let pkt: [u32; 3] = [0xC001_1600, data_offset, initiator];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::j3EtxFkSIhQ(cmdbuf, addr, flags)`:
 /// Emite `DISPATCH_INDIRECT` con direccion de 64 bits (`0x16`, 4 dwords) verificado en `libSceAgc.sprx` (`0x00670`).
-fn hle_agc_emit_dispatch_indirect_addr(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_dispatch_indirect_addr(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let addr = args.get(1).copied().unwrap_or(0);
     let initiator = ((args.get(2).copied().unwrap_or(0) as u32) & 0x0000_A038) | 0x41;
     let pkt: [u32; 4] = [0xC002_1600, addr as u32, (addr >> 32) as u32, initiator];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::Yw0jKSqop+E(cmdbuf, index_count, mode)`:
 /// Emite `DRAW_INDEX_AUTO` (`0x2D`, 3 dwords) verificado en `libSceAgc.sprx` (`0x05240`).
-fn hle_agc_emit_draw_index_auto(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_draw_index_auto(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let index_count = args.get(1).copied().unwrap_or(0) as u32;
     let mode = args.get(2).copied().unwrap_or(0) as u32;
     let initiator = 0x2 | ((mode >> 3) & 0x20);
     let pkt: [u32; 3] = [0xC001_2D00, index_count, initiator];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::q88lQ+GP5Yk(cmdbuf, index_count, index_base, mode)`:
 /// Emite `DRAW_INDEX_2` (`0x27`, 6 dwords) verificado en `libSceAgc.sprx` (`0x05310`).
-fn hle_agc_emit_draw_index_2(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_draw_index_2(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let index_count = args.get(1).copied().unwrap_or(0) as u32;
     let index_base = args.get(2).copied().unwrap_or(0);
@@ -908,12 +1323,238 @@ fn hle_agc_emit_draw_index_2(_state: &mut HleRuntimeState, args: &[u64]) -> u64 
         index_count,
         initiator,
     ];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// `libSceAgc::1q1titRBL6o(cmdbuf, data_offset, draw_flags)`:
+/// Emite `DRAW_INDIRECT` (`0x24`, 5 dwords) verificado en `libSceAgc.sprx` (`0x054e0..0x0560f`).
+fn hle_agc_emit_draw_indirect(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let data_offset = args.get(1).copied().unwrap_or(0) as u32;
+    let draw_flags = args.get(2).copied().unwrap_or(0);
+    let base = decode_draw_user_sgpr_base(draw_flags);
+    let base_vtx_loc = decode_draw_loc(draw_flags, 1, 9, base);
+    let start_inst_loc = decode_draw_loc(draw_flags, 4, 19, base);
+    let initiator = 0x2 | if (draw_flags & (1u64 << 32)) == 0 {
+        ((draw_flags as u32) >> 3) & 0x20
+    } else {
+        0
+    };
+    let pkt: [u32; 5] = [0xC003_2400, data_offset, base_vtx_loc, start_inst_loc, initiator];
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// `libSceAgc::t1vNu082-jM(cmdbuf, data_offset, draw_flags)`:
+/// Emite `DRAW_INDEX_INDIRECT` (`0x25`, 5 dwords) verificado en `libSceAgc.sprx` (`0x05a00..0x05b63`).
+fn hle_agc_emit_draw_index_indirect(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let data_offset = args.get(1).copied().unwrap_or(0) as u32;
+    let draw_flags = args.get(2).copied().unwrap_or(0);
+    let base = decode_draw_user_sgpr_base(draw_flags);
+    let base_vtx_loc = decode_draw_loc(draw_flags, 1, 9, base);
+    let start_idx_loc = if (draw_flags & 2) != 0 {
+        base + (((draw_flags as u32) >> 14) & 0x1F)
+    } else {
+        0
+    };
+    let start_inst_loc = decode_draw_loc(draw_flags, 4, 19, base);
+    let dw2 = base_vtx_loc | (start_idx_loc << 16);
+    let dw3 = start_inst_loc | (((draw_flags as u32) & 2) << 27);
+    let initiator = if (draw_flags & (1u64 << 32)) == 0 {
+        ((draw_flags as u32) >> 3) & 0x20
+    } else {
+        0
+    };
+    let pkt: [u32; 5] = [0xC003_2500, data_offset, dw2, dw3, initiator];
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// `libSceAgc::ypVBz4uPKcQ(cmdbuf, data_offset, count_indirect_en, max_count, count_addr, stride, mode)`:
+/// Emite `DRAW_INDEX_INDIRECT_MULTI` (`0x38`, 10 dwords) verificado en `libSceAgc.sprx` (`0x05800..0x059fd`).
+fn hle_agc_emit_draw_index_indirect_multi(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let data_offset = args.get(1).copied().unwrap_or(0) as u32;
+    let count_indirect_en = (args.get(2).copied().unwrap_or(0) as u32) & 1;
+    let draw_count = args.get(3).copied().unwrap_or(0) as u32;
+    let count_addr = args.get(4).copied().unwrap_or(0);
+    let stride = args.get(5).copied().unwrap_or(0) as u32;
+    let draw_flags = args.get(6).copied().unwrap_or(0);
+    let base = decode_draw_user_sgpr_base(draw_flags);
+    let base_vtx_loc = decode_draw_loc(draw_flags, 1, 9, base);
+    let start_idx_loc = if (draw_flags & 2) != 0 {
+        base + (((draw_flags as u32) >> 14) & 0x1F)
+    } else {
+        0
+    };
+    let start_inst_loc = decode_draw_loc(draw_flags, 4, 19, base);
+    let draw_idx_loc = decode_draw_loc(draw_flags, 8, 24, base);
+    let idx_offset_en = ((draw_flags as u32) >> 1) & 1;
+    let dw2 = base_vtx_loc | (start_idx_loc << 16);
+    let dw3 = start_inst_loc;
+    let dw4 = (((draw_flags as u32) >> 3) << 31)
+        | (count_indirect_en << 30)
+        | (idx_offset_en << 28)
+        | (((draw_flags as u32) & 0x10) << 23)
+        | draw_idx_loc;
+    let initiator = if (draw_flags & (1u64 << 32)) == 0 {
+        ((draw_flags as u32) >> 3) & 0x20
+    } else {
+        0
+    };
+    let pkt: [u32; 10] = [
+        0xC008_3800,
+        data_offset,
+        dw2,
+        dw3,
+        dw4,
+        draw_count,
+        (count_addr as u32) & !3u32,
+        (count_addr >> 32) as u32,
+        stride,
+        initiator,
+    ];
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// `libSceAgc::l4fM9K-Lyks(cmdbuf, index_base)`:
+/// Emite `INDEX_BASE` (`0x26`, 3 dwords) verificado en `libSceAgc.sprx` (`0x06b80..0x06c21`).
+fn hle_agc_emit_index_base(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let index_base = args.get(1).copied().unwrap_or(0);
+    let pkt: [u32; 3] = [
+        0xC001_2600,
+        (index_base as u32) & !1u32,
+        (index_base >> 32) as u32,
+    ];
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// `libSceAgc::8N2tmT3jmC8(cmdbuf, index_count)`:
+/// Emite `INDEX_BUFFER_SIZE` (`0x13`, 2 dwords) verificado en `libSceAgc.sprx` (`0x06c30..0x06cc9`).
+fn hle_agc_emit_index_buffer_size(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let raw = args.get(1).copied().unwrap_or(0) as u32;
+    let size = if raw == 0 { 1 } else { raw };
+    let pkt: [u32; 2] = [0xC000_1300, size];
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// `libSceAgc::tSBxhAPyytQ(cmdbuf, num_instances)`:
+/// Emite `NUM_INSTANCES` (`0x2F`, 2 dwords) verificado en `libSceAgc.sprx` (`0x06cd0..0x06d63`).
+fn hle_agc_emit_num_instances(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let num_instances = args.get(1).copied().unwrap_or(1) as u32;
+    let pkt: [u32; 2] = [0xC000_2F00, num_instances];
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// `libSceAgc::qj7QZpgr9Uw(cmdbuf, mode)`:
+/// Emite `CONTEXT_CONTROL` (`0x28`, 2 o 3 dwords) verificado en `libSceAgc.sprx` (`0x03d30..0x03f49`).
+fn hle_agc_emit_context_control(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let mode = args.get(1).copied().unwrap_or(0) as u32;
+    match mode {
+        0 => {
+            let pkt: [u32; 3] = [0xC001_2800, 0, 0x8001_8003];
+            emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+        }
+        1 | 2 => {
+            let pkt: [u32; 3] = [0xC001_2800, 0, 0x8001_8001];
+            emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+        }
+        _ => {
+            let pkt: [u32; 2] = [0xC000_2800, mode];
+            emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+        }
+    }
+}
+
+/// `libSceAgc::aJf+j5yntiU(cmdbuf, event_type, addr)`:
+/// Emite `EVENT_WRITE` (`0x46`, 2 o 4 dwords) verificado en `libSceAgc.sprx` (`0x05ce0..0x05e45`).
+fn hle_agc_emit_event_write_addr(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let event_type = args.get(1).copied().unwrap_or(0) as u32;
+    let addr = args.get(2).copied().unwrap_or(0);
+    let is_ext = (event_type & 0xFE) == 0x38;
+    let event_index = if event_type <= 0x39 && ((0x18080u64 >> event_type) & 1) != 0 {
+        (event_type & 0xFF) | 0x400
+    } else if event_type <= 0x39 && ((0x0300_0000_0000_0000u64 >> event_type) & 1) != 0 {
+        (event_type & 0xFF) | 0x100
+    } else {
+        event_type & 0x3F
+    };
+    if is_ext {
+        let pkt: [u32; 4] = [
+            0xC002_4600,
+            event_index,
+            (addr as u32) & !7u32,
+            (addr >> 32) as u32,
+        ];
+        emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+    } else {
+        let pkt: [u32; 2] = [0xC000_4600, event_index];
+        emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+    }
+}
+
+/// `libSceAgc::cFazmnXpJOE(cmdbuf, event_type)`:
+/// Emite `EVENT_WRITE` simple (`0x46`, 2 dwords) verificado en `libSceAgc.sprx` (`0x008f0..0x009a4`).
+fn hle_agc_emit_event_write(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let event_type = args.get(1).copied().unwrap_or(0) as u32;
+    let event_index = if event_type == 7 { 1u32 << 10 } else { 0 };
+    let pkt: [u32; 2] = [0xC000_4600, event_index | (event_type & 0x3F)];
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// Auxiliar para construir `ACQUIRE_MEM` (`0x58`, 8 dwords) con rango opcional de 256 B.
+fn build_acquire_mem_pkt(
+    gcr_flag: u32,
+    cohe_cntl: u32,
+    base_addr: u64,
+    byte_size: u64,
+    poll_interval: u32,
+) -> [u32; 8] {
+    let end_align = (base_addr & 0xFF).saturating_add(byte_size) & 0x0000_FFFF_FFFF_FFFF;
+    let max_span = 0x0000_FFFF_FFFF_FF00u64.saturating_sub(base_addr & 0x0000_FFFF_FFFF_FF00);
+    let cohe_size = end_align.saturating_add(0xFF).min(max_span);
+    let poll_scaled = (poll_interval >> 4).min(0xFFFF);
+    let dw1 = ((gcr_flag & 1) << 31) | (cohe_cntl & 0x0600_7FC0);
+    let dw2 = (cohe_size >> 8) as u32;
+    let dw3 = ((cohe_size >> 40) & 0xFF) as u32;
+    let dw4 = (base_addr >> 8) as u32;
+    let dw5 = ((base_addr >> 40) & 0xFF) as u32;
+    let dw6 = poll_scaled;
+    [0xC006_5800, dw1, dw2, dw3, dw4, dw5, dw6, 0x0000_0100]
+}
+
+/// `libSceAgc::57labkp+rSQ(cmdbuf, gcr_flag, cohe_cntl, flags, base_addr, byte_size, poll_interval)`:
+/// Emite `ACQUIRE_MEM` (`0x58`, 8 dwords) verificado en `libSceAgc.sprx` (`0x03830..0x039df`).
+fn hle_agc_emit_acquire_mem(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let gcr_flag = args.get(1).copied().unwrap_or(0) as u32;
+    let cohe_cntl = args.get(2).copied().unwrap_or(0) as u32;
+    let base_addr = args.get(4).copied().unwrap_or(0);
+    let byte_size = args.get(5).copied().unwrap_or(0);
+    let poll_interval = args.get(6).copied().unwrap_or(0) as u32;
+    let pkt = build_acquire_mem_pkt(gcr_flag, cohe_cntl, base_addr, byte_size, poll_interval);
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
+}
+
+/// `libSceAgc::KT-hTp-Ch14(cmdbuf, flags, base_addr, byte_size, poll_interval)`:
+/// Emite `ACQUIRE_MEM` (`0x58`, 8 dwords) verificado en `libSceAgc.sprx` (`0x00200..0x0041f`).
+fn hle_agc_emit_acquire_mem_sync(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+    let base_addr = args.get(2).copied().unwrap_or(0);
+    let byte_size = args.get(3).copied().unwrap_or(0);
+    let poll_interval = args.get(4).copied().unwrap_or(0) as u32;
+    let pkt = build_acquire_mem_pkt(0, 0, base_addr, byte_size, poll_interval);
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::BIPexNBSGog(cmdbuf, cond_addr, exec_count)`:
 /// Emite `COND_EXEC` (`0x22`, 5 dwords) verificado en `libSceAgc.sprx` (`0x044d0`).
-fn hle_agc_emit_cond_exec(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_cond_exec(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let cond_addr = args.get(1).copied().unwrap_or(0);
     let exec_count = (args.get(2).copied().unwrap_or(0) as u32) & 0x3FFF;
@@ -924,21 +1565,21 @@ fn hle_agc_emit_cond_exec(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         0,
         exec_count,
     ];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::H7uZqCoNuWk`, `6mFxkVqdmbQ` y `MWiElSNE8j8`:
 /// Emiten marcadores de diagnostico/perfilado GPU (`NOP` PM4 de 3 dwords) en el `CommandBuffer`
 /// y devuelven un puntero no nulo al paquete emitido (verificado en `libSceAgc.sprx`).
-fn hle_agc_emit_marker_nop(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_marker_nop(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let pkt: [u32; 3] = [0xC001_1000, 0x0000_0342, 0];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::e1DFTg+Sd8U(cmdbuf, flags, target_addr, target_dwords)`:
 /// Encadena un sub-buffer mediante paquete PM4 Type-3 `INDIRECT_BUFFER` (`IT_OPCODE = 0x3F`).
-fn hle_agc_emit_indirect_buffer(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_indirect_buffer(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let target_addr = args.get(2).copied().unwrap_or(0);
     let target_dwords = args.get(3).copied().unwrap_or(0) as u32;
@@ -949,7 +1590,7 @@ fn hle_agc_emit_indirect_buffer(_state: &mut HleRuntimeState, args: &[u64]) -> u
         (target_addr >> 32) as u32,
         target_dwords & 0x000F_FFFF,
     ];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// `libSceAgc::VEGu4dixjUg()` (`sce::Agc::Core::getChainPacketSize`):
@@ -974,14 +1615,14 @@ fn hle_agc_set_flip(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         .video_out
         .record_flip(handle, buffer_index, flip_arg, elapsed_us, &state.sync);
     let pkt: [u32; 2] = [0xC000_1000, 0x464C_4950]; // "FLIP" marker dentro de NOP PM4
-    let _ = emit_pm4_dwords(cmdbuf_ptr, &pkt);
+    let _ = emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, true);
     0
 }
 
 /// `libSceAgc::xSAR0LTcRKM(cmdbuf, mode, reserved, next_chunk_ptr, next_chunk_dwords)`:
 /// Verificado en `eboot.bin` (`0xd61e80..0xd61ef5`): encadena chunks consecutivos de un DCB
 /// emitiendo un paquete PM4 Type-3 `INDIRECT_BUFFER` (`0x3F`, 4 dwords) al final del chunk.
-fn hle_agc_emit_chain_indirect_buffer(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn hle_agc_emit_chain_indirect_buffer(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let target_addr = args.get(3).copied().unwrap_or(0);
     let target_dwords = args.get(4).copied().unwrap_or(0) as u32;
@@ -991,15 +1632,16 @@ fn hle_agc_emit_chain_indirect_buffer(_state: &mut HleRuntimeState, args: &[u64]
         (target_addr >> 32) as u32,
         target_dwords & 0x000F_FFFF,
     ];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
-/// Constructores de paquetes de sincronizacion PM4 (`cFazmnXpJOE`, `KT-hTp-Ch14`):
+/// Constructores de paquetes de sincronizacion PM4 auxiliares:
 /// emiten un `PM4 Type-3 NOP` (`0x10`, 2 dwords) para mantener el tamano del `CommandBuffer` > 0.
-fn hle_agc_emit_sync_nop(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+#[allow(dead_code)]
+fn hle_agc_emit_sync_nop(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmdbuf_ptr = args.first().copied().unwrap_or(0);
     let pkt: [u32; 2] = [0xC000_1000, 0];
-    emit_pm4_dwords(cmdbuf_ptr, &pkt)
+    emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
 /// Rellena un array de `count` structs `sce::Agc::Register` (`{ u32 m_offset, u32 m_data }`,
@@ -1089,8 +1731,8 @@ pub const AGC_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("z2duB-hHQSM", "sceAgcPatchCxRegCount_hle", hle_agc_patch_cx_reg_count),
     implemented_entry("vcmNN+AAXnY", "sceAgcPatchShRegAddr_hle", hle_agc_patch_sh_reg_addr),
     implemented_entry("d-6uF9sZDIU", "sceAgcPatchShRegCount_hle", hle_agc_patch_sh_reg_count),
-    implemented_entry("6lNcCp+fxi4", "sceAgcDescriptorAux1_hle", hle_agc_state_noop),
-    implemented_entry("vRoArM9zaIk", "sceAgcDescriptorAux2_hle", hle_agc_state_noop),
+    implemented_entry("6lNcCp+fxi4", "sceAgcPatchUconfigRegAddr_hle", hle_agc_patch_uconfig_reg_addr),
+    implemented_entry("vRoArM9zaIk", "sceAgcPatchUconfigRegCount_hle", hle_agc_patch_uconfig_reg_count),
     implemented_entry("V++UgBtQhn0", "sceAgcGetNopPayloadPtr_hle", hle_agc_get_nop_payload_ptr),
     implemented_entry("3KDcnM3lrcU", "sceAgcPatchWaitRegMemAddr_hle", hle_agc_patch_wait_reg_mem_addr),
     implemented_entry("0fWWK5uG9rQ", "sceAgcPatchReleaseMemAddr_hle", hle_agc_patch_release_mem_addr),
@@ -1121,15 +1763,15 @@ pub const AGC_ENTRIES: &[HleStubEntry] = &[
         hle_agc_emit_release_mem_direct,
     ),
     implemented_entry("LtTouSCZjHM", "sceAgcEmitNopReserve_hle", hle_agc_emit_nop_reserve),
-    stub_entry("n2fD4A+pb+g"),
+    implemented_entry("n2fD4A+pb+g", "sceAgcEmitSetShRegArray_hle", hle_agc_emit_set_sh_reg_array),
     implemented_entry("UZbQjYAwwXM", "sceAgcEmitSetShRegistersDirect_hle", hle_agc_emit_set_sh_registers_direct),
     stub_entry("Abendgtz+3o"),
     stub_entry("t7PlZ9nt5Lc"),
     stub_entry("bxGoVxpdSPQ"),
-    implemented_entry("KT-hTp-Ch14", "sceAgcEmitSyncEvent_hle", hle_agc_emit_sync_nop),
+    implemented_entry("KT-hTp-Ch14", "sceAgcEmitAcquireMemSync_hle", hle_agc_emit_acquire_mem_sync),
     implemented_entry("j3EtxFkSIhQ", "sceAgcEmitDispatchIndirectAddr_hle", hle_agc_emit_dispatch_indirect_addr),
     implemented_entry("-RnpfpxIhec", "sceAgcEmitDmaFill_hle", hle_agc_emit_dma_fill),
-    implemented_entry("cFazmnXpJOE", "sceAgcEmitCacheFlush_hle", hle_agc_emit_sync_nop),
+    implemented_entry("cFazmnXpJOE", "sceAgcEmitEventWrite_hle", hle_agc_emit_event_write),
     implemented_entry("e1DFTg+Sd8U", "sceAgcEmitIndirectBuffer_hle", hle_agc_emit_indirect_buffer),
     implemented_entry("eZ4+17OQz4Q", "sceAgcEmitWriteData_hle", hle_agc_emit_write_data),
     implemented_entry("htn36gPnBk4", "sceAgcEmitWaitRegMem64_hle", hle_agc_emit_wait_reg_mem64),
@@ -1137,8 +1779,8 @@ pub const AGC_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("cpCILPya5Zk", "sceAgcShaderAux3_hle", hle_agc_state_noop),
     implemented_entry("6mFxkVqdmbQ", "sceAgcEmitMarkerPop_hle", hle_agc_emit_marker_nop),
     stub_entry("ebixW91gpPw"),
-    implemented_entry("57labkp+rSQ", "sceAgcEmitBarrier_hle", hle_agc_emit_sync_nop),
-    stub_entry("qj7QZpgr9Uw"),
+    implemented_entry("57labkp+rSQ", "sceAgcEmitAcquireMem_hle", hle_agc_emit_acquire_mem),
+    implemented_entry("qj7QZpgr9Uw", "sceAgcEmitContextControl_hle", hle_agc_emit_context_control),
     implemented_entry("BIPexNBSGog", "sceAgcEmitCondExec_hle", hle_agc_emit_cond_exec),
     implemented_entry(
         "xSAR0LTcRKM",
@@ -1147,21 +1789,21 @@ pub const AGC_ENTRIES: &[HleStubEntry] = &[
     ),
     implemented_entry("WmAc2MEj6Io", "sceAgcEmitDmaCopy_hle", hle_agc_emit_dma_copy),
     implemented_entry("i1jyy49AjXU", "sceAgcEmitWriteDataGfx_hle", hle_agc_emit_write_data),
-    implemented_entry("-HOOCn0JY48", "sceAgcEmitLoadCxRegIndex_hle", hle_agc_emit_load_cx_reg_index),
-    implemented_entry("ZvwO9euwYzc", "sceAgcEmitLoadShRegIndex_hle", hle_agc_emit_load_sh_reg_index),
-    implemented_entry("hvUfkUIQcOE", "sceAgcContextAux2_hle", hle_agc_state_noop),
+    implemented_entry("-HOOCn0JY48", "sceAgcEmitLoadShRegIndex_hle", hle_agc_emit_load_cx_reg_index),
+    implemented_entry("ZvwO9euwYzc", "sceAgcEmitLoadCxRegIndex_hle", hle_agc_emit_load_sh_reg_index),
+    implemented_entry("hvUfkUIQcOE", "sceAgcEmitLoadUconfigRegIndex_hle", hle_agc_emit_load_uconfig_reg_index),
     implemented_entry("CtB+A9-VxO0", "sceAgcEmitDispatchIndirectOffset_hle", hle_agc_emit_dispatch_indirect_offset),
     implemented_entry("Yw0jKSqop+E", "sceAgcEmitDrawIndexAuto_hle", hle_agc_emit_draw_index_auto),
     implemented_entry("q88lQ+GP5Yk", "sceAgcEmitDrawIndex2_hle", hle_agc_emit_draw_index_2),
-    stub_entry("1q1titRBL6o"),
-    stub_entry("ypVBz4uPKcQ"),
-    stub_entry("t1vNu082-jM"),
-    implemented_entry("aJf+j5yntiU", "sceAgcEmitPreSync_hle", hle_agc_emit_sync_nop),
+    implemented_entry("1q1titRBL6o", "sceAgcEmitDrawIndirect_hle", hle_agc_emit_draw_indirect),
+    implemented_entry("ypVBz4uPKcQ", "sceAgcEmitDrawIndexIndirectMulti_hle", hle_agc_emit_draw_index_indirect_multi),
+    implemented_entry("t1vNu082-jM", "sceAgcEmitDrawIndexIndirect_hle", hle_agc_emit_draw_index_indirect),
+    implemented_entry("aJf+j5yntiU", "sceAgcEmitEventWriteAddr_hle", hle_agc_emit_event_write_addr),
     implemented_entry("RmaJwLtc8rY", "sceAgcEmitSetBase_hle", hle_agc_emit_set_base),
     implemented_entry("-KRzWekV120", "sceAgcEmitSetShRegIndex_hle", hle_agc_emit_set_sh_reg_index),
-    stub_entry("l4fM9K-Lyks"),
-    stub_entry("8N2tmT3jmC8"),
-    stub_entry("tSBxhAPyytQ"),
+    implemented_entry("l4fM9K-Lyks", "sceAgcEmitIndexBase_hle", hle_agc_emit_index_base),
+    implemented_entry("8N2tmT3jmC8", "sceAgcEmitIndexBufferSize_hle", hle_agc_emit_index_buffer_size),
+    implemented_entry("tSBxhAPyytQ", "sceAgcEmitNumInstances_hle", hle_agc_emit_num_instances),
     implemented_entry("u2T2DiA5hRI", "sceAgcEmitPfpSyncMe_hle", hle_agc_emit_pfp_sync_me),
     implemented_entry("VmW0Tdpy420", "sceAgcEmitWaitRegMemAcb_hle", hle_agc_emit_wait_reg_mem64),
     implemented_entry("TRO721eVt4g", "sceAgcContextAux3_hle", hle_agc_state_noop),

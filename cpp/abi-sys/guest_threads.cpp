@@ -341,7 +341,9 @@ void GuestThreadManager::shutdown_and_join_all(std::uint32_t per_thread_timeout_
     }
 
     const DWORD cur_tid = GetCurrentThreadId();
-    for (const auto& entry : snapshot) {
+    std::vector<bool> joined(snapshot.size(), true);
+    for (std::size_t i = 0; i < snapshot.size(); ++i) {
+        const auto& entry = snapshot[i];
         HANDLE h = nullptr;
         DWORD worker_tid = 0;
         {
@@ -350,7 +352,7 @@ void GuestThreadManager::shutdown_and_join_all(std::uint32_t per_thread_timeout_
             worker_tid = entry->win32_tid;
         }
         if (h != nullptr && worker_tid != cur_tid) {
-            const DWORD wait_res = WaitForSingleObject(h, per_thread_timeout_ms);
+            DWORD wait_res = WaitForSingleObject(h, per_thread_timeout_ms);
             if (wait_res == WAIT_TIMEOUT) {
                 // Reintento cooperativo extra; si el trabajador quedo en un spinlock de
                 // codigo invitado puro (sin llamadas HLE), VehGuard lo redirige de forma segura.
@@ -360,25 +362,30 @@ void GuestThreadManager::shutdown_and_join_all(std::uint32_t per_thread_timeout_
                         if (veh_guard_->try_force_cooperative_stop_thread(h, worker_tid)) {
                             break;
                         }
-                        if (WaitForSingleObject(h, 25) == WAIT_OBJECT_0) {
+                        wait_res = WaitForSingleObject(h, 25);
+                        if (wait_res == WAIT_OBJECT_0) {
                             break;
                         }
                     }
                 }
-                WaitForSingleObject(h, 500);
+                if (wait_res != WAIT_OBJECT_0) {
+                    wait_res = WaitForSingleObject(h, 500);
+                }
             }
+            joined[i] = (wait_res == WAIT_OBJECT_0);
             CloseHandle(h);
             std::lock_guard<std::mutex> st(entry->state_mutex);
             entry->os_handle = nullptr;
         }
     }
 
-    // Ahora ningun hilo trabajador sigue vivo: es seguro liberar pilas y `TlsContext`.
-    // Conservamos las entradas de metadatos (ya sin recursos de SO) para que
-    // `snapshots()` y `stats()` sigan reportando telemetria completa tras el join.
-    for (const auto& entry : snapshot) {
-        free_guest_stack(*entry);
-        entry->tls.shutdown();
+    // Solo liberamos pila y `TlsContext` de los hilos ya unidos para impedir cualquier UAF
+    // si algun trabajador quedo retenido en una espera externa del SO al agotarse el timeout.
+    for (std::size_t i = 0; i < snapshot.size(); ++i) {
+        if (joined[i]) {
+            free_guest_stack(*snapshot[i]);
+            snapshot[i]->tls.shutdown();
+        }
     }
 
     initialized_.store(false, std::memory_order_release);
@@ -473,6 +480,27 @@ std::int32_t GuestThreadManager::ffi_detach_callback(std::uint64_t guest_tid,
         return -1;
     }
     return mgr->detach_thread(guest_tid) ? 0 : -1;
+}
+
+std::uint64_t GuestThreadManager::ffi_call_sysv_callback(std::uint64_t entry_rip,
+                                                         std::uint64_t rdi,
+                                                         std::uint64_t rsi,
+                                                         std::uint64_t rdx,
+                                                         std::uint64_t rcx,
+                                                         void* user_ctx) {
+    auto* mgr = static_cast<GuestThreadManager*>(user_ctx);
+    if (mgr == nullptr || mgr->trampolines_ == nullptr || !mgr->trampolines_->is_initialized() ||
+        entry_rip < 0x10000 || mgr->is_stop_requested()) {
+        return 0;
+    }
+    // Ejecuta el callback invitado SysV (p. ej. expansor de chunks `sce::Agc::CommandBuffer`
+    // en `[cmdbuf + 0x20]`) en el mismo hilo con su TLS/DTV y VehGuard ya activos.
+    SysvCallArgs args{};
+    args.rdi = rdi;
+    args.rsi = rsi;
+    args.rdx = rdx;
+    args.rcx = rcx;
+    return mgr->trampolines_->call_sysv(reinterpret_cast<const void*>(entry_rip), args);
 }
 
 } // namespace yotei::abi

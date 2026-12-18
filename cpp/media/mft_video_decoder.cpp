@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
+#include <vector>
 
 namespace yotei::media {
 
@@ -56,6 +58,11 @@ constexpr GUID kMfMtMinimumDisplayAperture = {
 };
 constexpr GUID kMfMtDefaultStride = {
     0x644B4E48, 0x1E02, 0x4516, {0xB0, 0xEB, 0xC0, 0x1C, 0xA9, 0xD4, 0x9A, 0xC6}
+};
+// `CODECAPI_AVLowLatencyMode` / `MF_LOW_LATENCY`: reduce el buffering DPB interno del MFT
+// de ~35-38 cuadros a 1-4 cuadros para que `MovieDecoder` reciba cuadros desde el inicio.
+constexpr GUID kCodecApiAvLowLatencyMode = {
+    0x9C27891A, 0xED7A, 0x40E1, {0x88, 0xE8, 0xB2, 0x27, 0x27, 0xA0, 0x24, 0xEE}
 };
 constexpr GUID kMfMediaTypeVideo = {
     0x73646976, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}
@@ -123,8 +130,18 @@ struct MftVideoDecoderManager::Impl {
 
 namespace {
 
+/// Cuadro NV12 compactado encolado en FIFO interna tras drenar `IMFTransform::ProcessOutput`.
+struct CachedNv12Frame {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t stride = 0;
+    std::vector<std::uint8_t> nv12;
+};
+
 /// Instancia activa de un decodificador MFT (un hilo a la vez, serializado por `Mutex` en Rust).
 struct MftDecoderInstance {
+    static constexpr std::size_t kMaxQueuedFrames = 32;
+
     MftVideoDecoderManager::Impl* api = nullptr;
     IMFTransform* mft = nullptr;
     std::uint32_t codec_type = 0;
@@ -137,6 +154,9 @@ struct MftDecoderInstance {
     std::int32_t default_stride = 1920;
     std::uint64_t synthetic_sample_idx = 0;
     bool drained = false;
+    /// Cola FIFO de cuadros NV12 ya drenados del MFT para evitar perdida ante rafagas de B-frames
+    /// o respuestas `MF_E_NOTACCEPTING` en `ProcessInput`.
+    std::deque<CachedNv12Frame> output_queue;
 
     ~MftDecoderInstance() {
         if (mft != nullptr) {
@@ -316,6 +336,14 @@ struct MftDecoderInstance {
             return false;
         }
 
+        // Activa baja latencia (`CODECAPI_AVLowLatencyMode`) antes de fijar tipos para que
+        // `CMSH264DecoderMFT` entregue cuadros tras 1-4 Access Units en vez de acumular ~38.
+        IMFAttributes* mft_attrs = nullptr;
+        if (SUCCEEDED(mft->GetAttributes(&mft_attrs)) && mft_attrs != nullptr) {
+            (void)mft_attrs->SetUINT32(kCodecApiAvLowLatencyMode, TRUE);
+            mft_attrs->Release();
+        }
+
         const std::uint32_t init_w = (max_w >= 16) ? max_w : 1920u;
         const std::uint32_t init_h = (max_h >= 16) ? max_h : 1080u;
         coded_w = init_w;
@@ -342,6 +370,7 @@ struct MftDecoderInstance {
     }
 
     void reset() {
+        output_queue.clear();
         if (mft == nullptr) {
             return;
         }
@@ -461,19 +490,41 @@ struct MftDecoderInstance {
         return ok;
     }
 
-    /// Intenta extraer un cuadro NV12 de `ProcessOutput` manejando `MF_E_TRANSFORM_STREAM_CHANGE`.
-    /// Devuelve: `1` = cuadro copiado, `0` = necesita mas entrada, `< 0` = error.
-    std::int32_t try_pull_output(std::uint8_t* nv12_out,
-                                 std::size_t nv12_capacity,
-                                 std::uint32_t* out_width,
-                                 std::uint32_t* out_height,
-                                 std::uint32_t* out_stride,
-                                 std::size_t* out_written_bytes) {
-        for (int attempt = 0; attempt < 4; ++attempt) {
+    /// Entrega el primer cuadro disponible de `output_queue` al buffer destino del llamador.
+    std::int32_t pop_queued_frame(std::uint8_t* nv12_out,
+                                  std::size_t nv12_capacity,
+                                  std::uint32_t* out_width,
+                                  std::uint32_t* out_height,
+                                  std::uint32_t* out_stride,
+                                  std::size_t* out_written_bytes) {
+        if (output_queue.empty() || nv12_out == nullptr) {
+            return 0;
+        }
+        CachedNv12Frame front = std::move(output_queue.front());
+        output_queue.pop_front();
+        if (front.nv12.empty() || front.nv12.size() > nv12_capacity) {
+            return 0;
+        }
+        std::memcpy(nv12_out, front.nv12.data(), front.nv12.size());
+        if (out_width != nullptr) *out_width = front.width;
+        if (out_height != nullptr) *out_height = front.height;
+        if (out_stride != nullptr) *out_stride = front.stride;
+        if (out_written_bytes != nullptr) *out_written_bytes = front.nv12.size();
+        return 1;
+    }
+
+    /// Drena todos los cuadros NV12 listos en `IMFTransform::ProcessOutput` hasta recibir
+    /// `MF_E_TRANSFORM_NEED_MORE_INPUT`, renegociando el formato en `MF_E_TRANSFORM_STREAM_CHANGE`.
+    /// Cada cuadro decodificado se encola en `output_queue` en estricto orden FIFO.
+    void drain_available_outputs() {
+        for (int iter = 0; iter < 32; ++iter) {
+            if (output_queue.size() >= kMaxQueuedFrames) {
+                break;
+            }
             MFT_OUTPUT_STREAM_INFO stream_info{};
             const HRESULT hr_info = mft->GetOutputStreamInfo(0, &stream_info);
             if (FAILED(hr_info)) {
-                return -2;
+                break;
             }
             const bool mft_provides =
                 (stream_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
@@ -481,13 +532,13 @@ struct MftDecoderInstance {
             IMFSample* allocated_sample = nullptr;
             if (!mft_provides) {
                 if (FAILED(api->pMFCreateSample(&allocated_sample)) || allocated_sample == nullptr) {
-                    return -3;
+                    break;
                 }
                 const DWORD buf_sz = std::max<DWORD>(stream_info.cbSize, coded_w * coded_h * 2u);
                 IMFMediaBuffer* mem_buf = nullptr;
                 if (FAILED(api->pMFCreateMemoryBuffer(buf_sz, &mem_buf)) || mem_buf == nullptr) {
                     allocated_sample->Release();
-                    return -4;
+                    break;
                 }
                 (void)allocated_sample->AddBuffer(mem_buf);
                 mem_buf->Release();
@@ -507,13 +558,14 @@ struct MftDecoderInstance {
             }
 
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                // El MFT actualizo dimensiones/apertura tras parsear SPS/PPS: renegociamos NV12 y seguimos drenando.
                 if (out_data.pSample != nullptr) {
                     out_data.pSample->Release();
                 } else if (allocated_sample != nullptr) {
                     allocated_sample->Release();
                 }
                 if (!configure_output_nv12()) {
-                    return -5;
+                    break;
                 }
                 continue;
             }
@@ -524,14 +576,31 @@ struct MftDecoderInstance {
                 } else if (allocated_sample != nullptr) {
                     allocated_sample->Release();
                 }
-                return 0;
+                break;
             }
 
             if (SUCCEEDED(hr) && out_data.pSample != nullptr) {
+                const std::uint32_t est_w = std::max<std::uint32_t>(display_w, coded_w);
+                const std::uint32_t est_h = std::max<std::uint32_t>(display_h, coded_h);
+                const std::size_t cap = std::max<std::size_t>(static_cast<std::size_t>(est_w) * est_h * 2u, 65536u);
+                CachedNv12Frame frame{};
+                frame.nv12.resize(cap);
+                std::size_t written = 0;
                 const bool copied = extract_nv12_compact(
-                    out_data.pSample, nv12_out, nv12_capacity, out_width, out_height, out_stride, out_written_bytes);
+                    out_data.pSample,
+                    frame.nv12.data(),
+                    frame.nv12.size(),
+                    &frame.width,
+                    &frame.height,
+                    &frame.stride,
+                    &written);
                 out_data.pSample->Release();
-                return copied ? 1 : 0;
+                if (copied && written > 0) {
+                    frame.nv12.resize(written);
+                    output_queue.push_back(std::move(frame));
+                    continue;
+                }
+                break;
             }
 
             if (out_data.pSample != nullptr) {
@@ -539,9 +608,8 @@ struct MftDecoderInstance {
             } else if (allocated_sample != nullptr) {
                 allocated_sample->Release();
             }
-            return -6;
+            break;
         }
-        return 0;
     }
 
     std::int32_t decode(const std::uint8_t* au_ptr,
@@ -559,12 +627,17 @@ struct MftDecoderInstance {
         api->ensure_thread_com();
 
         if (au_ptr == nullptr || au_size == 0) {
-            // Modo flush: pedir drenaje al MFT y extraer los cuadros pendientes.
+            // Modo flush: primero entregamos cualquier cuadro ya drenado en la FIFO interna;
+            // cuando se vacia, pedimos `MFT_MESSAGE_COMMAND_DRAIN` para vaciar los B-frames restantes.
+            if (!output_queue.empty()) {
+                return pop_queued_frame(nv12_out, nv12_capacity, out_width, out_height, out_stride, out_written_bytes);
+            }
             if (!drained) {
                 (void)mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
                 drained = true;
             }
-            return try_pull_output(nv12_out, nv12_capacity, out_width, out_height, out_stride, out_written_bytes);
+            drain_available_outputs();
+            return pop_queued_frame(nv12_out, nv12_capacity, out_width, out_height, out_stride, out_written_bytes);
         }
 
         if (drained) {
@@ -589,31 +662,33 @@ struct MftDecoderInstance {
         (void)in_sample->AddBuffer(in_buf);
         in_buf->Release();
 
-        // Convierte PTS (90 kHz tipico en PS5) a unidades de 100 ns; si es 0, usa reloj monotono a 30 fps.
-        const LONGLONG sample_time_100ns = (pts > 0)
+        // Convierte PTS (90 kHz tipico en PS5) a unidades de 100 ns.
+        // En `libSceVideodec2`, `SCE_VIDEODEC2_NO_PTS` puede llegar como `0`, `0xFFFFFFFF`
+        // (truncado a 32 bits) o `u64::MAX`: en todos esos casos usamos reloj monotono a 30 fps
+        // para evitar timestamps repetidos que bloquean el reordenamiento interno del MFT.
+        const bool has_valid_pts =
+            (pts > 0) && (pts != 0xFFFFFFFFULL) && (pts != 0xFFFFFFFFFFFFFFFFULL);
+        const LONGLONG sample_time_100ns = has_valid_pts
             ? static_cast<LONGLONG>((pts * 1000ULL) / 9ULL)
             : static_cast<LONGLONG>(synthetic_sample_idx * 333333LL);
         ++synthetic_sample_idx;
         (void)in_sample->SetSampleTime(sample_time_100ns);
         (void)in_sample->SetSampleDuration(333333LL);
 
-        std::int32_t already_pulled = 0;
+        // Drenaje completo ante `MF_E_NOTACCEPTING`: vacia la cola interna del MFT hacia `output_queue`
+        // y reintenta `ProcessInput` para no descartar ningun Access Unit del bitstream.
         HRESULT hr_in = mft->ProcessInput(0, in_sample, 0);
-        if (hr_in == MF_E_NOTACCEPTING) {
-            // El MFT tiene salida lista antes de aceptar otro AU: drenamos un cuadro y reintentamos.
-            already_pulled = try_pull_output(
-                nv12_out, nv12_capacity, out_width, out_height, out_stride, out_written_bytes);
+        for (int retry = 0; retry < 2 && hr_in == MF_E_NOTACCEPTING; ++retry) {
+            drain_available_outputs();
             hr_in = mft->ProcessInput(0, in_sample, 0);
         }
         in_sample->Release();
 
-        if (already_pulled == 1) {
-            return 1;
+        // Extrae inmediatamente cualquier cuadro producido por este Access Unit.
+        if (SUCCEEDED(hr_in) || hr_in == MF_E_NOTACCEPTING) {
+            drain_available_outputs();
         }
-        if (FAILED(hr_in) && hr_in != MF_E_NOTACCEPTING) {
-            return 0;
-        }
-        return try_pull_output(nv12_out, nv12_capacity, out_width, out_height, out_stride, out_written_bytes);
+        return pop_queued_frame(nv12_out, nv12_capacity, out_width, out_height, out_stride, out_written_bytes);
     }
 };
 

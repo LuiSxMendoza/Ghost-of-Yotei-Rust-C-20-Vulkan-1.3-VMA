@@ -6,12 +6,15 @@
 //! Fase 8) para desbloquear los hilos de audio del motor sin fallbacks ni errores de memoria.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry};
 use crate::guest_heap::ensure_guest_range_writable;
 
 const MODULE: &str = "libSceAudioOut2";
 const SCE_OK: u64 = 0;
+/// Capacidad nominal de cola en granos (256 muestras a 48 kHz = 5.333 ms por grano).
+const AUDIO2_QUEUE_MAX_GRAINS: u32 = 4;
 
 /// Estado persistente de `libSceAudioOut2` dentro de `HleRuntimeState`.
 #[derive(Debug, Default)]
@@ -27,11 +30,39 @@ pub struct AudioOut2State {
     pub speaker_queries_total: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AudioOut2Context {
     pub handle: u32,
     pub sample_rate: u32,
     pub grain_samples: u32,
+    /// Instante de creacion del contexto para computar granos consumidos en tiempo real.
+    pub created_at: Instant,
+    /// Granos enviados por el motor mediante `sceAudioOut2ContextAdvance`.
+    pub advances: u64,
+}
+
+impl Default for AudioOut2Context {
+    fn default() -> Self {
+        Self {
+            handle: 0,
+            sample_rate: 48_000,
+            grain_samples: 256,
+            created_at: Instant::now(),
+            advances: 0,
+        }
+    }
+}
+
+impl AudioOut2Context {
+    /// Granos consumidos por el reloj hardware de 48 kHz (256 muestras = 5.333 ms/grano).
+    /// Devuelve al menos `1` para arrancar el bombeo inicial de `NCA::PumpThread`.
+    pub fn consumed_grains(&self) -> u32 {
+        let sr = u64::from(self.sample_rate.max(8_000));
+        let grain = u64::from(self.grain_samples.max(64));
+        let elapsed_us = self.created_at.elapsed().as_micros() as u64;
+        let grains = (elapsed_us.saturating_mul(sr)) / (1_000_000u64.saturating_mul(grain));
+        grains.saturating_add(1).min(u64::from(u32::MAX)) as u32
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,24 +84,22 @@ fn hle_audio2_initialize(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     SCE_OK
 }
 
-/// `sceAudioOut2ContextQueryMemory(const SceAudioOut2ContextParam *param, SceAudioOut2MemorySize *out)`.
-/// Escribe un requerimiento de memoria alineado y compacto (`64 KiB`, alineacion `64 B`) en el
-/// puntero de salida para que el motor pueda reservar el bloque de trabajo del contexto.
+/// `sceAudioOut2ContextQueryMemory(const SceAudioOut2ContextParam *param, size_t *outSize)`.
+/// Firma PS5 verificada en `eboot.bin` (`0x342c79`, `0x344a90`): el segundo parametro es un unico
+/// `uint64_t*` (`size_t`) de 8 bytes ubicado en pila justo antes de `SceAudioOut2ContextParam`.
+/// Escribir 16 bytes corrompia el primer campo del struct de parametros e impedia que `NCA::PumpThread`
+/// se inicializara; aqui escribimos exactamente 8 bytes (`64 KiB`).
 fn hle_audio2_context_query_memory(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
-    // En PS5 SDK el struct de salida puede ir en `args[1]` (param, out) o `args[0]` si es variante.
-    let out_ptr = if ensure_guest_range_writable(args.get(1).copied().unwrap_or(0), 16) {
+    let out_ptr = if ensure_guest_range_writable(args.get(1).copied().unwrap_or(0), 8) {
         args[1]
-    } else if ensure_guest_range_writable(args.first().copied().unwrap_or(0), 16) {
+    } else if ensure_guest_range_writable(args.first().copied().unwrap_or(0), 8) {
         args[0]
     } else {
         0
     };
     if out_ptr != 0 {
         unsafe {
-            let p = out_ptr as usize as *mut u64;
-            // `size = 64 KiB`, `alignment = 64` (compatible con u64/size_t o dos u32 consecutivos).
-            std::ptr::write_unaligned(p.add(0), 64 * 1024);
-            std::ptr::write_unaligned(p.add(1), 64);
+            std::ptr::write_unaligned(out_ptr as usize as *mut u64, 64 * 1024);
         }
     }
     SCE_OK
@@ -89,6 +118,8 @@ fn hle_audio2_context_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             handle,
             sample_rate: 48_000,
             grain_samples: 256,
+            created_at: Instant::now(),
+            advances: 0,
         },
     );
     let arg3 = args.get(3).copied().unwrap_or(0);
@@ -122,9 +153,13 @@ fn hle_audio2_context_push(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     SCE_OK
 }
 
-/// `sceAudioOut2ContextAdvance(handle, ...)` -> avanza un grano de mezcla sintetico.
-fn hle_audio2_context_advance(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+/// `sceAudioOut2ContextAdvance(handle, ...)` -> avanza un grano de mezcla en el contexto.
+fn hle_audio2_context_advance(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let handle = args.first().copied().unwrap_or(0) as u32;
     state.audio_out2.advances_total = state.audio_out2.advances_total.saturating_add(1);
+    if let Some(ctx) = state.audio_out2.contexts.get_mut(&handle) {
+        ctx.advances = ctx.advances.saturating_add(1);
+    }
     SCE_OK
 }
 
@@ -241,20 +276,40 @@ fn hle_audio2_get_speaker_info(state: &mut HleRuntimeState, args: &[u64]) -> u64
     SCE_OK
 }
 
-/// `sceAudioOut2ContextGetQueueLevel(ctx, uint32_t *outCurrent, uint32_t *outMax)` (`R7d0F1g2qsU`).
-/// Verificado en `eboot.bin` (`0x344984..0x3449c0`): escribe nivel de cola bajo (`0`) en `*rsi`
-/// y espacio libre / granos disponibles (`1`) en `*rdx` para que `NCA::PumpThread` bombee.
-fn hle_audio2_context_get_queue_level(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+/// `sceAudioOut2ContextGetQueueLevel(ctx, uint32_t *outQueued, uint32_t *outConsumedGrains)` (`R7d0F1g2qsU`).
+/// Verificado en `eboot.bin` (`0x344980`, `0x3411a0..0x3411e7`): el motor lee `*rdx` como
+/// contador monotono de granos consumidos por el hardware (`ebx = max(0, eax - prev + offset)`)
+/// para avanzar su reloj maestro de audio/video en `[r14+0x2518]` (`0x340f20`). Devolver un valor
+/// constante (`1`) congelaba el bombeo tras el primer grano; con el reloj de 48 kHz / 256 muestras
+/// (187.5 granos/s, 5.333 ms por grano), `NCA::PumpThread` y `MovieDecoder` avanzan a 1.0x real.
+fn hle_audio2_context_get_queue_level(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let handle = args.first().copied().unwrap_or(0) as u32;
     let out_cur = args.get(1).copied().unwrap_or(0);
-    let out_avail = args.get(2).copied().unwrap_or(0);
+    let out_consumed = args.get(2).copied().unwrap_or(0);
+
+    let (queued, consumed) = if let Some(ctx) = state.audio_out2.contexts.get(&handle) {
+        let c = ctx.consumed_grains();
+        let q = ctx
+            .advances
+            .saturating_sub(u64::from(c.saturating_sub(1)))
+            .min(u64::from(AUDIO2_QUEUE_MAX_GRAINS)) as u32;
+        (q, c)
+    } else {
+        let elapsed_us = state.elapsed_micros();
+        let c = ((elapsed_us.saturating_mul(48_000)) / (1_000_000u64 * 256))
+            .saturating_add(1)
+            .min(u64::from(u32::MAX)) as u32;
+        (0, c)
+    };
+
     if ensure_guest_range_writable(out_cur, 4) {
         unsafe {
-            std::ptr::write_unaligned(out_cur as usize as *mut u32, 0);
+            std::ptr::write_unaligned(out_cur as usize as *mut u32, queued);
         }
     }
-    if ensure_guest_range_writable(out_avail, 4) {
+    if ensure_guest_range_writable(out_consumed, 4) {
         unsafe {
-            std::ptr::write_unaligned(out_avail as usize as *mut u32, 1);
+            std::ptr::write_unaligned(out_consumed as usize as *mut u32, consumed);
         }
     }
     SCE_OK

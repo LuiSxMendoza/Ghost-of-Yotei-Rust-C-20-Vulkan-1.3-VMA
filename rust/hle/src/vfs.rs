@@ -83,12 +83,20 @@ pub struct AprReadCmd {
     pub file_offset: u64,
 }
 
+/// Comando ordenado dentro de un `SceAmprAprCommandBuffer` (lecturas de archivo y
+/// escrituras de marcador de finalizacion en memoria invitada).
+#[derive(Debug, Clone)]
+pub enum AprCmd {
+    Read(AprReadCmd),
+    WriteU64 { dst_addr: u64, value: u64 },
+}
+
 /// Estado asociado a un buffer de comandos `libSceAmpr` identificado por su direccion invitada.
 #[derive(Debug, Clone, Default)]
 pub struct AprCommandBufferState {
     pub buffer_addr: u64,
     pub buffer_size: usize,
-    pub reads: Vec<AprReadCmd>,
+    pub cmds: Vec<AprCmd>,
 }
 
 /// Tabla de archivos abiertos y mapeo solo lectura `/app0/` -> `game_root_dir`.
@@ -428,7 +436,7 @@ impl ReadOnlyVfs {
             return;
         }
         let entry = self.apr_cmd_buffers.entry(cmd_buf_addr).or_default();
-        entry.reads.clear();
+        entry.cmds.clear();
     }
 
     /// Destruye el estado interno asociado a un `AprCommandBuffer` invitado.
@@ -444,7 +452,7 @@ impl ReadOnlyVfs {
         let entry = self.apr_cmd_buffers.entry(cmd_buf_addr).or_default();
         entry.buffer_addr = buffer_addr;
         entry.buffer_size = size;
-        entry.reads.clear();
+        entry.cmds.clear();
     }
 
     /// Consulta el tamano configurado del `AprCommandBuffer`.
@@ -459,7 +467,7 @@ impl ReadOnlyVfs {
     pub fn apr_cmdbuf_num_commands(&self, cmd_buf_addr: u64) -> usize {
         self.apr_cmd_buffers
             .get(&cmd_buf_addr)
-            .map(|e| e.reads.len())
+            .map(|e| e.cmds.len())
             .unwrap_or(0)
     }
 
@@ -469,46 +477,71 @@ impl ReadOnlyVfs {
             return;
         }
         let entry = self.apr_cmd_buffers.entry(cmd_buf_addr).or_default();
-        entry.reads.push(cmd);
+        entry.cmds.push(AprCmd::Read(cmd));
     }
 
-    /// Extrae y ejecuta las lecturas pendientes de un `AprCommandBuffer` en modo
-    /// estrictamente solo lectura, escribiendo en los buffers destino del invitado.
+    /// Encola una escritura de 64 bits en memoria invitada (`sceAmprCommandBufferWriteAddress*`).
+    /// Se ejecuta en orden al enviar el command buffer para senalar lecturas completadas.
+    pub fn apr_cmdbuf_push_write_u64(&mut self, cmd_buf_addr: u64, dst_addr: u64, value: u64) {
+        if cmd_buf_addr == 0 || dst_addr == 0 {
+            return;
+        }
+        let entry = self.apr_cmd_buffers.entry(cmd_buf_addr).or_default();
+        entry.cmds.push(AprCmd::WriteU64 { dst_addr, value });
+    }
+
+    /// Extrae y ejecuta en orden los comandos pendientes de un `AprCommandBuffer`:
+    /// lecturas estrictamente solo lectura y escrituras de marcador en memoria invitada.
     ///
     /// # Safety
     /// Los `dst_addr` registrados en los comandos deben ser buffers escribibles del invitado.
     pub unsafe fn apr_cmdbuf_execute(&mut self, cmd_buf_addr: u64) -> Result<usize, i32> {
-        let cmds: Vec<AprReadCmd> = match self.apr_cmd_buffers.get_mut(&cmd_buf_addr) {
-            Some(st) => std::mem::take(&mut st.reads),
+        let cmds: Vec<AprCmd> = match self.apr_cmd_buffers.get_mut(&cmd_buf_addr) {
+            Some(st) => std::mem::take(&mut st.cmds),
             None => return Ok(0),
         };
         let mut total_bytes = 0usize;
-        for cmd in cmds {
-            if cmd.len == 0 {
-                continue;
+        for item in cmds {
+            match item {
+                AprCmd::Read(cmd) => {
+                    if cmd.len == 0 {
+                        continue;
+                    }
+                    // Barandilla anti-AV bajo Mutex<HleDispatcher>: validamos y comprometemos
+                    // (si estuviera en MEM_RESERVE) todo el rango destino antes de escribir.
+                    if cmd.len > 64 * 1024 * 1024
+                        || !crate::guest_heap::ensure_guest_range_writable(cmd.dst_addr, cmd.len)
+                    {
+                        return Err(ERRNO_EINVAL);
+                    }
+                    let mut tmp = vec![0u8; cmd.len];
+                    let read_n = self.apr_read_at(cmd.file_id, cmd.file_offset, &mut tmp)?;
+                    std::ptr::copy_nonoverlapping(
+                        tmp.as_ptr(),
+                        cmd.dst_addr as usize as *mut u8,
+                        read_n,
+                    );
+                    if read_n < cmd.len {
+                        std::ptr::write_bytes(
+                            (cmd.dst_addr as usize as *mut u8).add(read_n),
+                            0,
+                            cmd.len - read_n,
+                        );
+                    }
+                    total_bytes = total_bytes.saturating_add(read_n);
+                }
+                AprCmd::WriteU64 { dst_addr, value } => {
+                    if !crate::guest_heap::ensure_guest_range_writable(dst_addr, 8) {
+                        return Err(ERRNO_EINVAL);
+                    }
+                    if (dst_addr & 7) == 0 {
+                        let atomic = &*(dst_addr as usize as *const std::sync::atomic::AtomicU64);
+                        atomic.store(value, std::sync::atomic::Ordering::Release);
+                    } else {
+                        std::ptr::write_unaligned(dst_addr as usize as *mut u64, value);
+                    }
+                }
             }
-            // Barandilla anti-AV bajo Mutex<HleDispatcher>: validamos y comprometemos
-            // (si estuviera en MEM_RESERVE) todo el rango destino antes de escribir.
-            if cmd.len > 64 * 1024 * 1024
-                || !crate::guest_heap::ensure_guest_range_writable(cmd.dst_addr, cmd.len)
-            {
-                return Err(ERRNO_EINVAL);
-            }
-            let mut tmp = vec![0u8; cmd.len];
-            let read_n = self.apr_read_at(cmd.file_id, cmd.file_offset, &mut tmp)?;
-            std::ptr::copy_nonoverlapping(
-                tmp.as_ptr(),
-                cmd.dst_addr as usize as *mut u8,
-                read_n,
-            );
-            if read_n < cmd.len {
-                std::ptr::write_bytes(
-                    (cmd.dst_addr as usize as *mut u8).add(read_n),
-                    0,
-                    cmd.len - read_n,
-                );
-            }
-            total_bytes = total_bytes.saturating_add(read_n);
         }
         Ok(total_bytes)
     }

@@ -433,11 +433,17 @@ int main(int argc, char** argv) {
     yotei::gpu::VkLiftedPipeline lifted_pipeline;
     YoteiLiftStats vs_stats{};
     YoteiLiftStats fs_stats{};
+    YoteiLiftStats cs_stats{};
     {
         pipeline_cache.begin_loading_screen(1);
         auto fut = pipeline_cache.submit_loading_job([&](VkPipelineCache worker_cache, std::string& err) {
             if (!lifted_pipeline.initialize_triangle_from_rdna2(
                     vk.device(), swapchain.color_format(), worker_cache, &vs_stats, &fs_stats)) {
+                err = lifted_pipeline.last_error();
+                return false;
+            }
+            if (!lifted_pipeline.initialize_compute_from_rdna2(
+                    vk.device(), worker_cache, &cs_stats)) {
                 err = lifted_pipeline.last_error();
                 return false;
             }
@@ -541,6 +547,8 @@ int main(int argc, char** argv) {
             std::uint64_t last_title_tick_ms = 0;
             std::uint64_t last_title_flip = (std::numeric_limits<std::uint64_t>::max)();
             std::uint64_t last_title_video_seq = (std::numeric_limits<std::uint64_t>::max)();
+            std::uint64_t last_pm4_draw_count = 0;
+            std::uint64_t last_pm4_dispatch_count = 0;
             std::uint64_t max_flips_limit = 0;
             bool render_error = false;
         };
@@ -669,6 +677,28 @@ int main(int argc, char** argv) {
                 frame.draw_lifted_overlay = true;
             }
 
+            // Fase 11: enlazar eventos reales `DRAW_*` y `DISPATCH_*` capturados del stream PM4
+            // al pase Vulkan 1.3 preservando siempre la prioridad visual [LIVE] > [VIDEO] > [CLEAR].
+            if (have_pm4 && pm4.dispatch_count > st->last_pm4_dispatch_count) {
+                st->last_pm4_dispatch_count = pm4.dispatch_count;
+                YoteiPm4DispatchEvent last_disp{};
+                if (yotei_runtime_pm4_last_dispatch(rt, &last_disp) == YoteiStatus::Ok) {
+                    frame.execute_pm4_compute = true;
+                    frame.pm4_dispatch_groups_x = last_disp.groups_x;
+                    frame.pm4_dispatch_groups_y = last_disp.groups_y;
+                    frame.pm4_dispatch_groups_z = last_disp.groups_z;
+                }
+            }
+            if (have_pm4 && pm4.draw_count > st->last_pm4_draw_count) {
+                st->last_pm4_draw_count = pm4.draw_count;
+                YoteiPm4DrawEvent last_draw{};
+                if (yotei_runtime_pm4_last_draw(rt, &last_draw) == YoteiStatus::Ok) {
+                    frame.execute_pm4_draw = true;
+                    frame.pm4_draw_vertex_count = last_draw.count;
+                    frame.pm4_draw_instance_count = last_draw.instance_count;
+                }
+            }
+
             if (!st->swapchain->render_guest_frame(*st->window, frame, st->overlay)) {
                 std::cerr << "[ERROR] VkSwapchain::render_guest_frame: "
                           << st->swapchain->last_error() << "\n";
@@ -743,7 +773,9 @@ int main(int argc, char** argv) {
         }
 
         std::cout << "[BootWindow] Vulkan frames presented: " << swapchain.frames_presented()
-                  << " (guest_blits=" << swapchain.guest_blits_presented() << ")"
+                  << " (guest_blits=" << swapchain.guest_blits_presented()
+                  << ", pm4_draws_vk=" << swapchain.pm4_draws_executed()
+                  << ", pm4_dispatches_vk=" << swapchain.pm4_dispatches_executed() << ")"
                   << " | validation_msgs=" << vk.validation_message_count() << "\n";
 
         const bool cache_saved = pipeline_cache.save();

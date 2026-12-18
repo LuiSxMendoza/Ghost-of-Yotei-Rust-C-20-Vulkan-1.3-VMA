@@ -42,6 +42,15 @@ struct GuestFramePresentData {
     float clear_rgba[4] = {0.03f, 0.06f, 0.11f, 1.0f};
     /// Dibuja opcionalmente el triangulo/overlay RDNA2 cuando no hay imagen invitado no nula.
     bool draw_lifted_overlay = false;
+    /// Fase 11: ejecuta en GPU un `DISPATCH_*` real capturado del stream PM4 RDNA2/Oberon.
+    bool execute_pm4_compute = false;
+    std::uint32_t pm4_dispatch_groups_x = 0;
+    std::uint32_t pm4_dispatch_groups_y = 0;
+    std::uint32_t pm4_dispatch_groups_z = 0;
+    /// Fase 11: indica que el pase Dynamic Rendering responde a un `DRAW_*` PM4 real.
+    bool execute_pm4_draw = false;
+    std::uint32_t pm4_draw_vertex_count = 0;
+    std::uint32_t pm4_draw_instance_count = 0;
 };
 
 class VkSwapchain {
@@ -85,6 +94,8 @@ public:
     [[nodiscard]] std::uint32_t image_count() const noexcept { return static_cast<std::uint32_t>(images_.size()); }
     [[nodiscard]] std::uint64_t frames_presented() const noexcept { return frame_counter_; }
     [[nodiscard]] std::uint64_t guest_blits_presented() const noexcept { return guest_blit_counter_; }
+    [[nodiscard]] std::uint64_t pm4_draws_executed() const noexcept { return pm4_draw_counter_; }
+    [[nodiscard]] std::uint64_t pm4_dispatches_executed() const noexcept { return pm4_dispatch_counter_; }
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
 private:
@@ -135,6 +146,8 @@ private:
     std::uint32_t current_frame_ = 0;
     std::uint64_t frame_counter_ = 0;
     std::uint64_t guest_blit_counter_ = 0;
+    std::uint64_t pm4_draw_counter_ = 0;
+    std::uint64_t pm4_dispatch_counter_ = 0;
     bool supports_transfer_dst_ = false;
     bool needs_recreate_ = false;
     std::string last_error_;

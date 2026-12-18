@@ -751,6 +751,23 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         return false;
     }
 
+    // Fase 11: despachar en Vulkan 1.3 los paquetes PM4 `DISPATCH_*` reales capturados
+    // usando el Compute Pipeline RDNA2 levantado antes del pase de presentacion/blit.
+    if (frame.execute_pm4_compute && overlay_pipeline != nullptr && overlay_pipeline->is_compute_initialized()) {
+        const std::uint32_t gx = (frame.pm4_dispatch_groups_x > 0)
+            ? (frame.pm4_dispatch_groups_x < 64u ? frame.pm4_dispatch_groups_x : 64u)
+            : 1u;
+        const std::uint32_t gy = (frame.pm4_dispatch_groups_y > 0)
+            ? (frame.pm4_dispatch_groups_y < 64u ? frame.pm4_dispatch_groups_y : 64u)
+            : 1u;
+        const std::uint32_t gz = (frame.pm4_dispatch_groups_z > 0)
+            ? (frame.pm4_dispatch_groups_z < 8u ? frame.pm4_dispatch_groups_z : 8u)
+            : 1u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, overlay_pipeline->compute_handle());
+        vkCmdDispatch(cmd, gx, gy, gz);
+        ++pm4_dispatch_counter_;
+    }
+
     VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkPipelineStageFlags2 signal_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 
@@ -920,6 +937,9 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 sizeof(LiftedPushConstants),
                 &pc);
             vkCmdDraw(cmd, 3, 1, 0, 0);
+            if (frame.execute_pm4_draw) {
+                ++pm4_draw_counter_;
+            }
         }
         vkCmdEndRendering(cmd);
 

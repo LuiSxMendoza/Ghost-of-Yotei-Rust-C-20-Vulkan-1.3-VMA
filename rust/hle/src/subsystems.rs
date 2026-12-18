@@ -346,18 +346,6 @@ fn hle_np_get_state(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     0
 }
 
-/// `sceAjmInitialize(int64_t reserved, SceAjmContextId *pContext)`.
-fn hle_ajm_initialize(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
-    let out_ctx = args.get(1).copied().unwrap_or(0);
-    let handle = state.alloc_handle() as u32;
-    if ensure_guest_range_writable(out_ctx, 4) {
-        unsafe {
-            std::ptr::write_unaligned(out_ctx as usize as *mut u32, handle);
-        }
-    }
-    0
-}
-
 fn hle_netctl_register_cb(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_cid = args.get(2).copied().unwrap_or(0);
     if ensure_guest_range_writable(out_cid, 4) {
@@ -514,6 +502,34 @@ fn hle_net_inet_ntop(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 
 fn hle_game_update_create_request(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     state.alloc_handle()
+}
+
+// --- libSceAcm (Audio Codec Manager PS5 — 5 NIDs importados por eboot.bin) ---
+
+/// `sceAcmContextCreate(uint32_t *outHandle)` (`ZIXln2K3XMk`, `eboot+0x341608`).
+/// Asigna un handle no nulo (`!= 0xffffffff`) en `*rdi` para desbloquear `NCA::System::Initialize`.
+fn hle_acm_context_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let out_ptr = args.first().copied().unwrap_or(0);
+    if ensure_guest_range_writable(out_ptr, 4) {
+        let handle = state.alloc_handle() as u32;
+        unsafe {
+            std::ptr::write_unaligned(out_ptr as usize as *mut u32, handle);
+        }
+    }
+    0
+}
+
+/// `sceAcmSubmitJob(ctx, ..., uint32_t *outJobId)` (`8fe55ktlNVo`, `eboot+0x341955`).
+/// Emite un identificador de trabajo valido en `args[4]` (`r8`) para que `RLN3gRlXJLE` complete.
+fn hle_acm_submit_job(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let out_job_ptr = args.get(4).copied().unwrap_or(0);
+    if ensure_guest_range_writable(out_job_ptr, 4) {
+        let job_id = state.alloc_handle() as u32;
+        unsafe {
+            std::ptr::write_unaligned(out_job_ptr as usize as *mut u32, job_id);
+        }
+    }
+    0
 }
 
 pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
@@ -814,29 +830,12 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
     entry("libSceGameUpdate", "bcCyjHN5sn0", "sceGameUpdateDeleteRequest", stub_return_zero),
     entry("libSceGameUpdate", "LYVV9z8+owM", "sceGameUpdateCheck", stub_return_zero),
     // libSceAcm (Audio Codec Manager PS5 — 5 imports de eboot.bin)
-    entry("libSceAcm", "ZIXln2K3XMk", "sceAcmContextCreate", stub_return_zero),
+    entry("libSceAcm", "ZIXln2K3XMk", "sceAcmContextCreate", hle_acm_context_create),
     entry("libSceAcm", "jBgBjAj02R8", "sceAcmContextDestroy", stub_return_zero),
-    entry("libSceAcm", "8fe55ktlNVo", "sceAcmContextAux1_hle", stub_return_zero),
-    entry("libSceAcm", "RLN3gRlXJLE", "sceAcmContextAux2_hle", stub_return_zero),
+    entry("libSceAcm", "8fe55ktlNVo", "sceAcmSubmitJob_hle", hle_acm_submit_job),
+    entry("libSceAcm", "RLN3gRlXJLE", "sceAcmBatchWait", stub_return_zero),
     entry("libSceAcm", "u70oWo92SYQ", "sceAcmContextAux3_hle", stub_return_zero),
-    // libSceAjm (Audio Job Manager PS5 — 17 imports de eboot.bin)
-    entry("libSceAjm", "dl+4eHSzUu4", "sceAjmInitialize", hle_ajm_initialize),
-    entry("libSceAjm", "MHur6qCsUus", "sceAjmFinalize", stub_return_zero),
-    entry("libSceAjm", "Q3dyFuwGn64", "sceAjmModuleRegister", stub_return_zero),
-    entry("libSceAjm", "Wi7DtlLV+KI", "sceAjmModuleUnregister", stub_return_zero),
-    entry("libSceAjm", "bkRHEYG6lEM", "sceAjmMemoryRegister", stub_return_zero),
-    entry("libSceAjm", "pIpGiaYkHkM", "sceAjmMemoryUnregister", stub_return_zero),
-    entry("libSceAjm", "AxoDrINp4J8", "sceAjmInstanceCreate", hle_net_alloc_id),
-    entry("libSceAjm", "RbLbuKv8zho", "sceAjmInstanceDestroy", stub_return_zero),
-    entry("libSceAjm", "-qLsfDAywIY", "sceAjmBatchWait", stub_return_zero),
-    entry("libSceAjm", "WfAiBW8Wcek", "sceAjmBatchErrorDump", stub_return_zero),
-    entry("libSceAjm", "1t3ixYNXyuc", "sceAjmDecAt9ParseConfigData", stub_return_zero),
-    entry("libSceAjm", "eDFeTyi+G3Y", "sceAjmDecMp3ParseFrame", stub_return_zero),
-    entry("libSceAjm", "MmpF1XsQiHw", "sceAjmBatchAux1_hle", stub_return_zero),
-    entry("libSceAjm", "5tOfnaClcqM", "sceAjmBatchAux2_hle", stub_return_zero),
-    entry("libSceAjm", "3cAg7xN995U", "sceAjmBatchAux3_hle", stub_return_zero),
-    entry("libSceAjm", "7FZsbyVRM4U", "sceAjmBatchAux4_hle", stub_return_zero),
-    entry("libSceAjm", "Z9NVCesiP0Q", "sceAjmBatchAux5_hle", stub_return_zero),
+    // libSceAjm (17 NIDs) vive ahora en `rust/hle/src/ajm.rs`.
     // libSceHttp / libSceHttp2 / libSceSsl (modo offline seguro)
     entry("libSceHttp", "A9cVMUtEp4Y", "sceHttpInit", hle_net_alloc_id),
     entry("libSceHttp", "0gYjPTR-6cY", "sceHttpCreateTemplate", hle_net_alloc_id),

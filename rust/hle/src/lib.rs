@@ -7,6 +7,7 @@
 
 pub mod agc;
 pub mod agc_driver;
+pub mod ajm;
 pub mod ampr;
 pub mod audio_out2;
 pub mod dispatcher;
@@ -1326,17 +1327,23 @@ mod tests {
         assert_eq!(disp.dispatch_nid("libSceAgc", "VEGu4dixjUg", &[]).value, 16);
         let mut chunk0 = [0u32; 32];
         let mut chunk1 = [0u32; 32];
-        let mut cb0: [u64; 4] = [
+        let mut cb0: [u64; 7] = [
             chunk0.as_mut_ptr() as usize as u64,
             unsafe { chunk0.as_mut_ptr().add(chunk0.len()) } as usize as u64,
             chunk0.as_mut_ptr() as usize as u64,
             unsafe { chunk0.as_mut_ptr().add(chunk0.len()) } as usize as u64,
+            0,
+            0,
+            0,
         ];
-        let mut cb1: [u64; 4] = [
+        let mut cb1: [u64; 7] = [
             chunk1.as_mut_ptr() as usize as u64,
             unsafe { chunk1.as_mut_ptr().add(chunk1.len()) } as usize as u64,
             chunk1.as_mut_ptr() as usize as u64,
             unsafe { chunk1.as_mut_ptr().add(chunk1.len()) } as usize as u64,
+            0,
+            0,
+            0,
         ];
 
         let mut gpu_label: u64 = 0;
@@ -1682,5 +1689,327 @@ mod tests {
         }
         videodec2::nv12_bt709_to_rgba8(&nv12_red, 4, 4, 4, &mut rgba);
         assert!(rgba[0] > 220 && rgba[1] < 30 && rgba[2] < 30 && rgba[3] == 255);
+    }
+
+    #[test]
+    fn fase11_aio_y_ampr_write_address_ordenado() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "yotei_vk_fase11_aio_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).expect("crear tmp_root");
+        let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        std::fs::write(tmp_root.join("stream.bin"), payload).expect("escribir stream.bin");
+
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+        disp.state.set_game_root_dir(tmp_root.clone());
+
+        // 1. Abrir /app0/stream.bin y validar libkernel AIO (SubmitReadCommands -> Poll -> Delete).
+        let path_c = std::ffi::CString::new("/app0/stream.bin").unwrap();
+        let fd = disp
+            .dispatch_nid("libkernel", "1G3lF1Gg1k8", &[path_c.as_ptr() as usize as u64, 0, 0])
+            .value as i32;
+        assert!(fd >= 3);
+
+        let mut aio_buf = [0u8; 16];
+        #[repr(C)]
+        struct AioResult {
+            ret_val: i64,
+            state: u32,
+            _pad: u32,
+        }
+        #[repr(C)]
+        struct AioReq {
+            offset: i64,
+            nbyte: u64,
+            buf: u64,
+            result: u64,
+            fd: i32,
+            _pad: i32,
+        }
+        let mut aio_res = AioResult { ret_val: -1, state: 0, _pad: 0 };
+        let aio_req = AioReq {
+            offset: 10,
+            nbyte: 16,
+            buf: aio_buf.as_mut_ptr() as usize as u64,
+            result: (&mut aio_res as *mut AioResult) as usize as u64,
+            fd,
+            _pad: 0,
+        };
+        let mut aio_id: i32 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "HgX7+AORI58",
+                &[
+                    (&aio_req as *const AioReq) as usize as u64,
+                    1,
+                    2,
+                    (&mut aio_id as *mut i32) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert!(aio_id > 0);
+        assert_eq!(aio_res.ret_val, 16);
+        assert_eq!(aio_res.state, 3);
+        assert_eq!(&aio_buf, &payload[10..26]);
+
+        let mut polled_state: i32 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "2pOuoWoCxdk",
+                &[aio_id as u64, (&mut polled_state as *mut i32) as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_eq!(polled_state, 3);
+
+        let mut del_ret: i32 = -1;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "5TgME6AYty4",
+                &[aio_id as u64, (&mut del_ret as *mut i32) as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_eq!(del_ret, 0);
+
+        // 2. Validar APR + sceAmprCommandBufferWriteAddress_04_00 (j0+3uJMxYJY) en orden.
+        let path_ptrs: [u64; 1] = [path_c.as_ptr() as usize as u64];
+        let mut ids = [0u32; 1];
+        let mut err_idx: u32 = 99;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "WT-5NKy42fw",
+                &[
+                    path_ptrs.as_ptr() as usize as u64,
+                    1,
+                    ids.as_mut_ptr() as usize as u64,
+                    (&mut err_idx as *mut u32) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        let apr_id = ids[0];
+        assert_ne!(apr_id, 0);
+        let cmd_buf_obj: u64 = 0x0000_5555_0000_2000;
+        let backing_buf = [0u8; 256];
+        let mut dst_buf = [0u8; 12];
+        let mut marker: u64 = 0;
+        let mut res_buf = [0xFFu32; 2];
+        let mut submit_id: u32 = 0;
+        assert_eq!(disp.dispatch_nid("libSceAmpr", "8aI7R7WaOlc", &[cmd_buf_obj]).value, 0);
+        assert_eq!(disp.dispatch_nid("libSceAmpr", "a8uLzYY--tM", &[cmd_buf_obj]).value, 0);
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAmpr",
+                "N-FSPA4S3nI",
+                &[cmd_buf_obj, backing_buf.as_ptr() as usize as u64, backing_buf.len() as u64],
+            )
+            .value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAmpr",
+                "mQ16-QdKv7k",
+                &[
+                    cmd_buf_obj,
+                    0,
+                    0,
+                    apr_id as u64,
+                    dst_buf.as_mut_ptr() as usize as u64,
+                    dst_buf.len() as u64,
+                    4,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAmpr",
+                "j0+3uJMxYJY",
+                &[cmd_buf_obj, (&mut marker as *mut u64) as usize as u64, 0x0001_0000_0003, 0],
+            )
+            .value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "ASoW5WE-UPo",
+                &[
+                    cmd_buf_obj,
+                    0,
+                    res_buf.as_mut_ptr() as usize as u64,
+                    (&mut submit_id as *mut u32) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_eq!(&dst_buf, &payload[4..16]);
+        assert_eq!(marker, 0x0001_0000_0003);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn fase11_ajm_num_channels_y_alineacion_64b() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+        let mut ctx_id: u32 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAjm",
+                "dl+4eHSzUu4",
+                &[0, (&mut ctx_id as *mut u32) as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_ne!(ctx_id, 0);
+
+        // SCREAM codifica numChannels=12 en flags & 0x7F (0x0C) y recibe el handle en *pInstance.
+        let mut inst_id: u32 = 0;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAjm",
+                "AxoDrINp4J8",
+                &[
+                    ctx_id as u64,
+                    ajm::SCE_AJM_CODEC_AT9_DEC as u64,
+                    0x0C,
+                    (&mut inst_id as *mut u32) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_ne!(inst_id, 0);
+
+        let in_data = [0x5Au8; 2048];
+        let mut out_pcm = vec![0xFFu8; 96 * 1024];
+        #[repr(C)]
+        struct AjmBuf {
+            ptr: u64,
+            len: u64,
+        }
+        let in_desc = AjmBuf {
+            ptr: in_data.as_ptr() as usize as u64,
+            len: in_data.len() as u64,
+        };
+        let out_desc = AjmBuf {
+            ptr: out_pcm.as_mut_ptr() as usize as u64,
+            len: out_pcm.len() as u64,
+        };
+        let mut sideband = [0u32; 8];
+        let mut batch_info = [0u64; 4];
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAjm",
+                "Z9NVCesiP0Q",
+                &[
+                    batch_info.as_mut_ptr() as usize as u64,
+                    inst_id as u64,
+                    0,
+                    (&in_desc as *const AjmBuf) as usize as u64,
+                    1,
+                    (&out_desc as *const AjmBuf) as usize as u64,
+                    1,
+                    sideband.as_mut_ptr() as usize as u64,
+                    32,
+                ],
+            )
+            .value,
+            0
+        );
+        let consumed = sideband[2];
+        let produced = sideband[3];
+        let total_samples = sideband[4];
+        assert_eq!(consumed, 2048);
+        assert!(produced > 0);
+        // 12 canales * 2 bytes = 24 bytes/muestra y multiplo exacto de 64 bytes.
+        assert_eq!(produced % 24, 0);
+        assert_eq!(produced % 64, 0);
+        assert_eq!(produced, total_samples * 24);
+        assert_eq!(out_pcm[0], 0);
+    }
+
+    #[test]
+    fn fase11_pm4_oberon_opcodes_y_draws_dispatches() {
+        let mut tracker = pm4::Pm4Tracker::default();
+        // Pares `sce::Agc::Register { offset, data }` en memoria invitada para LOAD_CONTEXT_REG_INDEX (0x9F)
+        // usando offsets Oberon CB_COLOR0_BASE = 0xA04B (0x5056_b900 << 8) y SCISSOR_BR = 0xA02F (3840x2160).
+        let cx_pairs: [u32; 4] = [
+            0x004B, 0x5056_B900,
+            0x002F, 0x0870_0F00,
+        ];
+        let cx_addr = cx_pairs.as_ptr() as usize as u64;
+        let sh_pairs: [u32; 2] = [0x0008, 0x0010_0000]; // SPI_SHADER_PGM_LO_PS
+        let sh_addr = sh_pairs.as_ptr() as usize as u64;
+        let ucfg_pairs: [u32; 2] = [0x0010, 0x1234_5678];
+        let ucfg_addr = ucfg_pairs.as_ptr() as usize as u64;
+
+        let pkt3 = |op: u8, payload_dwords: usize| -> u32 {
+            (3u32 << 30) | (((payload_dwords - 1) as u32) << 16) | ((op as u32) << 8)
+        };
+        let mut cmd: Vec<u32> = Vec::new();
+        // LOAD_CONTEXT_REG_INDEX (0x9F) con modo pares directos (bit 31 de p2).
+        cmd.push(pkt3(pm4::IT_LOAD_CONTEXT_REG_INDEX, 4));
+        cmd.push((cx_addr & 0xFFFF_FFFC) as u32);
+        cmd.push((cx_addr >> 32) as u32);
+        cmd.push(0x8000_0000);
+        cmd.push(2);
+        // LOAD_SH_REG_INDEX (0x63).
+        cmd.push(pkt3(pm4::IT_LOAD_SH_REG_INDEX, 4));
+        cmd.push((sh_addr & 0xFFFF_FFFC) as u32);
+        cmd.push((sh_addr >> 32) as u32);
+        cmd.push(0x8000_0000);
+        cmd.push(1);
+        // LOAD_UCONFIG_REG_INDEX (0x64).
+        cmd.push(pkt3(pm4::IT_LOAD_UCONFIG_REG_INDEX, 4));
+        cmd.push((ucfg_addr & 0xFFFF_FFFC) as u32);
+        cmd.push((ucfg_addr >> 32) as u32);
+        cmd.push(0x8000_0000);
+        cmd.push(1);
+        // DRAW_INDEX_AUTO (0x2D) de 3 vertices.
+        cmd.push(pkt3(pm4::IT_DRAW_INDEX_AUTO, 2));
+        cmd.push(3);
+        cmd.push(0);
+        // DISPATCH_DIRECT (0x15) de 8x4x1 grupos.
+        cmd.push(pkt3(pm4::IT_DISPATCH_DIRECT, 4));
+        cmd.push(8);
+        cmd.push(4);
+        cmd.push(1);
+        cmd.push(1);
+
+        let summary = tracker.process_guest_command_buffer(
+            cmd.as_ptr() as usize as u64,
+            (cmd.len() * 4) as u32,
+            false,
+            0,
+            &|_| true,
+        );
+        assert_eq!(summary.draws_in_submit, 1);
+        assert_eq!(summary.dispatches_in_submit, 1);
+        assert_eq!(tracker.draw_count, 1);
+        assert_eq!(tracker.dispatch_count, 1);
+        assert_eq!(tracker.last_cb0_base, 0x0050_56B9_0000);
+        assert_eq!((tracker.last_cb0_width, tracker.last_cb0_height), (3840, 2160));
+        assert!(tracker.dcb_state.uconfig_regs.contains_key(&(pm4::PM4_UCONFIG_REG_BASE + 0x10)));
+        let last_d = tracker.recent_draws.last().expect("draw registrado");
+        assert_eq!(last_d.count, 3);
+        let last_c = tracker.recent_dispatches.last().expect("dispatch registrado");
+        assert_eq!((last_c.groups_x, last_c.groups_y, last_c.groups_z), (8, 4, 1));
     }
 }

@@ -66,9 +66,14 @@ fn hle_ampr_cmdbuf_get_num_commands(state: &mut HleRuntimeState, args: &[u64]) -
     state.vfs.apr_cmdbuf_num_commands(cmd_buf) as u64
 }
 
-/// Operacion auxiliar sobre command buffer AMPR (`j0+3uJMxYJY`, invocada con `rcx = 0|1`
-/// en los wrappers de `eboot.bin` @ `0xf2940`/`0xf29e0`): acepta el comando sin efectos secundarios.
-fn hle_ampr_cmdbuf_noop(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+/// `sceAmprCommandBufferWriteAddress_04_00(cmd_buf, dst_addr, value, flags)` (`j0+3uJMxYJY`):
+/// Encola la escritura de un marcador de 64 bits en memoria invitada que se ejecuta en orden
+/// al enviar el command buffer APR (usado por SCREAM para marcar lecturas completadas).
+fn hle_ampr_cmdbuf_write_address(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let cmd_buf = args.first().copied().unwrap_or(0);
+    let dst_addr = args.get(1).copied().unwrap_or(0);
+    let value = args.get(2).copied().unwrap_or(0);
+    state.vfs.apr_cmdbuf_push_write_u64(cmd_buf, dst_addr, value);
     SCE_OK
 }
 
@@ -101,7 +106,7 @@ pub const AMPR_ENTRIES: &[HleStubEntry] = &[
     entry("tZDDEo2tE5k", "sceAmprCommandBufferGetSize", hle_ampr_cmdbuf_get_size),
     entry("GnxKOHEawhk", "sceAmprCommandBufferGetCurrentOffset", hle_ampr_cmdbuf_get_current_offset),
     entry("gzndltBEzWc", "sceAmprCommandBufferGetNumCommands", hle_ampr_cmdbuf_get_num_commands),
-    entry("j0+3uJMxYJY", "sceAmprCommandBufferAuxOp_hle", hle_ampr_cmdbuf_noop),
+    entry("j0+3uJMxYJY", "sceAmprCommandBufferWriteAddress_04_00", hle_ampr_cmdbuf_write_address),
     entry("a8uLzYY--tM", "sceAmprAprCommandBufferConstructor", hle_ampr_cmdbuf_ctor),
     entry("Qs1xtplKo0U", "sceAmprAprCommandBufferDestructor", hle_ampr_cmdbuf_dtor),
     entry("mQ16-QdKv7k", "sceAmprAprCommandBufferReadFile", hle_ampr_apr_read_file),

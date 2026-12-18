@@ -20,8 +20,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_return_zero};
+use crate::guest_heap::{ensure_guest_range_readable, ensure_guest_range_writable};
 use crate::sync::{
-    MutexKind, PendingBlockingOp, SCE_KERNEL_ERROR_EINVAL, SCE_OK, resolve_sync_object_key,
+    MutexKind, PendingBlockingOp, SCE_KERNEL_ERROR_EINVAL, SCE_KERNEL_ERROR_ESRCH, SCE_OK,
+    resolve_sync_object_key,
 };
 use crate::vfs::{
     ERRNO_EINVAL, SCE_KERNEL_ERROR_ENOENT, SCE_KERNEL_ERROR_EROFS, errno_to_sce, write_orbis_stat,
@@ -58,7 +60,14 @@ fn hle_allocate_direct_memory(state: &mut HleRuntimeState, args: &[u64]) -> u64 
 fn hle_map_direct_memory(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let addr_in_out = args.first().copied().unwrap_or(0);
     let len = args.get(1).copied().unwrap_or(0x1_0000) as usize;
-    let mapped = state.guest_heap.map_region(len, 0x1_0000);
+    // Respetar `maxPageSize` cuando el invitado solicita alineacion de pagina grande (ej. 2 MiB en NCA/audio).
+    let req_page_size = args.get(5).copied().unwrap_or(0) as usize;
+    let align = if req_page_size.is_power_of_two() && (0x1_0000..=0x20_0000).contains(&req_page_size) {
+        req_page_size
+    } else {
+        0x1_0000
+    };
+    let mapped = state.guest_heap.map_region(len, align);
     if mapped == 0 {
         return 0x8002_000Cu64; // SCE_KERNEL_ERROR_ENOMEM
     }
@@ -1513,6 +1522,134 @@ fn hle_pthread_getspecific(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     state.sync.get_pthread_specific(tid, key)
 }
 
+// ---------------------------------------------------------------------------
+// AIO de `libkernel` (`sceKernelAio*`): lecturas posicionales completadas de
+// forma sincrona sobre el VFS de solo lectura. El drenaje de audio SCREAM usa
+// esta cola para completar los trabajos del anillo `s_in+8`.
+// ---------------------------------------------------------------------------
+
+const AIO_REQUEST_SIZE: usize = 0x28;
+const AIO_RESULT_SIZE: usize = 0x10;
+const AIO_STATE_COMPLETED: i32 = 3;
+const AIO_STATE_ERROR: i32 = 4;
+const SCE_KERNEL_ERROR_EFAULT: u64 = 0x8002_0014;
+
+/// Ejecuta una peticion `SceKernelAioRwRequest` (`offset`, `nbyte`, `buf`,
+/// `result`, `fd`) y escribe `SceKernelAioResult { return_value, state }`.
+/// El estado queda en `3` (completada); `return_value` lleva los bytes leidos
+/// o el error SCE con signo extendido a 64 bits.
+fn aio_complete_read(state: &mut HleRuntimeState, req_ptr: u64) -> Result<(), u64> {
+    if req_ptr == 0 || !ensure_guest_range_readable(req_ptr, AIO_REQUEST_SIZE) {
+        return Err(SCE_KERNEL_ERROR_EFAULT);
+    }
+    let req = req_ptr as usize as *const u8;
+    let offset = unsafe { std::ptr::read_unaligned(req as *const i64) };
+    let nbyte = unsafe { std::ptr::read_unaligned(req.add(8) as *const u64) } as usize;
+    let buf_ptr = unsafe { std::ptr::read_unaligned(req.add(0x10) as *const u64) };
+    let result_ptr = unsafe { std::ptr::read_unaligned(req.add(0x18) as *const u64) };
+    let fd = unsafe { std::ptr::read_unaligned(req.add(0x20) as *const i32) };
+    if result_ptr == 0 || !ensure_guest_range_writable(result_ptr, AIO_RESULT_SIZE) {
+        return Err(SCE_KERNEL_ERROR_EFAULT);
+    }
+    let ret: i64 = if nbyte == 0 {
+        0
+    } else if buf_ptr == 0 || offset < 0 || !ensure_guest_range_writable(buf_ptr, nbyte) {
+        SCE_KERNEL_ERROR_EFAULT as u32 as i32 as i64
+    } else {
+        let dst = unsafe { std::slice::from_raw_parts_mut(buf_ptr as usize as *mut u8, nbyte) };
+        match state.vfs.pread(fd, dst, offset as u64) {
+            Ok(n) => n as i64,
+            Err(errno) => errno_to_sce(errno) as u32 as i32 as i64,
+        }
+    };
+    let result = result_ptr as usize as *mut u8;
+    unsafe {
+        std::ptr::write_unaligned(result as *mut i64, ret);
+        std::ptr::write_unaligned(result.add(8) as *mut u32, AIO_STATE_COMPLETED as u32);
+    }
+    Ok(())
+}
+
+/// `sceKernelAioSubmitReadCommands(req, size, prio, id)`: valida las
+/// peticiones, las completa contra `VFS::pread` y devuelve un identificador
+/// positivo por `*id` para consultarlas luego con `sceKernelAioPollRequest`.
+fn hle_aio_submit_read_commands(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let req_ptr = args.first().copied().unwrap_or(0);
+    let size = args.get(1).copied().unwrap_or(0) as i32;
+    let prio = args.get(2).copied().unwrap_or(0) as i32;
+    let id_ptr = args.get(3).copied().unwrap_or(0);
+    if req_ptr == 0 || id_ptr == 0 {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
+    if size <= 0 || size > 128 || !(1..=3).contains(&prio) {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
+    if !ensure_guest_range_readable(req_ptr, size as usize * AIO_REQUEST_SIZE)
+        || !ensure_guest_range_writable(id_ptr, 4)
+    {
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
+    let mut all_ok = true;
+    for i in 0..size as u64 {
+        if aio_complete_read(state, req_ptr + i * AIO_REQUEST_SIZE as u64).is_err() {
+            all_ok = false;
+        }
+    }
+    if state.aio.next_id <= 0 {
+        state.aio.next_id = 1;
+    }
+    let id = state.aio.next_id;
+    state.aio.next_id = state.aio.next_id.saturating_add(1);
+    state
+        .aio
+        .requests
+        .insert(id, if all_ok { AIO_STATE_COMPLETED } else { AIO_STATE_ERROR });
+    unsafe {
+        std::ptr::write_unaligned(id_ptr as usize as *mut i32, id);
+    }
+    0
+}
+
+/// `sceKernelAioPollRequest(id, state)`: escribe el estado de la solicitud
+/// (`3` completada, `4` con error; `ESRCH` si el id no existe) y devuelve 0.
+fn hle_aio_poll_request(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let id = args.first().copied().unwrap_or(0) as i32;
+    let state_ptr = args.get(1).copied().unwrap_or(0);
+    if state_ptr == 0 || !ensure_guest_range_writable(state_ptr, 4) {
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
+    let value = state
+        .aio
+        .requests
+        .get(&id)
+        .copied()
+        .unwrap_or(SCE_KERNEL_ERROR_ESRCH as i32);
+    unsafe {
+        std::ptr::write_unaligned(state_ptr as usize as *mut i32, value);
+    }
+    0
+}
+
+/// `sceKernelAioDeleteRequest(id, ret)`: libera la solicitud y escribe en
+/// `*ret` el resultado (`0` o `ESRCH` si el id no existia).
+fn hle_aio_delete_request(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let id = args.first().copied().unwrap_or(0) as i32;
+    let ret_ptr = args.get(1).copied().unwrap_or(0);
+    if ret_ptr == 0 || !ensure_guest_range_writable(ret_ptr, 4) {
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
+    let removed = state.aio.requests.remove(&id);
+    let result = if removed.is_some() {
+        0
+    } else {
+        SCE_KERNEL_ERROR_ESRCH as i32
+    };
+    unsafe {
+        std::ptr::write_unaligned(ret_ptr as usize as *mut i32, result);
+    }
+    0
+}
+
 const fn implemented_entry(
     nid: &'static str,
     symbol_name: &'static str,
@@ -1647,9 +1784,9 @@ pub const KERNEL_ENTRIES: &[HleStubEntry] = &[
     implemented_entry("3kg7rT0NQIs", "scePthreadExit", hle_pthread_exit),
     implemented_entry("upoVrzMHFeE", "scePthreadMutexTrylock", hle_mutex_trylock),
     implemented_entry("R1Jvn8bSCW8", "sceKernelDeleteSema", hle_delete_sema),
-    stub_entry("HgX7+AORI58"),
-    stub_entry("2pOuoWoCxdk"),
-    stub_entry("5TgME6AYty4"),
+    implemented_entry("HgX7+AORI58", "sceKernelAioSubmitReadCommands", hle_aio_submit_read_commands),
+    implemented_entry("2pOuoWoCxdk", "sceKernelAioPollRequest", hle_aio_poll_request),
+    implemented_entry("5TgME6AYty4", "sceKernelAioDeleteRequest", hle_aio_delete_request),
     implemented_entry("IafI2PxcPnQ", "scePthreadMutexTimedlock", hle_mutex_timedlock),
     implemented_entry("BmMjYxmew1w", "scePthreadCondTimedwait", hle_cond_timedwait),
     stub_entry("KOF-oJbQVvc"),

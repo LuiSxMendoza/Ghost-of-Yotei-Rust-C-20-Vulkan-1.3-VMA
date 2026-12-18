@@ -1,35 +1,22 @@
-# SESION_ACTUAL — Fase 11 (Reproducción Continua del Splash y Primeros `DRAW_*`/`DISPATCH_*` PM4)
+# SESION_ACTUAL — Cierre de Fase 11 y punto de partida de Fase 12
 
-> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 11`.
+> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 25`.
 
-## Propósito
+## Estado al cierre limpio de Fase 11
 
-Iniciar **Fase 11** tras el cierre y publicación de **Fase 10 (`pre-v0.11`)**: diagnosticar por qué `frames_decoded` se estabiliza en `10` cuadros en `v_splash_america.bsf` y por qué `DRAWS`/`DISPATCHES` siguen en `0` tras `37` flips y `33.958` paquetes PM4, desbloquear la reproducción continua del splash y localizar/ejecutar los primeros `DRAW_*`/`DISPATCH_*` reales hacia Vulkan 1.3 (`[LIVE]`).
+- **Fases completadas:** Fases `0` a `11` (`pre-v0.01` .. `pre-v0.11` publicadas; Fase 11 commiteada localmente, pendiente de aprobación para corte `pre-v0.12` y push gobernado).
+- **Hitos consolidados en Fase 11 (`BLK-026`..`BLK-031`):**
+  - Reproducción continua de `/app0/movies/cutscene/v_splash_america.bsf` desbloqueada: **`frames_decoded=26`** (`1920x1080`, `aus=28`) en Debug 15 s con reloj SCREAM/AudioOut2 activo (`pushes=419, advances=419`), `libSceAjm` (`ajm.rs`, 17 NIDs), `libkernel` AIO y `libSceAmpr::j0+3uJMxYJY` ordenado.
+  - Auditoría completa de **19 opcodes PM4 RDNA2/Oberon** (`20.668` paquetes): **`DRAWS=261 (sh_match=261)`**, **`DISPATCHES=1.396 (sh_match=1.396)`**, **`CB0=0x5056b90000 (3840x2160)`**, `VS=0x80003f9b00`, `PS=0x8000416a00`, `CS=0x142c7acad00`.
+  - Puente Vulkan 1.3 conectado a `DRAW_*`/`DISPATCH_*` reales (`VkLiftedPipeline::initialize_compute_from_rdna2`, `yotei_runtime_pm4_last_draw`/`last_dispatch`): `--boot-window-smoke` presenta **`1.647` frames** (`guest_blits=209`, `pm4_draws_vk=8`, `pm4_dispatches_vk=32`, **`validation_msgs=0`**).
+  - Todas las sondas temporales retiradas y **58/58 tests** en `cargo test --workspace`.
 
-## Mapa de fases
+## Siguiente foco (Fase 12)
 
-- **Completadas:** Fases `0` a `10` (`pre-v0.01` .. `pre-v0.11`).
-- **Activa / siguiente:** **Fase 11** (reproducción continua de vídeo, auditoría PM4 y primeros `DRAW_*`/`DISPATCH_*` en Vulkan 1.3).
+1. Levantar y enlazar los shaders RDNA2 reales (`VS`/`PS`/`CS`) y descriptores `CB0` capturados en `DRAW_*`/`DISPATCH_*` hacia render targets Vulkan 1.3 para lograr composición `[LIVE]` real (`nonzero=si`).
+2. Conectar salida de audio PCM real (WASAPI) desde `AudioOut2`/`AJM` y habilitar entrada interactiva `libScePad` para saltar la intro y avanzar hacia el menú principal.
 
-## Activo en este momento
+## Barandillas vigentes
 
-Esperando arranque de **Fase 11** en nueva sesión limpia.
-
-## Datos clave vigentes
-
-- **HLE / ABI / Multihilo:** `847` NIDs registrados / `759` handlers implementados (`0` fallbacks), `34` hilos Win32 reales (`fallos=0`), `55/55` tests Rust en verde.
-- **VFS/APR solo lectura:** `13` archivos únicos / `53.545.122 B` leídos desde `/app0/` (incluyendo `/app0/movies/cutscene/v_splash_america.bsf`; `writes_rejected=0`).
-- **Vídeo real:** `libSceVideodec2` 9/9 + Windows Media Foundation MFT (`mfplat.dll` dinámico, sin FFmpeg) decodificando H.264 `1920x1080` real (`NV12 -> RGBA8 BT.709`).
-- **Puente visual Vulkan 1.3:** `--boot-window-smoke` OK (`2.642` frames Vulkan, `1.797` blits `[VIDEO]`, `0` warnings de `VK_LAYER_KHRONOS_validation`); modo interactivo con pausa `[PAUSED - ESC/X]`.
-- **Frontera actual:** `37` flips / `33.958` paquetes PM4 en sonda extendida con `frames_decoded=10` y `DRAWS=0` / `DISPATCHES=0` (`VideoOut` `nonzero=no`).
-
-## Probado y visto
-
-Limpio (pendiente de iniciar Fase 11).
-
-## Descartado y barandillas vigentes
-
-- Mantener **solo lectura estricta** en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg`; cachés solo en `_yotei_vk_cache\`.
-- Ejecutar siempre `PendingBlockingOp` fuera de `Mutex<HleDispatcher>` (incluyendo `Videodec2Decode`) y validar rangos invitados con `ensure_guest_range_readable`/`writable`.
-- Mantener carga dinámica de `mfplat.dll`/`ole32.dll` con GUIDs estáticos (sin `mfuuid.dll` ni dependencias externas).
-- Validar Vulkan con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`; prohibido `git push`/tags sin aprobación explícita.
+- Solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg`; cachés solo en `_yotei_vk_cache\`.
+- `PendingBlockingOp` fuera de `Mutex<HleDispatcher>`, validación de rangos invitados, `0` warnings Vulkan (`VK_LOADER_LAYERS_DISABLE=~implicit~`), sin `git push` ni tags sin aprobación explícita.

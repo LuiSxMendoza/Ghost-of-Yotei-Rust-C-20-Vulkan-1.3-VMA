@@ -993,26 +993,54 @@ bool VehGuard::try_force_cooperative_stop_thread(void* os_thread_handle, std::ui
     if (os_thread_handle == nullptr || win32_tid == 0 || win32_tid == GetCurrentThreadId()) {
         return false;
     }
-    HANDLE h = static_cast<HANDLE>(os_thread_handle);
-    if (SuspendThread(h) == static_cast<DWORD>(-1)) {
-        return false;
-    }
 
-    bool redirected = false;
-    alignas(16) CONTEXT ctx{};
-    ctx.ContextFlags = CONTEXT_FULL;
-    if (GetThreadContext(h, &ctx) != 0) {
+    // Regla anti-deadlock: NUNCA adquirir `active_threads_mutex_` (ni ningun otro lock o heap)
+    // mientras el hilo destino este suspendido con `SuspendThread`. Copiamos primero el puntero
+    // `target` y los rangos de codigo invitado a un arreglo fijo en pila antes de suspender.
+    GuestThreadVehState* target = nullptr;
+    std::pair<std::uint64_t, std::uint64_t> local_ranges[16]{};
+    std::size_t local_range_count = 0;
+    {
         std::lock_guard<std::mutex> lock(active_threads_mutex_);
-        GuestThreadVehState* target = nullptr;
         for (const auto& kv : active_threads_) {
             if (kv.first == win32_tid) {
                 target = kv.second;
                 break;
             }
         }
-        // Solo redirigimos si el hilo sigue en codigo invitado puro (nunca dentro de locks del host).
-        if (target != nullptr && target->recovery.active != 0 &&
-            is_in_guest_code_range_locked(ctx.Rip)) {
+        if (target == nullptr) {
+            return false;
+        }
+        const std::size_t n = guest_code_ranges_.size() < 16 ? guest_code_ranges_.size() : 16;
+        for (std::size_t i = 0; i < n; ++i) {
+            local_ranges[i] = guest_code_ranges_[i];
+        }
+        local_range_count = n;
+    }
+
+    auto in_local_guest_range = [&](std::uint64_t rip) noexcept -> bool {
+        for (std::size_t i = 0; i < local_range_count; ++i) {
+            if (rip >= local_ranges[i].first && rip < local_ranges[i].second) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    HANDLE h = static_cast<HANDLE>(os_thread_handle);
+    if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+        return false;
+    }
+
+    bool redirected = false;
+    // Si el hilo ya termino justo antes de `SuspendThread`, no tocamos `target` (vive en su pila).
+    if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) {
+        alignas(16) CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_FULL;
+        // Solo redirigimos si el hilo sigue en codigo invitado puro: garantiza que sigue dentro
+        // de `run_protected_guest_call` (su `GuestThreadVehState` esta vivo y sin locks del host).
+        if (GetThreadContext(h, &ctx) != 0 && in_local_guest_range(ctx.Rip) &&
+            target->recovery.active != 0) {
             const std::uint64_t guest_base = guest_base_.load(std::memory_order_acquire);
             VehFaultReport& rep = target->report;
             rep.fault_recovered = true;

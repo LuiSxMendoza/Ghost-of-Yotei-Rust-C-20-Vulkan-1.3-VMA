@@ -1258,6 +1258,7 @@ bool run_boot_probe(YoteiRuntime* runtime,
     thread_hooks.current_errno_fn = hook_current_errno;
     thread_hooks.current_dtv_fn = hook_current_dtv;
     thread_hooks.exit_thread_fn = hook_exit_thread;
+    thread_hooks.call_sysv_fn = &GuestThreadManager::ffi_call_sysv_callback;
     thread_hooks.user_ctx = &thread_mgr;
     yotei_runtime_set_thread_hooks(runtime, &thread_hooks, enable_threads);
 
@@ -1519,19 +1520,32 @@ bool run_boot_probe(YoteiRuntime* runtime,
         }
     }
 
-    // Histograma compacto (top 12 NIDs mas invocados en la sonda).
+    // Histograma compacto (top 12 NIDs mas invocados en la sonda) + auditoria completa de libSceAgc.
     std::uint32_t hist_count = 0;
     yotei_runtime_nid_histogram_count(runtime, &hist_count);
     if (hist_count > 0) {
         std::cout << "  Histograma NIDs (top " << (hist_count < 12 ? hist_count : 12)
                   << " de " << hist_count << " unicos):\n";
-        for (std::uint32_t i = 0; i < hist_count && i < 12; ++i) {
+        std::vector<YoteiNidUsageSummary> agc_nids;
+        for (std::uint32_t i = 0; i < hist_count; ++i) {
             YoteiNidUsageSummary h{};
             if (yotei_runtime_nid_histogram_entry(runtime, i, &h) == YoteiStatus::Ok) {
-                std::cout << "    " << (i + 1) << ". " << h.module_utf8 << "::" << h.nid_utf8
-                          << " (" << (h.symbol_utf8[0] ? h.symbol_utf8 : "?") << ") x"
-                          << h.count << (h.implemented ? "" : " [stub0/fb]") << "\n";
+                if (i < 12) {
+                    std::cout << "    " << (i + 1) << ". " << h.module_utf8 << "::" << h.nid_utf8
+                              << " (" << (h.symbol_utf8[0] ? h.symbol_utf8 : "?") << ") x"
+                              << h.count << (h.implemented ? "" : " [stub0/fb]") << "\n";
+                }
+                if (std::strcmp(h.module_utf8, "libSceAgc") == 0) {
+                    agc_nids.push_back(h);
+                }
             }
+        }
+        if (!agc_nids.empty()) {
+            std::cout << "  Auditoria libSceAgc invocados (" << agc_nids.size() << " unicos):";
+            for (const auto& a : agc_nids) {
+                std::cout << " [" << a.nid_utf8 << "(" << (a.symbol_utf8[0] ? a.symbol_utf8 : "?") << "):" << a.count << "]";
+            }
+            std::cout << "\n";
         }
     }
 
@@ -1634,7 +1648,7 @@ bool run_boot_probe(YoteiRuntime* runtime,
         std::uint32_t op_cnt = 0;
         if (yotei_runtime_pm4_opcode_count(runtime, &op_cnt) == YoteiStatus::Ok && op_cnt > 0) {
             std::cout << "    PM4 opcodes (" << op_cnt << " unicos):";
-            for (std::uint32_t i = 0; i < op_cnt && i < 16; ++i) {
+            for (std::uint32_t i = 0; i < op_cnt; ++i) {
                 YoteiPm4OpcodeEntry e{};
                 if (yotei_runtime_pm4_opcode_entry(runtime, i, &e) == YoteiStatus::Ok) {
                     std::cout << " [0x" << std::hex << static_cast<unsigned>(e.opcode)
@@ -1681,6 +1695,7 @@ bool run_boot_probe(YoteiRuntime* runtime,
                       << " fnv64=0x" << std::hex << vd2_rep.last_frame_checksum << std::dec;
         }
         std::cout << "\n";
+
     }
     YoteiShaderAuditReport sh_audit{};
     if (yotei_runtime_audit_captured_shaders(runtime, 256, &sh_audit) == YoteiStatus::Ok &&
@@ -1756,7 +1771,21 @@ bool run_boot_probe(YoteiRuntime* runtime,
             if (ts.veh_report.stop_reason == VehStopReason::Fault) {
                 std::cout << " FAULT(code=0x" << std::hex << ts.veh_report.fault_code
                           << ", off=0x" << ts.veh_report.fault_rip_offset
-                          << ", addr=0x" << ts.veh_report.fault_address << ")" << std::dec;
+                          << ", caller=0x" << ts.veh_report.caller_rip_offset
+                          << ", addr=0x" << ts.veh_report.fault_address
+                          << ", rax=0x" << ts.veh_report.rax
+                          << ", rdi=0x" << ts.veh_report.rdi
+                          << ", rsi=0x" << ts.veh_report.rsi
+                          << ", rbp=0x" << ts.veh_report.rbp
+                          << ", rsp=0x" << ts.veh_report.rsp << ")";
+                if (ts.veh_report.instruction_bytes_valid > 0) {
+                    std::cout << " bytes=";
+                    for (std::uint8_t bi = 0; bi < ts.veh_report.instruction_bytes_valid && bi < 8; ++bi) {
+                        if (bi > 0) std::cout << ' ';
+                        std::cout << std::hex << static_cast<unsigned>(ts.veh_report.instruction_bytes[bi]);
+                    }
+                }
+                std::cout << std::dec;
             } else if (ts.veh_report.stop_reason == VehStopReason::StopRequested &&
                        ts.veh_report.fault_rip_offset != 0) {
                 std::cout << " STOP(off=0x" << std::hex << ts.veh_report.fault_rip_offset << ")" << std::dec;
