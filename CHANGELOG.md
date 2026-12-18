@@ -2,6 +2,32 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.12] - 2026-12-18
+
+Duodécimo corte: **reproducción animada continua de `/app0/movies/cutscene/v_splash_america.bsf`** superando el techo de 10 cuadros (`26` cuadros H.264 `1920x1080` en 15 s Debug y >120 continuos en corrida extendida), **auditoría completa de 19 opcodes PM4 RDNA2/Oberon** (`20.668` paquetes con **`261` `DRAWS`** y **`1.396` `DISPATCHES`** al 100% de emparejamiento de shaders sobre `CB0=0x5056b90000`), **ejecución inicial PM4 -> Vulkan 1.3** (`pm4_draws_vk=8`, `pm4_dispatches_vk=32`, `validation_msgs=0`) y **847 NIDs registrados / 770 handlers implementados (`fallbacks=0`)**.
+
+### Reproducción continua de `v_splash_america.bsf` (`cpp/media/mft_video_decoder.cpp`, `rust/hle/src/videodec2.rs`)
+
+- Activados `CODECAPI_AVLowLatencyMode` y `NO_PTS` en Windows Media Foundation MFT, reduciendo el DPB de `38` a `2` Access Units y eliminando el atasco en el cuadro 10 (`frames_decoded=26` en 15 s Debug y reproducción animada continua mostrando Sony Interactive Entertainment + pantalla legal Sucker Punch / Ghost of Yotei).
+
+### Auditoría PM4 Oberon completa y puente Vulkan 1.3 (`rust/hle/src/pm4.rs`, `agc.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/`)
+
+- Decodificados **19 opcodes PM4 únicos** (`20.668` paquetes) incorporando offsets PS5 Oberon prioritarios (`CB0=0xA04B`, `SCISSOR_BR=0xA02F`), corrección del intercambio `0x63` (`LOAD_SH_REG_INDEX`) / `0x64` (`LOAD_UCONFIG_REG_INDEX`) / `0x9F` (`LOAD_CONTEXT_REG_INDEX`) y expansión SysV fuera de lock vía `PendingBlockingOp::AgcExpandAndEmit`.
+- Capturados **`261` `DRAWS` (`sh_match=261`, `VS=0x80003f9b00`, `PS=0x8000416a00`)** y **`1.396` `DISPATCHES` (`sh_match=1.396`, `CS=0x142c7acad00`)** sobre `CB0=0x5056b90000` (`3840x2160`).
+- Añadidos `yotei_runtime_pm4_last_draw`/`yotei_runtime_pm4_last_dispatch` en FFI, `VkLiftedPipeline::initialize_compute_from_rdna2` y despacho inicial en `VkSwapchain::render_guest_frame` (`--boot-window-smoke`: `1.647` frames Vulkan, `guest_blits=209`, `pm4_draws_vk=8`, `pm4_dispatches_vk=32`, `validation_msgs=0`).
+
+### Audio, AIO, APR y rendimiento multihilo (`rust/hle/src/{ajm,audio_out2,kernel,ampr,sync,dispatcher}.rs`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/`)
+
+- Nuevo módulo dedicado `libSceAjm` (`rust/hle/src/ajm.rs`, 17 NIDs reales): corrección de `AxoDrINp4J8` escribiendo `*pInstance`, lectura de `numChannels = flags & 0x7F` (`12` ch / `2` ch) y alineación de salida PCM a múltiplos de 32 muestras (`64 B`), eliminando el AV en `ScreamWorker2`.
+- Implementados `libkernel` AIO (`HgX7+AORI58`, `2pOuoWoCxdk`, `5TgME6AYty4`) sobre `ReadOnlyVfs::pread` y cola ordenada `Vec<AprCmd>` (`Read` + `WriteU64` con `AtomicU64::store(..., Release)`) para `libSceAmpr::j0+3uJMxYJY`.
+- Corregida la escritura de 8 B en `sceAudioOut2ContextQueryMemory`, alineación `2 MiB` en `MapNamedDirectMemory` y arranque de `NCA::PumpThread` (reloj real 48 kHz).
+- Filtro canónico `mov r10, rcx; syscall` (`49 89 CA 0F 05` / `4C 8B D1 0F 05`) en `yotei_runtime_collect_syscall_sites` eliminando `#UD` en `ScreamWorker1`, blindaje `SuspendThread`/UAF en cierre multihilo (`veh_guard.cpp`, `guest_threads.cpp`) y fast-path HLE lock-free (`mutexes: RwLock` + `try_fast_path_concurrent`, `388.752` despachos en 15 s Debug en `35` hilos con `0` fallos).
+
+### Bloqueos superados, limpieza y verificación (`docs/phase11_splash_playback_and_pm4_draws_report.md`)
+
+- **Bloqueos superados:** `BLK-026`, `BLK-027`, `BLK-028`, `BLK-029`, `BLK-030` y `BLK-031` en `BLOQUEOS_SUPERADOS.md`; retiradas todas las sondas temporales (`[MP-PROBE]`, `[VD2-PROBE]`, `[AIO-PROBE]`, `[AJM-PROBE]`, `[PM4-PROBE]`/`[PM4-DRAW]`).
+- **Verificación:** `58/58` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 (`scripts\build.cmd --run`) y `--boot-window-smoke` (`1.647` frames, `209` blits, `8` draws VK, `32` dispatches VK) con `0` warnings de `VK_LAYER_KHRONOS_validation` y exit code `0`.
+
 ## [pre-v0.11] - 2026-12-17
 
 Undécimo corte: **primeros visuales reales del juego en Vulkan 1.3** mediante `libSceVideodec2` (9/9 NIDs) + Windows Media Foundation MFT nativo decodificando `/app0/movies/cutscene/v_splash_america.bsf` (10 cuadros reales H.264 `1920x1080`, `1.797` blits `[VIDEO]` en `--boot-window-smoke` con `0` warnings de validación), cierre total de fallbacks del arranque (**847 NIDs / 759 handlers, `fallbacks=0`**) y avance multi-flip hasta `20` flips estables (`37` flips / `33.958` paquetes PM4 en sonda extendida).

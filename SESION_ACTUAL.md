@@ -1,22 +1,32 @@
-# SESION_ACTUAL — Cierre de Fase 11 y punto de partida de Fase 12
+# SESION_ACTUAL — Arranque de Fase 12 (`pre-v0.12` publicado)
 
 > Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 25`.
 
-## Estado al cierre limpio de Fase 11
+## Propósito
 
-- **Fases completadas:** Fases `0` a `11` (`pre-v0.01` .. `pre-v0.11` publicadas; Fase 11 commiteada localmente, pendiente de aprobación para corte `pre-v0.12` y push gobernado).
-- **Hitos consolidados en Fase 11 (`BLK-026`..`BLK-031`):**
-  - Reproducción continua de `/app0/movies/cutscene/v_splash_america.bsf` desbloqueada: **`frames_decoded=26`** (`1920x1080`, `aus=28`) en Debug 15 s con reloj SCREAM/AudioOut2 activo (`pushes=419, advances=419`), `libSceAjm` (`ajm.rs`, 17 NIDs), `libkernel` AIO y `libSceAmpr::j0+3uJMxYJY` ordenado.
-  - Auditoría completa de **19 opcodes PM4 RDNA2/Oberon** (`20.668` paquetes): **`DRAWS=261 (sh_match=261)`**, **`DISPATCHES=1.396 (sh_match=1.396)`**, **`CB0=0x5056b90000 (3840x2160)`**, `VS=0x80003f9b00`, `PS=0x8000416a00`, `CS=0x142c7acad00`.
-  - Puente Vulkan 1.3 conectado a `DRAW_*`/`DISPATCH_*` reales (`VkLiftedPipeline::initialize_compute_from_rdna2`, `yotei_runtime_pm4_last_draw`/`last_dispatch`): `--boot-window-smoke` presenta **`1.647` frames** (`guest_blits=209`, `pm4_draws_vk=8`, `pm4_dispatches_vk=32`, **`validation_msgs=0`**).
-  - Todas las sondas temporales retiradas y **58/58 tests** en `cargo test --workspace`.
+Iniciar **Fase 12**: vincular descriptores/recursos reales (`USER_DATA` SGPRs, `V#`/`T#`/`S#`) en los `DRAW_*`/`DISPATCH_*` PM4 -> Vulkan 1.3 para lograr render **`[LIVE]`** real sobre el framebuffer 4K y cruzar el final de `/app0/movies/cutscene/v_splash_america.bsf` hacia las primeras pantallas de UI/título, tras el cierre y publicación de Fase 11 (`pre-v0.12`).
 
-## Siguiente foco (Fase 12)
+## Mapa de fases
 
-1. Levantar y enlazar los shaders RDNA2 reales (`VS`/`PS`/`CS`) y descriptores `CB0` capturados en `DRAW_*`/`DISPATCH_*` hacia render targets Vulkan 1.3 para lograr composición `[LIVE]` real (`nonzero=si`).
-2. Conectar salida de audio PCM real (WASAPI) desde `AudioOut2`/`AJM` y habilitar entrada interactiva `libScePad` para saltar la intro y avanzar hacia el menú principal.
+- **Completadas:** Fases `0` a `11` (`pre-v0.01` .. `pre-v0.12` publicadas en GitHub).
+- **Activa / siguiente:** **Fase 12** (ver `SIGUIENTE_PASO.md`).
 
-## Barandillas vigentes
+## Activo en este momento
 
-- Solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg`; cachés solo en `_yotei_vk_cache\`.
-- `PendingBlockingOp` fuera de `Mutex<HleDispatcher>`, validación de rangos invitados, `0` warnings Vulkan (`VK_LOADER_LAYERS_DISABLE=~implicit~`), sin `git push` ni tags sin aprobación explícita.
+- Esperando arranque de Fase 12 en nueva sesión limpia.
+
+## Datos clave vigentes
+
+- **HLE:** `847` NIDs registrados / `770` handlers implementados (`fallbacks=0`), `58/58` tests Rust en verde.
+- **Multihilo y rendimiento:** `35` hilos Win32 sin fallos (`388.752` despachos en 15 s Debug con fast-path lock-free `RwLock`), `14` archivos `/app0/` / `53.538.082 B` leídos en solo lectura (`writes_rejected=0`).
+- **Vídeo y audio:** `v_splash_america.bsf` animado continuo (Windows MFT `CODECAPI_AVLowLatencyMode` + `NO_PTS`, `DPB=2 AUs`, `26` frames `1920x1080` en 15 s Debug y >120 continuos), `libSceAjm` (17 NIDs), `AudioOut2`/SCREAM/AIO/APR ordenado sin crashes.
+- **PM4 Oberon y Vulkan 1.3:** `20.668` pkts en `19` opcodes (`CB0=0xA04B` -> `0x5056b90000 3840x2160`), `DRAWS=261 (sh_match=261)`, `DISPATCHES=1.396 (sh_match=1.396)` y primeros `pm4_draws_vk=8` / `pm4_dispatches_vk=32` en `--boot-window-smoke` (`1.647` frames, `guest_blits=209`, `validation_msgs=0`).
+
+## Probado y visto
+
+- Limpio (pendiente de iniciar Fase 12).
+
+## Descartado vigente (barandillas obligatorias)
+
+- Mantener solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg` (cachés solo en `_yotei_vk_cache\`).
+- Mantener `PendingBlockingOp` fuera de `Mutex<HleDispatcher>`, `ensure_guest_range_readable`/`writable`, filtro canónico `mov r10, rcx; syscall` (`BLK-031`) y blindaje `SuspendThread`/UAF (`BLK-028`).

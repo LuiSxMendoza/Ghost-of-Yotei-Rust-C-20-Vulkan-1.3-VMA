@@ -1,7 +1,7 @@
 # Informe Técnico — Fase 11: Reproducción Continua del Splash (`Videodec2`) y Primeros `DRAW_*`/`DISPATCH_*` PM4 RDNA2/Oberon en Vulkan 1.3
 
 **Fecha:** 2026-12-18  
-**Estado:** Completada (pendiente de aprobación para corte `pre-v0.12`)  
+**Estado:** Completada (`pre-v0.12`)  
 **Entorno:** Windows 11 x64 (`10.0.26100`), RTX 3070 Ti (`Vulkan 1.4`), MSVC 19.52, Rust `1.93.0`, Vulkan SDK `1.4.363`.
 
 ---
