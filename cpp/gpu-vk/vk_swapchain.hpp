@@ -51,6 +51,16 @@ struct GuestFramePresentData {
     bool execute_pm4_draw = false;
     std::uint32_t pm4_draw_vertex_count = 0;
     std::uint32_t pm4_draw_instance_count = 0;
+    /// Fase 12: metadatos de descriptores RDNA2 (`V#`/`T#`/`S#`) decodificados del draw/dispatch PM4.
+    bool has_rdna2_descriptors = false;
+    std::uint32_t pm4_vsharp_count = 0;
+    std::uint32_t pm4_tsharp_count = 0;
+    std::uint32_t pm4_ssharp_count = 0;
+    std::uint64_t pm4_vsharp_addr = 0;
+    std::uint64_t pm4_vsharp_size = 0;
+    std::uint64_t pm4_tsharp_addr = 0;
+    std::uint32_t pm4_tsharp_width = 0;
+    std::uint32_t pm4_tsharp_height = 0;
 };
 
 class VkSwapchain {
@@ -96,6 +106,7 @@ public:
     [[nodiscard]] std::uint64_t guest_blits_presented() const noexcept { return guest_blit_counter_; }
     [[nodiscard]] std::uint64_t pm4_draws_executed() const noexcept { return pm4_draw_counter_; }
     [[nodiscard]] std::uint64_t pm4_dispatches_executed() const noexcept { return pm4_dispatch_counter_; }
+    [[nodiscard]] std::uint64_t pm4_descriptor_binds() const noexcept { return pm4_descriptor_bind_counter_; }
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
 private:
@@ -116,6 +127,9 @@ private:
     void destroy_frame_sync_and_commands() noexcept;
     bool ensure_upload_slot(std::uint32_t slot_index, std::uint32_t width, std::uint32_t height);
     void destroy_upload_resources() noexcept;
+    /// Fase 12: inicializa bajo demanda el descriptor pool/sets y recursos VMA (SSBO V# + textura T# + sampler S#).
+    bool ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout);
+    void destroy_rdna2_descriptors() noexcept;
 
     const VkContext* ctx_ = nullptr;
     VkSwapchainConfig config_{};
@@ -143,11 +157,25 @@ private:
     std::array<VkFence, kMaxFramesInFlight> in_flight_fences_{};
     std::array<UploadSlot, kMaxFramesInFlight> upload_slots_{};
 
+    // Fase 12: recursos Vulkan 1.3 para enlazar descriptores RDNA2 (Set 0: V# SSBO + T#/S# sampler).
+    VkDescriptorPool rdna2_desc_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout rdna2_desc_layout_cached_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, kMaxFramesInFlight> rdna2_desc_sets_{};
+    std::array<VkBuffer, kMaxFramesInFlight> rdna2_ssbo_buffers_{};
+    std::array<VmaAllocation, kMaxFramesInFlight> rdna2_ssbo_allocs_{};
+    std::array<void*, kMaxFramesInFlight> rdna2_ssbo_mapped_{};
+    VkImage rdna2_tex_image_ = VK_NULL_HANDLE;
+    VmaAllocation rdna2_tex_alloc_ = nullptr;
+    VkImageView rdna2_tex_view_ = VK_NULL_HANDLE;
+    VkSampler rdna2_sampler_ = VK_NULL_HANDLE;
+    bool rdna2_tex_layout_ready_ = false;
+
     std::uint32_t current_frame_ = 0;
     std::uint64_t frame_counter_ = 0;
     std::uint64_t guest_blit_counter_ = 0;
     std::uint64_t pm4_draw_counter_ = 0;
     std::uint64_t pm4_dispatch_counter_ = 0;
+    std::uint64_t pm4_descriptor_bind_counter_ = 0;
     bool supports_transfer_dst_ = false;
     bool needs_recreate_ = false;
     std::string last_error_;

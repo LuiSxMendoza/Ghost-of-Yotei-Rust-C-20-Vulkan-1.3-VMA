@@ -106,6 +106,7 @@ add_executable(yotei_vk
   cpp/abi-sys/sysvec.cpp
   cpp/abi-sys/tls_context.cpp
   cpp/abi-sys/veh_guard.cpp
+  cpp/audio/wasapi_audio_out.cpp
   cpp/gpu-vk/vk_context.cpp
   cpp/gpu-vk/vk_lifted_pipeline.cpp
   cpp/gpu-vk/vk_swapchain.cpp
@@ -139,6 +140,7 @@ target_link_libraries(yotei_vk PRIVATE
   # Librerias de Windows requeridas por Win32 WSI y Rust std (staticlib)
   user32
   kernel32
+  ole32
   ws2_32
   userenv
   bcrypt

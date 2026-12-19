@@ -15,6 +15,7 @@
 //      en orden inverso estricto.
 
 #include "abi-sys/phase4_probes.hpp"
+#include "audio/wasapi_audio_out.hpp"
 #include "gpu-vk/vk_context.hpp"
 #include "gpu-vk/vk_lifted_pipeline.hpp"
 #include "gpu-vk/vk_swapchain.hpp"
@@ -143,6 +144,7 @@ int main(int argc, char** argv) {
     bool auto_close_mode = false;
     bool lle_libc_mode = false;
     bool enable_threads = true;
+    bool mute_audio = false;
     bool timeout_overridden = false;
     bool max_hle_overridden = false;
     std::uint64_t max_hle_calls = 1024;
@@ -165,6 +167,8 @@ int main(int argc, char** argv) {
             auto_close_mode = true;
         } else if (arg == "--auto-close") {
             auto_close_mode = true;
+        } else if (arg == "--mute") {
+            mute_audio = true;
         } else if (arg == "--lle-libc") {
             lle_libc_mode = true;
         } else if (arg == "--threads") {
@@ -677,8 +681,8 @@ int main(int argc, char** argv) {
                 frame.draw_lifted_overlay = true;
             }
 
-            // Fase 11: enlazar eventos reales `DRAW_*` y `DISPATCH_*` capturados del stream PM4
-            // al pase Vulkan 1.3 preservando siempre la prioridad visual [LIVE] > [VIDEO] > [CLEAR].
+            // Fase 11/12: enlazar eventos reales `DRAW_*` y `DISPATCH_*` + descriptores RDNA2
+            // (`V#`/`T#`/`S#`) al pase Vulkan 1.3 preservando la prioridad [LIVE] > [VIDEO] > [CLEAR].
             if (have_pm4 && pm4.dispatch_count > st->last_pm4_dispatch_count) {
                 st->last_pm4_dispatch_count = pm4.dispatch_count;
                 YoteiPm4DispatchEvent last_disp{};
@@ -687,6 +691,17 @@ int main(int argc, char** argv) {
                     frame.pm4_dispatch_groups_x = last_disp.groups_x;
                     frame.pm4_dispatch_groups_y = last_disp.groups_y;
                     frame.pm4_dispatch_groups_z = last_disp.groups_z;
+                    if (last_disp.vsharp_count > 0 || last_disp.tsharp_count > 0 || last_disp.ssharp_count > 0) {
+                        frame.has_rdna2_descriptors = true;
+                        frame.pm4_vsharp_count = last_disp.vsharp_count;
+                        frame.pm4_tsharp_count = last_disp.tsharp_count;
+                        frame.pm4_ssharp_count = last_disp.ssharp_count;
+                        frame.pm4_vsharp_addr = last_disp.primary_vsharp_addr;
+                        frame.pm4_vsharp_size = last_disp.primary_vsharp_size;
+                        frame.pm4_tsharp_addr = last_disp.primary_tsharp_addr;
+                        frame.pm4_tsharp_width = last_disp.primary_tsharp_width;
+                        frame.pm4_tsharp_height = last_disp.primary_tsharp_height;
+                    }
                 }
             }
             if (have_pm4 && pm4.draw_count > st->last_pm4_draw_count) {
@@ -696,6 +711,17 @@ int main(int argc, char** argv) {
                     frame.execute_pm4_draw = true;
                     frame.pm4_draw_vertex_count = last_draw.count;
                     frame.pm4_draw_instance_count = last_draw.instance_count;
+                    if (last_draw.vsharp_count > 0 || last_draw.tsharp_count > 0 || last_draw.ssharp_count > 0) {
+                        frame.has_rdna2_descriptors = true;
+                        frame.pm4_vsharp_count = last_draw.vsharp_count;
+                        frame.pm4_tsharp_count = last_draw.tsharp_count;
+                        frame.pm4_ssharp_count = last_draw.ssharp_count;
+                        frame.pm4_vsharp_addr = last_draw.primary_vsharp_addr;
+                        frame.pm4_vsharp_size = last_draw.primary_vsharp_size;
+                        frame.pm4_tsharp_addr = last_draw.primary_tsharp_addr;
+                        frame.pm4_tsharp_width = last_draw.primary_tsharp_width;
+                        frame.pm4_tsharp_height = last_draw.primary_tsharp_height;
+                    }
                 }
             }
 
@@ -743,8 +769,44 @@ int main(int argc, char** argv) {
             return true;
         };
 
+        // Fase 12: activar salida real WASAPI solo en `--boot-window` interactivo
+        // (silenciada por defecto en `--boot-window-smoke`, `--boot-probe` o con `--mute`).
+        yotei::audio::WasapiAudioOut wasapi_audio;
+        const bool want_wasapi = (!boot_window_smoke_mode && !mute_audio);
+        bool wasapi_active = false;
+        if (want_wasapi) {
+            if (wasapi_audio.initialize(false)) {
+                YoteiAudioOut2Hooks audio_hooks{};
+                audio_hooks.user_ctx = &wasapi_audio;
+                audio_hooks.push_pcm_fn = &yotei::audio::WasapiAudioOut::ffi_push_pcm;
+                yotei_runtime_set_audio_out2_hooks(runtime, &audio_hooks);
+                wasapi_active = true;
+                const auto init_stats = wasapi_audio.stats();
+                std::cout << "[BootWindow] WASAPI audio activo ("
+                          << init_stats.mix_sample_rate << " Hz, "
+                          << init_stats.mix_channels << " ch, ring=150 ms)\n";
+            } else {
+                std::cerr << "[WARN] WASAPI no disponible (continuando silenciado): "
+                          << wasapi_audio.last_error() << "\n";
+            }
+        } else {
+            std::cout << "[BootWindow] WASAPI audio silenciado ("
+                      << (mute_audio ? "--mute" : "--boot-window-smoke") << ")\n";
+        }
+
         const bool probe_ok = yotei::abi::run_boot_probe(
             runtime, false, live_lle, live_max_hle, enable_threads, live_timeout_ms, live_target_flips, &hooks);
+
+        // Desregistrar hooks WASAPI ANTES de detener el hilo de render y destruir `wasapi_audio` (anti-UAF).
+        if (wasapi_active) {
+            yotei_runtime_set_audio_out2_hooks(runtime, nullptr);
+            const auto astats = wasapi_audio.stats();
+            wasapi_audio.shutdown();
+            std::cout << "[BootWindow] WASAPI stats: pushed_frames=" << astats.frames_pushed
+                      << " played_frames=" << astats.frames_played
+                      << " drops=" << astats.drops
+                      << " underruns=" << astats.underruns << "\n";
+        }
 
         // Fase 10 UX interactiva: en `--boot-window` sin `--boot-window-smoke` ni `--auto-close`,
         // mantenemos la ventana abierta con el ultimo cuadro fijo y `[PAUSED - ESC/X]` en el titulo
@@ -775,7 +837,8 @@ int main(int argc, char** argv) {
         std::cout << "[BootWindow] Vulkan frames presented: " << swapchain.frames_presented()
                   << " (guest_blits=" << swapchain.guest_blits_presented()
                   << ", pm4_draws_vk=" << swapchain.pm4_draws_executed()
-                  << ", pm4_dispatches_vk=" << swapchain.pm4_dispatches_executed() << ")"
+                  << ", pm4_dispatches_vk=" << swapchain.pm4_dispatches_executed()
+                  << ", pm4_desc_binds=" << swapchain.pm4_descriptor_binds() << ")"
                   << " | validation_msgs=" << vk.validation_message_count() << "\n";
 
         const bool cache_saved = pipeline_cache.save();

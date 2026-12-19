@@ -1630,6 +1630,8 @@ pub enum PendingBlockingOp {
     /// Fase 11: expansion de chunk de `sce::Agc::CommandBuffer` via callback SysV `[cmdbuf+0x20]`
     /// y escritura diferida del paquete PM4, siempre FUERA de `Mutex<HleDispatcher>` (BLK-015).
     AgcExpandAndEmit(crate::agc::AgcExpandJob),
+    /// Fase 12: envio no bloqueante de bloques PCM de `libSceAudioOut2` hacia WASAPI fuera de lock.
+    AudioOut2Push(crate::audio_out2::AudioOut2PushJob),
 }
 
 impl PendingBlockingOp {
@@ -1778,6 +1780,7 @@ impl PendingBlockingOp {
             }
             Self::Videodec2Decode(job) => job.execute(),
             Self::AgcExpandAndEmit(job) => job.execute(),
+            Self::AudioOut2Push(job) => job.execute(),
         }
     }
 }

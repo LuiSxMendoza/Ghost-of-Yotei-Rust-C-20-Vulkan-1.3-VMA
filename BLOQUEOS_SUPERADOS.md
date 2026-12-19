@@ -39,6 +39,7 @@
 | [BLK-029](#blk-029) | 2026-12-18 | HLE `libSceAjm` (`ajm.rs`, `subsystems.rs`) | `libSceAjm` con 17 NIDs en `stub_return_zero` y `AxoDrINp4J8` devolviendo handle en `RAX` en vez de escribir `*pInstance` | (Fase 11) |
 | [BLK-030](#blk-030) | 2026-12-18 | HLE `libkernel` AIO + `libSceAmpr` (`vfs.rs`, `ampr.rs`, `kernel.rs`) | Anillo APR de SCREAM bloqueado (`vidx=-1`, `play_t=0`) por AIO en stub y falta de `sceAmprCommandBufferWriteAddress_04_00` ordenado | (Fase 11) |
 | [BLK-031](#blk-031) | 2026-12-18 | Escáner `syscall` (`rust/ffi/src/lib.rs`) + `libSceAjm` (`ajm.rs`) | Falsos positivos `0F 05` corrompiendo `call 0x313550` (`#UD` en `ScreamWorker1`) y `numChannels`/alineación en `RunSplit` (`AV` en `ScreamWorker2`) | (Fase 11) |
+| [BLK-032](#blk-032) | 2026-12-18 | PM4 Descriptores RDNA2 (`pm4.rs`) + `libSceAudioOut2` (`audio_out2.rs`) | Overhead de `VirtualQuery` por descriptor en `decode_user_data_resources` y captura PCM vacía (`blocks=0`) en `sceAudioOut2ContextPush`/`PortSetAttributes` | (Fase 12) |
 
 ---
 
@@ -415,3 +416,15 @@
 - **Solución:** restringido `yotei_runtime_collect_syscall_sites` en `rust/ffi/src/lib.rs` al patrón canónico PS5/FreeBSD `mov r10, rcx; syscall` (`49 89 CA 0F 05` / `4C 8B D1 0F 05`), y actualizado `rust/hle/src/ajm.rs` para leer `numChannels = flags & 0x7F` y alinear `samples_out` a múltiplos de 32 muestras (garantizando `iSizeProduced` múltiplo de 64 B).
 - **Archivos afectados:** `rust/ffi/src/lib.rs`, `rust/hle/src/ajm.rs`.
 - **Verificación:** en `probe_ampr5.out` (`EXIT=0`, `0` fallos en `ScreamWorker1/2`), SCREAM avanza en tiempo real (`audio_t=1.91s`), **`Videodec2` desbloquea la reproducción continua (`frames_decoded=20`, `cur_frame=19`, `aus=22`)**, `DRAWS=237 (sh_match=237)`, `DISPATCHES=1291 (sh_match=1291)` y `CB0=0x5056b90000 3840x2160`.
+
+### [BLK-032] Overhead de `VirtualQuery` en decodificación RDNA2 (`pm4.rs`) y captura PCM vacía (`blocks=0`) en `libSceAudioOut2`
+
+- **ID:** `BLK-032`
+- **Fecha:** 2026-12-18
+- **Categoría:** PM4 Descriptores RDNA2 (`pm4.rs`) + `libSceAudioOut2` (`audio_out2.rs`)
+- **Commit:** (Fase 12)
+- **Síntoma:** (1) Al activar `decode_user_data_resources` en cada `DRAW_*`/`DISPATCH_*`, la primera sonda excedió el timeout por el coste acumulado de miles de llamadas a `VirtualQuery`; (2) `AudioOut2` reportaba `pushes=281, advances=281` pero `pcm_blocks_received=0` porque SCREAM pasa `rsi=0` en `ContextPush` y entrega el puntero PCM indirecto (8 B / 16 B) a través de `sceAudioOut2PortSetAttributes` y `SceAudioOut2Data` (16 B) en `ContextAdvance`.
+- **Causa raíz:** (1) `scan_descriptor_words` invocaba `ensure_guest_range_readable` (`VirtualQuery`) para cada candidato `T#`/`V#` dentro de cada tabla SRT; (2) `hle_audio2_port_set_attributes` exigía `val_size >= 256` directo y `hle_audio2_context_advance` asumía entradas de 24 bytes en lugar de `SceAudioOut2Data` de 16 bytes.
+- **Solución:** (1) acotado el recorrido SRT a 2 tablas de 32 dwords con un único `VirtualQuery` por SRT y por primer `T#`/`V#` válido (usando `looks_like_guest_resource_addr` para el resto) en `rust/hle/src/pm4.rs`; (2) soporte de atributos indirectos de 8 y 16 bytes en `hle_audio2_port_set_attributes` y layout `SceAudioOut2Data` (16 B) en `hle_audio2_context_advance` dentro de `rust/hle/src/audio_out2.rs`.
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/audio_out2.rs`.
+- **Verificación:** corrida Release extendida (160 s) completa sin latencia anómala con **`V#=32.777, T#=13.149, S#=45.286, SRTs=15.717`**, **`AudioOut2 blocks=32.776 (48000Hz/2ch/f32, 2048 B)`**, cruce de `v_splash_america.bsf` (`frames_decoded=582`) y `60/60` tests Rust en verde.

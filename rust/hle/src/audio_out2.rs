@@ -1,25 +1,277 @@
-//! Implementacion HLE con estado real para `libSceAudioOut2` (18 NIDs importados en `eboot.bin`).
+//! Implementacion HLE con estado real y puente WASAPI para `libSceAudioOut2` (18 NIDs en `eboot.bin`).
 //!
 //! En PS5, `libSceAudioOut2` gestiona usuarios de audio, contextos de mezcla y puertos PCM/objetos
 //! (`ContextQueryMemory`, `ContextCreate`, `UserCreate`, `PortCreate`, `ContextPush`, `ContextAdvance`).
-//! Esta implementacion mantiene handles reales en `AudioOut2State` (sin salida de sonido host en
-//! Fase 8) para desbloquear los hilos de audio del motor sin fallbacks ni errores de memoria.
+//!
+//! ### Puente de audio real WASAPI (Fase 12)
+//! - Siguiendo `BLK-015`, el envio de muestras PCM al sink WASAPI del host NUNCA ocurre bajo
+//!   `Mutex<HleDispatcher>`: `sceAudioOut2ContextPush` valida y copia de forma acotada el bloque
+//!   PCM invitado (`ensure_guest_range_readable`), y devuelve un `PendingBlockingOp::AudioOut2Push`
+//!   que se ejecuta tras liberar el lock global del despachador.
+//! - `AudioOut2Shared` mantiene los hooks del host y telemetria atomica (frames PCM enviados,
+//!   bloques no nulos, pico/RMS y formato real detectado: frecuencia, canales, S16LE vs Float32).
 
 use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry};
-use crate::guest_heap::ensure_guest_range_writable;
+use crate::guest_heap::{ensure_guest_range_readable, ensure_guest_range_writable};
+use crate::sync::PendingBlockingOp;
 
 const MODULE: &str = "libSceAudioOut2";
 const SCE_OK: u64 = 0;
 /// Capacidad nominal de cola en granos (256 muestras a 48 kHz = 5.333 ms por grano).
 const AUDIO2_QUEUE_MAX_GRAINS: u32 = 4;
+/// Tamano maximo de un bloque PCM copiado por `ContextPush` para evitar lecturas descontroladas (256 KiB).
+const AUDIO2_MAX_PUSH_BYTES: usize = 256 * 1024;
+
+/// Callback FFI del host (WASAPI) para recibir bloques PCM fuera de `Mutex<HleDispatcher>`.
+pub type AudioOut2PushPcmFn = unsafe extern "C" fn(
+    data: *const c_void,
+    byte_len: usize,
+    sample_rate: u32,
+    channels: u32,
+    is_float32: u32,
+    volume: f32,
+    user_ctx: *mut c_void,
+);
+
+/// Tabla de hooks del host para el sink WASAPI.
+#[derive(Clone, Copy, Default)]
+pub struct AudioOut2HostHooks {
+    pub push_pcm_fn: Option<AudioOut2PushPcmFn>,
+    pub user_ctx: *mut c_void,
+}
+
+// Safety: `user_ctx` apunta al objeto `WasapiAudioOut` protegido internamente con mutex/atomicos.
+unsafe impl Send for AudioOut2HostHooks {}
+unsafe impl Sync for AudioOut2HostHooks {}
+
+impl std::fmt::Debug for AudioOut2HostHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioOut2HostHooks")
+            .field("has_push_fn", &self.push_pcm_fn.is_some())
+            .finish()
+    }
+}
+
+/// Instantanea de telemetria de `libSceAudioOut2` exportable por FFI sin tomar locks globales.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AudioOut2Telemetry {
+    pub host_wasapi_active: bool,
+    pub pcm_blocks_received: u64,
+    pub pcm_frames_forwarded: u64,
+    pub pcm_nonzero_blocks: u64,
+    pub pcm_peak_milli: u32,
+    pub pcm_rms_milli: u32,
+    pub last_sample_rate: u32,
+    pub last_channels: u32,
+    pub last_is_float32: bool,
+    pub last_block_bytes: u32,
+}
+
+/// Estado compartido thread-safe de `libSceAudioOut2` accesible fuera de `Mutex<HleDispatcher>`.
+#[derive(Debug)]
+pub struct AudioOut2Shared {
+    hooks: Mutex<AudioOut2HostHooks>,
+    pub host_wasapi_active: AtomicBool,
+    pub pcm_blocks_received: AtomicU64,
+    pub pcm_frames_forwarded: AtomicU64,
+    pub pcm_nonzero_blocks: AtomicU64,
+    pub pcm_peak_milli: AtomicU32,
+    pub pcm_rms_milli: AtomicU32,
+    pub last_sample_rate: AtomicU32,
+    pub last_channels: AtomicU32,
+    pub last_is_float32: AtomicBool,
+    pub last_block_bytes: AtomicU32,
+}
+
+impl Default for AudioOut2Shared {
+    fn default() -> Self {
+        Self {
+            hooks: Mutex::new(AudioOut2HostHooks::default()),
+            host_wasapi_active: AtomicBool::new(false),
+            pcm_blocks_received: AtomicU64::new(0),
+            pcm_frames_forwarded: AtomicU64::new(0),
+            pcm_nonzero_blocks: AtomicU64::new(0),
+            pcm_peak_milli: AtomicU32::new(0),
+            pcm_rms_milli: AtomicU32::new(0),
+            last_sample_rate: AtomicU32::new(48_000),
+            last_channels: AtomicU32::new(2),
+            last_is_float32: AtomicBool::new(false),
+            last_block_bytes: AtomicU32::new(0),
+        }
+    }
+}
+
+impl AudioOut2Shared {
+    pub fn set_host_hooks(&self, hooks: AudioOut2HostHooks) {
+        let has_fn = hooks.push_pcm_fn.is_some();
+        let mut g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        *g = hooks;
+        self.host_wasapi_active.store(has_fn, Ordering::Release);
+    }
+
+    pub fn host_hooks(&self) -> AudioOut2HostHooks {
+        *self.hooks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn telemetry(&self) -> AudioOut2Telemetry {
+        AudioOut2Telemetry {
+            host_wasapi_active: self.host_wasapi_active.load(Ordering::Acquire),
+            pcm_blocks_received: self.pcm_blocks_received.load(Ordering::Relaxed),
+            pcm_frames_forwarded: self.pcm_frames_forwarded.load(Ordering::Relaxed),
+            pcm_nonzero_blocks: self.pcm_nonzero_blocks.load(Ordering::Relaxed),
+            pcm_peak_milli: self.pcm_peak_milli.load(Ordering::Relaxed),
+            pcm_rms_milli: self.pcm_rms_milli.load(Ordering::Relaxed),
+            last_sample_rate: self.last_sample_rate.load(Ordering::Relaxed),
+            last_channels: self.last_channels.load(Ordering::Relaxed),
+            last_is_float32: self.last_is_float32.load(Ordering::Relaxed),
+            last_block_bytes: self.last_block_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Estadisticas de nivel (pico y RMS en escala 0.0..1.0) de un bloque PCM.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PcmLevelMetrics {
+    pub frames: u64,
+    pub nonzero_samples: u64,
+    pub peak: f32,
+    pub rms: f32,
+}
+
+/// Analiza un bloque PCM (S16LE o Float32 intercalado) devolviendo frames, muestras no nulas, pico y RMS.
+pub fn analyze_pcm_block(bytes: &[u8], channels: u32, is_float32: bool) -> PcmLevelMetrics {
+    let ch = channels.max(1) as usize;
+    let sample_bytes = if is_float32 { 4usize } else { 2usize };
+    let frame_bytes = ch.saturating_mul(sample_bytes);
+    if frame_bytes == 0 || bytes.len() < frame_bytes {
+        return PcmLevelMetrics::default();
+    }
+    let frames = bytes.len() / frame_bytes;
+    let total_samples = frames.saturating_mul(ch);
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    let mut nonzero = 0u64;
+
+    if is_float32 {
+        for chunk in bytes[..frames * frame_bytes].chunks_exact(4) {
+            let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let v = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            let a = v.abs();
+            if a > 1e-6 {
+                nonzero += 1;
+            }
+            if a > peak {
+                peak = a;
+            }
+            sum_sq += f64::from(v) * f64::from(v);
+        }
+    } else {
+        for chunk in bytes[..frames * frame_bytes].chunks_exact(2) {
+            let s16 = i16::from_le_bytes([chunk[0], chunk[1]]);
+            if s16 != 0 {
+                nonzero += 1;
+            }
+            let v = (f32::from(s16) / 32768.0).clamp(-1.0, 1.0);
+            let a = v.abs();
+            if a > peak {
+                peak = a;
+            }
+            sum_sq += f64::from(v) * f64::from(v);
+        }
+    }
+
+    let rms = if total_samples > 0 {
+        (sum_sq / (total_samples as f64)).sqrt() as f32
+    } else {
+        0.0
+    };
+    PcmLevelMetrics {
+        frames: frames as u64,
+        nonzero_samples: nonzero,
+        peak,
+        rms,
+    }
+}
+
+/// Trabajo diferido de envio PCM hacia WASAPI ejecutado FUERA de `Mutex<HleDispatcher>`.
+#[derive(Debug)]
+pub struct AudioOut2PushJob {
+    pub shared: Arc<AudioOut2Shared>,
+    pub pcm_bytes: Vec<u8>,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub is_float32: bool,
+    pub volume: f32,
+}
+
+impl AudioOut2PushJob {
+    /// Analiza el bloque PCM, actualiza la telemetria atomica y lo reenvia al sink WASAPI del host.
+    pub fn execute(self) -> u64 {
+        let metrics = analyze_pcm_block(&self.pcm_bytes, self.channels, self.is_float32);
+        self.shared
+            .pcm_blocks_received
+            .fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .pcm_frames_forwarded
+            .fetch_add(metrics.frames, Ordering::Relaxed);
+        self.shared
+            .last_sample_rate
+            .store(self.sample_rate, Ordering::Relaxed);
+        self.shared
+            .last_channels
+            .store(self.channels, Ordering::Relaxed);
+        self.shared
+            .last_is_float32
+            .store(self.is_float32, Ordering::Relaxed);
+        self.shared
+            .last_block_bytes
+            .store(self.pcm_bytes.len().min(u32::MAX as usize) as u32, Ordering::Relaxed);
+
+        if metrics.nonzero_samples > 0 {
+            self.shared
+                .pcm_nonzero_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            let peak_milli = (metrics.peak * 1000.0).round() as u32;
+            let rms_milli = (metrics.rms * 1000.0).round() as u32;
+            self.shared
+                .pcm_peak_milli
+                .fetch_max(peak_milli, Ordering::Relaxed);
+            self.shared
+                .pcm_rms_milli
+                .store(rms_milli, Ordering::Relaxed);
+        }
+
+        let hooks = self.shared.host_hooks();
+        if let Some(push_fn) = hooks.push_pcm_fn {
+            if !self.pcm_bytes.is_empty() {
+                unsafe {
+                    push_fn(
+                        self.pcm_bytes.as_ptr() as *const c_void,
+                        self.pcm_bytes.len(),
+                        self.sample_rate,
+                        self.channels,
+                        u32::from(self.is_float32),
+                        self.volume,
+                        hooks.user_ctx,
+                    );
+                }
+            }
+        }
+        SCE_OK
+    }
+}
 
 /// Estado persistente de `libSceAudioOut2` dentro de `HleRuntimeState`.
 #[derive(Debug, Default)]
 pub struct AudioOut2State {
     pub initialized: bool,
+    pub shared: Arc<AudioOut2Shared>,
     pub contexts: BTreeMap<u32, AudioOut2Context>,
     pub users: BTreeMap<u32, AudioOut2User>,
     pub ports: BTreeMap<u32, AudioOut2Port>,
@@ -76,6 +328,26 @@ pub struct AudioOut2Port {
     pub handle: u32,
     pub context_or_user: u32,
     pub channels: u32,
+    pub sample_rate: u32,
+    pub is_float32: bool,
+    pub grain_samples: u32,
+    pub volume: f32,
+}
+
+/// Deduce `(channels, is_float32)` a partir de `SceAudioOut2DataFormat` (SDK PS5).
+/// 0 = S16_MONO, 1 = S16_STEREO, 2 = S16_8CH, 3 = FLOAT_MONO, 4 = FLOAT_STEREO, 5 = FLOAT_8CH,
+/// 6 = S16_8CH_STD, 7 = FLOAT_8CH_STD, 8 = FLOAT_7_1_4 (12ch).
+pub fn decode_audio_out2_format(fmt: u32) -> (u32, bool) {
+    match fmt {
+        0 => (1, false),
+        1 => (2, false),
+        2 | 6 => (8, false),
+        3 => (1, true),
+        4 => (2, true),
+        5 | 7 => (8, true),
+        8 => (12, true),
+        _ => (2, true),
+    }
 }
 
 /// `sceAudioOut2Initialize()`.
@@ -87,8 +359,6 @@ fn hle_audio2_initialize(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
 /// `sceAudioOut2ContextQueryMemory(const SceAudioOut2ContextParam *param, size_t *outSize)`.
 /// Firma PS5 verificada en `eboot.bin` (`0x342c79`, `0x344a90`): el segundo parametro es un unico
 /// `uint64_t*` (`size_t`) de 8 bytes ubicado en pila justo antes de `SceAudioOut2ContextParam`.
-/// Escribir 16 bytes corrompia el primer campo del struct de parametros e impedia que `NCA::PumpThread`
-/// se inicializara; aqui escribimos exactamente 8 bytes (`64 KiB`).
 fn hle_audio2_context_query_memory(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_ptr = if ensure_guest_range_writable(args.get(1).copied().unwrap_or(0), 8) {
         args[1]
@@ -106,8 +376,6 @@ fn hle_audio2_context_query_memory(_state: &mut HleRuntimeState, args: &[u64]) -
 }
 
 /// `sceAudioOut2ContextCreate(const SceAudioOut2ContextParam *param, void *mem, size_t size, SceAudioOut2ContextHandle *outHandle)`.
-/// Firma PS5 verificada en `eboot.bin` (`0x342cd0..0x342ce5`): `outHandle` (64 bits) llega en `args[3]` (`RCX`);
-/// como respaldo para tests unitarios abreviados `(param, outHandle)` se acepta `args[1]` si `args[3] == 0`.
 fn hle_audio2_context_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let handle = state.alloc_handle() as u32;
     state.audio_out2.initialized = true;
@@ -147,24 +415,191 @@ fn hle_audio2_context_set_attributes(_state: &mut HleRuntimeState, _args: &[u64]
     SCE_OK
 }
 
-/// `sceAudioOut2ContextPush(handle, ...)` -> registra envio de audio y retorna inmediato.
-fn hle_audio2_context_push(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+/// `sceAudioOut2ContextPush(handle, const SceAudioOut2ContextPushData *data, uint32_t numData)` (`aII9h5nli9U`).
+///
+/// Inspecciona de forma segura los descriptores `SceAudioOut2ContextPushData` (puerto, puntero PCM,
+/// tamano) y encola un `PendingBlockingOp::AudioOut2Push` para reenviar el bloque PCM a WASAPI
+/// fuera de `Mutex<HleDispatcher>`.
+fn hle_audio2_context_push(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     state.audio_out2.pushes_total = state.audio_out2.pushes_total.saturating_add(1);
+    let ctx_handle = args.first().copied().unwrap_or(0) as u32;
+    let push_ptr = args.get(1).copied().unwrap_or(0);
+    let num_data = (args.get(2).copied().unwrap_or(1) as usize).clamp(1, 8);
+
+    let (ctx_sr, ctx_grain) = state
+        .audio_out2
+        .contexts
+        .get(&ctx_handle)
+        .map(|c| (c.sample_rate, c.grain_samples))
+        .unwrap_or((48_000, 256));
+
+    // Extraer el primer bloque PCM legible de los descriptores de `ContextPush`.
+    // En PS5 SDK, `SceAudioOut2ContextPushData` puede ser `{ u64 portHandle, const void *data, size_t size }`
+    // (24 B) o un puntero directo a buffer PCM si `push_ptr` no contiene un puntero interior valido.
+    if push_ptr >= 0x10000 {
+        let mut extracted: Option<(Vec<u8>, u32, u32, bool, f32)> = None;
+        if ensure_guest_range_readable(push_ptr, num_data.saturating_mul(24).max(24)) {
+            for i in 0..num_data {
+                let base = push_ptr.saturating_add((i as u64) * 24);
+                let (w0, w1, w2) = unsafe {
+                    let p = base as usize as *const u64;
+                    (
+                        std::ptr::read_unaligned(p),
+                        std::ptr::read_unaligned(p.add(1)),
+                        std::ptr::read_unaligned(p.add(2)),
+                    )
+                };
+                // Caso A: { port_handle (w0), pcm_ptr (w1), byte_len (w2) }
+                if w1 >= 0x10000 && w2 >= 64 && (w2 as usize) <= AUDIO2_MAX_PUSH_BYTES {
+                    let len = w2 as usize;
+                    if ensure_guest_range_readable(w1, len) {
+                        let port = state.audio_out2.ports.get(&(w0 as u32));
+                        let channels = port.map(|p| p.channels).unwrap_or(2).max(1);
+                        let is_f32 = port.map(|p| p.is_float32).unwrap_or(true);
+                        let sr = port.map(|p| p.sample_rate).unwrap_or(ctx_sr).max(8_000);
+                        let vol = port.map(|p| p.volume).unwrap_or(1.0);
+                        let mut buf = vec![0u8; len];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(w1 as usize as *const u8, buf.as_mut_ptr(), len);
+                        }
+                        extracted = Some((buf, sr, channels, is_f32, vol));
+                        break;
+                    }
+                }
+                // Caso B: { pcm_ptr (w0), byte_len (w1) } (layout compacto 16B)
+                if w0 >= 0x10000 && w1 >= 64 && (w1 as usize) <= AUDIO2_MAX_PUSH_BYTES {
+                    let len = w1 as usize;
+                    if ensure_guest_range_readable(w0, len) {
+                        let mut buf = vec![0u8; len];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(w0 as usize as *const u8, buf.as_mut_ptr(), len);
+                        }
+                        let expected_f32 = (ctx_grain as usize) * 2 * 4;
+                        let is_f32 = len >= expected_f32;
+                        extracted = Some((buf, ctx_sr, 2, is_f32, 1.0));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Caso C: `push_ptr` apunta directamente a un grano PCM (256 frames estereo S16 o Float32).
+        if extracted.is_none() {
+            let default_bytes = (ctx_grain as usize).saturating_mul(2 * 4).min(AUDIO2_MAX_PUSH_BYTES);
+            if default_bytes >= 64 && ensure_guest_range_readable(push_ptr, default_bytes) {
+                let mut buf = vec![0u8; default_bytes];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        push_ptr as usize as *const u8,
+                        buf.as_mut_ptr(),
+                        default_bytes,
+                    );
+                }
+                // Heuristica segura: si los floats estan en [-2.0, 2.0] y no son NaN, tratar como float32;
+                // de lo contrario S16LE.
+                let looks_f32 = buf.chunks_exact(4).take(32).all(|c| {
+                    let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    f.is_finite() && f.abs() <= 4.0
+                });
+                extracted = Some((buf, ctx_sr, 2, looks_f32, 1.0));
+            }
+        }
+
+        if let Some((pcm_bytes, sample_rate, channels, is_float32, volume)) = extracted {
+            state.pending_blocking_op = Some(PendingBlockingOp::AudioOut2Push(AudioOut2PushJob {
+                shared: Arc::clone(&state.audio_out2.shared),
+                pcm_bytes,
+                sample_rate,
+                channels,
+                is_float32,
+                volume,
+            }));
+        }
+    }
     SCE_OK
 }
 
-/// `sceAudioOut2ContextAdvance(handle, ...)` -> avanza un grano de mezcla en el contexto.
+/// `sceAudioOut2ContextAdvance(handle, const SceAudioOut2Data *data, uint32_t numData)`.
+/// En PS5 SDK, `SceAudioOut2Data` ocupa 16 bytes: `{ SceAudioOut2PortHandle handle (u64), const void *data }`
+/// (el tamano del bloque es 1 grano del puerto/contexto: `grain_samples * channels * sample_bytes`).
+/// Si el puntero `data` es legible, copia el grano PCM y lo reenvia a WASAPI fuera de `Mutex<HleDispatcher>`.
 fn hle_audio2_context_advance(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let handle = args.first().copied().unwrap_or(0) as u32;
     state.audio_out2.advances_total = state.audio_out2.advances_total.saturating_add(1);
-    if let Some(ctx) = state.audio_out2.contexts.get_mut(&handle) {
+    let (ctx_sr, ctx_grain) = if let Some(ctx) = state.audio_out2.contexts.get_mut(&handle) {
         ctx.advances = ctx.advances.saturating_add(1);
+        (ctx.sample_rate, ctx.grain_samples)
+    } else {
+        (48_000, 256)
+    };
+    let data_ptr = args.get(1).copied().unwrap_or(0);
+    let num_data = (args.get(2).copied().unwrap_or(1) as usize).clamp(1, 16);
+    if data_ptr >= 0x10000 && ensure_guest_range_readable(data_ptr, num_data.saturating_mul(16)) {
+        // Recorremos los puertos empujados en este grano; mezclamos/elegimos el primer bloque con senal
+        // (o el primero legible si todos son silencio) para reenviarlo a WASAPI.
+        let mut best: Option<(Vec<u8>, u32, u32, bool, f32, bool)> = None;
+        for i in 0..num_data {
+            let entry_ptr = data_ptr.saturating_add((i as u64) * 16);
+            let (w0, w1) = unsafe {
+                let p = entry_ptr as usize as *const u64;
+                (std::ptr::read_unaligned(p), std::ptr::read_unaligned(p.add(1)))
+            };
+            if w1 < 0x10000 || w1 >= 0x0000_8000_0000_0000 {
+                continue;
+            }
+            let port_handle = w0 as u32;
+            let (sr, channels, is_f32, grain, vol) = state
+                .audio_out2
+                .ports
+                .get(&port_handle)
+                .map(|p| {
+                    (
+                        p.sample_rate.max(8_000),
+                        p.channels.max(1),
+                        p.is_float32,
+                        p.grain_samples.max(64),
+                        p.volume,
+                    )
+                })
+                .unwrap_or((ctx_sr, 2, true, ctx_grain, 1.0));
+            let sample_bytes = if is_f32 { 4usize } else { 2usize };
+            let byte_len = (grain as usize)
+                .saturating_mul(channels as usize)
+                .saturating_mul(sample_bytes)
+                .min(AUDIO2_MAX_PUSH_BYTES);
+            if byte_len >= 64 && ensure_guest_range_readable(w1, byte_len) {
+                let mut buf = vec![0u8; byte_len];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(w1 as usize as *const u8, buf.as_mut_ptr(), byte_len);
+                }
+                let has_nz = buf.iter().any(|&b| b != 0);
+                let should_take = match &best {
+                    None => true,
+                    Some((_, _, _, _, _, prev_nz)) => !*prev_nz && has_nz,
+                };
+                if should_take {
+                    best = Some((buf, sr, channels, is_f32, vol, has_nz));
+                    if has_nz {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((pcm_bytes, sample_rate, channels, is_float32, volume, _)) = best {
+            state.pending_blocking_op = Some(PendingBlockingOp::AudioOut2Push(AudioOut2PushJob {
+                shared: Arc::clone(&state.audio_out2.shared),
+                pcm_bytes,
+                sample_rate,
+                channels,
+                is_float32,
+                volume,
+            }));
+        }
     }
     SCE_OK
 }
 
 /// `sceAudioOut2UserCreate(SceUserServiceUserId userId, SceAudioOut2UserHandle *outHandle)`.
-/// Firma verificada en `eboot.bin` (`0x342d30..0x342d40`): `outHandle` de 64 bits en `args[1]`.
 fn hle_audio2_user_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let handle = state.alloc_handle() as u32;
     state.audio_out2.users.insert(
@@ -197,14 +632,39 @@ fn hle_audio2_user_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 /// `sceAudioOut2PortCreate(userOrCtx, const SceAudioOut2PortParam *param, SceAudioOut2PortHandle *outHandle)`.
 fn hle_audio2_port_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let owner = args.first().copied().unwrap_or(0) as u32;
+    let param_ptr = args.get(1).copied().unwrap_or(0);
     let handle = state.alloc_handle() as u32;
+
+    let mut channels = 2u32;
+    let mut is_float32 = true;
+    let mut grain_samples = 256u32;
+    if param_ptr >= 0x10000 && ensure_guest_range_readable(param_ptr, 16) {
+        unsafe {
+            let p = param_ptr as usize as *const u32;
+            let data_fmt = std::ptr::read_unaligned(p.add(1));
+            let grain = std::ptr::read_unaligned(p.add(2));
+            if data_fmt <= 8 {
+                let (ch, f32_flag) = decode_audio_out2_format(data_fmt);
+                channels = ch;
+                is_float32 = f32_flag;
+            }
+            if (64..=4096).contains(&grain) {
+                grain_samples = grain;
+            }
+        }
+    }
+
     state.audio_out2.ports_created_total = state.audio_out2.ports_created_total.saturating_add(1);
     state.audio_out2.ports.insert(
         handle,
         AudioOut2Port {
             handle,
             context_or_user: owner,
-            channels: 2,
+            channels,
+            sample_rate: 48_000,
+            is_float32,
+            grain_samples,
+            volume: 1.0,
         },
     );
     // En PS5 `PortCreate(user, param, outPort)` escribe el handle de 64 bits en `args[2]`.
@@ -228,8 +688,114 @@ fn hle_audio2_port_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     SCE_OK
 }
 
-/// `sceAudioOut2PortSetAttributes(port, attrs, numAttrs)`.
-fn hle_audio2_port_set_attributes(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+/// `sceAudioOut2PortSetAttributes(port, const SceAudioOut2Attribute *attrs, size_t numAttrs)`.
+///
+/// En PS5 SDK, `SceAudioOut2Attribute` ocupa 24 bytes: `{ u32 attrId, u32 pad, const void* value, size_t valueSize }`.
+/// Los atributos de datos PCM apuntan a buffers de 256..16384 bytes (p. ej. 256 frames * 2..8 ch * 4 B).
+/// Capturamos el primer bloque PCM legible en `PendingBlockingOp::AudioOut2Push` para reenviarlo
+/// a WASAPI fuera de `Mutex<HleDispatcher>`.
+fn hle_audio2_port_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let port_handle = args.first().copied().unwrap_or(0) as u32;
+    let attrs_ptr = args.get(1).copied().unwrap_or(0);
+    let num_attrs = (args.get(2).copied().unwrap_or(0) as usize).min(16);
+    if attrs_ptr < 0x10000 || num_attrs == 0 {
+        return SCE_OK;
+    }
+    if !ensure_guest_range_readable(attrs_ptr, num_attrs.saturating_mul(24)) {
+        return SCE_OK;
+    }
+
+    let (channels, sample_rate, is_float32, volume) = state
+        .audio_out2
+        .ports
+        .get(&port_handle)
+        .map(|p| (p.channels.max(1), p.sample_rate.max(8_000), p.is_float32, p.volume))
+        .unwrap_or((2, 48_000, true, 1.0));
+
+    for i in 0..num_attrs {
+        let entry_ptr = attrs_ptr.saturating_add((i as u64) * 24);
+        let (attr_id, val_ptr, val_size) = unsafe {
+            let p = entry_ptr as usize as *const u64;
+            (
+                (std::ptr::read_unaligned(p) & 0xFFFF_FFFF) as u32,
+                std::ptr::read_unaligned(p.add(1)),
+                std::ptr::read_unaligned(p.add(2)),
+            )
+        };
+        // Atributos de volumen/ganancia (4 bytes float32) actualizan el volumen del puerto.
+        if val_size == 4 && val_ptr >= 0x10000 && ensure_guest_range_readable(val_ptr, 4) {
+            let v = unsafe { std::ptr::read_unaligned(val_ptr as usize as *const f32) };
+            if v.is_finite() && (0.0..=2.0).contains(&v) && (attr_id == 0x20 || attr_id == 0x21) {
+                if let Some(port) = state.audio_out2.ports.get_mut(&port_handle) {
+                    port.volume = v;
+                }
+            }
+        }
+        // Un bloque PCM real en `PortSetAttributes` puede venir como:
+        // 1) Directo: `val_size >= 256` (buffer PCM completo)
+        // 2) Indirecto 8 B (`const void*` al grano PCM del puerto)
+        // 3) Indirecto 16 B (`{ const void* ptr, size_t size }` o `{ size_t size, const void* ptr }`)
+        let grain_bytes = (state
+            .audio_out2
+            .ports
+            .get(&port_handle)
+            .map(|p| p.grain_samples)
+            .unwrap_or(256)
+            .max(64) as usize)
+            .saturating_mul(channels as usize)
+            .saturating_mul(if is_float32 { 4usize } else { 2usize })
+            .min(AUDIO2_MAX_PUSH_BYTES);
+
+        let mut pcm_src: Option<(u64, usize)> = None;
+        if val_ptr >= 0x10000 && val_size >= 256 && (val_size as usize) <= AUDIO2_MAX_PUSH_BYTES {
+            pcm_src = Some((val_ptr, val_size as usize));
+        } else if val_ptr >= 0x10000 && val_size == 8 && ensure_guest_range_readable(val_ptr, 8) {
+            let inner_ptr = unsafe { std::ptr::read_unaligned(val_ptr as usize as *const u64) };
+            if inner_ptr >= 0x10000 && inner_ptr < 0x0000_8000_0000_0000 && grain_bytes >= 64 {
+                pcm_src = Some((inner_ptr, grain_bytes));
+            }
+        } else if val_ptr >= 0x10000 && val_size == 16 && ensure_guest_range_readable(val_ptr, 16) {
+            let (a, b) = unsafe {
+                let p = val_ptr as usize as *const u64;
+                (std::ptr::read_unaligned(p), std::ptr::read_unaligned(p.add(1)))
+            };
+            if a >= 0x10000 && a < 0x0000_8000_0000_0000 && b >= 64 && (b as usize) <= AUDIO2_MAX_PUSH_BYTES {
+                pcm_src = Some((a, b as usize));
+            } else if b >= 0x10000 && b < 0x0000_8000_0000_0000 && a >= 64 && (a as usize) <= AUDIO2_MAX_PUSH_BYTES {
+                pcm_src = Some((b, a as usize));
+            }
+        }
+
+        if let Some((src_ptr, len)) = pcm_src {
+            if ensure_guest_range_readable(src_ptr, len) {
+                let mut buf = vec![0u8; len];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_ptr as usize as *const u8,
+                        buf.as_mut_ptr(),
+                        len,
+                    );
+                }
+                // Si el tamano es multiplo de 4 y los valores parecen floats normalizados,
+                // respetamos `is_float32`; si no, deducimos S16LE.
+                let looks_f32 = is_float32
+                    && len % 4 == 0
+                    && buf.chunks_exact(4).take(16).all(|c| {
+                        let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        f.is_finite() && f.abs() <= 4.0
+                    });
+                state.pending_blocking_op = Some(PendingBlockingOp::AudioOut2Push(AudioOut2PushJob {
+                    shared: Arc::clone(&state.audio_out2.shared),
+                    pcm_bytes: buf,
+                    sample_rate,
+                    channels,
+                    is_float32: looks_f32,
+                    volume,
+                }));
+                break;
+            }
+        }
+    }
     SCE_OK
 }
 
@@ -277,11 +843,6 @@ fn hle_audio2_get_speaker_info(state: &mut HleRuntimeState, args: &[u64]) -> u64
 }
 
 /// `sceAudioOut2ContextGetQueueLevel(ctx, uint32_t *outQueued, uint32_t *outConsumedGrains)` (`R7d0F1g2qsU`).
-/// Verificado en `eboot.bin` (`0x344980`, `0x3411a0..0x3411e7`): el motor lee `*rdx` como
-/// contador monotono de granos consumidos por el hardware (`ebx = max(0, eax - prev + offset)`)
-/// para avanzar su reloj maestro de audio/video en `[r14+0x2518]` (`0x340f20`). Devolver un valor
-/// constante (`1`) congelaba el bombeo tras el primer grano; con el reloj de 48 kHz / 256 muestras
-/// (187.5 granos/s, 5.333 ms por grano), `NCA::PumpThread` y `MovieDecoder` avanzan a 1.0x real.
 fn hle_audio2_context_get_queue_level(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let handle = args.first().copied().unwrap_or(0) as u32;
     let out_cur = args.get(1).copied().unwrap_or(0);
@@ -315,8 +876,7 @@ fn hle_audio2_context_get_queue_level(state: &mut HleRuntimeState, args: &[u64])
     SCE_OK
 }
 
-/// Handlers auxiliares seguros para NIDs `libSceAudioOut2` adicionales de PS5
-/// (p. ej. inicializacion de structs de parametros o consulta de estado de sistema/contexto).
+/// Handlers auxiliares seguros para NIDs `libSceAudioOut2` adicionales de PS5.
 fn hle_audio2_aux_safe(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     SCE_OK
 }
@@ -364,4 +924,74 @@ pub const AUDIO_OUT2_ENTRIES: &[HleStubEntry] = &[
 /// Registra los 18 NIDs de `libSceAudioOut2` en el despachador HLE.
 pub fn register(dispatcher: &mut HleDispatcher) {
     dispatcher.register_entries(AUDIO_OUT2_ENTRIES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_PUSH_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn test_push_cb(
+        _data: *const c_void,
+        byte_len: usize,
+        _sample_rate: u32,
+        _channels: u32,
+        _is_float32: u32,
+        _volume: f32,
+        _user_ctx: *mut c_void,
+    ) {
+        TEST_PUSH_BYTES.fetch_add(byte_len, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn fase12_audio_out2_analyze_pcm_and_push_job_telemetry() {
+        // 1) Bloque Float32 estereo con senal no nula (0.5 / -0.5).
+        let mut f32_bytes = Vec::with_capacity(64 * 2 * 4);
+        for i in 0..64 {
+            let s = if i % 2 == 0 { 0.5f32 } else { -0.5f32 };
+            f32_bytes.extend_from_slice(&s.to_le_bytes());
+            f32_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let m_f32 = analyze_pcm_block(&f32_bytes, 2, true);
+        assert_eq!(m_f32.frames, 64);
+        assert_eq!(m_f32.nonzero_samples, 128);
+        assert!((m_f32.peak - 0.5).abs() < 1e-4);
+        assert!((m_f32.rms - 0.5).abs() < 1e-4);
+
+        // 2) Bloque S16LE estereo en silencio.
+        let s16_silence = vec![0u8; 32 * 2 * 2];
+        let m_s16 = analyze_pcm_block(&s16_silence, 2, false);
+        assert_eq!(m_s16.frames, 32);
+        assert_eq!(m_s16.nonzero_samples, 0);
+        assert_eq!(m_s16.peak, 0.0);
+
+        // 3) Reenvio a callback host fuera de lock y actualizacion de AudioOut2Shared.
+        TEST_PUSH_BYTES.store(0, Ordering::Relaxed);
+        let shared = Arc::new(AudioOut2Shared::default());
+        shared.set_host_hooks(AudioOut2HostHooks {
+            push_pcm_fn: Some(test_push_cb),
+            user_ctx: std::ptr::null_mut(),
+        });
+        let job = AudioOut2PushJob {
+            shared: Arc::clone(&shared),
+            pcm_bytes: f32_bytes.clone(),
+            sample_rate: 48_000,
+            channels: 2,
+            is_float32: true,
+            volume: 1.0,
+        };
+        assert_eq!(job.execute(), SCE_OK);
+        assert_eq!(TEST_PUSH_BYTES.load(Ordering::Relaxed), f32_bytes.len());
+        let tel = shared.telemetry();
+        assert!(tel.host_wasapi_active);
+        assert_eq!(tel.pcm_blocks_received, 1);
+        assert_eq!(tel.pcm_frames_forwarded, 64);
+        assert_eq!(tel.pcm_nonzero_blocks, 1);
+        assert_eq!(tel.pcm_peak_milli, 500);
+        assert_eq!(tel.last_sample_rate, 48_000);
+        assert_eq!(tel.last_channels, 2);
+        assert!(tel.last_is_float32);
+    }
 }

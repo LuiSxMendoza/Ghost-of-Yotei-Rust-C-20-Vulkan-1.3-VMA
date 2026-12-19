@@ -156,6 +156,324 @@ pub const REG_COMPUTE_NUM_THREAD_X: u32 = 0x2E07;
 pub const REG_COMPUTE_NUM_THREAD_Y: u32 = 0x2E08;
 pub const REG_COMPUTE_NUM_THREAD_Z: u32 = 0x2E09;
 
+// Registros SPI_SHADER_USER_DATA_* en espacio SH (RDNA2 / GFX10.3 / PS5 Oberon).
+// Cada etapa expone 16 SGPRs de usuario donde libSceAgc coloca punteros a Shader
+// Resource Tables (SRTs) o descriptores inline V#/T#/S#.
+pub const REG_SPI_SHADER_USER_DATA_VS_0: u32 = 0x2C0C;
+pub const REG_SPI_SHADER_USER_DATA_HS_0: u32 = 0x2C8C;
+pub const REG_SPI_SHADER_USER_DATA_PS_0: u32 = 0x2CCC;
+pub const REG_SPI_SHADER_USER_DATA_ES_0: u32 = 0x2D0C;
+pub const REG_SPI_SHADER_USER_DATA_GS_0: u32 = 0x2D4C;
+pub const REG_COMPUTE_USER_DATA_0: u32 = 0x2E40;
+pub const REG_COMPUTE_USER_DATA_ALT_0: u32 = 0x2E10;
+
+/// Numero de registros `USER_DATA` capturados por etapa grafica/compute.
+pub const USER_DATA_REG_COUNT: usize = 16;
+
+// --- Decodificacion de descriptores hardware RDNA2 / GFX10.3 (V#, T#, S#) ---
+
+/// Descriptor de buffer RDNA2 (`V#`, 4 dwords = 16 bytes).
+///
+/// Layout GFX10.3:
+/// - `dw0`: `base_addr[31:0]`
+/// - `dw1`: `base_addr[47:32]` en `[15:0]`, `stride` en `[29:16]`
+/// - `dw2`: `num_records` (32 bits)
+/// - `dw3`: `dst_sel_xyzw[11:0]`, `format[18:12]`, `oob_select[29:28]`, `type[31:30]` (`0` = buffer)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rdna2BufferDesc {
+    pub base_addr: u64,
+    pub stride: u32,
+    pub num_records: u32,
+    pub format: u8,
+    pub dst_sel: u16,
+    pub oob_select: u8,
+    pub raw: [u32; 4],
+}
+
+impl Rdna2BufferDesc {
+    /// Decodifica 4 dwords como descriptor `V#` RDNA2. Devuelve `None` si el tipo no es buffer
+    /// (`dw3[31:30] != 0`) o si la direccion base/tamano no parecen validos.
+    pub fn decode(dw: [u32; 4]) -> Option<Self> {
+        let desc_type = (dw[3] >> 30) & 0x3;
+        if desc_type != 0 {
+            return None;
+        }
+        let base_lo = u64::from(dw[0]);
+        let base_hi = u64::from(dw[1] & 0xFFFF);
+        let base_addr = (base_hi << 32) | base_lo;
+        let stride = (dw[1] >> 16) & 0x3FFF;
+        let num_records = dw[2];
+        if base_addr < 0x10000 || num_records == 0 {
+            return None;
+        }
+        // Descartar direcciones fuera del espacio canonico de usuario x64.
+        if base_addr >= 0x0000_8000_0000_0000 {
+            return None;
+        }
+        Some(Self {
+            base_addr,
+            stride,
+            num_records,
+            format: ((dw[3] >> 12) & 0x7F) as u8,
+            dst_sel: (dw[3] & 0x0FFF) as u16,
+            oob_select: ((dw[3] >> 28) & 0x3) as u8,
+            raw: dw,
+        })
+    }
+
+    /// Tamano efectivo en bytes cubierto por el buffer `V#`.
+    #[inline]
+    pub fn byte_size(&self) -> u64 {
+        if self.stride > 0 {
+            u64::from(self.num_records).saturating_mul(u64::from(self.stride))
+        } else {
+            u64::from(self.num_records)
+        }
+    }
+}
+
+/// Descriptor de imagen/textura RDNA2 (`T#`, 8 dwords = 32 bytes).
+///
+/// Layout GFX10.3:
+/// - `dw0`: `base_addr_256[31:0]` (`addr >> 8`)
+/// - `dw1`: `base_addr_256[39:32]` en `[7:0]`, `format[28:20]`, `width_lo[31:30]`
+/// - `dw2`: `width_hi[11:0]`, `height[27:14]` (codificados como `valor - 1`)
+/// - `dw3`: `dst_sel[11:0]`, `base_level[15:12]`, `last_level[19:16]`, `sw_mode[24:20]`, `type[31:28]` (`8..=15`)
+/// - `dw4`: `depth[12:0]`, `base_array[25:13]`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rdna2ImageDesc {
+    pub base_addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub format: u16,
+    pub img_type: u8,
+    pub sw_mode: u8,
+    pub base_level: u8,
+    pub last_level: u8,
+    pub raw: [u32; 8],
+}
+
+impl Rdna2ImageDesc {
+    /// Decodifica 8 dwords como descriptor `T#` RDNA2. Valida `type` en `8..=15` (1D/2D/3D/Cube/Array)
+    /// y dimensiones acotadas (`1..=16384`).
+    pub fn decode(dw: [u32; 8]) -> Option<Self> {
+        let img_type = ((dw[3] >> 28) & 0xF) as u8;
+        if !(8..=15).contains(&img_type) {
+            return None;
+        }
+        let base_lo = u64::from(dw[0]);
+        let base_hi = u64::from(dw[1] & 0x00FF);
+        let base_addr = (base_hi << 40) | (base_lo << 8);
+        if base_addr < 0x10000 || base_addr >= 0x0000_8000_0000_0000 {
+            return None;
+        }
+        let width = (((dw[2] & 0x0FFF) << 2) | ((dw[1] >> 30) & 0x3)) + 1;
+        let height = ((dw[2] >> 14) & 0x3FFF) + 1;
+        let depth = (dw[4] & 0x1FFF) + 1;
+        let format = ((dw[1] >> 20) & 0x1FF) as u16;
+        if width == 0 || height == 0 || width > 16384 || height > 16384 || format == 0 {
+            return None;
+        }
+        Some(Self {
+            base_addr,
+            width,
+            height,
+            depth,
+            format,
+            img_type,
+            sw_mode: ((dw[3] >> 20) & 0x1F) as u8,
+            base_level: ((dw[3] >> 12) & 0xF) as u8,
+            last_level: ((dw[3] >> 16) & 0xF) as u8,
+            raw: dw,
+        })
+    }
+}
+
+/// Descriptor de sampler RDNA2 (`S#`, 4 dwords = 16 bytes).
+///
+/// Layout GFX10.3:
+/// - `dw0`: `clamp_x[2:0]`, `clamp_y[5:3]`, `clamp_z[8:6]`, `max_aniso[11:9]`, `depth_cmp[14:12]`
+/// - `dw1`: `min_lod[11:0]`, `max_lod[23:12]`
+/// - `dw2`: `lod_bias[13:0]`, `mag_filter[21:20]`, `min_filter[23:22]`, `z_filter[25:24]`, `mip_filter[27:26]`
+/// - `dw3`: `border_color_ptr[11:0]`, `border_color_type[31:30]`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rdna2SamplerDesc {
+    pub clamp_x: u8,
+    pub clamp_y: u8,
+    pub clamp_z: u8,
+    pub mag_filter: u8,
+    pub min_filter: u8,
+    pub mip_filter: u8,
+    pub max_aniso: u8,
+    pub border_color_type: u8,
+    pub raw: [u32; 4],
+}
+
+impl Rdna2SamplerDesc {
+    /// Decodifica 4 dwords como descriptor `S#` RDNA2.
+    pub fn decode(dw: [u32; 4]) -> Option<Self> {
+        if dw == [0, 0, 0, 0] {
+            return None;
+        }
+        let mag_filter = ((dw[2] >> 20) & 0x3) as u8;
+        let min_filter = ((dw[2] >> 22) & 0x3) as u8;
+        let mip_filter = ((dw[2] >> 26) & 0x3) as u8;
+        let min_lod = dw[1] & 0x0FFF;
+        let max_lod = (dw[1] >> 12) & 0x0FFF;
+        if max_lod < min_lod || (dw[0] == 0 && dw[2] == 0 && dw[3] == 0) {
+            return None;
+        }
+        Some(Self {
+            clamp_x: (dw[0] & 0x7) as u8,
+            clamp_y: ((dw[0] >> 3) & 0x7) as u8,
+            clamp_z: ((dw[0] >> 6) & 0x7) as u8,
+            mag_filter,
+            min_filter,
+            mip_filter,
+            max_aniso: ((dw[0] >> 9) & 0x7) as u8,
+            border_color_type: ((dw[3] >> 30) & 0x3) as u8,
+            raw: dw,
+        })
+    }
+}
+
+/// Resumen de recursos RDNA2 decodificados desde `SPI_SHADER_USER_DATA_*` (inline o via SRT).
+#[derive(Debug, Clone, Default)]
+pub struct DecodedStageResources {
+    pub srt_ptrs_followed: u32,
+    pub buffers: Vec<Rdna2BufferDesc>,
+    pub images: Vec<Rdna2ImageDesc>,
+    pub samplers: Vec<Rdna2SamplerDesc>,
+}
+
+/// Inspecciona de forma segura un bloque de 16 SGPRs `USER_DATA` (y hasta 2 tablas SRT
+/// apuntadas por pares contiguos `(lo, hi)` en memoria invitada legible) decodificando
+/// descriptores RDNA2 `V#` (4 dwords), `T#` (8 dwords) y `S#` (4 dwords).
+pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> DecodedStageResources {
+    let mut out = DecodedStageResources::default();
+    if user_data.iter().all(|&w| w == 0) {
+        return out;
+    }
+    scan_descriptor_words(user_data, &mut out);
+
+    // Buscar hasta 2 punteros 64-bit validos a Shader Resource Tables (SRT) en pares de SGPRs.
+    let mut seen_ptrs = [0u64; 4];
+    let mut seen_count = 0usize;
+    for i in 0..(USER_DATA_REG_COUNT - 1) {
+        if out.srt_ptrs_followed >= 2 {
+            break;
+        }
+        let lo = u64::from(user_data[i]);
+        let hi = u64::from(user_data[i + 1]);
+        if hi == 0 || hi > 0x0000_7FFF || (lo & 0x3) != 0 {
+            continue;
+        }
+        let ptr = (hi << 32) | lo;
+        if ptr < 0x0001_0000_0000 || seen_ptrs[..seen_count].contains(&ptr) {
+            continue;
+        }
+        if seen_count < seen_ptrs.len() {
+            seen_ptrs[seen_count] = ptr;
+            seen_count += 1;
+        }
+        // Leer hasta 32 dwords (128 B) de la SRT validando una sola vez con `ensure_guest_range_readable`.
+        const SRT_DWORDS: usize = 32;
+        if ensure_guest_range_readable(ptr, SRT_DWORDS * 4) {
+            let mut srt_words = [0u32; SRT_DWORDS];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ptr as usize as *const u32,
+                    srt_words.as_mut_ptr(),
+                    SRT_DWORDS,
+                );
+            }
+            out.srt_ptrs_followed = out.srt_ptrs_followed.saturating_add(1);
+            scan_descriptor_words(&srt_words, &mut out);
+        }
+    }
+    out
+}
+
+/// Valida de forma barata si una direccion GPU/VRAM o heap invitada pertenece al espacio
+/// mapeado sin invocar `VirtualQuery` en cada dword (se reserva `VirtualQuery` para el primer
+/// descriptor valido de cada tipo por llamada).
+#[inline]
+fn looks_like_guest_resource_addr(addr: u64) -> bool {
+    // En yotei-vk, las arenas de DirectMemory/FlexibleMemory viven en 0x10_0000_0000..0x60_0000_0000
+    // y el heap invitado / imagenes mapeadas en >= 0x0001_0000.
+    addr >= 0x0001_0000 && addr < 0x0000_8000_0000_0000 && (addr & 0x3) == 0
+}
+
+/// Recorre una secuencia de dwords buscando descriptores RDNA2 `T#` (8 dwords), `V#` (4 dwords)
+/// y `S#` (4 dwords), acotando el numero maximo y evitando syscalls `VirtualQuery` repetitivas.
+fn scan_descriptor_words(words: &[u32], out: &mut DecodedStageResources) {
+    let mut i = 0usize;
+    let mut verified_img_addr = false;
+    let mut verified_buf_addr = false;
+    while i + 4 <= words.len() {
+        if i + 8 <= words.len() && out.images.len() < 8 {
+            let dw8 = [
+                words[i],
+                words[i + 1],
+                words[i + 2],
+                words[i + 3],
+                words[i + 4],
+                words[i + 5],
+                words[i + 6],
+                words[i + 7],
+            ];
+            if let Some(img) = Rdna2ImageDesc::decode(dw8) {
+                let ok = if !verified_img_addr {
+                    let r = ensure_guest_range_readable(img.base_addr, 64);
+                    if r {
+                        verified_img_addr = true;
+                    }
+                    r
+                } else {
+                    looks_like_guest_resource_addr(img.base_addr)
+                };
+                if ok {
+                    out.images.push(img);
+                    i += 8;
+                    continue;
+                }
+            }
+        }
+        let dw4 = [words[i], words[i + 1], words[i + 2], words[i + 3]];
+        if out.buffers.len() < 8 {
+            if let Some(buf) = Rdna2BufferDesc::decode(dw4) {
+                let ok = if !verified_buf_addr {
+                    let r = ensure_guest_range_readable(buf.base_addr, 16);
+                    if r {
+                        verified_buf_addr = true;
+                    }
+                    r
+                } else {
+                    looks_like_guest_resource_addr(buf.base_addr)
+                };
+                if ok {
+                    out.buffers.push(buf);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        if out.samplers.len() < 4 {
+            if let Some(samp) = Rdna2SamplerDesc::decode(dw4) {
+                if (samp.clamp_x | samp.clamp_y | samp.mag_filter | samp.min_filter | samp.mip_filter) != 0
+                    && ((dw4[1] >> 12) & 0x0FFF) > 0
+                {
+                    out.samplers.push(samp);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 /// Limite de bytes por transferencia `DMA_DATA` aplicada en memoria invitada (64 MiB).
 const MAX_SAFE_DMA_BYTES: usize = 64 * 1024 * 1024;
 /// Limite de bytes por buffer PM4 recorrido en una sola llamada (2 MiB).
@@ -249,6 +567,17 @@ pub struct Pm4DrawEvent {
     pub hs_pgm: u64,
     pub matched_vs_shader: bool,
     pub matched_ps_shader: bool,
+    /// Topologia capturada de `VGT_PRIMITIVE_TYPE` (`0xC242`).
+    pub primitive_type: u32,
+    /// Conteo de descriptores RDNA2 decodificados en este draw (`VS` + `PS` + `GS`).
+    pub vsharp_count: u32,
+    pub tsharp_count: u32,
+    pub ssharp_count: u32,
+    pub srt_ptrs_followed: u32,
+    /// Primer descriptor de textura `T#` valido enlazado al draw (si existe).
+    pub primary_tsharp: Option<Rdna2ImageDesc>,
+    /// Primer descriptor de buffer `V#` valido enlazado al draw (si existe).
+    pub primary_vsharp: Option<Rdna2BufferDesc>,
 }
 
 /// Evento de computo capturado al decodificar `DISPATCH_DIRECT` / `DISPATCH_INDIRECT`.
@@ -262,6 +591,13 @@ pub struct Pm4DispatchEvent {
     pub groups_z: u32,
     pub cs_pgm: u64,
     pub matched_cs_shader: bool,
+    /// Conteo de descriptores RDNA2 decodificados desde `COMPUTE_USER_DATA_*`.
+    pub vsharp_count: u32,
+    pub tsharp_count: u32,
+    pub ssharp_count: u32,
+    pub srt_ptrs_followed: u32,
+    pub primary_tsharp: Option<Rdna2ImageDesc>,
+    pub primary_vsharp: Option<Rdna2BufferDesc>,
 }
 
 /// Evento `DMA_DATA` (fill o copy) registrado durante el procesamiento de un command buffer.
@@ -428,6 +764,48 @@ impl Pm4QueueState {
         let a = ((w0 >> 24) & 0xFF) as f32 / 255.0;
         Some([r, g, b, a])
     }
+
+    /// Devuelve la topologia de primitivas configurada en `VGT_PRIMITIVE_TYPE` (`0xC242`).
+    pub fn primitive_type(&self) -> u32 {
+        self.uconfig_regs
+            .get(&REG_VGT_PRIMITIVE_TYPE)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Extrae un bloque de 16 SGPRs `SPI_SHADER_USER_DATA_*` desde `base_reg` en espacio SH.
+    pub fn read_user_data(&self, base_reg: u32) -> [u32; USER_DATA_REG_COUNT] {
+        let mut out = [0u32; USER_DATA_REG_COUNT];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self
+                .sh_regs
+                .get(&base_reg.wrapping_add(i as u32))
+                .copied()
+                .unwrap_or(0);
+        }
+        out
+    }
+
+    pub fn user_data_vs(&self) -> [u32; USER_DATA_REG_COUNT] {
+        self.read_user_data(REG_SPI_SHADER_USER_DATA_VS_0)
+    }
+
+    pub fn user_data_ps(&self) -> [u32; USER_DATA_REG_COUNT] {
+        self.read_user_data(REG_SPI_SHADER_USER_DATA_PS_0)
+    }
+
+    pub fn user_data_gs(&self) -> [u32; USER_DATA_REG_COUNT] {
+        self.read_user_data(REG_SPI_SHADER_USER_DATA_GS_0)
+    }
+
+    pub fn user_data_cs(&self) -> [u32; USER_DATA_REG_COUNT] {
+        let primary = self.read_user_data(REG_COMPUTE_USER_DATA_0);
+        if primary.iter().any(|&w| w != 0) {
+            primary
+        } else {
+            self.read_user_data(REG_COMPUTE_USER_DATA_ALT_0)
+        }
+    }
 }
 
 /// Resultado resumido de procesar un command buffer individual (`SubmitDcb` / `SubmitAcb`).
@@ -492,6 +870,20 @@ pub struct Pm4Tracker {
     pub last_cb0_base: u64,
     pub last_cb0_width: u32,
     pub last_cb0_height: u32,
+    /// Fase 12: telemetria y ultimos descriptores RDNA2 (`V#`/`T#`/`S#`) decodificados.
+    pub vsharp_decoded_total: u64,
+    pub tsharp_decoded_total: u64,
+    pub ssharp_decoded_total: u64,
+    pub srt_ptrs_followed_total: u64,
+    pub draws_with_descriptors: u64,
+    pub dispatches_with_descriptors: u64,
+    pub last_primitive_type: u32,
+    pub last_vsharp: Option<Rdna2BufferDesc>,
+    pub last_tsharp: Option<Rdna2ImageDesc>,
+    pub last_ssharp: Option<Rdna2SamplerDesc>,
+    pub last_vs_user_data: [u32; USER_DATA_REG_COUNT],
+    pub last_ps_user_data: [u32; USER_DATA_REG_COUNT],
+    pub last_cs_user_data: [u32; USER_DATA_REG_COUNT],
 }
 
 impl Pm4Tracker {
@@ -1083,6 +1475,40 @@ impl Pm4Tracker {
         let gs_pgm = q.gs_pgm();
         let hs_pgm = q.hs_pgm();
         let instance_count = q.num_instances.max(1);
+        let primitive_type = q.primitive_type();
+        let vs_ud = q.user_data_vs();
+        let ps_ud = q.user_data_ps();
+        let gs_ud = q.user_data_gs();
+
+        // Fase 12: decodificar descriptores RDNA2 (V#/T#/S#) desde SPI_SHADER_USER_DATA_*.
+        let vs_res = decode_user_data_resources(&vs_ud);
+        let ps_res = decode_user_data_resources(&ps_ud);
+        let gs_res = decode_user_data_resources(&gs_ud);
+        let vsharp_count = (vs_res.buffers.len() + ps_res.buffers.len() + gs_res.buffers.len()) as u32;
+        let tsharp_count = (vs_res.images.len() + ps_res.images.len() + gs_res.images.len()) as u32;
+        let ssharp_count = (vs_res.samplers.len() + ps_res.samplers.len() + gs_res.samplers.len()) as u32;
+        let srt_ptrs_followed = vs_res
+            .srt_ptrs_followed
+            .saturating_add(ps_res.srt_ptrs_followed)
+            .saturating_add(gs_res.srt_ptrs_followed);
+        let primary_tsharp = ps_res
+            .images
+            .first()
+            .copied()
+            .or_else(|| vs_res.images.first().copied())
+            .or_else(|| gs_res.images.first().copied());
+        let primary_vsharp = ps_res
+            .buffers
+            .first()
+            .copied()
+            .or_else(|| vs_res.buffers.first().copied())
+            .or_else(|| gs_res.buffers.first().copied());
+        let primary_ssharp = ps_res
+            .samplers
+            .first()
+            .copied()
+            .or_else(|| vs_res.samplers.first().copied())
+            .or_else(|| gs_res.samplers.first().copied());
 
         let matched_vs = vs_pgm != 0 && has_shader_fn(vs_pgm);
         let matched_ps = ps_pgm != 0 && has_shader_fn(ps_pgm);
@@ -1091,6 +1517,33 @@ impl Pm4Tracker {
         }
         self.draw_count = self.draw_count.saturating_add(1);
         summary.draws_in_submit = summary.draws_in_submit.saturating_add(1);
+        self.vsharp_decoded_total = self.vsharp_decoded_total.saturating_add(u64::from(vsharp_count));
+        self.tsharp_decoded_total = self.tsharp_decoded_total.saturating_add(u64::from(tsharp_count));
+        self.ssharp_decoded_total = self.ssharp_decoded_total.saturating_add(u64::from(ssharp_count));
+        self.srt_ptrs_followed_total = self
+            .srt_ptrs_followed_total
+            .saturating_add(u64::from(srt_ptrs_followed));
+        if vsharp_count > 0 || tsharp_count > 0 || ssharp_count > 0 {
+            self.draws_with_descriptors = self.draws_with_descriptors.saturating_add(1);
+        }
+        if primitive_type != 0 {
+            self.last_primitive_type = primitive_type;
+        }
+        if vs_ud.iter().any(|&w| w != 0) {
+            self.last_vs_user_data = vs_ud;
+        }
+        if ps_ud.iter().any(|&w| w != 0) {
+            self.last_ps_user_data = ps_ud;
+        }
+        if let Some(t) = primary_tsharp {
+            self.last_tsharp = Some(t);
+        }
+        if let Some(v) = primary_vsharp {
+            self.last_vsharp = Some(v);
+        }
+        if let Some(s) = primary_ssharp {
+            self.last_ssharp = Some(s);
+        }
         if cb0_base != 0 {
             self.last_cb0_base = cb0_base;
         }
@@ -1121,6 +1574,13 @@ impl Pm4Tracker {
             hs_pgm,
             matched_vs_shader: matched_vs,
             matched_ps_shader: matched_ps,
+            primitive_type,
+            vsharp_count,
+            tsharp_count,
+            ssharp_count,
+            srt_ptrs_followed,
+            primary_tsharp,
+            primary_vsharp,
         });
     }
 
@@ -1139,17 +1599,47 @@ impl Pm4Tracker {
         } else {
             (0, 0, 0)
         };
-        let cs_pgm = if is_async_compute {
-            self.acb_state.cs_pgm()
+        let (cs_pgm, cs_ud) = if is_async_compute {
+            (self.acb_state.cs_pgm(), self.acb_state.user_data_cs())
         } else {
-            self.dcb_state.cs_pgm()
+            (self.dcb_state.cs_pgm(), self.dcb_state.user_data_cs())
         };
+        let cs_res = decode_user_data_resources(&cs_ud);
+        let vsharp_count = cs_res.buffers.len() as u32;
+        let tsharp_count = cs_res.images.len() as u32;
+        let ssharp_count = cs_res.samplers.len() as u32;
+        let srt_ptrs_followed = cs_res.srt_ptrs_followed;
+        let primary_tsharp = cs_res.images.first().copied();
+        let primary_vsharp = cs_res.buffers.first().copied();
+        let primary_ssharp = cs_res.samplers.first().copied();
+
         let matched_cs = cs_pgm != 0 && has_shader_fn(cs_pgm);
         if matched_cs {
             self.matched_shader_dispatches = self.matched_shader_dispatches.saturating_add(1);
         }
         self.dispatch_count = self.dispatch_count.saturating_add(1);
         summary.dispatches_in_submit = summary.dispatches_in_submit.saturating_add(1);
+        self.vsharp_decoded_total = self.vsharp_decoded_total.saturating_add(u64::from(vsharp_count));
+        self.tsharp_decoded_total = self.tsharp_decoded_total.saturating_add(u64::from(tsharp_count));
+        self.ssharp_decoded_total = self.ssharp_decoded_total.saturating_add(u64::from(ssharp_count));
+        self.srt_ptrs_followed_total = self
+            .srt_ptrs_followed_total
+            .saturating_add(u64::from(srt_ptrs_followed));
+        if vsharp_count > 0 || tsharp_count > 0 || ssharp_count > 0 {
+            self.dispatches_with_descriptors = self.dispatches_with_descriptors.saturating_add(1);
+        }
+        if cs_ud.iter().any(|&w| w != 0) {
+            self.last_cs_user_data = cs_ud;
+        }
+        if let Some(t) = primary_tsharp {
+            self.last_tsharp = Some(t);
+        }
+        if let Some(v) = primary_vsharp {
+            self.last_vsharp = Some(v);
+        }
+        if let Some(s) = primary_ssharp {
+            self.last_ssharp = Some(s);
+        }
         if cs_pgm != 0 {
             self.last_cs_pgm = cs_pgm;
         }
@@ -1165,6 +1655,12 @@ impl Pm4Tracker {
             groups_z: gz,
             cs_pgm,
             matched_cs_shader: matched_cs,
+            vsharp_count,
+            tsharp_count,
+            ssharp_count,
+            srt_ptrs_followed,
+            primary_tsharp,
+            primary_vsharp,
         });
     }
 
@@ -1589,5 +2085,84 @@ mod tests {
         // Puntero nulo o direccion invalida no debe crashear.
         let s2 = tracker.process_guest_command_buffer(0x100, 1024, false, 0, &|_| false);
         assert_eq!(s2.type3_packets, 0);
+    }
+
+    #[test]
+    fn fase12_decodes_rdna2_vsharp_tsharp_ssharp_and_user_data_srt() {
+        // Backing buffers reales en el proceso para que `ensure_guest_range_readable` valide.
+        let v_backing = vec![0xAAu8; 4096];
+        let t_backing = vec![0x55u8; 4096];
+        let v_addr = v_backing.as_ptr() as usize as u64;
+        let t_addr_raw = t_backing.as_ptr() as usize as u64;
+        let t_addr = (t_addr_raw + 255) & !255u64;
+
+        // V# (4 dwords): base_addr, stride=16, num_records=64, format=0x14.
+        let v_dw = [
+            (v_addr & 0xFFFF_FFFF) as u32,
+            (((v_addr >> 32) & 0xFFFF) as u32) | (16u32 << 16),
+            64u32,
+            (0x14u32 << 12) | 0x0FAC,
+        ];
+        let v_desc = Rdna2BufferDesc::decode(v_dw).expect("V# valido");
+        assert_eq!(v_desc.base_addr, v_addr);
+        assert_eq!(v_desc.stride, 16);
+        assert_eq!(v_desc.byte_size(), 1024);
+
+        // T# (8 dwords): 1920x1080, fmt=0x32, img_type=9 (2D).
+        let w_m1 = 1920u32 - 1;
+        let h_m1 = 1080u32 - 1;
+        let t_dw = [
+            ((t_addr >> 8) & 0xFFFF_FFFF) as u32,
+            (((t_addr >> 40) & 0xFF) as u32) | (0x32u32 << 20) | ((w_m1 & 0x3) << 30),
+            ((w_m1 >> 2) & 0x0FFF) | ((h_m1 & 0x3FFF) << 14),
+            (9u32 << 28) | 0x0FAC,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let t_desc = Rdna2ImageDesc::decode(t_dw).expect("T# valido");
+        assert_eq!(t_desc.base_addr, t_addr);
+        assert_eq!(t_desc.width, 1920);
+        assert_eq!(t_desc.height, 1080);
+        assert_eq!(t_desc.format, 0x32);
+
+        // S# (4 dwords): mag=1, min=1, max_lod >= min_lod.
+        let s_dw = [0x0000_0049, 0x00FF_0000, (1u32 << 20) | (1u32 << 22), 0];
+        let s_desc = Rdna2SamplerDesc::decode(s_dw).expect("S# valido");
+        assert_eq!(s_desc.mag_filter, 1);
+        assert_eq!(s_desc.min_filter, 1);
+
+        // Construir una SRT de 32 dwords con T# + V# + S# y apuntarla desde SPI_SHADER_USER_DATA_PS_0..1.
+        let mut srt = [0u32; 32];
+        srt[0..8].copy_from_slice(&t_dw);
+        srt[8..12].copy_from_slice(&v_dw);
+        srt[12..16].copy_from_slice(&s_dw);
+        let srt_addr = srt.as_ptr() as usize as u64;
+
+        let mut tracker = Pm4Tracker::default();
+        let ps_addr: u64 = 0x0000_0008_0004_5600;
+        let dcb = vec![
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_SPI_SHADER_PGM_LO_PS - PM4_SH_REG_BASE,
+            (ps_addr >> 8) as u32,
+            (ps_addr >> 40) as u32,
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_SPI_SHADER_USER_DATA_PS_0 - PM4_SH_REG_BASE,
+            (srt_addr & 0xFFFF_FFFF) as u32,
+            (srt_addr >> 32) as u32,
+            pm4_type3(IT_DRAW_INDEX_AUTO, 2),
+            3,
+            0x02,
+        ];
+        tracker.process_words(&dcb, false, 500, &|addr| addr == ps_addr);
+        assert_eq!(tracker.draws_with_descriptors, 1);
+        assert!(tracker.vsharp_decoded_total >= 1);
+        assert!(tracker.tsharp_decoded_total >= 1);
+        assert!(tracker.ssharp_decoded_total >= 1);
+        assert!(tracker.srt_ptrs_followed_total >= 1);
+        let draw = tracker.recent_draws[0];
+        assert_eq!(draw.primary_tsharp.map(|t| (t.width, t.height)), Some((1920, 1080)));
+        assert_eq!(draw.primary_vsharp.map(|v| v.byte_size()), Some(1024));
     }
 }

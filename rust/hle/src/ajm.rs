@@ -56,6 +56,8 @@ pub struct AjmState {
     pub total_bytes_consumed: u64,
     pub total_bytes_produced: u64,
     pub total_samples_produced: u64,
+    /// Mascara de codecs instanciados (bit 0=MP3, bit 1=AT9, bit 2=AAC, bit 3=Opus).
+    pub codecs_mask: u32,
 }
 
 impl AjmState {
@@ -194,10 +196,22 @@ fn hle_ajm_instance_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         2
     };
     let (frame_samples, superframe_bytes) = match codec {
-        SCE_AJM_CODEC_MP3_DEC => (1152, 417),
-        SCE_AJM_CODEC_AT9_DEC => (1024, 512),
-        SCE_AJM_CODEC_AAC_DEC => (1024, 512),
-        SCE_AJM_CODEC_OPUS_DEC => (960, 256),
+        SCE_AJM_CODEC_MP3_DEC => {
+            state.ajm.codecs_mask |= 1 << 0;
+            (1152, 417)
+        }
+        SCE_AJM_CODEC_AT9_DEC => {
+            state.ajm.codecs_mask |= 1 << 1;
+            (1024, 512)
+        }
+        SCE_AJM_CODEC_AAC_DEC => {
+            state.ajm.codecs_mask |= 1 << 2;
+            (1024, 512)
+        }
+        SCE_AJM_CODEC_OPUS_DEC => {
+            state.ajm.codecs_mask |= 1 << 3;
+            (960, 256)
+        }
         _ => (1024, 512),
     };
 

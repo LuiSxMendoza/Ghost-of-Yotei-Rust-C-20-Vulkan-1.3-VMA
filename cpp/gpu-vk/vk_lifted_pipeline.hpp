@@ -72,6 +72,8 @@ public:
     [[nodiscard]] VkPipelineLayout layout() const noexcept { return layout_; }
     [[nodiscard]] VkPipeline compute_handle() const noexcept { return compute_pipeline_; }
     [[nodiscard]] VkPipelineLayout compute_layout() const noexcept { return compute_layout_; }
+    /// Fase 12: layout de descriptor set 0 para enlazar recursos RDNA2 (binding 0 = V# SSBO, binding 1 = T#+S#).
+    [[nodiscard]] VkDescriptorSetLayout descriptor_set_layout() const noexcept { return descriptor_set_layout_; }
     [[nodiscard]] const YoteiLiftStats& vs_stats() const noexcept { return vs_stats_; }
     [[nodiscard]] const YoteiLiftStats& fs_stats() const noexcept { return fs_stats_; }
     [[nodiscard]] const YoteiLiftStats& cs_stats() const noexcept { return cs_stats_; }
@@ -81,7 +83,10 @@ public:
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
 private:
+    bool ensure_descriptor_set_layout();
+
     VkDevice device_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout descriptor_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;

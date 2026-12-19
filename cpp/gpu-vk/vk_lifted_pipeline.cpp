@@ -55,6 +55,42 @@ VkLiftedPipeline::~VkLiftedPipeline() {
     shutdown();
 }
 
+bool VkLiftedPipeline::ensure_descriptor_set_layout() {
+    if (descriptor_set_layout_ != VK_NULL_HANDLE) {
+        return true;
+    }
+    if (device_ == VK_NULL_HANDLE) {
+        last_error_ = "VkDevice nulo al crear VkDescriptorSetLayout";
+        return false;
+    }
+    // Fase 12: Set 0 estandar para recursos RDNA2 decodificados desde SPI_SHADER_USER_DATA_*:
+    // - binding 0: Storage Buffer (V# — 4 dwords RDNA2)
+    // - binding 1: Combined Image Sampler (T# 8 dwords + S# 4 dwords RDNA2)
+    std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkDescriptorSetLayoutCreateInfo dsl_ci{};
+    dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dsl_ci.bindingCount = static_cast<std::uint32_t>(bindings.size());
+    dsl_ci.pBindings = bindings.data();
+
+    if (vkCreateDescriptorSetLayout(device_, &dsl_ci, nullptr, &descriptor_set_layout_) != VK_SUCCESS) {
+        descriptor_set_layout_ = VK_NULL_HANDLE;
+        last_error_ = "vkCreateDescriptorSetLayout (RDNA2 V#/T#/S#) fallo";
+        return false;
+    }
+    return true;
+}
+
 bool VkLiftedPipeline::initialize_triangle_from_rdna2(
     VkDevice device,
     VkFormat color_format,
@@ -90,7 +126,14 @@ bool VkLiftedPipeline::initialize_triangle_from_rdna2(
         *out_fs_stats = fs_stats_;
     }
 
-    // PushConstants de 16 bytes visibles tanto en Vertex como en Fragment.
+    if (!ensure_descriptor_set_layout()) {
+        vkDestroyShaderModule(device_, fs_mod, nullptr);
+        vkDestroyShaderModule(device_, vs_mod, nullptr);
+        shutdown();
+        return false;
+    }
+
+    // PushConstants de 16 bytes visibles tanto en Vertex como en Fragment + Set 0 RDNA2 (V#/T#/S#).
     VkPushConstantRange pc_range{};
     pc_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pc_range.offset = 0;
@@ -98,6 +141,8 @@ bool VkLiftedPipeline::initialize_triangle_from_rdna2(
 
     VkPipelineLayoutCreateInfo layout_ci{};
     layout_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout_ci.setLayoutCount = 1;
+    layout_ci.pSetLayouts = &descriptor_set_layout_;
     layout_ci.pushConstantRangeCount = 1;
     layout_ci.pPushConstantRanges = &pc_range;
 
@@ -285,8 +330,15 @@ bool VkLiftedPipeline::initialize_compute_from_rdna2(
         *out_cs_stats = cs_stats_;
     }
 
+    if (!ensure_descriptor_set_layout()) {
+        vkDestroyShaderModule(device_, cs_mod, nullptr);
+        return false;
+    }
+
     VkPipelineLayoutCreateInfo layout_ci{};
     layout_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout_ci.setLayoutCount = 1;
+    layout_ci.pSetLayouts = &descriptor_set_layout_;
     if (vkCreatePipelineLayout(device_, &layout_ci, nullptr, &compute_layout_) != VK_SUCCESS) {
         vkDestroyShaderModule(device_, cs_mod, nullptr);
         last_error_ = "vkCreatePipelineLayout (compute) fallo";
@@ -327,11 +379,15 @@ void VkLiftedPipeline::shutdown() noexcept {
         if (layout_ != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(device_, layout_, nullptr);
         }
+        if (descriptor_set_layout_ != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device_, descriptor_set_layout_, nullptr);
+        }
     }
     compute_pipeline_ = VK_NULL_HANDLE;
     compute_layout_ = VK_NULL_HANDLE;
     pipeline_ = VK_NULL_HANDLE;
     layout_ = VK_NULL_HANDLE;
+    descriptor_set_layout_ = VK_NULL_HANDLE;
     device_ = VK_NULL_HANDLE;
 }
 

@@ -74,6 +74,9 @@ bool VkSwapchain::initialize(const VkContext& ctx, const Win32Window& window, co
     current_frame_ = 0;
     frame_counter_ = 0;
     guest_blit_counter_ = 0;
+    pm4_draw_counter_ = 0;
+    pm4_dispatch_counter_ = 0;
+    pm4_descriptor_bind_counter_ = 0;
     supports_transfer_dst_ = false;
     needs_recreate_ = false;
 
@@ -679,6 +682,194 @@ void VkSwapchain::destroy_upload_resources() noexcept {
     }
 }
 
+bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
+    if (set_layout == VK_NULL_HANDLE || ctx_ == nullptr || ctx_->allocator_handle() == nullptr) {
+        return false;
+    }
+    if (rdna2_desc_pool_ != VK_NULL_HANDLE && rdna2_desc_layout_cached_ == set_layout) {
+        return true;
+    }
+    destroy_rdna2_descriptors();
+
+    const VkDevice dev = ctx_->device();
+    VmaAllocator alloc = ctx_->allocator_handle();
+
+    // 1) Pool de descriptores para los 2 frames en vuelo (V# SSBO + T#/S# combined sampler).
+    std::array<VkDescriptorPoolSize, 2> pool_sizes{};
+    pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    pool_sizes[0].descriptorCount = kMaxFramesInFlight;
+    pool_sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    pool_sizes[1].descriptorCount = kMaxFramesInFlight;
+
+    VkDescriptorPoolCreateInfo pool_ci{};
+    pool_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_ci.maxSets = kMaxFramesInFlight;
+    pool_ci.poolSizeCount = static_cast<std::uint32_t>(pool_sizes.size());
+    pool_ci.pPoolSizes = pool_sizes.data();
+    if (vkCreateDescriptorPool(dev, &pool_ci, nullptr, &rdna2_desc_pool_) != VK_SUCCESS) {
+        last_error_ = "vkCreateDescriptorPool (RDNA2) fallo";
+        destroy_rdna2_descriptors();
+        return false;
+    }
+
+    std::array<VkDescriptorSetLayout, kMaxFramesInFlight> layouts{};
+    layouts.fill(set_layout);
+    VkDescriptorSetAllocateInfo alloc_ci{};
+    alloc_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    alloc_ci.descriptorPool = rdna2_desc_pool_;
+    alloc_ci.descriptorSetCount = kMaxFramesInFlight;
+    alloc_ci.pSetLayouts = layouts.data();
+    if (vkAllocateDescriptorSets(dev, &alloc_ci, rdna2_desc_sets_.data()) != VK_SUCCESS) {
+        last_error_ = "vkAllocateDescriptorSets (RDNA2) fallo";
+        destroy_rdna2_descriptors();
+        return false;
+    }
+
+    // 2) Textura 2D residente y sampler para enlazar T# + S# (binding 1).
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {4, 4, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo tex_alloc_ci{};
+    tex_alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(alloc, &ici, &tex_alloc_ci, &rdna2_tex_image_, &rdna2_tex_alloc_, nullptr) != VK_SUCCESS) {
+        last_error_ = "vmaCreateImage (RDNA2 T#) fallo";
+        destroy_rdna2_descriptors();
+        return false;
+    }
+
+    VkImageViewCreateInfo iv_ci{};
+    iv_ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    iv_ci.image = rdna2_tex_image_;
+    iv_ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    iv_ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    iv_ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(dev, &iv_ci, nullptr, &rdna2_tex_view_) != VK_SUCCESS) {
+        last_error_ = "vkCreateImageView (RDNA2 T#) fallo";
+        destroy_rdna2_descriptors();
+        return false;
+    }
+
+    VkSamplerCreateInfo samp_ci{};
+    samp_ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samp_ci.magFilter = VK_FILTER_LINEAR;
+    samp_ci.minFilter = VK_FILTER_LINEAR;
+    samp_ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    samp_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp_ci.maxLod = 1.0f;
+    if (vkCreateSampler(dev, &samp_ci, nullptr, &rdna2_sampler_) != VK_SUCCESS) {
+        last_error_ = "vkCreateSampler (RDNA2 S#) fallo";
+        destroy_rdna2_descriptors();
+        return false;
+    }
+
+    // 3) SSBO por frame en vuelo (256 B) para metadatos/carga de descriptores V# (binding 0).
+    constexpr VkDeviceSize kSsboBytes = 256;
+    for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = kSsboBytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationCreateInfo b_alloc_ci{};
+        b_alloc_ci.usage = VMA_MEMORY_USAGE_AUTO;
+        b_alloc_ci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+        VmaAllocationInfo b_info{};
+        if (vmaCreateBuffer(alloc, &bci, &b_alloc_ci, &rdna2_ssbo_buffers_[i], &rdna2_ssbo_allocs_[i], &b_info) != VK_SUCCESS) {
+            last_error_ = "vmaCreateBuffer (RDNA2 V# SSBO) fallo";
+            destroy_rdna2_descriptors();
+            return false;
+        }
+        rdna2_ssbo_mapped_[i] = b_info.pMappedData;
+        std::memset(rdna2_ssbo_mapped_[i], 0, static_cast<std::size_t>(kSsboBytes));
+        vmaFlushAllocation(alloc, rdna2_ssbo_allocs_[i], 0, VK_WHOLE_SIZE);
+
+        VkDescriptorBufferInfo buf_info{};
+        buf_info.buffer = rdna2_ssbo_buffers_[i];
+        buf_info.offset = 0;
+        buf_info.range = kSsboBytes;
+
+        VkDescriptorImageInfo img_info{};
+        img_info.sampler = rdna2_sampler_;
+        img_info.imageView = rdna2_tex_view_;
+        img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        std::array<VkWriteDescriptorSet, 2> writes{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = rdna2_desc_sets_[i];
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[0].pBufferInfo = &buf_info;
+
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = rdna2_desc_sets_[i];
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[1].pImageInfo = &img_info;
+
+        vkUpdateDescriptorSets(dev, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+
+    rdna2_desc_layout_cached_ = set_layout;
+    rdna2_tex_layout_ready_ = false;
+    return true;
+}
+
+void VkSwapchain::destroy_rdna2_descriptors() noexcept {
+    if (ctx_ == nullptr) {
+        return;
+    }
+    const VkDevice dev = ctx_->device();
+    VmaAllocator alloc = ctx_->allocator_handle();
+    if (dev != VK_NULL_HANDLE) {
+        if (rdna2_sampler_ != VK_NULL_HANDLE) {
+            vkDestroySampler(dev, rdna2_sampler_, nullptr);
+            rdna2_sampler_ = VK_NULL_HANDLE;
+        }
+        if (rdna2_tex_view_ != VK_NULL_HANDLE) {
+            vkDestroyImageView(dev, rdna2_tex_view_, nullptr);
+            rdna2_tex_view_ = VK_NULL_HANDLE;
+        }
+        if (rdna2_desc_pool_ != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(dev, rdna2_desc_pool_, nullptr);
+            rdna2_desc_pool_ = VK_NULL_HANDLE;
+        }
+    }
+    if (alloc != nullptr) {
+        if (rdna2_tex_image_ != VK_NULL_HANDLE) {
+            vmaDestroyImage(alloc, rdna2_tex_image_, rdna2_tex_alloc_);
+            rdna2_tex_image_ = VK_NULL_HANDLE;
+            rdna2_tex_alloc_ = nullptr;
+        }
+        for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+            if (rdna2_ssbo_buffers_[i] != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(alloc, rdna2_ssbo_buffers_[i], rdna2_ssbo_allocs_[i]);
+                rdna2_ssbo_buffers_[i] = VK_NULL_HANDLE;
+                rdna2_ssbo_allocs_[i] = nullptr;
+                rdna2_ssbo_mapped_[i] = nullptr;
+            }
+        }
+    }
+    rdna2_desc_sets_.fill(VK_NULL_HANDLE);
+    rdna2_desc_layout_cached_ = VK_NULL_HANDLE;
+    rdna2_tex_layout_ready_ = false;
+}
+
 bool VkSwapchain::render_guest_frame(Win32Window& window,
                                      const GuestFramePresentData& frame,
                                      const VkLiftedPipeline* overlay_pipeline) {
@@ -751,8 +942,60 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         return false;
     }
 
-    // Fase 11: despachar en Vulkan 1.3 los paquetes PM4 `DISPATCH_*` reales capturados
-    // usando el Compute Pipeline RDNA2 levantado antes del pase de presentacion/blit.
+    // Fase 12: preparar y actualizar los descriptores RDNA2 (Set 0: V# SSBO + T#/S# sampler)
+    // antes de ejecutar `DISPATCH_*` o `DRAW_*` en Vulkan 1.3.
+    bool have_rdna2_set = false;
+    if (overlay_pipeline != nullptr && overlay_pipeline->descriptor_set_layout() != VK_NULL_HANDLE) {
+        have_rdna2_set = ensure_rdna2_descriptors(overlay_pipeline->descriptor_set_layout());
+        if (have_rdna2_set && !rdna2_tex_layout_ready_) {
+            VkImageMemoryBarrier2 init_tex{};
+            init_tex.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            init_tex.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            init_tex.srcAccessMask = 0;
+            init_tex.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            init_tex.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            init_tex.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            init_tex.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            init_tex.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            init_tex.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            init_tex.image = rdna2_tex_image_;
+            init_tex.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+            VkDependencyInfo dep_tex{};
+            dep_tex.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_tex.imageMemoryBarrierCount = 1;
+            dep_tex.pImageMemoryBarriers = &init_tex;
+            vkCmdPipelineBarrier2(cmd, &dep_tex);
+            rdna2_tex_layout_ready_ = true;
+        }
+        if (have_rdna2_set && frame.has_rdna2_descriptors && rdna2_ssbo_mapped_[current_frame_] != nullptr) {
+            struct Rdna2DescriptorMetadataBlock {
+                std::uint64_t vsharp_addr;
+                std::uint64_t vsharp_size;
+                std::uint64_t tsharp_addr;
+                std::uint32_t tsharp_width;
+                std::uint32_t tsharp_height;
+                std::uint32_t vsharp_count;
+                std::uint32_t tsharp_count;
+                std::uint32_t ssharp_count;
+                std::uint32_t reserved;
+            };
+            Rdna2DescriptorMetadataBlock meta{};
+            meta.vsharp_addr = frame.pm4_vsharp_addr;
+            meta.vsharp_size = frame.pm4_vsharp_size;
+            meta.tsharp_addr = frame.pm4_tsharp_addr;
+            meta.tsharp_width = frame.pm4_tsharp_width;
+            meta.tsharp_height = frame.pm4_tsharp_height;
+            meta.vsharp_count = frame.pm4_vsharp_count;
+            meta.tsharp_count = frame.pm4_tsharp_count;
+            meta.ssharp_count = frame.pm4_ssharp_count;
+            std::memcpy(rdna2_ssbo_mapped_[current_frame_], &meta, sizeof(meta));
+            vmaFlushAllocation(ctx_->allocator_handle(), rdna2_ssbo_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
+        }
+    }
+
+    // Fase 11/12: despachar en Vulkan 1.3 los paquetes PM4 `DISPATCH_*` reales capturados
+    // con su descriptor set RDNA2 (V#/T#/S#) enlazado antes del pase de presentacion/blit.
     if (frame.execute_pm4_compute && overlay_pipeline != nullptr && overlay_pipeline->is_compute_initialized()) {
         const std::uint32_t gx = (frame.pm4_dispatch_groups_x > 0)
             ? (frame.pm4_dispatch_groups_x < 64u ? frame.pm4_dispatch_groups_x : 64u)
@@ -764,6 +1007,18 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             ? (frame.pm4_dispatch_groups_z < 8u ? frame.pm4_dispatch_groups_z : 8u)
             : 1u;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, overlay_pipeline->compute_handle());
+        if (have_rdna2_set && rdna2_desc_sets_[current_frame_] != VK_NULL_HANDLE) {
+            vkCmdBindDescriptorSets(
+                cmd,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                overlay_pipeline->compute_layout(),
+                0,
+                1,
+                &rdna2_desc_sets_[current_frame_],
+                0,
+                nullptr);
+            ++pm4_descriptor_bind_counter_;
+        }
         vkCmdDispatch(cmd, gx, gy, gz);
         ++pm4_dispatch_counter_;
     }
@@ -916,6 +1171,20 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         vkCmdBeginRendering(cmd, &rendering_info);
         if (frame.draw_lifted_overlay && overlay_pipeline != nullptr && overlay_pipeline->is_initialized()) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay_pipeline->handle());
+            if (have_rdna2_set && rdna2_desc_sets_[current_frame_] != VK_NULL_HANDLE) {
+                vkCmdBindDescriptorSets(
+                    cmd,
+                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    overlay_pipeline->layout(),
+                    0,
+                    1,
+                    &rdna2_desc_sets_[current_frame_],
+                    0,
+                    nullptr);
+                if (frame.execute_pm4_draw) {
+                    ++pm4_descriptor_bind_counter_;
+                }
+            }
             VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent_.width), static_cast<float>(extent_.height), 0.0f, 1.0f};
             VkRect2D scissor{{0, 0}, extent_};
             vkCmdSetViewport(cmd, 0, 1, &viewport);
@@ -1023,6 +1292,7 @@ void VkSwapchain::shutdown() noexcept {
         return;
     }
     ctx_->wait_idle();
+    destroy_rdna2_descriptors();
     destroy_upload_resources();
     destroy_swapchain_resources();
     destroy_frame_sync_and_commands();

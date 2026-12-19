@@ -4,10 +4,11 @@ setlocal EnableExtensions
 rem ===========================================================================
 rem  yotei-vk - Build unificado (Windows x64, MSVC + CMake/Ninja + Cargo)
 rem
-rem  Uso: scripts\build.cmd [Debug^|Release] [--run]
-rem    Debug    Configuracion por defecto.
-rem    Release  Compila en Release.
-rem    --run    Ejecuta build\yotei_vk.exe al terminar (smoke test).
+rem  Uso: scripts\build.cmd [Debug^|Release^|--release] [--run]
+rem    Debug      Configuracion por defecto (genera en build\).
+rem    Release    Compila en Release (genera en build-release\ sin tocar Debug).
+rem    --release  Alias de Release.
+rem    --run      Ejecuta el ejecutable generado al terminar (smoke test).
 rem
 rem  Pasos: activar MSVC (vcvars64) -> configurar CMake+Ninja si falta
 rem  build\build.ninja -> compilar -> cargo test --workspace -> [--run] smoke.
@@ -28,6 +29,7 @@ if "%~1"=="" goto :args_done
 set "ARG=%~1"
 if /I "%ARG%"=="Debug" goto :arg_debug
 if /I "%ARG%"=="Release" goto :arg_release
+if /I "%ARG%"=="--release" goto :arg_release
 if /I "%ARG%"=="--run" goto :arg_run
 if /I "%ARG%"=="-h" goto :usage
 if /I "%ARG%"=="--help" goto :usage
@@ -168,36 +170,39 @@ if defined CARGO_TARGET_DIR echo [build] CARGO_TARGET_DIR: %CARGO_TARGET_DIR%
 if defined TEMP echo [build] TEMP/TMP  : %TEMP%
 
 rem ---------------------------------------------------------------------------
-rem 3) Configurar CMake + Ninja si no existe build\build.ninja (o cambio de tipo/target)
+rem 3) Configurar CMake + Ninja en directorio aislado (build\ para Debug, build-release\ para Release)
 rem ---------------------------------------------------------------------------
+set "BUILD_DIR=build"
+if /I "%CONFIG%"=="Release" set "BUILD_DIR=build-release"
+echo [build] BUILD_DIR : %BUILD_DIR% ^(%CONFIG%^)
 set "NEED_CONFIGURE=0"
-if not exist "build\build.ninja" set "NEED_CONFIGURE=1"
-if not exist "build\CMakeCache.txt" set "NEED_CONFIGURE=1"
+if not exist "%BUILD_DIR%\build.ninja" set "NEED_CONFIGURE=1"
+if not exist "%BUILD_DIR%\CMakeCache.txt" set "NEED_CONFIGURE=1"
 if "%NEED_CONFIGURE%"=="1" goto :configure_decision
 set "CACHED_TYPE="
-for /f "tokens=2 delims==" %%T in ('findstr /B /C:"CMAKE_BUILD_TYPE:STRING=" "build\CMakeCache.txt"') do set "CACHED_TYPE=%%T"
+for /f "tokens=2 delims==" %%T in ('findstr /B /C:"CMAKE_BUILD_TYPE:STRING=" "%BUILD_DIR%\CMakeCache.txt"') do set "CACHED_TYPE=%%T"
 if /I not "%CACHED_TYPE%"=="%CONFIG%" set "NEED_CONFIGURE=1"
 set "CACHED_CARGO_TARGET="
-if exist "build\.cargo_target_dir" set /p CACHED_CARGO_TARGET=<"build\.cargo_target_dir"
+if exist "%BUILD_DIR%\.cargo_target_dir" set /p CACHED_CARGO_TARGET=<"%BUILD_DIR%\.cargo_target_dir"
 if /I not "%CACHED_CARGO_TARGET%"=="%CARGO_TARGET_DIR%" set "NEED_CONFIGURE=1"
 
 :configure_decision
 if not "%NEED_CONFIGURE%"=="1" goto :build_step
-echo [build] Configurando CMake ^(Ninja, %CONFIG%^)...
-"%CMAKE%" -S "%ROOT%" -B "%ROOT%\build" -G Ninja -DCMAKE_BUILD_TYPE=%CONFIG% -DCMAKE_MAKE_PROGRAM="%NINJA%"
+echo [build] Configurando CMake ^(Ninja, %CONFIG%, %BUILD_DIR%^)...
+"%CMAKE%" -S "%ROOT%" -B "%ROOT%\%BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=%CONFIG% -DCMAKE_MAKE_PROGRAM="%NINJA%"
 if errorlevel 1 goto :fail
 if defined CARGO_TARGET_DIR (
-  > "build\.cargo_target_dir" <nul set /p="%CARGO_TARGET_DIR%"
+  > "%BUILD_DIR%\.cargo_target_dir" <nul set /p="%CARGO_TARGET_DIR%"
 ) else (
-  if exist "build\.cargo_target_dir" del /q "build\.cargo_target_dir"
+  if exist "%BUILD_DIR%\.cargo_target_dir" del /q "%BUILD_DIR%\.cargo_target_dir"
 )
 
 rem ---------------------------------------------------------------------------
 rem 4) Compilar
 rem ---------------------------------------------------------------------------
 :build_step
-echo [build] Compilando yotei_vk ^(%CONFIG%^)...
-"%CMAKE%" --build "%ROOT%\build" --config %CONFIG%
+echo [build] Compilando yotei_vk ^(%CONFIG%, %BUILD_DIR%^)...
+"%CMAKE%" --build "%ROOT%\%BUILD_DIR%" --config %CONFIG%
 if errorlevel 1 goto :fail
 
 rem ---------------------------------------------------------------------------
@@ -211,15 +216,15 @@ rem ---------------------------------------------------------------------------
 rem 6) Smoke test opcional (--run)
 rem ---------------------------------------------------------------------------
 if not "%RUN_SMOKE%"=="1" goto :success
-if not exist "%ROOT%\build\yotei_vk.exe" goto :missing_exe
+if not exist "%ROOT%\%BUILD_DIR%\yotei_vk.exe" goto :missing_exe
 if not defined VK_LOADER_LAYERS_DISABLE set "VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS"
-echo [build] Ejecutando smoke test: build\yotei_vk.exe (VK_LOADER_LAYERS_DISABLE=%VK_LOADER_LAYERS_DISABLE%)
-"%ROOT%\build\yotei_vk.exe"
+echo [build] Ejecutando smoke test: %BUILD_DIR%\yotei_vk.exe (VK_LOADER_LAYERS_DISABLE=%VK_LOADER_LAYERS_DISABLE%)
+"%ROOT%\%BUILD_DIR%\yotei_vk.exe"
 if errorlevel 1 goto :fail
 goto :success
 
 :missing_exe
-echo [ERROR] No existe build\yotei_vk.exe tras la compilacion.
+echo [ERROR] No existe %BUILD_DIR%\yotei_vk.exe tras la compilacion.
 set "RC=1"
 popd
 exit /b %RC%

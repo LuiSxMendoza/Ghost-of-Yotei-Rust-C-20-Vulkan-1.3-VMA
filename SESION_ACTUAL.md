@@ -1,32 +1,32 @@
-# SESION_ACTUAL — Arranque de Fase 12 (`pre-v0.12` publicado)
+# SESION_ACTUAL — Arranque de Fase 13 (Fase 12 cerrada localmente)
 
 > Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 25`.
 
 ## Propósito
 
-Iniciar **Fase 12**: vincular descriptores/recursos reales (`USER_DATA` SGPRs, `V#`/`T#`/`S#`) en los `DRAW_*`/`DISPATCH_*` PM4 -> Vulkan 1.3 para lograr render **`[LIVE]`** real sobre el framebuffer 4K y cruzar el final de `/app0/movies/cutscene/v_splash_america.bsf` hacia las primeras pantallas de UI/título, tras el cierre y publicación de Fase 11 (`pre-v0.12`).
+Iniciar **Fase 13**: implementar decodificación real **ATRAC9** en `libSceAjm` (`codecs_mask=0x2`) para producir audio audible por WASAPI, investigar la pantalla negra post-splash (`nonzero=no` en `CB0`) levantando shaders de composición y lectura real de texturas `T#` hacia render `[LIVE]`, y habilitar entrada `libScePad`.
 
 ## Mapa de fases
 
-- **Completadas:** Fases `0` a `11` (`pre-v0.01` .. `pre-v0.12` publicadas en GitHub).
-- **Activa / siguiente:** **Fase 12** (ver `SIGUIENTE_PASO.md`).
+- **Completadas:** Fases `0` a `11` (`pre-v0.01`..`pre-v0.12` publicadas) + **Fase 12** cerrada localmente (pendiente de aprobación explícita para `pre-v0.13` / push).
+- **Activa / siguiente:** **Fase 13** (ver `SIGUIENTE_PASO.md`).
 
 ## Activo en este momento
 
-- Esperando arranque de Fase 12 en nueva sesión limpia.
+- Fase 12 cerrada con commit local limpio; esperando inicio de Fase 13 o autorización de push/tag `pre-v0.13`.
 
 ## Datos clave vigentes
 
-- **HLE:** `847` NIDs registrados / `770` handlers implementados (`fallbacks=0`), `58/58` tests Rust en verde.
-- **Multihilo y rendimiento:** `35` hilos Win32 sin fallos (`388.752` despachos en 15 s Debug con fast-path lock-free `RwLock`), `14` archivos `/app0/` / `53.538.082 B` leídos en solo lectura (`writes_rejected=0`).
-- **Vídeo y audio:** `v_splash_america.bsf` animado continuo (Windows MFT `CODECAPI_AVLowLatencyMode` + `NO_PTS`, `DPB=2 AUs`, `26` frames `1920x1080` en 15 s Debug y >120 continuos), `libSceAjm` (17 NIDs), `AudioOut2`/SCREAM/AIO/APR ordenado sin crashes.
-- **PM4 Oberon y Vulkan 1.3:** `20.668` pkts en `19` opcodes (`CB0=0xA04B` -> `0x5056b90000 3840x2160`), `DRAWS=261 (sh_match=261)`, `DISPATCHES=1.396 (sh_match=1.396)` y primeros `pm4_draws_vk=8` / `pm4_dispatches_vk=32` en `--boot-window-smoke` (`1.647` frames, `guest_blits=209`, `validation_msgs=0`).
+- **HLE y tests:** `847` NIDs registrados / `770` handlers implementados (`fallbacks=0`), **`60/60` tests Rust** en verde.
+- **Audio WASAPI + `AudioOut2` + `AJM`:** `WasapiAudioOut` (`48000 Hz`, 2 ch, ring 150 ms) activo en `--boot-window` (`pushed_frames=435.712`, `played_frames=420.896`, silenciado con `--mute` y en smoke/probe). `AudioOut2` captura bloques reales `48000Hz/2ch/f32 (2048 B)` fuera de lock (`PendingBlockingOp::AudioOut2Push`), pero en silencio porque `libSceAjm` (`codecs_mask=0x2`, ATRAC9) devuelve buffers en cero.
+- **PM4 Descriptores RDNA2 + Vulkan 1.3:** `SPI_SHADER_USER_DATA_*` + `V#`/`T#`/`S#` + SRTs decodificados en el 100% de draws/dispatches (`T#=0x5000860000 3840x2160 fmt=0x32`, `CB0=0x5056b90000 3840x2160`), enlazados en `VkLiftedPipeline`/`VkSwapchain` Set 0 (`pm4_desc_binds=40`, `validation_msgs=0`).
+- **Cruce post-splash (Release 160 s):** `v_splash_america.bsf` decodificado por completo (`frames_decoded=582`, `flush=3`, `reset=2`, `flips=109`), `16` archivos `/app0/` (`77.915.737 B`, incluyendo `/app0/cache_ps5/load_menu_catalog.log [UI]` y `/app0/sounds/scream/_streams/music/silence_5sec.at9`), `35` hilos sin fallos.
 
 ## Probado y visto
 
-- Limpio (pendiente de iniciar Fase 12).
+- Limpio (listo para arrancar Fase 13).
 
 ## Descartado vigente (barandillas obligatorias)
 
-- Mantener solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg` (cachés solo en `_yotei_vk_cache\`).
-- Mantener `PendingBlockingOp` fuera de `Mutex<HleDispatcher>`, `ensure_guest_range_readable`/`writable`, filtro canónico `mov r10, rcx; syscall` (`BLK-031`) y blindaje `SuspendThread`/UAF (`BLK-028`).
+- Solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg` (cachés/temporales solo en `_yotei_vk_cache\`).
+- Mantener `PendingBlockingOp` fuera de `Mutex<HleDispatcher>` (`BLK-015`), anti-UAF `SuspendThread`/`RwLock` (`BLK-028`), filtro `mov r10, rcx; syscall` (`BLK-031`) y validación acotada `VirtualQuery` en SRTs (`BLK-032`).

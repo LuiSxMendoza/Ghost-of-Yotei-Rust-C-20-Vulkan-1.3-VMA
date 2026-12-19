@@ -1643,7 +1643,26 @@ bool run_boot_probe(YoteiRuntime* runtime,
                       << " (" << pm4_rep.last_cb0_width << "x" << pm4_rep.last_cb0_height << ")"
                       << " VS=0x" << std::hex << pm4_rep.last_vs_pgm
                       << " PS=0x" << pm4_rep.last_ps_pgm
-                      << " CS=0x" << pm4_rep.last_cs_pgm << std::dec << "\n";
+                      << " CS=0x" << pm4_rep.last_cs_pgm << std::dec
+                      << " prim=" << pm4_rep.last_primitive_type << "\n";
+        }
+        if (pm4_rep.vsharp_decoded_total > 0 || pm4_rep.tsharp_decoded_total > 0 ||
+            pm4_rep.ssharp_decoded_total > 0 || pm4_rep.srt_ptrs_followed_total > 0) {
+            std::cout << "    RDNA2 descriptors: V#=" << pm4_rep.vsharp_decoded_total
+                      << " T#=" << pm4_rep.tsharp_decoded_total
+                      << " S#=" << pm4_rep.ssharp_decoded_total
+                      << " SRTs=" << pm4_rep.srt_ptrs_followed_total
+                      << " (draws_desc=" << pm4_rep.draws_with_descriptors
+                      << ", disp_desc=" << pm4_rep.dispatches_with_descriptors << ")\n";
+            if (pm4_rep.last_vsharp_addr != 0 || pm4_rep.last_tsharp_addr != 0) {
+                std::cout << "    last desc: V#=0x" << std::hex << pm4_rep.last_vsharp_addr << std::dec
+                          << " (" << pm4_rep.last_vsharp_size << " B, stride=" << pm4_rep.last_vsharp_stride << ")"
+                          << " | T#=0x" << std::hex << pm4_rep.last_tsharp_addr << std::dec
+                          << " (" << pm4_rep.last_tsharp_width << "x" << pm4_rep.last_tsharp_height
+                          << ", fmt=0x" << std::hex << pm4_rep.last_tsharp_format << std::dec << ")"
+                          << " | S#(mag=" << static_cast<unsigned>(pm4_rep.last_ssharp_mag_filter)
+                          << ",min=" << static_cast<unsigned>(pm4_rep.last_ssharp_min_filter) << ")\n";
+            }
         }
         std::uint32_t op_cnt = 0;
         if (yotei_runtime_pm4_opcode_count(runtime, &op_cnt) == YoteiStatus::Ok && op_cnt > 0) {
@@ -1727,6 +1746,22 @@ bool run_boot_probe(YoteiRuntime* runtime,
               << " ports=" << post_report.audio_out2_ports
               << " pushes=" << post_report.audio_out2_pushes
               << " advances=" << post_report.audio_out2_advances << "\n";
+    YoteiAudioOut2Report audio_rep{};
+    if (yotei_runtime_audio_out2_report(runtime, &audio_rep) == YoteiStatus::Ok &&
+        (audio_rep.pcm_blocks_received > 0 || audio_rep.ajm_run_split_calls > 0)) {
+        std::cout << "    AudioOut2 PCM (wasapi=" << (audio_rep.host_wasapi_active ? "activo" : "silenciado")
+                  << "): blocks=" << audio_rep.pcm_blocks_received
+                  << " frames=" << audio_rep.pcm_frames_forwarded
+                  << " nonzero=" << audio_rep.pcm_nonzero_blocks
+                  << " peak=" << (static_cast<double>(audio_rep.pcm_peak_milli) / 1000.0)
+                  << " rms=" << (static_cast<double>(audio_rep.pcm_rms_milli) / 1000.0)
+                  << " fmt=" << audio_rep.last_sample_rate << "Hz/" << audio_rep.last_channels << "ch/"
+                  << (audio_rep.last_is_float32 ? "f32" : "s16")
+                  << " (" << audio_rep.last_block_bytes << " B)"
+                  << " | AJM: calls=" << audio_rep.ajm_run_split_calls
+                  << " samples=" << audio_rep.ajm_samples_produced
+                  << " codecs_mask=0x" << std::hex << audio_rep.ajm_codecs_mask << std::dec << "\n";
+    }
     std::cout << "  Multihilo Win32: habilitado=" << (enable_threads ? "si" : "no")
               << " creados=" << thread_stats.spawned
               << " completados=" << thread_stats.completed

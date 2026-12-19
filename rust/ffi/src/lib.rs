@@ -16,6 +16,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use yotei_hle::audio_out2::{AudioOut2HostHooks, AudioOut2Shared};
 use yotei_hle::dispatcher::HleDispatcher;
 use yotei_hle::guest_heap::ensure_guest_range_readable;
 use yotei_hle::sync::{SyncEngine, ThreadHostHooks};
@@ -528,6 +529,23 @@ pub struct YoteiPm4Report {
     pub last_cs_pgm: u64,
     pub has_clear_color: bool,
     pub clear_rgba: [f32; 4],
+    /// Fase 12: telemetria de descriptores RDNA2 (`V#`/`T#`/`S#`) y SRTs.
+    pub vsharp_decoded_total: u64,
+    pub tsharp_decoded_total: u64,
+    pub ssharp_decoded_total: u64,
+    pub srt_ptrs_followed_total: u64,
+    pub draws_with_descriptors: u64,
+    pub dispatches_with_descriptors: u64,
+    pub last_primitive_type: u32,
+    pub last_vsharp_addr: u64,
+    pub last_vsharp_size: u64,
+    pub last_vsharp_stride: u32,
+    pub last_tsharp_addr: u64,
+    pub last_tsharp_width: u32,
+    pub last_tsharp_height: u32,
+    pub last_tsharp_format: u16,
+    pub last_ssharp_mag_filter: u8,
+    pub last_ssharp_min_filter: u8,
 }
 
 /// Fase 9: entrada del histograma de opcodes PM4 Type-3.
@@ -562,9 +580,20 @@ pub struct YoteiPm4DrawEvent {
     pub ps_pgm: u64,
     pub gs_pgm: u64,
     pub hs_pgm: u64,
+    pub primitive_type: u32,
+    pub vsharp_count: u32,
+    pub tsharp_count: u32,
+    pub ssharp_count: u32,
+    pub srt_ptrs_followed: u32,
+    pub primary_vsharp_addr: u64,
+    pub primary_vsharp_size: u64,
+    pub primary_tsharp_addr: u64,
+    pub primary_tsharp_width: u32,
+    pub primary_tsharp_height: u32,
+    pub primary_tsharp_format: u16,
 }
 
-/// Fase 11: ultimo evento `DISPATCH_*` PM4 RDNA2/Oberon decodificado de DCB/ACB.
+/// Fase 11/12: ultimo evento `DISPATCH_*` PM4 RDNA2/Oberon decodificado de DCB/ACB.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct YoteiPm4DispatchEvent {
@@ -576,6 +605,15 @@ pub struct YoteiPm4DispatchEvent {
     pub groups_y: u32,
     pub groups_z: u32,
     pub cs_pgm: u64,
+    pub vsharp_count: u32,
+    pub tsharp_count: u32,
+    pub ssharp_count: u32,
+    pub srt_ptrs_followed: u32,
+    pub primary_vsharp_addr: u64,
+    pub primary_vsharp_size: u64,
+    pub primary_tsharp_addr: u64,
+    pub primary_tsharp_width: u32,
+    pub primary_tsharp_height: u32,
 }
 
 /// Fase 9: snapshot forense en solo lectura del ultimo framebuffer `libSceVideoOut`.
@@ -677,6 +715,44 @@ pub struct YoteiVideodec2Report {
     pub last_frame_checksum: u64,
 }
 
+/// Fase 12: callbacks C++ del sink WASAPI para `libSceAudioOut2` (ejecutados fuera de lock).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct YoteiAudioOut2Hooks {
+    pub push_pcm_fn: Option<
+        unsafe extern "C" fn(
+            data: *const c_void,
+            byte_len: usize,
+            sample_rate: u32,
+            channels: u32,
+            is_float32: u32,
+            volume: f32,
+            user_ctx: *mut c_void,
+        ),
+    >,
+    pub user_ctx: *mut c_void,
+}
+
+/// Fase 12: telemetria consolidada de `libSceAudioOut2` (PCM/WASAPI) y `libSceAjm` (codecs).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiAudioOut2Report {
+    pub host_wasapi_active: bool,
+    pub pcm_blocks_received: u64,
+    pub pcm_frames_forwarded: u64,
+    pub pcm_nonzero_blocks: u64,
+    pub pcm_peak_milli: u32,
+    pub pcm_rms_milli: u32,
+    pub last_sample_rate: u32,
+    pub last_channels: u32,
+    pub last_is_float32: bool,
+    pub last_block_bytes: u32,
+    pub ajm_run_split_calls: u64,
+    pub ajm_samples_produced: u64,
+    /// Mascara de codecs instanciados en `libSceAjm` (bit0=MP3, bit1=AT9, bit2=AAC, bit3=Opus).
+    pub ajm_codecs_mask: u32,
+}
+
 impl Default for YoteiBootProbeReport {
     fn default() -> Self {
         // SAFETY: Todos los campos son primitivos numericos, booleanos o arrays de c_char.
@@ -697,6 +773,8 @@ pub struct YoteiRuntime {
     sync: Arc<SyncEngine>,
     /// Fase 10: referencia directa a `Videodec2Shared` para hooks MFT y copias RGBA8 sin bloquear HLE.
     videodec2_shared: Arc<Videodec2Shared>,
+    /// Fase 12: referencia directa a `AudioOut2Shared` para hooks WASAPI y telemetria PCM sin bloquear HLE.
+    audio_out2_shared: Arc<AudioOut2Shared>,
     probe: Option<GameRootSummary>,
     mapped_image: Option<MappedImage>,
     /// Modulo LLE `sce_module/libc.prx` mapeado con `module_id = 2` (Fase 5).
@@ -761,6 +839,7 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
         .set_game_root_dir(Path::new(&game_root).to_path_buf());
     let sync = Arc::clone(&dispatcher.state.sync);
     let videodec2_shared = Arc::clone(&dispatcher.state.videodec2.shared);
+    let audio_out2_shared = Arc::clone(&dispatcher.state.audio_out2.shared);
 
     let runtime = Box::new(YoteiRuntime {
         game_root: Some(game_root),
@@ -770,6 +849,7 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
         dispatcher: Mutex::new(dispatcher),
         sync,
         videodec2_shared,
+        audio_out2_shared,
         probe: None,
         mapped_image: None,
         libc_module: None,
@@ -1828,6 +1908,22 @@ pub unsafe extern "C" fn yotei_runtime_pm4_report(
         last_cs_pgm: pm4.last_cs_pgm,
         has_clear_color,
         clear_rgba,
+        vsharp_decoded_total: pm4.vsharp_decoded_total,
+        tsharp_decoded_total: pm4.tsharp_decoded_total,
+        ssharp_decoded_total: pm4.ssharp_decoded_total,
+        srt_ptrs_followed_total: pm4.srt_ptrs_followed_total,
+        draws_with_descriptors: pm4.draws_with_descriptors,
+        dispatches_with_descriptors: pm4.dispatches_with_descriptors,
+        last_primitive_type: pm4.last_primitive_type,
+        last_vsharp_addr: pm4.last_vsharp.map(|v| v.base_addr).unwrap_or(0),
+        last_vsharp_size: pm4.last_vsharp.map(|v| v.byte_size()).unwrap_or(0),
+        last_vsharp_stride: pm4.last_vsharp.map(|v| v.stride).unwrap_or(0),
+        last_tsharp_addr: pm4.last_tsharp.map(|t| t.base_addr).unwrap_or(0),
+        last_tsharp_width: pm4.last_tsharp.map(|t| t.width).unwrap_or(0),
+        last_tsharp_height: pm4.last_tsharp.map(|t| t.height).unwrap_or(0),
+        last_tsharp_format: pm4.last_tsharp.map(|t| t.format).unwrap_or(0),
+        last_ssharp_mag_filter: pm4.last_ssharp.map(|s| s.mag_filter).unwrap_or(0),
+        last_ssharp_min_filter: pm4.last_ssharp.map(|s| s.min_filter).unwrap_or(0),
     };
     YoteiStatus::Ok
 }
@@ -1912,11 +2008,22 @@ pub unsafe extern "C" fn yotei_runtime_pm4_last_draw(
         ps_pgm: ev.ps_pgm,
         gs_pgm: ev.gs_pgm,
         hs_pgm: ev.hs_pgm,
+        primitive_type: ev.primitive_type,
+        vsharp_count: ev.vsharp_count,
+        tsharp_count: ev.tsharp_count,
+        ssharp_count: ev.ssharp_count,
+        srt_ptrs_followed: ev.srt_ptrs_followed,
+        primary_vsharp_addr: ev.primary_vsharp.map(|v| v.base_addr).unwrap_or(0),
+        primary_vsharp_size: ev.primary_vsharp.map(|v| v.byte_size()).unwrap_or(0),
+        primary_tsharp_addr: ev.primary_tsharp.map(|t| t.base_addr).unwrap_or(0),
+        primary_tsharp_width: ev.primary_tsharp.map(|t| t.width).unwrap_or(0),
+        primary_tsharp_height: ev.primary_tsharp.map(|t| t.height).unwrap_or(0),
+        primary_tsharp_format: ev.primary_tsharp.map(|t| t.format).unwrap_or(0),
     };
     YoteiStatus::Ok
 }
 
-/// Fase 11: devuelve el ultimo evento `DISPATCH_*` PM4 capturado (o `NotFound` si aun no hay dispatches).
+/// Fase 11/12: devuelve el ultimo evento `DISPATCH_*` PM4 capturado (o `NotFound` si aun no hay dispatches).
 ///
 /// # Safety
 /// `runtime` y `out_dispatch` deben ser punteros validos.
@@ -1943,6 +2050,15 @@ pub unsafe extern "C" fn yotei_runtime_pm4_last_dispatch(
         groups_y: ev.groups_y,
         groups_z: ev.groups_z,
         cs_pgm: ev.cs_pgm,
+        vsharp_count: ev.vsharp_count,
+        tsharp_count: ev.tsharp_count,
+        ssharp_count: ev.ssharp_count,
+        srt_ptrs_followed: ev.srt_ptrs_followed,
+        primary_vsharp_addr: ev.primary_vsharp.map(|v| v.base_addr).unwrap_or(0),
+        primary_vsharp_size: ev.primary_vsharp.map(|v| v.byte_size()).unwrap_or(0),
+        primary_tsharp_addr: ev.primary_tsharp.map(|t| t.base_addr).unwrap_or(0),
+        primary_tsharp_width: ev.primary_tsharp.map(|t| t.width).unwrap_or(0),
+        primary_tsharp_height: ev.primary_tsharp.map(|t| t.height).unwrap_or(0),
     };
     YoteiStatus::Ok
 }
@@ -2127,6 +2243,74 @@ pub unsafe extern "C" fn yotei_runtime_copy_last_video_frame_rgba8(
     } else {
         *out_copied = false;
     }
+    YoteiStatus::Ok
+}
+
+/// Fase 12: registra o desregistra los callbacks del sink WASAPI para `libSceAudioOut2`.
+/// Pasar `hooks == NULL` desactiva el reenvio de muestras antes de destruir `WasapiAudioOut`.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido; `hooks` puede ser nulo o apuntar a una tabla valida.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_set_audio_out2_hooks(
+    runtime: *mut YoteiRuntime,
+    hooks: *const YoteiAudioOut2Hooks,
+) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    if hooks.is_null() {
+        runtime
+            .audio_out2_shared
+            .set_host_hooks(AudioOut2HostHooks::default());
+    } else {
+        let h = *hooks;
+        runtime.audio_out2_shared.set_host_hooks(AudioOut2HostHooks {
+            push_pcm_fn: h.push_pcm_fn,
+            user_ctx: h.user_ctx,
+        });
+    }
+    YoteiStatus::Ok
+}
+
+/// Fase 12: consulta telemetria consolidada de `libSceAudioOut2` (PCM/WASAPI) y `libSceAjm`.
+///
+/// # Safety
+/// `runtime` y `out_report` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_audio_out2_report(
+    runtime: *mut YoteiRuntime,
+    out_report: *mut YoteiAudioOut2Report,
+) -> YoteiStatus {
+    if runtime.is_null() || out_report.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let t = runtime.audio_out2_shared.telemetry();
+    let (ajm_run_split_calls, ajm_samples_produced, ajm_codecs_mask) = {
+        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            disp.state.ajm.run_split_calls,
+            disp.state.ajm.total_samples_produced,
+            disp.state.ajm.codecs_mask,
+        )
+    };
+    *out_report = YoteiAudioOut2Report {
+        host_wasapi_active: t.host_wasapi_active,
+        pcm_blocks_received: t.pcm_blocks_received,
+        pcm_frames_forwarded: t.pcm_frames_forwarded,
+        pcm_nonzero_blocks: t.pcm_nonzero_blocks,
+        pcm_peak_milli: t.pcm_peak_milli,
+        pcm_rms_milli: t.pcm_rms_milli,
+        last_sample_rate: t.last_sample_rate,
+        last_channels: t.last_channels,
+        last_is_float32: t.last_is_float32,
+        last_block_bytes: t.last_block_bytes,
+        ajm_run_split_calls,
+        ajm_samples_produced,
+        ajm_codecs_mask,
+    };
     YoteiStatus::Ok
 }
 
