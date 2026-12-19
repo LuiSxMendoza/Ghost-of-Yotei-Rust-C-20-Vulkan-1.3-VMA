@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -64,10 +65,22 @@ public:
                                    std::size_t* out_samples,
                                    void* user_ctx);
 
+    [[nodiscard]] std::uint64_t superframes_decoded_ok() const noexcept {
+        return superframes_ok_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t superframes_failed() const noexcept {
+        return superframes_failed_.load(std::memory_order_relaxed);
+    }
+
 private:
     struct Instance {
         std::mutex decode_mutex;
         void* at9_handle = nullptr;
+        /// En streams multicanal PS5 (`0x30`, 4/12/36 canales), `multi_mono_mode` mantiene
+        /// un `Atrac9Handle` Mono (`ch_cfg=0`) independiente por cada canal para preservar
+        /// su propio estado IMDCT overlap-add y `BandParams` entre frames y superframes.
+        bool multi_mono_mode = false;
+        std::vector<void*> mono_handles;
         int channels = 2;
         int frame_samples = 256;
         int frames_in_superframe = 4;
@@ -79,6 +92,8 @@ private:
     std::mutex map_mutex_;
     std::uint64_t next_handle_ = 1;
     std::unordered_map<std::uint64_t, std::shared_ptr<Instance>> instances_;
+    std::atomic<std::uint64_t> superframes_ok_{0};
+    std::atomic<std::uint64_t> superframes_failed_{0};
 };
 
 } // namespace yotei::audio

@@ -1774,7 +1774,9 @@ bool run_boot_probe(YoteiRuntime* runtime,
                   << " (" << audio_rep.last_block_bytes << " B)"
                   << " | AJM: calls=" << audio_rep.ajm_run_split_calls
                   << " samples=" << audio_rep.ajm_samples_produced
-                  << " codecs_mask=0x" << std::hex << audio_rep.ajm_codecs_mask << std::dec << "\n";
+                  << " codecs_mask=0x" << std::hex << audio_rep.ajm_codecs_mask << std::dec
+                  << " at9_sf_ok=" << at9_mgr.superframes_decoded_ok()
+                  << " at9_sf_fail=" << at9_mgr.superframes_failed() << "\n";
     }
     std::cout << "  Multihilo Win32: habilitado=" << (enable_threads ? "si" : "no")
               << " creados=" << thread_stats.spawned

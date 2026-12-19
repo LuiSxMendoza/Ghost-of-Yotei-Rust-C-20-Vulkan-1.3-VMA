@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 
 namespace yotei::gpu {
 
@@ -59,7 +60,25 @@ public:
         VkPipelineCache cache,
         YoteiLiftStats* out_cs_stats = nullptr);
 
-    /// Destruye VkPipeline y VkPipelineLayout (graficos y computo).
+    /// Fase 14: levanta bajo demanda un par real `(vs_addr, ps_addr)` de `eboot.bin` a
+    /// SPIR-V 1.6 via FFI y compila/cachea su `VkPipeline` grafico compatible con Dynamic Rendering.
+    /// Devuelve `VK_NULL_HANDLE` si el shader no es legible o no compila (cacheando fallo negativo).
+    VkPipeline get_or_compile_guest_graphics(
+        YoteiRuntime* runtime,
+        std::uint64_t vs_addr,
+        std::uint64_t ps_addr);
+
+    /// Fase 14: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
+    /// SPIR-V 1.6 via FFI y compila/cachea su `VkPipeline` de computo.
+    VkPipeline get_or_compile_guest_compute(
+        YoteiRuntime* runtime,
+        std::uint64_t cs_addr);
+
+    /// Fase 14: asigna la `VkPipelineCache` persistente principal para la compilacion
+    /// bajo demanda de shaders RDNA2 invitados (evita usar handles temporales de workers).
+    void set_pipeline_cache(VkPipelineCache cache) noexcept { pipeline_cache_ = cache; }
+
+    /// Destruye VkPipeline y VkPipelineLayout (graficos, computo y cache invitada).
     void shutdown() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept {
@@ -80,17 +99,40 @@ public:
     [[nodiscard]] std::size_t vs_spirv_words() const noexcept { return vs_spirv_words_; }
     [[nodiscard]] std::size_t fs_spirv_words() const noexcept { return fs_spirv_words_; }
     [[nodiscard]] std::size_t cs_spirv_words() const noexcept { return cs_spirv_words_; }
+    [[nodiscard]] std::uint64_t guest_gfx_pipelines_compiled() const noexcept { return guest_gfx_compiled_; }
+    [[nodiscard]] std::uint64_t guest_cs_pipelines_compiled() const noexcept { return guest_cs_compiled_; }
+    [[nodiscard]] std::uint64_t guest_pipeline_cache_hits() const noexcept { return guest_cache_hits_; }
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
 private:
+    struct GfxKey {
+        std::uint64_t vs_addr = 0;
+        std::uint64_t ps_addr = 0;
+        bool operator==(const GfxKey& o) const noexcept {
+            return vs_addr == o.vs_addr && ps_addr == o.ps_addr;
+        }
+    };
+    struct GfxKeyHash {
+        std::size_t operator()(const GfxKey& k) const noexcept {
+            return static_cast<std::size_t>(k.vs_addr ^ (k.ps_addr * 0x9E3779B97F4A7C15ULL));
+        }
+    };
+
     bool ensure_descriptor_set_layout();
 
     VkDevice device_ = VK_NULL_HANDLE;
+    VkFormat color_format_ = VK_FORMAT_B8G8R8A8_SRGB;
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout descriptor_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
     VkPipeline compute_pipeline_ = VK_NULL_HANDLE;
+    std::unordered_map<GfxKey, VkPipeline, GfxKeyHash> guest_gfx_cache_;
+    std::unordered_map<std::uint64_t, VkPipeline> guest_cs_cache_;
+    std::uint64_t guest_gfx_compiled_ = 0;
+    std::uint64_t guest_cs_compiled_ = 0;
+    std::uint64_t guest_cache_hits_ = 0;
     YoteiLiftStats vs_stats_{};
     YoteiLiftStats fs_stats_{};
     YoteiLiftStats cs_stats_{};

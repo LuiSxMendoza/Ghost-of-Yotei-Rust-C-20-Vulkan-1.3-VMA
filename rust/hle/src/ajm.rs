@@ -88,11 +88,17 @@ impl AjmHostShared {
     }
 }
 
-/// Handle persistente de LibAtrac9 por instancia AJM (se recrea si cambia `configData`).
+/// Handle persistente de LibAtrac9 + acumulador `RunSplit` por instancia AJM.
+///
+/// En PS5 SDK 9.04 (`NCA::DecoderManagerAjm`), `sceAjmBatchJobRunSplit` puede entregar
+/// fragmentos de bitstream menores o no multiplos exactos de `superframe_bytes`.
+/// `pending_in` acumula el residuo entre llamadas (acotado a 64 KiB) para entregar
+/// superframes completos a `LibAtrac9` sin perder alineacion ni devolver `(0, 0)`.
 #[derive(Debug, Default)]
 pub struct HostAt9Handle {
     pub handle: u64,
     pub config_bytes: [u8; 4],
+    pub pending_in: Vec<u8>,
 }
 
 /// Contadores atomicos compartidos de `libSceAjm` actualizables fuera de `Mutex<HleDispatcher>`.
@@ -145,8 +151,19 @@ impl AjmDecodeJob {
                 }
                 hh.handle = unsafe { create_fn(self.config_bytes.as_ptr(), hooks.user_ctx) };
                 hh.config_bytes = self.config_bytes;
+                hh.pending_in.clear();
             }
             if hh.handle != 0 {
+                // Reensamblar fragmentos `RunSplit`: anteponemos cualquier residuo previo de la
+                // misma instancia y acotamos la cola a 64 KiB para evitar crecimiento ilimitado.
+                const MAX_PENDING_BYTES: usize = 64 * 1024;
+                let prev_pending = hh.pending_in.len();
+                if prev_pending.saturating_add(self.in_bytes.len()) > MAX_PENDING_BYTES {
+                    hh.pending_in.clear();
+                }
+                let prev_len = hh.pending_in.len();
+                hh.pending_in.extend_from_slice(&self.in_bytes);
+
                 let cap_smp = self.max_out_samples.min(65_536);
                 let ch = self.out_channels.clamp(1, 16) as usize;
                 let mut s16_buf = vec![0i16; cap_smp.saturating_mul(ch)];
@@ -155,8 +172,8 @@ impl AjmDecodeJob {
                 let rc = unsafe {
                     decode_fn(
                         hh.handle,
-                        self.in_bytes.as_ptr(),
-                        self.in_bytes.len(),
+                        hh.pending_in.as_ptr(),
+                        hh.pending_in.len(),
                         s16_buf.as_mut_ptr(),
                         cap_smp,
                         self.out_channels.clamp(1, 16),
@@ -165,30 +182,37 @@ impl AjmDecodeJob {
                         hooks.user_ctx,
                     )
                 };
-                if rc == 0 && s_out > 0 {
+                if rc == 0 && s_out > 0 && c_used > 0 {
+                    let drain_n = c_used.min(hh.pending_in.len());
+                    hh.pending_in.drain(..drain_n);
+                    // Si queda un residuo pequeno (< superframe_bytes), se conserva en
+                    // `pending_in` y reportamos consumido todo `in_bytes`. Si queda >= 1
+                    // superframe (p. ej. por limite de `max_out_samples`), limpiamos
+                    // `pending_in` y devolvemos solo los bytes realmente consumidos de
+                    // `in_bytes` para que SCREAM reenvie el resto sin duplicar superframes.
+                    let sf_b = self.superframe_bytes.max(16);
+                    let guest_consumed = if hh.pending_in.len() < sf_b {
+                        self.in_bytes.len()
+                    } else {
+                        hh.pending_in.clear();
+                        c_used.saturating_sub(prev_len).min(self.in_bytes.len()).max(1)
+                    };
                     let total_i16 = s_out.saturating_mul(ch).min(s16_buf.len());
                     pcm_buf.reserve(total_i16 * 2);
                     for &s in &s16_buf[..total_i16] {
                         pcm_buf.extend_from_slice(&s.to_le_bytes());
                     }
-                    (c_used, s_out)
+                    (guest_consumed, s_out)
                 } else {
-                    // Paquete parcial o superframe no decodificable: avanzar con silencio limpio
-                    // para mantener el reloj audiovisual de SCREAM sin emitir ruido.
+                    // Fragmento insuficiente para un superframe completo: mantenemos los bytes
+                    // en `pending_in` para reensamblar en la siguiente llamada y avanzamos el
+                    // reloj de SCREAM con silencio minimo alineado (evita atasco en frame 13).
                     let sf_b = self.superframe_bytes.max(16);
                     let sf_s = self.frame_samples.max(256);
-                    let (c_sil, s_sil) = if self.in_bytes.len() >= sf_b && self.max_out_samples >= sf_s {
-                        let n_sf = (self.in_bytes.len() / sf_b)
-                            .min(self.max_out_samples / sf_s)
-                            .max(1);
-                        (n_sf * sf_b, n_sf * sf_s)
-                    } else {
-                        let prop = ((self.in_bytes.len() as u64 * sf_s as u64) / sf_b as u64) as usize;
-                        let smp = prop.max(256).min(self.max_out_samples);
-                        (self.in_bytes.len(), smp)
-                    };
+                    let prop = ((self.in_bytes.len() as u64 * sf_s as u64) / sf_b as u64) as usize;
+                    let s_sil = prop.max(256).min(self.max_out_samples);
                     pcm_buf.resize(s_sil.saturating_mul(self.bytes_per_sample_frame), 0);
-                    (c_sil, s_sil)
+                    (self.in_bytes.len(), s_sil)
                 }
             } else {
                 // `configData` propietario/no soportado por LibAtrac9 (p. ej. ch_cfg=7): consumir
@@ -566,6 +590,7 @@ fn hle_ajm_batch_initialize(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 fn hle_ajm_batch_job_control(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let batch_ptr = args.first().copied().unwrap_or(0);
     let instance_id = args.get(1).copied().unwrap_or(0) as u32;
+    let _job_flags = args.get(2).copied().unwrap_or(0);
     let input_ptr = args.get(3).copied().unwrap_or(0);
     let input_sz = args.get(4).copied().unwrap_or(0) as usize;
     let output_ptr = args.get(5).copied().unwrap_or(0);

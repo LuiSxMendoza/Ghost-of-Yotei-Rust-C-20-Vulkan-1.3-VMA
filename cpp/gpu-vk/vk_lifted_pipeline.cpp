@@ -105,6 +105,7 @@ bool VkLiftedPipeline::initialize_triangle_from_rdna2(
         return false;
     }
     device_ = device;
+    color_format_ = color_format;
 
     VkShaderModule vs_mod = VK_NULL_HANDLE;
     VkShaderModule fs_mod = VK_NULL_HANDLE;
@@ -335,10 +336,17 @@ bool VkLiftedPipeline::initialize_compute_from_rdna2(
         return false;
     }
 
+    VkPushConstantRange cs_pc_range{};
+    cs_pc_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    cs_pc_range.offset = 0;
+    cs_pc_range.size = sizeof(LiftedPushConstants);
+
     VkPipelineLayoutCreateInfo layout_ci{};
     layout_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     layout_ci.setLayoutCount = 1;
     layout_ci.pSetLayouts = &descriptor_set_layout_;
+    layout_ci.pushConstantRangeCount = 1;
+    layout_ci.pPushConstantRanges = &cs_pc_range;
     if (vkCreatePipelineLayout(device_, &layout_ci, nullptr, &compute_layout_) != VK_SUCCESS) {
         vkDestroyShaderModule(device_, cs_mod, nullptr);
         last_error_ = "vkCreatePipelineLayout (compute) fallo";
@@ -365,8 +373,211 @@ bool VkLiftedPipeline::initialize_compute_from_rdna2(
     return true;
 }
 
+VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
+    YoteiRuntime* runtime,
+    std::uint64_t vs_addr,
+    std::uint64_t ps_addr) {
+    if (runtime == nullptr || device_ == VK_NULL_HANDLE || layout_ == VK_NULL_HANDLE ||
+        vs_addr < 0x10000ULL || ps_addr < 0x10000ULL) {
+        return VK_NULL_HANDLE;
+    }
+    const GfxKey key{vs_addr, ps_addr};
+    if (const auto it = guest_gfx_cache_.find(key); it != guest_gfx_cache_.end()) {
+        ++guest_cache_hits_;
+        return it->second;
+    }
+    // Acotar cache en memoria para evitar crecimiento indefinido en sesiones largas.
+    if (guest_gfx_cache_.size() >= 128u) {
+        return VK_NULL_HANDLE;
+    }
+
+    auto lift_guest_mod = [&](std::uint64_t addr, YoteiShaderStage stage) -> VkShaderModule {
+        YoteiSpirvBlob blob{};
+        YoteiLiftStats st_info{};
+        const YoteiStatus st = yotei_runtime_lift_guest_shader(runtime, addr, stage, &blob, &st_info);
+        if (st != YoteiStatus::Ok || blob.words == nullptr || blob.word_count <= 5) {
+            yotei_free_spirv_blob(&blob);
+            return VK_NULL_HANDLE;
+        }
+        VkShaderModuleCreateInfo sm_ci{};
+        sm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        sm_ci.codeSize = blob.word_count * sizeof(std::uint32_t);
+        sm_ci.pCode = blob.words;
+        VkShaderModule mod = VK_NULL_HANDLE;
+        const VkResult r = vkCreateShaderModule(device_, &sm_ci, nullptr, &mod);
+        yotei_free_spirv_blob(&blob);
+        return (r == VK_SUCCESS) ? mod : VK_NULL_HANDLE;
+    };
+
+    VkShaderModule vs_mod = lift_guest_mod(vs_addr, YoteiShaderStage::Vertex);
+    VkShaderModule fs_mod = (vs_mod != VK_NULL_HANDLE) ? lift_guest_mod(ps_addr, YoteiShaderStage::Fragment) : VK_NULL_HANDLE;
+    if (vs_mod == VK_NULL_HANDLE || fs_mod == VK_NULL_HANDLE) {
+        if (fs_mod != VK_NULL_HANDLE) {
+            vkDestroyShaderModule(device_, fs_mod, nullptr);
+        }
+        if (vs_mod != VK_NULL_HANDLE) {
+            vkDestroyShaderModule(device_, vs_mod, nullptr);
+        }
+        guest_gfx_cache_.emplace(key, VK_NULL_HANDLE);
+        return VK_NULL_HANDLE;
+    }
+
+    std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs_mod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs_mod;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vertex_input{};
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+    VkPipelineInputAssemblyStateCreateInfo input_assembly{};
+    input_assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    input_assembly.primitiveRestartEnable = VK_FALSE;
+
+    VkPipelineViewportStateCreateInfo viewport_state{};
+    viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport_state.viewportCount = 1;
+    viewport_state.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo msaa{};
+    msaa.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    msaa.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineColorBlendAttachmentState blend_att{};
+    blend_att.blendEnable = VK_FALSE;
+    blend_att.colorWriteMask =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &blend_att;
+
+    const std::array<VkDynamicState, 2> dyn_states = {
+        VK_DYNAMIC_STATE_VIEWPORT,
+        VK_DYNAMIC_STATE_SCISSOR,
+    };
+    VkPipelineDynamicStateCreateInfo dyn_ci{};
+    dyn_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn_ci.dynamicStateCount = static_cast<std::uint32_t>(dyn_states.size());
+    dyn_ci.pDynamicStates = dyn_states.data();
+
+    VkPipelineRenderingCreateInfo rendering_ci{};
+    rendering_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rendering_ci.colorAttachmentCount = 1;
+    rendering_ci.pColorAttachmentFormats = &color_format_;
+
+    VkGraphicsPipelineCreateInfo gp_ci{};
+    gp_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp_ci.pNext = &rendering_ci;
+    gp_ci.stageCount = static_cast<std::uint32_t>(stages.size());
+    gp_ci.pStages = stages.data();
+    gp_ci.pVertexInputState = &vertex_input;
+    gp_ci.pInputAssemblyState = &input_assembly;
+    gp_ci.pViewportState = &viewport_state;
+    gp_ci.pRasterizationState = &raster;
+    gp_ci.pMultisampleState = &msaa;
+    gp_ci.pColorBlendState = &blend;
+    gp_ci.pDynamicState = &dyn_ci;
+    gp_ci.layout = layout_;
+
+    VkPipeline compiled = VK_NULL_HANDLE;
+    const VkResult pr = vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gp_ci, nullptr, &compiled);
+    vkDestroyShaderModule(device_, fs_mod, nullptr);
+    vkDestroyShaderModule(device_, vs_mod, nullptr);
+
+    if (pr != VK_SUCCESS) {
+        compiled = VK_NULL_HANDLE;
+    } else {
+        ++guest_gfx_compiled_;
+    }
+    guest_gfx_cache_.emplace(key, compiled);
+    return compiled;
+}
+
+VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
+    YoteiRuntime* runtime,
+    std::uint64_t cs_addr) {
+    if (runtime == nullptr || device_ == VK_NULL_HANDLE || compute_layout_ == VK_NULL_HANDLE ||
+        cs_addr < 0x10000ULL) {
+        return VK_NULL_HANDLE;
+    }
+    if (const auto it = guest_cs_cache_.find(cs_addr); it != guest_cs_cache_.end()) {
+        ++guest_cache_hits_;
+        return it->second;
+    }
+    if (guest_cs_cache_.size() >= 128u) {
+        return VK_NULL_HANDLE;
+    }
+
+    YoteiSpirvBlob blob{};
+    YoteiLiftStats st_info{};
+    const YoteiStatus st = yotei_runtime_lift_guest_shader(
+        runtime, cs_addr, YoteiShaderStage::Compute, &blob, &st_info);
+    if (st != YoteiStatus::Ok || blob.words == nullptr || blob.word_count <= 5) {
+        yotei_free_spirv_blob(&blob);
+        guest_cs_cache_.emplace(cs_addr, VK_NULL_HANDLE);
+        return VK_NULL_HANDLE;
+    }
+
+    VkShaderModuleCreateInfo sm_ci{};
+    sm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    sm_ci.codeSize = blob.word_count * sizeof(std::uint32_t);
+    sm_ci.pCode = blob.words;
+    VkShaderModule cs_mod = VK_NULL_HANDLE;
+    const VkResult mr = vkCreateShaderModule(device_, &sm_ci, nullptr, &cs_mod);
+    yotei_free_spirv_blob(&blob);
+    if (mr != VK_SUCCESS || cs_mod == VK_NULL_HANDLE) {
+        guest_cs_cache_.emplace(cs_addr, VK_NULL_HANDLE);
+        return VK_NULL_HANDLE;
+    }
+
+    VkComputePipelineCreateInfo cp_ci{};
+    cp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp_ci.stage.module = cs_mod;
+    cp_ci.stage.pName = "main";
+    cp_ci.layout = compute_layout_;
+
+    VkPipeline compiled = VK_NULL_HANDLE;
+    const VkResult pr = vkCreateComputePipelines(device_, pipeline_cache_, 1, &cp_ci, nullptr, &compiled);
+    vkDestroyShaderModule(device_, cs_mod, nullptr);
+    if (pr != VK_SUCCESS) {
+        compiled = VK_NULL_HANDLE;
+    } else {
+        ++guest_cs_compiled_;
+    }
+    guest_cs_cache_.emplace(cs_addr, compiled);
+    return compiled;
+}
+
 void VkLiftedPipeline::shutdown() noexcept {
     if (device_ != VK_NULL_HANDLE) {
+        for (auto& [k, pipe] : guest_gfx_cache_) {
+            if (pipe != VK_NULL_HANDLE) {
+                vkDestroyPipeline(device_, pipe, nullptr);
+            }
+        }
+        for (auto& [k, pipe] : guest_cs_cache_) {
+            if (pipe != VK_NULL_HANDLE) {
+                vkDestroyPipeline(device_, pipe, nullptr);
+            }
+        }
         if (compute_pipeline_ != VK_NULL_HANDLE) {
             vkDestroyPipeline(device_, compute_pipeline_, nullptr);
         }
@@ -383,11 +594,14 @@ void VkLiftedPipeline::shutdown() noexcept {
             vkDestroyDescriptorSetLayout(device_, descriptor_set_layout_, nullptr);
         }
     }
+    guest_gfx_cache_.clear();
+    guest_cs_cache_.clear();
     compute_pipeline_ = VK_NULL_HANDLE;
     compute_layout_ = VK_NULL_HANDLE;
     pipeline_ = VK_NULL_HANDLE;
     layout_ = VK_NULL_HANDLE;
     descriptor_set_layout_ = VK_NULL_HANDLE;
+    pipeline_cache_ = VK_NULL_HANDLE;
     device_ = VK_NULL_HANDLE;
 }
 

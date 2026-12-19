@@ -541,7 +541,7 @@ int main(int argc, char** argv) {
         struct LiveBridgeState {
             yotei::gpu::Win32Window* window = nullptr;
             yotei::gpu::VkSwapchain* swapchain = nullptr;
-            const yotei::gpu::VkLiftedPipeline* overlay = nullptr;
+            yotei::gpu::VkLiftedPipeline* overlay = nullptr;
             const yotei::input::PadInputPoller* pad_poller = nullptr;
             bool interactive_pad = false;
             std::uint32_t upload_w = 1280;
@@ -575,6 +575,7 @@ int main(int argc, char** argv) {
         };
 
         LiveBridgeState live{};
+        lifted_pipeline.set_pipeline_cache(pipeline_cache.handle());
         live.window = &window;
         live.swapchain = &swapchain;
         live.overlay = &lifted_pipeline;
@@ -725,8 +726,9 @@ int main(int argc, char** argv) {
                 frame.draw_lifted_overlay = true;
             }
 
-            // Fase 11/12: enlazar eventos reales `DRAW_*` y `DISPATCH_*` + descriptores RDNA2
-            // (`V#`/`T#`/`S#`) al pase Vulkan 1.3 preservando la prioridad [LIVE] > [VIDEO] > [CLEAR].
+            // Fase 11/12/14: enlazar eventos reales `DRAW_*` y `DISPATCH_*`, shaders RDNA2 invitados
+            // compilados en vivo (`vs_pgm`/`ps_pgm`/`cs_pgm`) y descriptores (`V#`/`T#`/`S#`)
+            // al pase Vulkan 1.3 preservando la prioridad [LIVE] > [VIDEO] > [CLEAR].
             if (have_pm4 && pm4.dispatch_count > st->last_pm4_dispatch_count) {
                 st->last_pm4_dispatch_count = pm4.dispatch_count;
                 YoteiPm4DispatchEvent last_disp{};
@@ -735,6 +737,10 @@ int main(int argc, char** argv) {
                     frame.pm4_dispatch_groups_x = last_disp.groups_x;
                     frame.pm4_dispatch_groups_y = last_disp.groups_y;
                     frame.pm4_dispatch_groups_z = last_disp.groups_z;
+                    if (st->overlay != nullptr && last_disp.cs_pgm != 0) {
+                        frame.pm4_guest_cs_pipeline =
+                            st->overlay->get_or_compile_guest_compute(rt, last_disp.cs_pgm);
+                    }
                     if (last_disp.vsharp_count > 0 || last_disp.tsharp_count > 0 || last_disp.ssharp_count > 0) {
                         frame.has_rdna2_descriptors = true;
                         frame.pm4_vsharp_count = last_disp.vsharp_count;
@@ -755,6 +761,13 @@ int main(int argc, char** argv) {
                     frame.execute_pm4_draw = true;
                     frame.pm4_draw_vertex_count = last_draw.count;
                     frame.pm4_draw_instance_count = last_draw.instance_count;
+                    frame.pm4_cb0_addr = (last_draw.cb0_base != 0) ? last_draw.cb0_base : pm4.last_cb0_base;
+                    frame.pm4_cb0_width = (last_draw.cb0_width >= 16u) ? last_draw.cb0_width : pm4.last_cb0_width;
+                    frame.pm4_cb0_height = (last_draw.cb0_height >= 16u) ? last_draw.cb0_height : pm4.last_cb0_height;
+                    if (st->overlay != nullptr && last_draw.vs_pgm != 0 && last_draw.ps_pgm != 0) {
+                        frame.pm4_guest_gfx_pipeline =
+                            st->overlay->get_or_compile_guest_graphics(rt, last_draw.vs_pgm, last_draw.ps_pgm);
+                    }
                     if (last_draw.vsharp_count > 0 || last_draw.tsharp_count > 0 || last_draw.ssharp_count > 0) {
                         frame.has_rdna2_descriptors = true;
                         frame.pm4_vsharp_count = last_draw.vsharp_count;
@@ -812,6 +825,14 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Fase 14: si no hay framebuffer VideoOut ni video activo ni T# promovido,
+            // presentar la superficie CB0 renderizada por shaders RDNA2 invitados ([LIVE-CB0]).
+            if (!st->has_valid_guest_rgba && !st->has_valid_video_rgba && frame.rgba_pixels == nullptr &&
+                (st->swapchain->cb0_surfaces_cached() > 0 || frame.pm4_guest_gfx_pipeline != VK_NULL_HANDLE)) {
+                frame.present_cb0_surface = true;
+                frame.draw_lifted_overlay = false;
+            }
+
             if (!st->swapchain->render_guest_frame(*st->window, frame, st->overlay)) {
                 std::cerr << "[ERROR] VkSwapchain::render_guest_frame: "
                           << st->swapchain->last_error() << "\n";
@@ -833,7 +854,9 @@ int main(int argc, char** argv) {
                            ? " [VIDEO]"
                            : ((st->has_valid_tsharp && st->last_tsharp_info.has_nonzero_pixels)
                                   ? " [LIVE-T#]"
-                                  : " [CLEAR]"));
+                                  : (st->swapchain->cb0_surfaces_cached() > 0
+                                         ? " [LIVE-CB0]"
+                                         : " [CLEAR]")));
                 std::string title = "yotei-vk | Ghost of Yotei | Flips: " + std::to_string(flips);
                 if (have_pm4) {
                     title += " | PM4: " + std::to_string(pm4.total_packets);
@@ -875,7 +898,7 @@ int main(int argc, char** argv) {
                 const auto init_stats = wasapi_audio.stats();
                 std::cout << "[BootWindow] WASAPI audio activo ("
                           << init_stats.mix_sample_rate << " Hz, "
-                          << init_stats.mix_channels << " ch, ring=400 ms)\n";
+                          << init_stats.mix_channels << " ch, ring=600 ms)\n";
             } else {
                 std::cerr << "[WARN] WASAPI no disponible (continuando silenciado): "
                           << wasapi_audio.last_error() << "\n";
@@ -931,12 +954,28 @@ int main(int argc, char** argv) {
         const bool have_cache_rep = (yotei_guest_range_cache_report(&cache_rep) == YoteiStatus::Ok);
         std::cout << "[BootWindow] Vulkan frames presented: " << swapchain.frames_presented()
                   << " (guest_blits=" << swapchain.guest_blits_presented()
+                  << ", cb0_blits=" << swapchain.cb0_blits_presented()
+                  << ", cb0_surfaces=" << swapchain.cb0_surfaces_cached()
                   << ", pm4_draws_vk=" << swapchain.pm4_draws_executed()
+                  << " [guest=" << swapchain.pm4_guest_draws_executed() << "]"
                   << ", pm4_dispatches_vk=" << swapchain.pm4_dispatches_executed()
+                  << " [guest=" << swapchain.pm4_guest_dispatches_executed() << "]"
+                  << ", guest_pipes=" << lifted_pipeline.guest_gfx_pipelines_compiled()
+                  << "/" << lifted_pipeline.guest_cs_pipelines_compiled()
+                  << " hits=" << lifted_pipeline.guest_pipeline_cache_hits()
                   << ", pm4_desc_binds=" << swapchain.pm4_descriptor_binds()
                   << ", tsharp_uploads=" << swapchain.pm4_tsharp_uploads()
                   << ", tsharp_cache_hits=" << swapchain.pm4_tsharp_cache_hits() << ")"
                   << " | validation_msgs=" << vk.validation_message_count() << "\n";
+        if (!boot_window_smoke_mode && swapchain.cb0_surfaces_cached() > 0) {
+            const std::filesystem::path cap_path = cache_dir / "phase14_cb0_capture.png";
+            std::uint64_t nz_px = 0;
+            std::uint64_t tot_px = 0;
+            if (swapchain.capture_last_cb0_to_png(cap_path.string(), &nz_px, &tot_px)) {
+                std::cout << "[BootWindow] Captura CB0 guardada: " << cap_path.string()
+                          << " (nonzero_pixels=" << nz_px << "/" << tot_px << ")\n";
+            }
+        }
         if (have_pad_rep) {
             std::cout << "[BootWindow] libScePad: reads=" << pad_rep.read_count
                       << " xinput=" << (pad_rep.xinput_connected ? "yes" : "no")

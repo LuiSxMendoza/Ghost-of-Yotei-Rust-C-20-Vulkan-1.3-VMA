@@ -129,21 +129,23 @@ pub const REG_DB_Z_READ_BASE_EXT: u32 = 0xA01A;
 pub const REG_DB_Z_WRITE_BASE_EXT: u32 = 0xA01C;
 pub const REG_VGT_PRIMITIVE_TYPE: u32 = 0xC242;
 
-// Programas de shader en espacio SH (offsets reales AMD RDNA2 / GFX10.3 verificados en
-// `libSceAgc.sprx`; las direcciones de programa estan alineadas a 256 B, `addr >> 8`):
-//   VS: 0x2C08/0x2C09 (off SH 0x008), HS: 0x2C88/0x2C89 (off 0x088),
-//   PS: 0x2CC8/0x2CC9 (off 0x0C8), ES: 0x2D08/0x2D09 (off 0x108),
-//   GS: 0x2D48/0x2D49 (off 0x148), CS: 0x2E0C/0x2E0D (off 0x20C).
-pub const REG_SPI_SHADER_PGM_LO_VS: u32 = 0x2C08;
-pub const REG_SPI_SHADER_PGM_HI_VS: u32 = 0x2C09;
-pub const REG_SPI_SHADER_PGM_LO_HS: u32 = 0x2C88;
-pub const REG_SPI_SHADER_PGM_HI_HS: u32 = 0x2C89;
-pub const REG_SPI_SHADER_PGM_LO_PS: u32 = 0x2CC8;
-pub const REG_SPI_SHADER_PGM_HI_PS: u32 = 0x2CC9;
-pub const REG_SPI_SHADER_PGM_LO_ES: u32 = 0x2D08;
-pub const REG_SPI_SHADER_PGM_HI_ES: u32 = 0x2D09;
-pub const REG_SPI_SHADER_PGM_LO_GS: u32 = 0x2D48;
-pub const REG_SPI_SHADER_PGM_HI_GS: u32 = 0x2D49;
+// Programas de shader en espacio SH (offsets reales AMD RDNA2 / GFX10.3 / PS5 Oberon
+// verificados en `libSceAgc.sprx` y captura binaria Fase 14; alineados a 256 B, `addr >> 8`):
+//   PS (stage=1): 0x2C08/0x2C09 (MMIO 0xB020), VS clasico: 0x2C48/0x2C49 (MMIO 0xB120),
+//   GS/NGG: 0x2C88/0x2C89 (MMIO 0xB220), VS/NGG-ES (stage=2 en PS5): 0x2CC8/0x2CC9 (MMIO 0xB320),
+//   HS: 0x2D08/0x2D09 (MMIO 0xB420), LS: 0x2D48/0x2D49 (MMIO 0xB520), CS: 0x2E0C/0x2E0D.
+pub const REG_SPI_SHADER_PGM_LO_PS: u32 = 0x2C08;
+pub const REG_SPI_SHADER_PGM_HI_PS: u32 = 0x2C09;
+pub const REG_SPI_SHADER_PGM_LO_VS_ALT: u32 = 0x2C48;
+pub const REG_SPI_SHADER_PGM_HI_VS_ALT: u32 = 0x2C49;
+pub const REG_SPI_SHADER_PGM_LO_GS: u32 = 0x2C88;
+pub const REG_SPI_SHADER_PGM_HI_GS: u32 = 0x2C89;
+pub const REG_SPI_SHADER_PGM_LO_VS: u32 = 0x2CC8;
+pub const REG_SPI_SHADER_PGM_HI_VS: u32 = 0x2CC9;
+pub const REG_SPI_SHADER_PGM_LO_HS: u32 = 0x2D08;
+pub const REG_SPI_SHADER_PGM_HI_HS: u32 = 0x2D09;
+pub const REG_SPI_SHADER_PGM_LO_ES: u32 = 0x2CC8;
+pub const REG_SPI_SHADER_PGM_HI_ES: u32 = 0x2CC9;
 pub const REG_SPI_SHADER_PGM_LO_LS: u32 = 0x2D48;
 pub const REG_SPI_SHADER_PGM_HI_LS: u32 = 0x2D49;
 pub const REG_COMPUTE_PGM_LO: u32 = 0x2E0C;
@@ -159,11 +161,12 @@ pub const REG_COMPUTE_NUM_THREAD_Z: u32 = 0x2E09;
 // Registros SPI_SHADER_USER_DATA_* en espacio SH (RDNA2 / GFX10.3 / PS5 Oberon).
 // Cada etapa expone 16 SGPRs de usuario donde libSceAgc coloca punteros a Shader
 // Resource Tables (SRTs) o descriptores inline V#/T#/S#.
-pub const REG_SPI_SHADER_USER_DATA_VS_0: u32 = 0x2C0C;
-pub const REG_SPI_SHADER_USER_DATA_HS_0: u32 = 0x2C8C;
-pub const REG_SPI_SHADER_USER_DATA_PS_0: u32 = 0x2CCC;
-pub const REG_SPI_SHADER_USER_DATA_ES_0: u32 = 0x2D0C;
-pub const REG_SPI_SHADER_USER_DATA_GS_0: u32 = 0x2D4C;
+pub const REG_SPI_SHADER_USER_DATA_PS_0: u32 = 0x2C0C;
+pub const REG_SPI_SHADER_USER_DATA_VS_ALT_0: u32 = 0x2C4C;
+pub const REG_SPI_SHADER_USER_DATA_GS_0: u32 = 0x2C8C;
+pub const REG_SPI_SHADER_USER_DATA_VS_0: u32 = 0x2CCC;
+pub const REG_SPI_SHADER_USER_DATA_ES_0: u32 = 0x2CCC;
+pub const REG_SPI_SHADER_USER_DATA_HS_0: u32 = 0x2D0C;
 pub const REG_COMPUTE_USER_DATA_0: u32 = 0x2E40;
 pub const REG_COMPUTE_USER_DATA_ALT_0: u32 = 0x2E10;
 
@@ -905,7 +908,12 @@ impl Pm4QueueState {
     }
 
     pub fn vs_pgm(&self) -> u64 {
-        self.shader_pgm_addr(REG_SPI_SHADER_PGM_LO_VS, REG_SPI_SHADER_PGM_HI_VS)
+        let ngg_vs = self.shader_pgm_addr(REG_SPI_SHADER_PGM_LO_VS, REG_SPI_SHADER_PGM_HI_VS);
+        if ngg_vs != 0 {
+            ngg_vs
+        } else {
+            self.shader_pgm_addr(REG_SPI_SHADER_PGM_LO_VS_ALT, REG_SPI_SHADER_PGM_HI_VS_ALT)
+        }
     }
 
     pub fn ps_pgm(&self) -> u64 {
@@ -965,7 +973,12 @@ impl Pm4QueueState {
     }
 
     pub fn user_data_vs(&self) -> [u32; USER_DATA_REG_COUNT] {
-        self.read_user_data(REG_SPI_SHADER_USER_DATA_VS_0)
+        let primary = self.read_user_data(REG_SPI_SHADER_USER_DATA_VS_0);
+        if primary.iter().any(|&w| w != 0) {
+            primary
+        } else {
+            self.read_user_data(REG_SPI_SHADER_USER_DATA_VS_ALT_0)
+        }
     }
 
     pub fn user_data_ps(&self) -> [u32; USER_DATA_REG_COUNT] {
@@ -1675,12 +1688,13 @@ impl Pm4Tracker {
             .copied()
             .or_else(|| vs_res.images.first().copied())
             .or_else(|| gs_res.images.first().copied());
-        let primary_vsharp = ps_res
+        // En draws graficos, priorizar V# del Vertex/NGG shader (vertex buffer) sobre PS.
+        let primary_vsharp = vs_res
             .buffers
             .first()
             .copied()
-            .or_else(|| vs_res.buffers.first().copied())
-            .or_else(|| gs_res.buffers.first().copied());
+            .or_else(|| gs_res.buffers.first().copied())
+            .or_else(|| ps_res.buffers.first().copied());
         let primary_ssharp = ps_res
             .samplers
             .first()
@@ -2381,5 +2395,32 @@ mod tests {
         assert_ne!(info.fnv64, 0);
         assert_eq!(out[1], 0x80);
         assert_eq!(out[2], 0xFF);
+    }
+
+    #[test]
+    fn fase14_sh_ps_vs_ngg_registers_are_distinct() {
+        let mut tracker = Pm4Tracker::default();
+        let ps_addr: u64 = 0x0080_003F_9B00;
+        let vs_addr: u64 = 0x0080_0041_6A00;
+        let mut dcb = Vec::new();
+        // SET_SH_REG PS (0x2C08/0x2C0C -> offset 0x0008)
+        dcb.push(pm4_type3(IT_SET_SH_REG, 3));
+        dcb.push(REG_SPI_SHADER_PGM_LO_PS - PM4_SH_REG_BASE);
+        dcb.push((ps_addr >> 8) as u32);
+        dcb.push((ps_addr >> 40) as u32);
+        // SET_SH_REG VS/NGG (0x2CC8/0x2CCC -> offset 0x00C8)
+        dcb.push(pm4_type3(IT_SET_SH_REG, 3));
+        dcb.push(REG_SPI_SHADER_PGM_LO_VS - PM4_SH_REG_BASE);
+        dcb.push((vs_addr >> 8) as u32);
+        dcb.push((vs_addr >> 40) as u32);
+        // DRAW_INDEX_AUTO con 3 vertices
+        dcb.push(pm4_type3(IT_DRAW_INDEX_AUTO, 2));
+        dcb.push(3);
+        dcb.push(0);
+
+        tracker.process_words(&dcb, false, 600, &|a| a == ps_addr || a == vs_addr);
+        assert_eq!(tracker.recent_draws.len(), 1);
+        assert_eq!(tracker.recent_draws[0].ps_pgm, ps_addr);
+        assert_eq!(tracker.recent_draws[0].vs_pgm, vs_addr);
     }
 }

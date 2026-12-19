@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace yotei::audio {
@@ -315,6 +317,7 @@ WasapiAudioStats WasapiAudioOut::stats() const noexcept {
 }
 
 void WasapiAudioOut::playback_thread_proc() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool com_owned = (hr_com == S_OK || hr_com == S_FALSE);
 
@@ -508,10 +511,12 @@ void WasapiAudioOut::playback_thread_proc() {
 
         {
             std::lock_guard<std::mutex> lk(ring_mutex_);
-            // Pre-buffering de ~48 ms al arrancar o tras vaciado para evitar tartamudeo continuo.
+            // Pre-buffering inicial (~64 ms) y re-buffering corto (~21 ms) tras un vaciado.
             if (prebuffering_) {
-                if (ring_count_frames_ >= kPrebufferFrames) {
+                const std::size_t target_prebuf = initial_prebuffer_ ? kPrebufferFrames : kRebufferFrames;
+                if (ring_count_frames_ >= target_prebuf) {
                     prebuffering_ = false;
+                    initial_prebuffer_ = false;
                     need_fade_in_ = true;
                 }
             }
@@ -557,10 +562,8 @@ void WasapiAudioOut::playback_thread_proc() {
 
         if (got_frames == 0 && std::fabs(fade_l) < 1e-5f && std::fabs(fade_r) < 1e-5f) {
             // Silencio limpio sin chasquidos cuando no hay audio en el ring o esta pre-buffereando.
+            // No contamos como underrun las iteraciones mientras se re-acumula el prebuffer.
             render_client->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
-            if (!prebuffering_ && frames_pushed_.load(std::memory_order_relaxed) > 0) {
-                underruns_.fetch_add(1, std::memory_order_relaxed);
-            }
             continue;
         }
 

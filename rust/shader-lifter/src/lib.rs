@@ -261,4 +261,75 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn fase14_real_menu_vs_and_ps_lift_and_validate() {
+        // Bytecode RDNA2 real capturado del menu post-splash:
+        // VS/NGG `0x8000416a00` (MUBUF LoadDwordx3/x2 + Exp Pos(0) + Exp Param(0))
+        let vs_bytes: [u8; 112] = [
+            0x01, 0x00, 0xa0, 0xbf, 0x03, 0xff, 0xeb, 0x93, 0x08, 0x00, 0x08, 0x00, 0x03, 0xff,
+            0x00, 0x87, 0xff, 0x00, 0x00, 0x00, 0x6b, 0x8c, 0x6a, 0x8f, 0x00, 0x6a, 0x7c, 0x88,
+            0x00, 0x00, 0x80, 0xbf, 0x09, 0x00, 0x90, 0xbf, 0xc0, 0x6b, 0xea, 0x81, 0xc1, 0x6a,
+            0xfe, 0x90, 0x41, 0x09, 0x00, 0xf8, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0xea, 0x81,
+            0x0f, 0xff, 0x8c, 0xbf, 0xc1, 0x6a, 0xfe, 0x90, 0x00, 0x20, 0x38, 0xe0, 0x05, 0x00,
+            0x02, 0x80, 0x84, 0x0a, 0x08, 0x4a, 0x00, 0x20, 0x34, 0xe0, 0x04, 0x04, 0x02, 0x80,
+            0x71, 0x3f, 0x8c, 0xbf, 0xcf, 0x08, 0x00, 0xf8, 0x00, 0x01, 0x02, 0x03, 0x70, 0x3f,
+            0x8c, 0xbf, 0x03, 0x02, 0x00, 0xf8, 0x04, 0x05, 0x00, 0x00, 0x00, 0x00, 0x81, 0xbf,
+        ];
+        let vs = lift_rdna2_stage(ShaderStage::Vertex, &vs_bytes).expect("lift real VS");
+        assert!(vs.spirv_words.len() > 20);
+        assert_eq!(vs.spirv_words[0], SPIRV_MAGIC);
+        assert!(vs.stats.unknown_opcodes == 0);
+
+        // PS real `0x80003f9b00` (SMEM + VINTRP + MIMG Sample/SampleLz + CvtPkrtzF16 + Exp Mrt0 compr)
+        let ps_hex = concat!(
+            "0300a0bf0a03fcbe0204a4be0404a6be000310f4000000fa00070cf4400000fa",
+            "ff03eabe0c92163eff03ebbed4f2bb40060484be080486beff0389be1c2e4d3b",
+            "000200f4600000fa7e0480be7e0afebe00000cc8000110c801000dc8010111c8",
+            "7fc08cbf050041d51c067a00080780f003002301060041d51d087a0008019cf0",
+            "05032500713f8cbf6a000e4202bca4bf6a02104202bca4bf6a040c4202bca4bf",
+            "6b000842c1bc813e6b020a42c1bc813e07010e42e280cb4008031042e280cb40",
+            "06051242e280cb406b040c42c1bc813e040108423c99a03d070041d5000fca03",
+            "080041d50111ca03090041d50213ca0305030a423c99a03d06050c423c99a03d",
+            "07550e7e0855107e0955127e703f8cbf030041d5033f8000000f001001110210",
+            "02130e1000090010010b0410070d0210f94e0a7e00062600f94e0c7e02062600",
+            "f94e087e01062600f9000c7c0982860621000010220a0a10220c0c1022080810",
+            "f9040c7c0984860621040410054b0a7e064b0c7e044b087eff020c7c1c2e4d3b",
+            "21020210050041d505472000060041d506472000040041d504472000000001d5",
+            "05010a00020001d506051200040302020007000602070406010702060005005e",
+            "01002fd501e501000004febe0f1c00f800010000000081bf"
+        );
+        let ps_bytes: Vec<u8> = (0..ps_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&ps_hex[i..i + 2], 16).unwrap())
+            .collect();
+        let ps = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift real PS");
+        assert!(ps.spirv_words.len() > 20);
+        assert_eq!(ps.spirv_words[0], SPIRV_MAGIC);
+        assert!(ps.stats.unknown_opcodes == 0);
+
+        // Validar formalmente ambos modulos SPIR-V 1.6 con spirv-val.exe si el SDK esta presente.
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                let tmp_dir = std::env::temp_dir();
+                for (tag, words) in [("vs_real", &vs.spirv_words), ("ps_real", &ps.spirv_words)] {
+                    let spv_path = tmp_dir.join(format!("yotei_p14_{tag}.spv"));
+                    let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    std::fs::write(&spv_path, &raw).expect("write temp spv");
+                    let out = std::process::Command::new(&val_path)
+                        .args(["--target-env", "vulkan1.3"])
+                        .arg(&spv_path)
+                        .output()
+                        .expect("run spirv-val");
+                    let _ = std::fs::remove_file(&spv_path);
+                    assert!(
+                        out.status.success(),
+                        "spirv-val fallo para {tag}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+        }
+    }
 }

@@ -31,6 +31,9 @@ mod spv {
     pub const OP_TYPE_INT: u16 = 21;
     pub const OP_TYPE_FLOAT: u16 = 22;
     pub const OP_TYPE_VECTOR: u16 = 23;
+    pub const OP_TYPE_IMAGE: u16 = 25;
+    pub const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
+    pub const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
     pub const OP_TYPE_STRUCT: u16 = 30;
     pub const OP_TYPE_POINTER: u16 = 32;
     pub const OP_TYPE_FUNCTION: u16 = 33;
@@ -51,6 +54,8 @@ mod spv {
 
     pub const OP_COMPOSITE_CONSTRUCT: u16 = 80;
     pub const OP_COMPOSITE_EXTRACT: u16 = 81;
+    pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+    pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 
     pub const OP_CONVERT_F_TO_U: u16 = 109;
     pub const OP_CONVERT_F_TO_S: u16 = 110;
@@ -107,13 +112,19 @@ mod spv {
     pub const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
     pub const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
+    pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
     pub const STORAGE_INPUT: u32 = 1;
     pub const STORAGE_OUTPUT: u32 = 3;
     pub const STORAGE_PUSH_CONSTANT: u32 = 9;
+    pub const STORAGE_STORAGE_BUFFER: u32 = 12;
 
     pub const DEC_BLOCK: u32 = 2;
+    pub const DEC_ARRAY_STRIDE: u32 = 6;
     pub const DEC_BUILT_IN: u32 = 11;
+    pub const DEC_NON_WRITABLE: u32 = 24;
     pub const DEC_LOCATION: u32 = 30;
+    pub const DEC_BINDING: u32 = 33;
+    pub const DEC_DESCRIPTOR_SET: u32 = 34;
     pub const DEC_OFFSET: u32 = 35;
 
     pub const BUILTIN_POSITION: u32 = 0;
@@ -124,10 +135,16 @@ mod spv {
     pub const GLSL_FABS: u32 = 4;
     pub const GLSL_SIN: u32 = 13;
     pub const GLSL_COS: u32 = 14;
+    pub const GLSL_EXP2: u32 = 29;
+    pub const GLSL_LOG2: u32 = 30;
     pub const GLSL_SQRT: u32 = 31;
     pub const GLSL_FMIN: u32 = 37;
     pub const GLSL_FMAX: u32 = 40;
     pub const GLSL_FMA: u32 = 50;
+
+    pub const DIM_2D: u32 = 1;
+    pub const IMAGE_FORMAT_UNKNOWN: u32 = 0;
+    pub const IMAGE_OPERAND_LOD: u32 = 0x2;
 }
 
 fn push_inst(buf: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
@@ -420,6 +437,73 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     let mut var_push: Option<u32> = None;
     let mut ptr_push_f32_id: Option<u32> = None;
     let mut push_u32_zero: Option<u32> = None;
+    let mut var_ssbo: Option<u32> = None;
+    let mut ptr_ssbo_u32_id: Option<u32> = None;
+    let mut ssbo_u32_zero: Option<u32> = None;
+    let mut var_sampled_image: Option<u32> = None;
+    let mut ty_sampled_image_id: Option<u32> = None;
+    let mut ty_vec2f32_id: Option<u32> = None;
+
+    if ir.uses_ssbo {
+        let arr_u32 = e.alloc_id();
+        push_inst(&mut e.types_consts_vars, spv::OP_TYPE_RUNTIME_ARRAY, &[arr_u32, e.ty_u32]);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[arr_u32, spv::DEC_ARRAY_STRIDE, 4]);
+
+        let st_id = e.alloc_id();
+        push_inst(&mut e.types_consts_vars, spv::OP_TYPE_STRUCT, &[st_id, arr_u32]);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[st_id, spv::DEC_BLOCK]);
+        push_inst(&mut e.annotations, spv::OP_MEMBER_DECORATE, &[st_id, 0, spv::DEC_OFFSET, 0]);
+
+        let ptr_st = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_st, spv::STORAGE_STORAGE_BUFFER, st_id],
+        );
+        let ptr_u32 = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_u32, spv::STORAGE_STORAGE_BUFFER, e.ty_u32],
+        );
+        ptr_ssbo_u32_id = Some(ptr_u32);
+        ssbo_u32_zero = Some(e.get_const_32(ValueType::U32, 0));
+
+        let sv = e.declare_global_var(ptr_st, spv::STORAGE_STORAGE_BUFFER);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_DESCRIPTOR_SET, 0]);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_BINDING, 0]);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_NON_WRITABLE]);
+        var_ssbo = Some(sv);
+        interface_vars.push(sv);
+    }
+
+    if ir.uses_sampled_image {
+        let vec2_id = e.alloc_id();
+        push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2_id, e.ty_f32, 2]);
+        ty_vec2f32_id = Some(vec2_id);
+
+        let img_ty = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_IMAGE,
+            &[img_ty, e.ty_f32, spv::DIM_2D, 0, 0, 0, 1, spv::IMAGE_FORMAT_UNKNOWN],
+        );
+        let si_ty = e.alloc_id();
+        push_inst(&mut e.types_consts_vars, spv::OP_TYPE_SAMPLED_IMAGE, &[si_ty, img_ty]);
+        ty_sampled_image_id = Some(si_ty);
+
+        let ptr_si = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_si, spv::STORAGE_UNIFORM_CONSTANT, si_ty],
+        );
+        let tv = e.declare_global_var(ptr_si, spv::STORAGE_UNIFORM_CONSTANT);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[tv, spv::DEC_DESCRIPTOR_SET, 0]);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[tv, spv::DEC_BINDING, 1]);
+        var_sampled_image = Some(tv);
+        interface_vars.push(tv);
+    }
 
     if ir.uses_push_constants {
         let st_id = e.alloc_id();
@@ -756,6 +840,77 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                     spv::OP_EXT_INST,
                     &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_COS, id_of(a)],
                 );
+            }
+            IrOp::Exp2F32(a) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_EXP2, id_of(a)],
+                );
+            }
+            IrOp::Log2F32(a) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_LOG2, id_of(a)],
+                );
+            }
+            IrOp::SampleTex2DComp { u, v, comp } => {
+                let (Some(tv), Some(si_ty), Some(vec2_ty)) =
+                    (var_sampled_image, ty_sampled_image_id, ty_vec2f32_id)
+                else {
+                    return Err("missing sampled image declaration");
+                };
+                let si_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[si_ty, si_val, tv]);
+                let uv_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[vec2_ty, uv_id, id_of(u), id_of(v)],
+                );
+                let texel_id = e.alloc_id();
+                if ir.stage == ShaderStage::Fragment {
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                        &[e.ty_vec4f32, texel_id, si_val, uv_id],
+                    );
+                } else {
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                        &[e.ty_vec4f32, texel_id, si_val, uv_id, spv::IMAGE_OPERAND_LOD, c_f32_zero],
+                    );
+                }
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_EXTRACT,
+                    &[res_ty, res_id, texel_id, (comp.min(3)) as u32],
+                );
+            }
+            IrOp::LoadSsboU32 { index } => {
+                let (Some(sv), Some(ptr_u32), Some(z_u32)) =
+                    (var_ssbo, ptr_ssbo_u32_id, ssbo_u32_zero)
+                else {
+                    return Err("missing SSBO declaration");
+                };
+                // Acotamos el indice al tamano del SSBO (1024 dwords = 4096 B) con mascara 0x3FF
+                // para evitar accesos fuera de rango en GPU.
+                let mask_id = e.get_const_32(ValueType::U32, 0x3FF);
+                let safe_idx = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_BITWISE_AND,
+                    &[e.ty_u32, safe_idx, id_of(index), mask_id],
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_u32, elem_ptr, sv, z_u32, safe_idx],
+                );
+                push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, res_id, elem_ptr]);
             }
 
             IrOp::AddI32(a, b) | IrOp::AddU32(a, b) => {

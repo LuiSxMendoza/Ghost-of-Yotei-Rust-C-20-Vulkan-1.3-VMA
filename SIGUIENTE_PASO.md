@@ -1,27 +1,25 @@
-# SIGUIENTE_PASO — Fase 14: Audio ATRAC9 Audible (`SceAjmBatchJobControl` PS5) y Composición Real de Shaders en `CB0`
+# SIGUIENTE_PASO — Fase 15: Constantes `SMEM`/SRT Completas para Geometría UI Visible en `CB0`
 
-## Punto de partida exacto (cierre de Fase 13)
+## Punto de partida exacto (cierre de Fase 14)
 
-Al cierre de la Fase 13, `yotei-vk` cuenta con:
+Al cierre de la Fase 14, `yotei-vk` cuenta con:
 
-- **Puente `LibAtrac9` (MIT) y `WasapiAudioOut` estable:** `libatrac9_static` integrado vía `FetchContent` con `Atrac9HostDecoderManager` y hooks FFI `YoteiAjmAt9Hooks` fuera de `Mutex<HleDispatcher>`, mezcla por grano en `AudioOut2State` y ring WASAPI de `400 ms` con pre-buffering de `48 ms` (`underruns` reducidos de `2.192` en 45 s a `324` en 90 s). El audio sale en silencio limpio porque `eboot.bin` pasa `configData` no estándar (`inst=1` con `30 72 c0 fe` y superframes partidos; `inst=2` con `fe 7e 03 f0`, `ch_cfg=7`).
-- **Subida `T#`/`V#` con caché VMA, `GuestRangeCache` y transición post-splash:** `Rdna2ImageDesc::decode_to_rgba8` (Morton 8x8 + FNV-64), `tsharp_uploads=831` (`cache_hits=67`), `GuestRangeCache hits=2.440.006` en 90 s Release, y liberación automática del último frame negro de `v_splash_america.bsf` tras `flush > 0`.
-- **Entrada `libScePad` activa:** `PadSharedState` + `PadInputPoller` (XInput/Steam Input + teclado Win32) con `reads=382` en 90 s Release.
-- **Pruebas y validación:** `848` NIDs / `771` handlers, `66/66` tests Rust, y puertas Debug con `validation_msgs=0` y `0` fallbacks.
+- **Audio ATRAC9 real, limpio y continuo en WASAPI:** soporte completo de cabecera extendida PS5 `0x30` (12 ch con `mono_handles` y salto de relleno `0x01`), remapeo seguro `ch_cfg=7 -> 1`, acumulador `RunSplit` (`pending_in` 64 KiB), decodificación real de `SceAudioOut2DataFormat` (`0x880`/`0x800` = 8 ch Float32, `0x100` = 1 ch Float32), colchón de 12 granos en `AudioOut2Context::consumed_grains` y ring WASAPI de 600 ms (`kPrebufferFrames=3072`, `kRebufferFrames=1024`, `THREAD_PRIORITY_HIGHEST`). En Release 120 s: `AudioOut2 nonzero=3.067`, `peak=0.533`, `drops=0`, `at9_sf_ok=4.333`.
+- **Shaders RDNA2 invitados compilados y ejecutados en Vulkan 1.3 sobre `CB0`:** registros SH `PS` (`0x2C08`) y `VS/NGG` (`0x2CC8`) corregidos, `rust/shader-lifter` ampliado (`MUBUF`/`MIMG`/`VINTRP`/`EXP compr`/`NonWritable` SSBO) y validado con `spirv-val.exe`, `VkLiftedPipeline` con caché de pipelines invitados (`guest_pipes=1/4`) y `Cb0Surface` con blit `[LIVE-CB0]` (`cb0_blits=14.109`, `pm4_draws_vk=533 [guest=533]`, `pm4_dispatches_vk=1.298 [guest=1.298]`, `validation_msgs=0`).
+- **Pruebas y validación:** `70/70` tests Rust, 4 puertas Debug en verde con `validation_msgs=0` y Release 120 s limpio con `libScePad reads=534` tras `load_menu_catalog.log`.
 
-## Pasos concretos de Fase 14
+## Pasos concretos de Fase 15
 
-1. **Desbloquear audio ATRAC9 audible real en `libSceAjm`:**
-   - Desensamblar en solo lectura las llamadas de `eboot.bin` a `sceAjmBatchJobControl` (`0x35010b`) y `sceAjmDecAt9ParseConfigData` para determinar el offset/layout exacto de `ucConfigData[4]` en `pInput` (16 B) y el significado de `ch_cfg=7` / `inst=1` (12 ch) en PS5 SDK 9.04.
-   - Añadir búfer de acumulación por instancia en `AjmInstance`/`Atrac9HostDecoderManager` para reensamblar superframes partidos entre llamadas `sceAjmBatchJobRunSplit` y verificar PCM audible limpio (`nonzero > 0`, `peak > 0.001`, `rms > 0.0001`) en WASAPI.
-2. **Renderizado real de composición UI/menú sobre `CB0` en Vulkan 1.3 (`[LIVE]`):**
-   - Auditar y levantar los shaders reales capturados en los draws de composición post-splash (`VS=0x80003f9b00`, `PS=0x8000416a00`, `CS=0x80003afe00`) ampliando los opcodes RDNA2 soportados en `rust/shader-lifter/`.
-   - Ejecutar esos pipelines sobre un render target `CB0` en Vulkan 1.3 enlazando las texturas `T#` (`fmt=0x32` y formatos reales del motor) y buffers `V#` decodificados para mostrar la pantalla de menú real en lugar del fallback `[CLEAR]`.
-3. **Verificar interacción de menú con `libScePad`:**
-   - Comprobar navegación/confirmación con mando XInput (Steam Input) o teclado Win32 sobre las pantallas iniciales tras el splash.
+1. **Pasar constantes `SMEM` (>16 B) y SRT reales de PS/VS al SSBO de Vulkan 1.3:**
+   - Leer en `pm4.rs` el bloque de constantes de la SRT apuntada por `s0..s1` del PS (`0x80003f9b00` carga `s12..s35` mediante `s_load_dwordx16`/`x8` a offsets `0`/`64`/`96`) y subirlo a un binding dedicado o región conocida del SSBO.
+   - Actualizar `DecodedKind::Smem` en `rust/shader-lifter/src/ir.rs` para leer offsets `>= 16 B` desde ese buffer de constantes en lugar de emitir `0.0`, preservando las constantes sRGB y de transformación del PS.
+2. **Completar el enlazado del vertex buffer `V#` y topología de draws NGG/UI:**
+   - Inspeccionar los `V#` de `vs_res`/`gs_res` y `count` en los draws post-splash (`0x8000416a00` y `0x8000410c00`) para garantizar coordenadas de vértice en NDC válidas y geometría visible no uniforme en `phase14_cb0_capture.png` (pasando a `phase15_cb0_capture.png`).
+   - Reproducir el secuencia completa de draws por frame en `CB0` (sin limpiar `CB0` con `LOAD_OP_CLEAR` en cada draw individual cuando un mismo frame acumula múltiples draws).
+3. **Pulido residual de audio (`inst=2`) e interacción `libScePad`:**
+   - Revisar los superframes no silenciosos de `inst=2` (`fe 7e 03 f0`) que aún devuelven `ERR_UNPACK_*` en `LibAtrac9` y verificar respuesta visual del menú al pulsar `Cross`/`Enter` vía `libScePad`.
 
-## Criterios de salida de Fase 14
+## Criterios de salida de Fase 15
 
-- Audio ATRAC9 audible limpio verificado en `AudioOut2` + WASAPI (`nonzero > 0`, `peak > 0.001`, `rms > 0.0001`, sin estática ni bloqueos en `ScreamWorker1/2`).
-- Primeros píxeles reales de UI/menú post-splash en `[LIVE]` desde shaders levantados sobre `CB0`, manteniendo `validation_msgs=0`, `fallos=0` y `fallbacks=0`.
-- `cargo test --workspace` y puertas Debug en verde, informe `docs/phase14_*.md` y actualización append-only de `BLOQUEOS_SUPERADOS.md`.
+- Captura PNG de `CB0` post-splash con geometría/UI no uniforme real (`extrema` distintos por canal y contenido visible de menú/composición).
+- Mantenimiento estricto de audio ATRAC9 limpio sin regresiones, `validation_msgs=0`, `fallos=0`, `fallbacks=0` y `cargo test --workspace` + 4 puertas Debug + Release 120 s en verde.

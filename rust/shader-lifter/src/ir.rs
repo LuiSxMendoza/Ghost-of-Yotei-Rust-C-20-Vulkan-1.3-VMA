@@ -11,8 +11,8 @@
 //! - Exportaciones (`exp pos0`, `exp param0`, `exp mrt0`) hacia las salidas SPIR-V.
 
 use crate::rdna2_decode::{
-    DecodedKind, DecodedProgram, ExportTarget, Sgpr, Sop1Op, Sop2Op, SopcOp, SopkOp, SoppOp,
-    SrcOperand, Vgpr, Vop1Op, Vop2Op, Vop3Op, VopcOp,
+    DecodedKind, DecodedProgram, ExportTarget, MimgOp, MubufOp, Sgpr, Sop1Op, Sop2Op, SopcOp,
+    SopkOp, SoppOp, SrcOperand, Vgpr, VintrpOp, Vop1Op, Vop2Op, Vop3Op, VopcOp,
 };
 
 /// Etapa del pipeline gráfico o compute asociada al shader.
@@ -101,6 +101,13 @@ pub enum IrOp {
     SqrtF32(ValueId),
     SinF32(ValueId),
     CosF32(ValueId),
+    Exp2F32(ValueId),
+    Log2F32(ValueId),
+
+    /// Muestreo de textura 2D en Set 0 binding 1 (`T#`/`S#`), devolviendo el componente `0..3`.
+    SampleTex2DComp { u: ValueId, v: ValueId, comp: u8 },
+    /// Lectura de un dword `u32` desde el SSBO `V#` en Set 0 binding 0.
+    LoadSsboU32 { index: ValueId },
 
     AddI32(ValueId, ValueId),
     SubI32(ValueId, ValueId),
@@ -166,6 +173,8 @@ pub struct IrModule {
     pub uses_push_constants: bool,
     pub uses_vertex_index: bool,
     pub uses_global_invocation_id: bool,
+    pub uses_sampled_image: bool,
+    pub uses_ssbo: bool,
     pub used_frag_params: Vec<u8>,
     pub stats: IrStats,
 }
@@ -175,11 +184,16 @@ struct LowerCtx {
     exports: Vec<IrExport>,
     sgpr: [Option<ValueId>; 106],
     vgpr: [Option<ValueId>; 256],
+    /// Rastrea pares `(lo_f32, hi_f32)` escritos por `v_cvt_pkrtz_f16_f32` para
+    /// reconstruir los 4 canales RGBA al encontrar `exp mrt0 compr=true`.
+    packed_f16: [Option<(ValueId, ValueId)>; 256],
     scc: Option<ValueId>,
     vcc: Option<ValueId>,
     uses_push_constants: bool,
     uses_vertex_index: bool,
     uses_global_invocation_id: bool,
+    uses_sampled_image: bool,
+    uses_ssbo: bool,
     used_frag_params: Vec<u8>,
 }
 
@@ -190,11 +204,14 @@ impl LowerCtx {
             exports: Vec::new(),
             sgpr: [None; 106],
             vgpr: [None; 256],
+            packed_f16: [None; 256],
             scc: None,
             vcc: None,
             uses_push_constants: false,
             uses_vertex_index: false,
             uses_global_invocation_id: false,
+            uses_sampled_image: false,
+            uses_ssbo: false,
             used_frag_params: Vec::new(),
         };
 
@@ -391,6 +408,7 @@ impl LowerCtx {
 
     fn write_vgpr(&mut self, v: Vgpr, val: ValueId) {
         self.vgpr[v as usize] = Some(val);
+        self.packed_f16[v as usize] = None;
     }
 }
 
@@ -414,15 +432,32 @@ pub fn lower_decoded_to_ir(
             },
 
             DecodedKind::Sop1 { op, sdst, ssrc0 } => {
-                let v = match op {
-                    Sop1Op::MovB32 => ctx.read_src(*ssrc0, ValueType::U32),
+                match op {
+                    Sop1Op::MovB32 => {
+                        let v = ctx.read_src(*ssrc0, ValueType::U32);
+                        ctx.write_sgpr(*sdst, v);
+                    }
+                    Sop1Op::MovB64 => {
+                        let lo = ctx.read_src(*ssrc0, ValueType::U32);
+                        ctx.write_sgpr(*sdst, lo);
+                        if let SrcOperand::Sgpr(s) = *ssrc0 {
+                            let hi = ctx.read_sgpr(s.saturating_add(1), ValueType::U32);
+                            ctx.write_sgpr(sdst.saturating_add(1), hi);
+                        }
+                    }
                     Sop1Op::NotB32 => {
                         let a = ctx.read_src(*ssrc0, ValueType::U32);
-                        ctx.emit(ValueType::U32, IrOp::BitNot(a))
+                        let v = ctx.emit(ValueType::U32, IrOp::BitNot(a));
+                        ctx.write_sgpr(*sdst, v);
                     }
-                    Sop1Op::Other(_) => ctx.read_src(*ssrc0, ValueType::U32),
-                };
-                ctx.write_sgpr(*sdst, v);
+                    Sop1Op::WqmB64 => {
+                        // Whole Quad Mode (mascara de ejecucion): no-op en modelo logico SPIR-V.
+                    }
+                    Sop1Op::Other(_) => {
+                        let v = ctx.read_src(*ssrc0, ValueType::U32);
+                        ctx.write_sgpr(*sdst, v);
+                    }
+                }
             }
 
             DecodedKind::Sop2 {
@@ -636,6 +671,16 @@ pub fn lower_decoded_to_ir(
                     let v = ctx.emit(ValueType::I32, IrOp::CvtI32F32(a));
                     ctx.write_vgpr(*vdst, v);
                 }
+                Vop1Op::ExpF32 => {
+                    let a = ctx.read_src(*src0, ValueType::F32);
+                    let v = ctx.emit(ValueType::F32, IrOp::Exp2F32(a));
+                    ctx.write_vgpr(*vdst, v);
+                }
+                Vop1Op::LogF32 => {
+                    let a = ctx.read_src(*src0, ValueType::F32);
+                    let v = ctx.emit(ValueType::F32, IrOp::Log2F32(a));
+                    ctx.write_vgpr(*vdst, v);
+                }
                 Vop1Op::RcpF32 => {
                     let a = ctx.read_src(*src0, ValueType::F32);
                     let v = ctx.emit(ValueType::F32, IrOp::RcpF32(a));
@@ -664,6 +709,7 @@ pub fn lower_decoded_to_ir(
                 vdst,
                 src0,
                 vsrc1,
+                literal,
             } => {
                 let out = match op {
                     Vop2Op::CndmaskB32 => {
@@ -719,6 +765,27 @@ pub fn lower_decoded_to_ir(
                         let b = ctx.read_vgpr(*vsrc1, ValueType::F32);
                         let acc = ctx.read_vgpr(*vdst, ValueType::F32);
                         ctx.emit(ValueType::F32, IrOp::FmaF32(a, b, acc))
+                    }
+                    Vop2Op::FmamkF32 => {
+                        // v_fmamk_f32 vdst, src0, K, vsrc1 => src0 * K + vsrc1
+                        let a = ctx.read_src(*src0, ValueType::F32);
+                        let k = ctx.emit(ValueType::F32, IrOp::ConstF32(literal.unwrap_or(0)));
+                        let c = ctx.read_vgpr(*vsrc1, ValueType::F32);
+                        ctx.emit(ValueType::F32, IrOp::FmaF32(a, k, c))
+                    }
+                    Vop2Op::FmaakF32 => {
+                        // v_fmaak_f32 vdst, src0, vsrc1, K => src0 * vsrc1 + K
+                        let a = ctx.read_src(*src0, ValueType::F32);
+                        let b = ctx.read_vgpr(*vsrc1, ValueType::F32);
+                        let k = ctx.emit(ValueType::F32, IrOp::ConstF32(literal.unwrap_or(0)));
+                        ctx.emit(ValueType::F32, IrOp::FmaF32(a, b, k))
+                    }
+                    Vop2Op::CvtPkrtzF16F32 => {
+                        let lo = ctx.read_src(*src0, ValueType::F32);
+                        let hi = ctx.read_vgpr(*vsrc1, ValueType::F32);
+                        ctx.write_vgpr(*vdst, lo);
+                        ctx.packed_f16[*vdst as usize] = Some((lo, hi));
+                        continue;
                     }
                     Vop2Op::LshrrevB32 => {
                         // En RDNA2 v_lshrrev_b32: vdst = vsrc1 >> (src0 & 31)
@@ -867,6 +934,20 @@ pub fn lower_decoded_to_ir(
                         let b = read_f32_mod(*src1, 1);
                         ctx.emit(ValueType::F32, IrOp::MaxF32(a, b))
                     }
+                    Vop3Op::Min3F32 => {
+                        let a = read_f32_mod(*src0, 0);
+                        let b = read_f32_mod(*src1, 1);
+                        let c = read_f32_mod(*src2, 2);
+                        let ab = ctx.emit(ValueType::F32, IrOp::MinF32(a, b));
+                        ctx.emit(ValueType::F32, IrOp::MinF32(ab, c))
+                    }
+                    Vop3Op::Max3F32 => {
+                        let a = read_f32_mod(*src0, 0);
+                        let b = read_f32_mod(*src1, 1);
+                        let c = read_f32_mod(*src2, 2);
+                        let ab = ctx.emit(ValueType::F32, IrOp::MaxF32(a, b));
+                        ctx.emit(ValueType::F32, IrOp::MaxF32(ab, c))
+                    }
                     Vop3Op::CndmaskB32 => {
                         let on_false = ctx.read_src(*src0, ValueType::F32);
                         let on_true = ctx.read_src(*src1, ValueType::F32);
@@ -881,14 +962,163 @@ pub fn lower_decoded_to_ir(
                         )
                     }
                     Vop3Op::MovB32 => read_f32_mod(*src0, 0),
+                    Vop3Op::CvtPkrtzF16F32 => {
+                        let lo = read_f32_mod(*src0, 0);
+                        let hi = read_f32_mod(*src1, 1);
+                        ctx.write_vgpr(*vdst, lo);
+                        ctx.packed_f16[*vdst as usize] = Some((lo, hi));
+                        continue;
+                    }
+                    Vop3Op::MadU32 => {
+                        let a = ctx.read_src(*src0, ValueType::U32);
+                        let b = ctx.read_src(*src1, ValueType::U32);
+                        let c = ctx.read_src(*src2, ValueType::U32);
+                        let p = ctx.emit(ValueType::U32, IrOp::MulI32(a, b));
+                        ctx.emit(ValueType::U32, IrOp::AddU32(p, c))
+                    }
+                    Vop3Op::LshlAddU32 => {
+                        let a = ctx.read_src(*src0, ValueType::U32);
+                        let sh = ctx.read_src(*src1, ValueType::U32);
+                        let c = ctx.read_src(*src2, ValueType::U32);
+                        let shifted = ctx.emit(ValueType::U32, IrOp::Shl(a, sh));
+                        ctx.emit(ValueType::U32, IrOp::AddU32(shifted, c))
+                    }
+                    Vop3Op::AddLshlU32 => {
+                        let a = ctx.read_src(*src0, ValueType::U32);
+                        let b = ctx.read_src(*src1, ValueType::U32);
+                        let sh = ctx.read_src(*src2, ValueType::U32);
+                        let sum = ctx.emit(ValueType::U32, IrOp::AddU32(a, b));
+                        ctx.emit(ValueType::U32, IrOp::Shl(sum, sh))
+                    }
+                    Vop3Op::LshlOrB32 => {
+                        let a = ctx.read_src(*src0, ValueType::U32);
+                        let sh = ctx.read_src(*src1, ValueType::U32);
+                        let c = ctx.read_src(*src2, ValueType::U32);
+                        let shifted = ctx.emit(ValueType::U32, IrOp::Shl(a, sh));
+                        ctx.emit(ValueType::U32, IrOp::BitOr(shifted, c))
+                    }
+                    Vop3Op::AndOrB32 => {
+                        let a = ctx.read_src(*src0, ValueType::U32);
+                        let b = ctx.read_src(*src1, ValueType::U32);
+                        let c = ctx.read_src(*src2, ValueType::U32);
+                        let anded = ctx.emit(ValueType::U32, IrOp::BitAnd(a, b));
+                        ctx.emit(ValueType::U32, IrOp::BitOr(anded, c))
+                    }
+                    Vop3Op::Or3B32 => {
+                        let a = ctx.read_src(*src0, ValueType::U32);
+                        let b = ctx.read_src(*src1, ValueType::U32);
+                        let c = ctx.read_src(*src2, ValueType::U32);
+                        let ab = ctx.emit(ValueType::U32, IrOp::BitOr(a, b));
+                        ctx.emit(ValueType::U32, IrOp::BitOr(ab, c))
+                    }
                     Vop3Op::Other(_) => continue,
                 };
                 ctx.write_vgpr(*vdst, out);
             }
 
+            DecodedKind::Vintrp {
+                op,
+                vdst,
+                attr,
+                attr_chan,
+                ..
+            } => {
+                // En Pixel Shader, `v_interp_p1/p2/mov_f32` interpola `Location(attr).attr_chan`.
+                if stage == ShaderStage::Fragment {
+                    if !ctx.used_frag_params.contains(attr) {
+                        ctx.used_frag_params.push(*attr);
+                    }
+                    let val = ctx.emit(
+                        ValueType::F32,
+                        IrOp::LoadInput(InputSemantic::FragParam {
+                            index: *attr,
+                            component: (*attr_chan).min(3),
+                        }),
+                    );
+                    // `p1` prepara el interpolador y `p2`/`mov` completan el valor final.
+                    match op {
+                        VintrpOp::P1F32 | VintrpOp::P2F32 | VintrpOp::MovF32 => {
+                            ctx.write_vgpr(*vdst, val);
+                        }
+                        VintrpOp::Other(_) => {}
+                    }
+                }
+            }
+
+            DecodedKind::Mimg {
+                op,
+                dmask,
+                vdata,
+                vaddr,
+                ..
+            } => {
+                // Muestreo/carga de textura 2D en Set 0 binding 1 (`T#` + `S#`).
+                if matches!(op, MimgOp::Sample | MimgOp::SampleLz | MimgOp::Load) {
+                    ctx.uses_sampled_image = true;
+                    let u = ctx.read_vgpr(*vaddr, ValueType::F32);
+                    let v = ctx.read_vgpr(vaddr.saturating_add(1), ValueType::F32);
+                    let mask = if *dmask == 0 { 0xFu8 } else { *dmask };
+                    let mut dst_reg = *vdata;
+                    for comp in 0..4u8 {
+                        if ((mask >> comp) & 1) != 0 {
+                            let sampled = ctx.emit(
+                                ValueType::F32,
+                                IrOp::SampleTex2DComp { u, v, comp },
+                            );
+                            ctx.write_vgpr(dst_reg, sampled);
+                            dst_reg = dst_reg.saturating_add(1);
+                        }
+                    }
+                }
+            }
+
+            DecodedKind::Mubuf {
+                op,
+                vdata,
+                vaddr,
+                offset,
+                ..
+            } => {
+                // Lectura de buffer `V#` desde Set 0 binding 0 (SSBO u32[]).
+                let dword_count: u8 = match op {
+                    MubufOp::LoadDword => 1,
+                    MubufOp::LoadDwordx2 => 2,
+                    MubufOp::LoadDwordx3 => 3,
+                    MubufOp::LoadDwordx4 => 4,
+                    _ => 0,
+                };
+                if dword_count > 0 {
+                    ctx.uses_ssbo = true;
+                    // En shaders NGG/VS de PS5, `vaddr` puede llegar pre-poblado por hardware
+                    // (p. ej. `v5` en `0x8000416a00` con stride de 6 dwords: pos.xyz + pad + uv).
+                    // Si ese VGPR no fue escrito en el cuerpo del shader, lo enlazamos a `VertexIndex * 6`.
+                    let base_idx = if stage == ShaderStage::Vertex
+                        && ctx.vgpr[*vaddr as usize].is_none()
+                    {
+                        let vid = ctx.read_vgpr(0, ValueType::U32);
+                        let stride_dw = ctx.emit(ValueType::U32, IrOp::ConstU32(6));
+                        let scaled = ctx.emit(ValueType::U32, IrOp::MulI32(vid, stride_dw));
+                        ctx.write_vgpr(*vaddr, scaled);
+                        scaled
+                    } else {
+                        ctx.read_vgpr(*vaddr, ValueType::U32)
+                    };
+                    // Saltar la cabecera `Rdna2DescriptorMetadataBlock` (64 B = 16 dwords) del SSBO.
+                    let off_dw = 16u32.saturating_add((*offset as u32) / 4);
+                    for i in 0..dword_count {
+                        let add_k = ctx.emit(ValueType::U32, IrOp::ConstU32(off_dw + i as u32));
+                        let idx = ctx.emit(ValueType::U32, IrOp::AddU32(base_idx, add_k));
+                        let loaded = ctx.emit(ValueType::U32, IrOp::LoadSsboU32 { index: idx });
+                        let as_f32 = ctx.coerce(loaded, ValueType::F32);
+                        ctx.write_vgpr(vdata.saturating_add(i), as_f32);
+                    }
+                }
+            }
+
             DecodedKind::Exp {
                 target,
                 en_mask,
+                compr,
                 vsrcs,
                 ..
             } => {
@@ -899,9 +1129,35 @@ pub fn lower_decoded_to_ir(
                     _ => continue,
                 };
                 let mut components = [None; 4];
-                for c in 0..4 {
-                    if ((*en_mask >> c) & 1) != 0 {
-                        components[c] = Some(ctx.read_vgpr(vsrcs[c], ValueType::F32));
+                if *compr {
+                    // En RDNA2 `exp compr=1`, vsrcs[0] porta (R,G) en f16x2 y vsrcs[1] porta (B,A).
+                    if let Some((r, g)) = ctx.packed_f16[vsrcs[0] as usize] {
+                        components[0] = Some(r);
+                        components[1] = Some(g);
+                    } else {
+                        components[0] = Some(ctx.read_vgpr(vsrcs[0], ValueType::F32));
+                    }
+                    if let Some((b, a)) = ctx.packed_f16[vsrcs[1] as usize] {
+                        components[2] = Some(b);
+                        components[3] = Some(a);
+                    } else {
+                        components[2] = Some(ctx.read_vgpr(vsrcs[1], ValueType::F32));
+                    }
+                } else {
+                    for c in 0..4 {
+                        if ((*en_mask >> c) & 1) != 0 {
+                            // En `exp pos0`, si la componente W (`c == 3`) referencia un VGPR no escrito
+                            // (p. ej. tras `buffer_load_dwordx3` en `v0..v2`), usar `1.0` para evitar
+                            // descartar todos los triangulos por `gl_Position.w == 0.0`.
+                            if ir_target == ExportTargetIr::Position
+                                && c == 3
+                                && ctx.vgpr[vsrcs[3] as usize].is_none()
+                            {
+                                components[3] = Some(ctx.emit(ValueType::F32, IrOp::ConstF32(1.0f32.to_bits())));
+                            } else {
+                                components[c] = Some(ctx.read_vgpr(vsrcs[c], ValueType::F32));
+                            }
+                        }
                     }
                 }
                 ctx.exports.push(IrExport {
@@ -934,6 +1190,8 @@ pub fn lower_decoded_to_ir(
         uses_push_constants: ctx.uses_push_constants,
         uses_vertex_index: ctx.uses_vertex_index,
         uses_global_invocation_id: ctx.uses_global_invocation_id,
+        uses_sampled_image: ctx.uses_sampled_image,
+        uses_ssbo: ctx.uses_ssbo,
         used_frag_params: ctx.used_frag_params,
         stats,
     })

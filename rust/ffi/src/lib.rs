@@ -2688,6 +2688,15 @@ pub unsafe extern "C" fn yotei_runtime_audit_captured_shaders(
                     rep.exp_count = rep.exp_count.saturating_add(1);
                     rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);
                 }
+                DecodedKind::Vintrp { .. } => {
+                    rep.vintrp_count = rep.vintrp_count.saturating_add(1);
+                    rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);
+                }
+                DecodedKind::Mimg { .. } | DecodedKind::Mubuf { .. } => {
+                    rep.mem_vbuf_mimg_ds_flat_count =
+                        rep.mem_vbuf_mimg_ds_flat_count.saturating_add(1);
+                    rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);
+                }
                 DecodedKind::Unknown { family, .. } => match family {
                     InstFamily::Mubuf
                     | InstFamily::Mtbuf
@@ -2704,10 +2713,10 @@ pub unsafe extern "C" fn yotei_runtime_audit_captured_shaders(
                 },
             }
         }
-        // Mapeo aproximado de `m_stage` AGC a `ShaderStage` (PS suele ser 2, CS 0 o 6, VS 1/3).
+        // Mapeo real de `m_stage` AGC PS5 (verificado en Fase 14): 1 = PS, 2 = VS/NGG, 0 = CS.
         let stage = match sh.stage {
-            2 => ShaderStage::Fragment,
-            1 | 3 | 4 | 5 => ShaderStage::Vertex,
+            1 => ShaderStage::Fragment,
+            2 | 3 | 4 | 5 => ShaderStage::Vertex,
             _ => ShaderStage::Compute,
         };
         if lift_rdna2_stage(stage, bytes).is_ok() {
@@ -3247,6 +3256,83 @@ pub unsafe extern "C" fn yotei_lift_shader_stage(
     }
 
     let input = std::slice::from_raw_parts(isa_bytes, isa_len);
+    match lift_rdna2_stage(stage.into(), input) {
+        Ok(lifted) => {
+            if !out_stats.is_null() {
+                *out_stats = YoteiLiftStats {
+                    total_instructions: lifted.stats.total_instructions,
+                    decoded_instructions: lifted.stats.decoded_instructions,
+                    unknown_opcodes: lifted.stats.unknown_opcodes,
+                    export_count: lifted.stats.export_count,
+                    ir_ops: lifted.stats.ir_ops,
+                    uses_push_constants: lifted.stats.uses_push_constants,
+                    shader_key: lifted.shader_key,
+                };
+            }
+            let mut words = lifted.spirv_words;
+            let word_count = words.len();
+            let word_capacity = words.capacity();
+            let ptr = words.as_mut_ptr();
+            std::mem::forget(words);
+            out.words = ptr;
+            out.word_count = word_count;
+            out.word_capacity = word_capacity;
+            YoteiStatus::Ok
+        }
+        Err(_) => YoteiStatus::LiftFailed,
+    }
+}
+
+/// Fase 14: levanta un shader RDNA2 invitado real desde su direccion virtual (`guest_addr`)
+/// a un modulo SPIR-V 1.6 listo para compilar en Vulkan 1.3.
+///
+/// Busca primero el tamano exacto en `AgcState::shader_catalog` (copiando solo el tamano
+/// bajo `Mutex<HleDispatcher>` y soltando el lock antes de leer memoria o levantar).
+///
+/// # Safety
+/// `runtime` y `out_blob` deben ser punteros validos; `out_stats` puede ser nulo.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_lift_guest_shader(
+    runtime: *mut YoteiRuntime,
+    guest_addr: u64,
+    stage: YoteiShaderStage,
+    out_blob: *mut YoteiSpirvBlob,
+    out_stats: *mut YoteiLiftStats,
+) -> YoteiStatus {
+    if runtime.is_null() || out_blob.is_null() || guest_addr < 0x10000 {
+        return YoteiStatus::InvalidArg;
+    }
+    let out = &mut *out_blob;
+    out.words = ptr::null_mut();
+    out.word_count = 0;
+    out.word_capacity = 0;
+    if !out_stats.is_null() {
+        *out_stats = YoteiLiftStats::default();
+    }
+
+    let runtime = &*runtime;
+    // Consultar tamano conocido en el catalogo AGC y soltar el lock inmediatamente (BLK-015).
+    let catalog_size: usize = {
+        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        disp.state
+            .agc
+            .shader_catalog
+            .iter()
+            .find(|s| s.code_ptr == guest_addr)
+            .map(|s| s.code_size as usize)
+            .unwrap_or(4096)
+    };
+    let max_len = catalog_size.clamp(64, 16384) & !3;
+    // Determinar rango legible seguro (en pasos descendentes si la pagina termina antes).
+    let mut readable_len = max_len;
+    while readable_len >= 64 && !ensure_guest_range_readable(guest_addr, readable_len) {
+        readable_len = (readable_len / 2) & !3;
+    }
+    if readable_len < 64 || !ensure_guest_range_readable(guest_addr, readable_len) {
+        return YoteiStatus::NotFound;
+    }
+
+    let input = std::slice::from_raw_parts(guest_addr as usize as *const u8, readable_len);
     match lift_rdna2_stage(stage.into(), input) {
         Ok(lifted) => {
             if !out_stats.is_null() {

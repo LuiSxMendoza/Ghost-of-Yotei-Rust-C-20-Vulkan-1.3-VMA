@@ -1,24 +1,15 @@
-# SESION_ACTUAL — Punto de partida Fase 14
+# SESION_ACTUAL — Inicio de Fase 15 (tras cierre limpio de Fase 14)
 
-> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 26`.
+> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 27`.
 
-## Propósito
+## Punto de partida
 
-Iniciar **Fase 14**: desbloquear audio ATRAC9 audible real en `libSceAjm`/`WasapiAudioOut` (resolviendo `configData` PS5 / `ch_cfg=7` y reensamblado de superframes partidos en `sceAjmBatchJobControl`) y levantar/ejecutar shaders reales de composición (`VS=0x80003f9b00`, `PS=0x8000416a00`, `CS=0x80003afe00`) sobre `CB0` en Vulkan 1.3 para renderizar la UI/menú post-splash en `[LIVE]`.
+- **Fase 14 completada localmente** (base `pre-v0.14`, pendiente de aprobación explícita para corte `pre-v0.15` y push según `AGENTS.md` §5).
+- **Audio ATRAC9 + WASAPI resuelto y validado por el usuario:** cabecera extendida PS5 `0x30` (12 ch `mono_handles` + salto de relleno `0x01`), `ch_cfg=7 -> 1`, acumulador `RunSplit` (`pending_in` 64 KiB), `SceAudioOut2DataFormat` SDK 9.04 (`0x880`/`0x800`/`0x100`), colchón de 12 granos y ring WASAPI 600 ms (`rebuffer=21 ms`, `THREAD_PRIORITY_HIGHEST`). En Release 120 s: `AudioOut2 nonzero=3.067`, `peak=0.533`, `drops=0`, `at9_sf_ok=4.333`.
+- **Shaders RDNA2 invitados y GPU Surface Cache `CB0` operativos:** registros SH `PS`/`VS` corregidos, `shader-lifter` ampliado y validado con `spirv-val.exe` (`0x8000416a00` VS + `0x80003f9b00` PS), `VkLiftedPipeline` (`guest_pipes=1/4`) y `Cb0Surface` (`cb0_blits=14.109`, `pm4_draws_vk=533 [guest=533]`, `pm4_dispatches_vk=1.298 [guest=1.298]`, `validation_msgs=0`).
+- **Pruebas en verde:** `cargo test --workspace` (`70/70`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` y Release 120 s (`BOOT WINDOW OK`, `libScePad reads=534`).
 
-## Mapa de fases
+## Pendiente para Fase 15
 
-- **Completadas:** Fases `0` a `13` (`pre-v0.01`..`pre-v0.14` publicadas en GitHub).
-- **Siguiente:** **Fase 14** (ver `SIGUIENTE_PASO.md`).
-
-## Estado vigente al inicio de Fase 14
-
-- **HLE y tests:** `848` NIDs / `771` handlers, **`66/66` tests Rust** en verde, `0` fallbacks.
-- **Puertas Debug:** `SMOKE TEST OK`, `--boot-window-smoke` (`validation_msgs=0`) y `--boot-probe --lle-libc --threads` en verde.
-- **Release 120 s (`--boot-window`):** `15.154.232` despachos, `flips=554`, `1.262.572` PM4 (`DRAWS=14.751`, `DISPATCHES=84.835`), `frames_decoded=582/582` (`v_splash_america.bsf`), `18.281` frames Vulkan (`tsharp_uploads=1.276`), `GuestRangeCache hits=3.575.383`, `libScePad reads=555`, `AudioOut2 nonzero=0` (silencio limpio sin estática, `WASAPI underruns=481`), transición post-splash al triángulo `[CLEAR]` verificada.
-
-## Pendiente inmediato (Fase 14)
-
-1. Inspeccionar en solo lectura las llamadas de `eboot.bin` a `sceAjmBatchJobControl` y `sceAjmDecAt9ParseConfigData` para decodificar `ch_cfg=7` y reensamblar superframes partidos -> audio audible real en WASAPI.
-2. Levantar y ejecutar los shaders de composición post-splash sobre `CB0` en Vulkan 1.3 para mostrar los primeros píxeles reales del menú (`load_menu_catalog.log`).
-3. Probar navegación del menú con `libScePad` (XInput/Steam Input o teclado Win32).
+1. Subir y enlazar el bloque de constantes `SMEM` (>16 B) de la SRT del PS/VS (`s12..s35` en `0x80003f9b00`) y acumular múltiples draws por frame sobre `CB0` sin `LOAD_OP_CLEAR` intermedio para obtener geometría/UI no uniforme visible.
+2. Reducir los `at9_sf_fail` residuales en `inst=2` (`fe 7e 03 f0`) y probar navegación de menú con `libScePad`.

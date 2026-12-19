@@ -42,6 +42,9 @@
 | [BLK-032](#blk-032) | 2026-12-18 | PM4 Descriptores RDNA2 (`pm4.rs`) + `libSceAudioOut2` (`audio_out2.rs`) | Overhead de `VirtualQuery` por descriptor en `decode_user_data_resources` y captura PCM vacía (`blocks=0`) en `sceAudioOut2ContextPush`/`PortSetAttributes` | (Fase 12) |
 | [BLK-033](#blk-033) | 2026-12-18 | `libSceAjm` (`LibAtrac9`) + `WasapiAudioOut` | Estática fuerte (`peak=1.0`) por parser aproximado, `ChannelConfigIndex=7` OOB en `LibAtrac9`, atasco en `frame 13` al devolver `(0, 0)` y `2.192` underruns WASAPI | (Fase 13) |
 | [BLK-034](#blk-034) | 2026-12-18 | Puente visual `--boot-window` (`cpp/main.cpp`) + `libSceVideodec2` | Último frame negro de `v_splash_america.bsf` retenido indefinidamente tras `flush > 0`, bloqueando la transición post-splash `[LIVE-T#]`/`[CLEAR]` | (Fase 13) |
+| [BLK-035](#blk-035) | 2026-12-19 | `libSceAjm` (`LibAtrac9`) + `libSceAudioOut2` | Audio ATRAC9 silencioso o con aliasing 4x por cabecera PS5 `0x30` (12 ch), relleno `0x01`, `ch_cfg=7`, `RunSplit` partido y `SceAudioOut2DataFormat` (`0x880`/`0x800`) | (Fase 14) |
+| [BLK-036](#blk-036) | 2026-12-19 | `WasapiAudioOut` + `libSceAudioOut2` | Micro-cortes audibles en WASAPI por re-prebuffering largo (80 ms) y falta de colchón en `AudioOut2Context::consumed_grains` | (Fase 14) |
+| [BLK-037](#blk-037) | 2026-12-19 | PM4 RDNA2 + `shader-lifter` + Vulkan 1.3 `CB0` | Intercambio de registros SH `PS` (`0x2C08`) vs `VS/NGG` (`0x2CC8`), opcodes RDNA2 reales (`MUBUF`/`MIMG`/`VINTRP`/`EXP compr`) y ejecución de pipelines invitados sobre `CB0` | (Fase 14) |
 
 ---
 
@@ -454,3 +457,39 @@
 - **Solución:** añadido seguimiento temporal `last_video_frame_tick_ms` en `cpp/main.cpp`; cuando `vd2.flush_calls > 0` y transcurren `>= 1.5 s` sin nuevos cuadros, se desactiva `has_valid_video_rgba` para ceder el paso a `[LIVE-T#]`/`[CLEAR]`.
 - **Archivos afectados:** `cpp/main.cpp`.
 - **Verificación:** compilación Debug/Release limpia, `--boot-window-smoke` (`validation_msgs=0`) y transición verificada al finalizar el vídeo del splash en `--boot-window`.
+
+### [BLK-035] Audio ATRAC9 silencioso o con aliasing 4x por layout PS5 `0x30` / `ch_cfg=7` y `SceAudioOut2DataFormat`
+
+- **ID:** `BLK-035`
+- **Fecha:** 2026-12-19
+- **Categoría:** `libSceAjm` (`LibAtrac9`) + `libSceAudioOut2`
+- **Commit:** (Fase 14)
+- **Síntoma:** (1) `inst=1` (`30 72 c0 fe`, 12 ch) e `inst=2` (`fe 7e 03 f0`, `ch_cfg=7`) fallaban al decodificar o emitían silencio parcial cuando `RunSplit` entregaba superframes partidos o bytes de relleno `0x01`; (2) al salir audio real por `AudioOut2`, se percibía interferencia/aliasing severo (*zero-stuffing* 4x) al leer bloques de 8192 B (8 ch Float32) como estéreo.
+- **Causa raíz:** (1) falta de decodificador multicanal con `Atrac9Handle` independiente por canal (`mono_handles`) para la cabecera PS5 `0x30`, corrupción de `BandParams` al pasar relleno `0x01` a `Decode` en `f > 0`, ausencia de remapeo seguro de `ch_cfg=7` a `ch_cfg=1` y falta de acumulador `pending_in` en `RunSplit`; (2) `decode_audio_out2_format` no contemplaba los formatos PS5 SDK 9.04 (`0x880`/`0x800` = 8 ch Float32, `0x100` = 1 ch Float32) y `PortSetAttributes` aceptaba punteros indirectos de 8 B fuera de `attr_id == 0`.
+- **Solución:** añadido soporte completo `0x30` + `mono_handles` + salto de `0x01` previo a `Decode` + remapeo `ch_cfg=7 -> 1` y detector de silencio PS5 en `cpp/audio/atrac9_host_decoder.{hpp,cpp}` y `rust/hle/src/atrac9.rs`; acumulador `pending_in` (64 KiB) en `rust/hle/src/ajm.rs`; decodificación real de `SceAudioOut2DataFormat` y restricción `attr_id == 0` en `rust/hle/src/audio_out2.rs`.
+- **Archivos afectados:** `cpp/audio/atrac9_host_decoder.{hpp,cpp}`, `rust/hle/src/atrac9.rs`, `rust/hle/src/ajm.rs`, `rust/hle/src/audio_out2.rs`.
+- **Verificación:** `inst=1` decodifica 48/48 bloques (`pos=3072/3072`), volcado PCM limpio (`jumps@256=0`, `zero_runs=0`, `adj_corr_L=0.9904`, `adj_corr_R=0.9937`), Release 120 s con `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.333` y confirmación auditiva directa del usuario.
+
+### [BLK-036] Micro-cortes audibles en `WasapiAudioOut` por re-prebuffering largo y pacing de granos
+
+- **ID:** `BLK-036`
+- **Fecha:** 2026-12-19
+- **Categoría:** `WasapiAudioOut` + `libSceAudioOut2`
+- **Commit:** (Fase 14)
+- **Síntoma:** tras lograr audio ATRAC9 limpio, el usuario percibía micro-trabas de milésimas de segundo durante la reproducción en tiempo real.
+- **Causa raíz:** tras cada vaciado momentáneo, `WasapiAudioOut` pausaba la salida esperando rellenar 80 ms completos (`kPrebufferFrames=3840`) y `AudioOut2Context::consumed_grains()` solo adelantaba 1 grano (5.3 ms), dejando sin colchón a `NCA::PumpThread` frente al jitter de compilación/planificación.
+- **Solución:** separado el pre-buffering inicial (`kPrebufferFrames=3072`, 64 ms) del re-buffering corto tras vaciado (`kRebufferFrames=1024`, 21 ms) en `cpp/audio/wasapi_audio_out.{hpp,cpp}`, elevada la prioridad del hilo de reproducción a `THREAD_PRIORITY_HIGHEST`, y aplicado un colchón de 12 granos (~64 ms) en `AudioOut2Context::consumed_grains()` una vez activo (`advances > 0`) preservando `1` al crearse.
+- **Archivos afectados:** `cpp/audio/wasapi_audio_out.{hpp,cpp}`, `rust/hle/src/audio_out2.rs`.
+- **Verificación:** compilación Release + `cargo test --workspace` (`70/70`) y confirmación del usuario (*"Chuladaaaa, audio perfecto!"*).
+
+### [BLK-037] Intercambio SH `PS`/`VS` en PM4, opcodes RDNA2 reales y ejecución de pipelines invitados sobre `CB0`
+
+- **ID:** `BLK-037`
+- **Fecha:** 2026-12-19
+- **Categoría:** PM4 RDNA2 + `shader-lifter` + Vulkan 1.3 `CB0`
+- **Commit:** (Fase 14)
+- **Síntoma:** `pm4.rs` intercambiaba las direcciones de shader `PS` y `VS/NGG`, los shaders reales post-splash (`0x8000416a00` VS y `0x80003f9b00` PS) contenían `MUBUF`/`MIMG`/`VINTRP`/`EXP compr` sin soporte completo en `shader-lifter`, y los draws PM4 no ejecutaban pipelines invitados sobre un render target `CB0` dedicado.
+- **Causa raíz:** registros SH invertidos (`0x2C08` vs `0x2CC8`), falta de lowering IR/SPIR-V para muestreo/SSBO/interpolación y `Pos(0).w`, y ausencia de caché de pipelines invitados y `Cb0Surface` en `VkLiftedPipeline`/`VkSwapchain`.
+- **Solución:** corregidos los registros SH `PS` (`0x2C08`/`0x2C0C`) y `VS/NGG` (`0x2CC8`/`0x2CCC`) más prioridad `vs_res` para `primary_vsharp` en `rust/hle/src/pm4.rs` y `rust/hle/src/agc.rs`; ampliado `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit}.rs` con validación `spirv-val.exe`; añadidos `yotei_runtime_lift_guest_shader`, `VkLiftedPipeline::get_or_compile_guest_{graphics,compute}` y `Cb0Surface` + `capture_last_cb0_to_png` en `cpp/gpu-vk/` y `cpp/main.cpp`.
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/agc.rs`, `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- **Verificación:** `spirv-val.exe --target-env vulkan1.3` valida `0x8000416a00` (VS) y `0x80003f9b00` (PS) en `cargo test --workspace` (`70/70`); Release 120 s ejecuta `pm4_draws_vk=533 [guest=533]`, `pm4_dispatches_vk=1.298 [guest=1.298]`, `guest_pipes=1/4`, `cb0_blits=14.109` con `validation_msgs=0`.

@@ -61,9 +61,42 @@ pub struct At9Config {
 }
 
 impl At9Config {
-    /// Parsea los 4 bytes de configuracion ATRAC9 aceptando tanto big-endian (`cfg[0] == 0xFE`)
-    /// como little-endian (`cfg[3] == 0xFE`, usado por algunos buffers de SCREAM en PS5).
+    /// Parsea los 4 bytes de configuracion ATRAC9 aceptando:
+    /// - Formato estandar Sony big-endian (`cfg[0] == 0xFE`).
+    /// - Formato extendido multicanal / Ambisonics PS5 (`cfg[0] == 0x30`, usado en
+    ///   streams de 4/12/36 canales como `30 70 c0 be`, `30 72 c0 fe`, `30 78 c0 fe`).
+    /// - Formato estandar little-endian (`cfg[3] == 0xFE` cuando `cfg[0] != 0x30`).
     pub fn from_config_bytes(cfg: [u8; 4]) -> Option<Self> {
+        // Cabecera extendida PS5 (`0x30`): byte1[7:4] = sr_idx, byte1[3:0] = (ch/4)-1,
+        // byte3 = 0xFE (256 B/sf/canal, 4 frames/sf) o 0xBE (192 B/sf/canal, 4 frames/sf).
+        if cfg[0] == 0x30 {
+            let sr_idx = ((cfg[1] >> 4) & 0x0F) as usize;
+            let ch_groups = ((cfg[1] & 0x0F) as u32) + 1;
+            let channels = (ch_groups * 4).clamp(1, 36);
+            let sample_rate = AT9_SAMPLE_RATES[sr_idx];
+            let frame_samples = match sr_idx {
+                0..=7 => 256,
+                8..=11 => 512,
+                _ => 1024,
+            };
+            let frames_in_superframe = 4usize;
+            let bytes_per_ch_frame = if cfg[3] == 0xBE { 48usize } else { 64usize };
+            let frame_bytes = (channels as usize).saturating_mul(bytes_per_ch_frame).max(32);
+            return Some(Self {
+                raw_be: cfg,
+                sample_rate_index: sr_idx as u8,
+                channel_config_index: 7,
+                channels,
+                sample_rate,
+                frame_samples,
+                frame_bytes,
+                frames_in_superframe,
+                superframe_samples: frame_samples * frames_in_superframe,
+                superframe_bytes: frame_bytes * frames_in_superframe,
+                high_sample_rate: sr_idx >= 8,
+            });
+        }
+
         let be = if cfg[0] == 0xFE {
             cfg
         } else if cfg[3] == 0xFE {
@@ -639,5 +672,28 @@ mod tests {
         assert_eq!(consumed, 512);
         assert_eq!(samples, 1024);
         assert!(pcm.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn fase14_parse_ps5_extended_0x30_and_ch_cfg_7() {
+        // Cabecera extendida PS5 12 canales (`30 72 c0 fe`): 48 kHz, 4 frames/sf, 3072 B/sf.
+        let cfg12 = At9Config::from_config_bytes([0x30, 0x72, 0xC0, 0xFE]).expect("config 0x30 12ch");
+        assert_eq!(cfg12.channels, 12);
+        assert_eq!(cfg12.sample_rate, 48_000);
+        assert_eq!(cfg12.frames_in_superframe, 4);
+        assert_eq!(cfg12.superframe_samples, 1024);
+        assert_eq!(cfg12.superframe_bytes, 3072);
+
+        // Cabecera extendida PS5 4 canales compacta (`30 70 c0 be`): 48 B/ch/frame -> 768 B/sf.
+        let cfg4 = At9Config::from_config_bytes([0x30, 0x70, 0xC0, 0xBE]).expect("config 0x30 4ch");
+        assert_eq!(cfg4.channels, 4);
+        assert_eq!(cfg4.sample_rate, 48_000);
+        assert_eq!(cfg4.superframe_bytes, 768);
+
+        // `fe 7e 03 f0`: ch_cfg=7 (dual-mono 2ch, 48 kHz, 32 B/frame, 128 B/sf).
+        let cfg7 = At9Config::from_config_bytes([0xFE, 0x7E, 0x03, 0xF0]).expect("config ch_cfg=7");
+        assert_eq!(cfg7.channel_config_index, 7);
+        assert_eq!(cfg7.channels, 2);
+        assert_eq!(cfg7.superframe_bytes, 128);
     }
 }

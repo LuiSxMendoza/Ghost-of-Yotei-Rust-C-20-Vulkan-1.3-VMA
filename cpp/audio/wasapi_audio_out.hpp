@@ -81,10 +81,12 @@ private:
     void playback_thread_proc();
 
     // Ring buffer circular acotado de muestras estereo float32 intercaladas (L, R).
-    // Fase 13: ampliado a ~400 ms a 48 kHz (19200 frames estereo = ~153 KiB) con
-    // pre-buffering de 48 ms (2304 frames) y re-prebuffering suave tras underruns.
-    static constexpr std::size_t kRingCapacityFrames = 19200;
-    static constexpr std::size_t kPrebufferFrames = 2304;
+    // Fase 14: capacidad de ~600 ms a 48 kHz (28800 frames estereo) con pre-buffering inicial
+    // de 64 ms (3072 frames) y re-buffering suave de 21 ms (1024 frames) tras un vaciado
+    // para evitar pausas perceptibles y absorber jitter de arranque/compilacion.
+    static constexpr std::size_t kRingCapacityFrames = 28800;
+    static constexpr std::size_t kPrebufferFrames = 3072;
+    static constexpr std::size_t kRebufferFrames = 1024;
 
     mutable std::mutex ring_mutex_;
     std::vector<float> ring_stereo_;
@@ -92,6 +94,7 @@ private:
     std::size_t ring_write_frame_ = 0;
     std::size_t ring_count_frames_ = 0;
     bool prebuffering_ = true;
+    bool initial_prebuffer_ = true;
     bool need_fade_in_ = true;
     float last_out_l_ = 0.0f;
     float last_out_r_ = 0.0f;

@@ -416,11 +416,11 @@ fn relocate_agc_shader_in_place(header_ptr: u64, code_ptr: u64) -> Option<(u8, u
             {
                 let expected_lo_pair: Option<(u32, u32)> = match stage {
                     0 => Some((0x2E0C, 0x020C)), // CS: COMPUTE_PGM_LO
-                    1 => Some((0x2C08, 0x0008)), // VS: SPI_SHADER_PGM_LO_VS
-                    2 => Some((0x2CC8, 0x00C8)), // PS: SPI_SHADER_PGM_LO_PS
-                    3 => Some((0x2D48, 0x0148)), // GS: SPI_SHADER_PGM_LO_GS
-                    6 => Some((0x2C88, 0x0088)), // HS: SPI_SHADER_PGM_LO_HS
-                    7 => Some((0x2D08, 0x0108)), // ES/LS: SPI_SHADER_PGM_LO_ES
+                    1 => Some((0x2C08, 0x0008)), // PS: SPI_SHADER_PGM_LO_PS (MMIO 0xB020)
+                    2 => Some((0x2CC8, 0x00C8)), // VS/NGG: SPI_SHADER_PGM_LO_ES/VS (MMIO 0xB320)
+                    3 => Some((0x2D48, 0x0148)), // LS: SPI_SHADER_PGM_LO_LS (MMIO 0xB520)
+                    6 => Some((0x2C88, 0x0088)), // GS: SPI_SHADER_PGM_LO_GS (MMIO 0xB220)
+                    7 => Some((0x2D08, 0x0108)), // HS: SPI_SHADER_PGM_LO_HS (MMIO 0xB420)
                     _ => None,
                 };
                 let pgm_lo_val = (code_ptr >> 8) as u32;

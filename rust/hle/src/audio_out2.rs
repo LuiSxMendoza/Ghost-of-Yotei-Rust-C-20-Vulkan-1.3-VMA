@@ -424,13 +424,15 @@ impl Default for AudioOut2Context {
 
 impl AudioOut2Context {
     /// Granos consumidos por el reloj hardware de 48 kHz (256 muestras = 5.333 ms/grano).
-    /// Devuelve al menos `1` para arrancar el bombeo inicial de `NCA::PumpThread`.
+    /// Devuelve `1` al crearse (`advances == 0`) para arrancar `NCA::PumpThread`, y una vez
+    /// activo aplica un colchon de 12 granos (~64 ms) para absorber jitter en WASAPI.
     pub fn consumed_grains(&self) -> u32 {
         let sr = u64::from(self.sample_rate.max(8_000));
         let grain = u64::from(self.grain_samples.max(64));
         let elapsed_us = self.created_at.elapsed().as_micros() as u64;
         let grains = (elapsed_us.saturating_mul(sr)) / (1_000_000u64.saturating_mul(grain));
-        grains.saturating_add(1).min(u64::from(u32::MAX)) as u32
+        let lead = if self.advances > 0 { 12u64 } else { 1u64 };
+        grains.saturating_add(lead).min(u64::from(u32::MAX)) as u32
     }
 }
 
@@ -452,9 +454,16 @@ pub struct AudioOut2Port {
 }
 
 /// Deduce `(channels, is_float32)` a partir de `SceAudioOut2DataFormat` (SDK PS5).
-/// 0 = S16_MONO, 1 = S16_STEREO, 2 = S16_8CH, 3 = FLOAT_MONO, 4 = FLOAT_STEREO, 5 = FLOAT_8CH,
-/// 6 = S16_8CH_STD, 7 = FLOAT_8CH_STD, 8 = FLOAT_7_1_4 (12ch).
+/// Soporta tanto el enumerado compacto (`0..=8`) como la codificacion real de PS5 SDK 9.04:
+/// - `0x100` = FLOAT_MONO (1 ch), `0x200` = FLOAT_STEREO (2 ch),
+/// - `0x800` = FLOAT_8CH (8 ch), `0x880` = FLOAT_8CH_STD (8 ch),
+/// - `0xC00` = FLOAT_7_1_4 (12 ch), y variantes S16 (`(fmt & 0x1) != 0`).
 pub fn decode_audio_out2_format(fmt: u32) -> (u32, bool) {
+    if fmt >= 0x100 {
+        let ch = ((fmt >> 8) & 0x1F).clamp(1, 16);
+        let is_float32 = (fmt & 0x1) == 0;
+        return (ch, is_float32);
+    }
     match fmt {
         0 => (1, false),
         1 => (2, false),
@@ -750,19 +759,24 @@ fn hle_audio2_port_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 
     let mut channels = 2u32;
     let mut is_float32 = true;
+    let mut sample_rate = 48_000u32;
     let mut grain_samples = 256u32;
     if param_ptr >= 0x10000 && ensure_guest_range_readable(param_ptr, 16) {
         unsafe {
             let p = param_ptr as usize as *const u32;
             let data_fmt = std::ptr::read_unaligned(p.add(1));
-            let grain = std::ptr::read_unaligned(p.add(2));
-            if data_fmt <= 8 {
+            let w2 = std::ptr::read_unaligned(p.add(2));
+            if data_fmt <= 8 || (data_fmt >= 0x100 && data_fmt <= 0x10FF) {
                 let (ch, f32_flag) = decode_audio_out2_format(data_fmt);
                 channels = ch;
                 is_float32 = f32_flag;
             }
-            if (64..=4096).contains(&grain) {
-                grain_samples = grain;
+            // En PS5 SDK 9.04 `w[2]` es `sampleRate` (p. ej. 48000 = 0xBB80); en tests/layouts
+            // compactos antiguos puede venir `grainSamples` (64..=4096).
+            if (8_000..=192_000).contains(&w2) {
+                sample_rate = w2;
+            } else if (64..=4096).contains(&w2) {
+                grain_samples = w2;
             }
         }
     }
@@ -774,7 +788,7 @@ fn hle_audio2_port_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             handle,
             context_or_user: owner,
             channels,
-            sample_rate: 48_000,
+            sample_rate,
             is_float32,
             grain_samples,
             volume: 1.0,
@@ -862,7 +876,7 @@ fn hle_audio2_port_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> 
         let mut pcm_src: Option<(u64, usize)> = None;
         if val_ptr >= 0x10000 && val_size >= 256 && (val_size as usize) <= AUDIO2_MAX_PUSH_BYTES {
             pcm_src = Some((val_ptr, val_size as usize));
-        } else if val_ptr >= 0x10000 && val_size == 8 && ensure_guest_range_readable(val_ptr, 8) {
+        } else if attr_id == 0 && val_ptr >= 0x10000 && val_size == 8 && ensure_guest_range_readable(val_ptr, 8) {
             let inner_ptr = unsafe { std::ptr::read_unaligned(val_ptr as usize as *const u64) };
             if inner_ptr >= 0x10000 && inner_ptr < 0x0000_8000_0000_0000 && grain_bytes >= 64 {
                 pcm_src = Some((inner_ptr, grain_bytes));
@@ -1107,5 +1121,16 @@ mod tests {
         assert_eq!(tel.last_sample_rate, 48_000);
         assert_eq!(tel.last_channels, 2);
         assert!(tel.last_is_float32);
+    }
+
+    #[test]
+    fn fase14_decode_audio_out2_ps5_sdk904_formats() {
+        assert_eq!(decode_audio_out2_format(0x100), (1, true));
+        assert_eq!(decode_audio_out2_format(0x200), (2, true));
+        assert_eq!(decode_audio_out2_format(0x800), (8, true));
+        assert_eq!(decode_audio_out2_format(0x880), (8, true));
+        assert_eq!(decode_audio_out2_format(0xC00), (12, true));
+        assert_eq!(decode_audio_out2_format(0x201), (2, false));
+        assert_eq!(decode_audio_out2_format(0x801), (8, false));
     }
 }

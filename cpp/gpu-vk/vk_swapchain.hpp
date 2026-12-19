@@ -20,6 +20,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace yotei::gpu {
@@ -69,6 +70,14 @@ struct GuestFramePresentData {
     /// Fase 13: carga util real del buffer V# (hasta 4032 B) para el SSBO Set 0 binding 0.
     const std::uint8_t* pm4_vsharp_bytes = nullptr;
     std::size_t pm4_vsharp_bytes_len = 0;
+    /// Fase 14: pipelines RDNA2 invitados compilados desde `eboot.bin` y superficie CB0.
+    VkPipeline pm4_guest_gfx_pipeline = VK_NULL_HANDLE;
+    VkPipeline pm4_guest_cs_pipeline = VK_NULL_HANDLE;
+    std::uint64_t pm4_cb0_addr = 0;
+    std::uint32_t pm4_cb0_width = 0;
+    std::uint32_t pm4_cb0_height = 0;
+    /// Fase 14: promover la superficie CB0 renderizada al swapchain cuando no hay video/FB.
+    bool present_cb0_surface = false;
 };
 
 class VkSwapchain {
@@ -117,6 +126,15 @@ public:
     [[nodiscard]] std::uint64_t pm4_descriptor_binds() const noexcept { return pm4_descriptor_bind_counter_; }
     [[nodiscard]] std::uint64_t pm4_tsharp_uploads() const noexcept { return pm4_tsharp_upload_counter_; }
     [[nodiscard]] std::uint64_t pm4_tsharp_cache_hits() const noexcept { return pm4_tsharp_cache_hit_counter_; }
+    [[nodiscard]] std::uint64_t pm4_guest_draws_executed() const noexcept { return pm4_guest_draw_counter_; }
+    [[nodiscard]] std::uint64_t pm4_guest_dispatches_executed() const noexcept { return pm4_guest_dispatch_counter_; }
+    [[nodiscard]] std::uint64_t cb0_surfaces_cached() const noexcept { return static_cast<std::uint64_t>(cb0_surface_cache_.size()); }
+    [[nodiscard]] std::uint64_t cb0_blits_presented() const noexcept { return cb0_blit_counter_; }
+    /// Fase 14: captura la ultima superficie CB0 renderizada en un PNG RGBA8 y reporta
+    /// estadisticas de pixeles no nulos (`out_nonzero_pixels`, `out_total_pixels`).
+    bool capture_last_cb0_to_png(const std::string& png_path,
+                                 std::uint64_t* out_nonzero_pixels = nullptr,
+                                 std::uint64_t* out_total_pixels = nullptr);
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
 private:
@@ -140,6 +158,18 @@ private:
     /// Fase 12: inicializa bajo demanda el descriptor pool/sets y recursos VMA (SSBO V# + textura T# + sampler S#).
     bool ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout);
     void destroy_rdna2_descriptors() noexcept;
+
+    /// Fase 14: GPU Surface Cache (`guest_va -> VkImage/VkImageView`) para render targets CB0.
+    struct Cb0Surface {
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation alloc = nullptr;
+        VkImageView view = VK_NULL_HANDLE;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    };
+    Cb0Surface* ensure_cb0_surface(std::uint64_t guest_va, std::uint32_t width, std::uint32_t height);
+    void destroy_cb0_surfaces() noexcept;
 
     const VkContext* ctx_ = nullptr;
     VkSwapchainConfig config_{};
@@ -196,6 +226,11 @@ private:
     std::uint64_t pm4_descriptor_bind_counter_ = 0;
     std::uint64_t pm4_tsharp_upload_counter_ = 0;
     std::uint64_t pm4_tsharp_cache_hit_counter_ = 0;
+    std::uint64_t pm4_guest_draw_counter_ = 0;
+    std::uint64_t pm4_guest_dispatch_counter_ = 0;
+    std::uint64_t cb0_blit_counter_ = 0;
+    std::unordered_map<std::uint64_t, Cb0Surface> cb0_surface_cache_;
+    std::uint64_t last_cb0_rendered_va_ = 0;
     bool supports_transfer_dst_ = false;
     bool needs_recreate_ = false;
     std::string last_error_;
