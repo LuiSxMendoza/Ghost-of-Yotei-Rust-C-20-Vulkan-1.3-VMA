@@ -2,6 +2,27 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.15] - 2026-12-19
+
+Decimoquinto corte: **audio ATRAC9 real, limpio y continuo en WASAPI (`drops=0`, `peak=0.533`, `AudioOut2 nonzero=3.067`)**, **lifting RDNA2 -> SPIR-V 1.6 validado formalmente con `spirv-val.exe` sobre los shaders reales `VS=0x8000416a00` y `PS=0x80003f9b00`**, **caché de pipelines invitados (`VkLiftedPipeline`) y GPU Surface Cache `CB0` (`Cb0Surface`, `cb0_blits=14.109`, `pm4_draws_vk=533 [guest=533]`, `validation_msgs=0`)** y **`70/70` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks).
+
+### Audio ATRAC9 audible real y eliminación de micro-cortes WASAPI (`cpp/audio/`, `rust/hle/src/{ajm,atrac9,audio_out2}.rs`)
+
+- Soporte completo en `Atrac9HostDecoderManager` y `atrac9.rs` para cabecera extendida PS5 `0x30` (`30 72 c0 fe`, 12 canales en `multi_mono_mode` con `Atrac9Handle` independiente por canal y salto de relleno `0x01` previo a `Decode` en `f > 0`, logrando 48/48 bloques por superframe), remapeo seguro `ch_cfg=7 -> 1` evitando OOB en `ChannelConfigs[6]`, y detección rápida del patrón de silencio PS5 (`08 00 00 00 00 01 55 00`) (`BLK-035`).
+- Añadido acumulador `RunSplit` (`pending_in` de 64 KiB) en `rust/hle/src/ajm.rs` fuera de `Mutex<HleDispatcher>` y corregida la decodificación de `SceAudioOut2DataFormat` PS5 SDK 9.04 (`0x880`/`0x800` = 8 ch Float32, `0x100` = 1 ch Float32) junto con restricción `attr_id == 0` en `sceAudioOut2PortSetAttributes`, eliminando el *zero-stuffing* 4x (`BLK-035`).
+- Eliminados los micro-cortes audibles en `WasapiAudioOut`: ring de `600 ms` (`28.800` frames), pre-buffering inicial de `64 ms` (`3.072`), re-buffering suave de `21 ms` (`1.024`), prioridad `THREAD_PRIORITY_HIGHEST` en el hilo de reproducción y colchón de 12 granos en `AudioOut2Context::consumed_grains` (`BLK-036`).
+
+### Shaders RDNA2 reales y GPU Surface Cache `CB0` (`rust/hle/src/{pm4,agc}.rs`, `rust/shader-lifter/`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/`, `cpp/main.cpp`)
+
+- Corregido el intercambio de registros SH `PS` (`0x2C08`/`0x2C0C`) vs `VS/NGG` (`0x2CC8`/`0x2CCC`) y priorizado `vs_res`/`gs_res` para `primary_vsharp` en `pm4.rs`/`agc.rs` (`BLK-037`).
+- Ampliado `rust/shader-lifter` (`MUBUF` sobre SSBO `NonWritable` saltando cabecera de 64 B, `MIMG` `Sample`/`SampleLz`/`Load`, `VINTRP`, `EXP compr` `f16x2`, `Pos(0).w=1.0`, `SDWA`/`DPP`) con validación `spirv-val.exe --target-env vulkan1.3` sobre los binarios RDNA2 reales `0x8000416a00` (VS) y `0x80003f9b00` (PS).
+- Añadidos `yotei_runtime_lift_guest_shader`, compilación y caché de pipelines gráficos/compute invitados (`VkLiftedPipeline::get_or_compile_guest_{graphics,compute}`) y `Cb0Surface` + blit `[LIVE-CB0]` + `capture_last_cb0_to_png` en `VkSwapchain`.
+
+### Bloqueos superados, documentación y verificación (`docs/phase14_atrac9_real_audio_and_live_menu_shaders_report.md`)
+
+- **Bloqueos superados:** `BLK-035`, `BLK-036` y `BLK-037` en `BLOQUEOS_SUPERADOS.md`.
+- **Verificación:** `70/70` tests Rust (incl. `spirv-val.exe`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`17.239` frames Vulkan, `cb0_blits=14.109`, `pm4_draws_vk=533 [guest=533]`, `pm4_dispatches_vk=1.298 [guest=1.298]`, `guest_pipes=1/4`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `drops=0`, `at9_sf_ok=4.333`, `libScePad reads=534`).
+
 ## [pre-v0.14] - 2026-12-18
 
 Decimocuarto corte: **integración de `LibAtrac9` (MIT) fuera de lock en `libSceAjm`**, **mezcla por grano en `AudioOut2` y ring WASAPI de 400 ms con pre-buffering de 48 ms**, **`GuestRangeCache` (`>3.5M` hits en 120 s Release)**, **detiling Morton 8x8 + subida VMA con caché de `T#`/`V#` y transición post-splash automática**, y **entrada `libScePad` con XInput/Steam Input + teclado Win32** (`848` NIDs / `771` handlers, `66/66` tests Rust, `validation_msgs=0`).
