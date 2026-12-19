@@ -2,6 +2,28 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.13] - 2026-12-18
+
+Decimotercer corte: **salida de audio nativa Windows WASAPI** conectada a `libSceAudioOut2` fuera de lock, **decodificación y enlazado en Vulkan 1.3 de descriptores RDNA2 (`V#`/`T#`/`S#` y SRTs)** con `validation_msgs=0`, **soporte de compilación `--release` aislado** (`build-release/`) y **cruce completo de `/app0/movies/cutscene/v_splash_america.bsf` (582 cuadros)** abriendo los primeros recursos post-splash/UI (`/app0/cache_ps5/load_menu_catalog.log` y `/app0/sounds/scream/_streams/music/silence_5sec.at9`).
+
+### Audio nativo WASAPI y puente `libSceAudioOut2` / `libSceAjm` (`cpp/audio/wasapi_audio_out.{hpp,cpp}`, `rust/hle/src/{audio_out2,ajm,sync}.rs`, `cpp/main.cpp`)
+
+- Implementado sink nativo `WasapiAudioOut` (`AUDCLNT_SHAREMODE_SHARED`, `ole32`, sin dependencias externas): ring buffer estéreo `float32` de `7.200` frames (~150 ms a 48 kHz), downmix ITU-R (1..16 ch), remuestreo lineal, rampa anti-clic de 32 muestras en underruns, hilo dedicado anti-UAF y bandera `--mute` (activo en `--boot-window`, silenciado en `--boot-probe` y `--boot-window-smoke`).
+- Ampliado `libSceAudioOut2` con captura PCM en `sceAudioOut2PortSetAttributes` (atributos directos e indirectos 8/16 B), `sceAudioOut2ContextAdvance` (`SceAudioOut2Data` 16 B) y `sceAudioOut2ContextPush`, reenviado fuera de `Mutex<HleDispatcher>` mediante `PendingBlockingOp::AudioOut2Push` (`BLK-015`) con telemetría de bloques/frames/pico/RMS (`48000Hz/2ch/f32`, `2048 B`).
+- Verificado el flujo extremo a extremo en `--boot-window --auto-close` (`pushed_frames=435.712`, `played_frames=420.896`, `EXIT_CODE=0`) y diagnosticado el silencio actual por `libSceAjm codecs_mask=0x2` (ATRAC9), planificado para decodificación real en Fase 13.
+
+### Descriptores RDNA2 (`V#`/`T#`/`S#` + SRTs) y enlazado Vulkan 1.3 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/`)
+
+- Rastreo de los 16 SGPRs `SPI_SHADER_USER_DATA_*` por etapa (`VS`/`PS`/`GS`/`CS`), `VGT_PRIMITIVE_TYPE` y decodificación de `Rdna2BufferDesc` (`V#`), `Rdna2ImageDesc` (`T#`) y `Rdna2SamplerDesc` (`S#`) inline y hasta 2 tablas SRT de 32 dwords con validación acotada `VirtualQuery` (`BLK-032`).
+- Añadido `VkDescriptorSetLayout` Set 0 compartido (`binding 0 = STORAGE_BUFFER` `V#`, `binding 1 = COMBINED_IMAGE_SAMPLER` `T#`+`S#`) en `VkLiftedPipeline` y descriptor pool/sets, SSBO mapeado VMA, textura 2D residente y `VkSampler` en `VkSwapchain::render_guest_frame` (`pm4_desc_binds=40`, `validation_msgs=0`).
+
+### Build `--release` aislado y cruce post-splash (`scripts/build.cmd`, `.gitignore`, `docs/phase12_wasapi_audio_and_gpu_descriptors_report.md`)
+
+- Añadido soporte `--release` / `Release` en directorio aislado `build-release/` (ignorado en `.gitignore`) sin sobrescribir `build/` Debug.
+- Corrida Release extendida (160 s): cruce completo de `v_splash_america.bsf` (`frames_decoded=582`, `flush=3`, `reset=2`, `flips=109`, `buffers=12`, `16` archivos `/app0/` / `77.915.737 B`, `V#=32.777`, `T#=13.149`, `S#=45.286`, `SRTs=15.717`, `35` hilos con `fallos=0`, `fallbacks=0`).
+- **Bloqueos superados:** `BLK-032` en `BLOQUEOS_SUPERADOS.md`.
+- **Verificación:** `60/60` tests de Rust en verde (`cargo test --workspace`) y las 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`.
+
 ## [pre-v0.12] - 2026-12-18
 
 Duodécimo corte: **reproducción animada continua de `/app0/movies/cutscene/v_splash_america.bsf`** superando el techo de 10 cuadros (`26` cuadros H.264 `1920x1080` en 15 s Debug y >120 continuos en corrida extendida), **auditoría completa de 19 opcodes PM4 RDNA2/Oberon** (`20.668` paquetes con **`261` `DRAWS`** y **`1.396` `DISPATCHES`** al 100% de emparejamiento de shaders sobre `CB0=0x5056b90000`), **ejecución inicial PM4 -> Vulkan 1.3** (`pm4_draws_vk=8`, `pm4_dispatches_vk=32`, `validation_msgs=0`) y **847 NIDs registrados / 770 handlers implementados (`fallbacks=0`)**.
