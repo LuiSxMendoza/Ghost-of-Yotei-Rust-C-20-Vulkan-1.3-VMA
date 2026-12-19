@@ -8,7 +8,7 @@ Iniciar **Fase 14**: desbloquear audio ATRAC9 audible real en `libSceAjm`/`Wasap
 
 ## Mapa de fases
 
-- **Completadas:** Fases `0` a `12` (`pre-v0.01`..`pre-v0.13` en GitHub) + **Fase 13** (cerrada localmente, pendiente push gobernado).
+- **Completadas:** Fases `0` a `13` (`pre-v0.01`..`pre-v0.14` publicadas en GitHub).
 - **Siguiente:** **Fase 14** (ver `SIGUIENTE_PASO.md`).
 
 ## Estado vigente al inicio de Fase 14

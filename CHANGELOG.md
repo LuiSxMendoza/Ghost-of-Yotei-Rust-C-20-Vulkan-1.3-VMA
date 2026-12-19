@@ -2,6 +2,28 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.14] - 2026-12-18
+
+Decimocuarto corte: **integración de `LibAtrac9` (MIT) fuera de lock en `libSceAjm`**, **mezcla por grano en `AudioOut2` y ring WASAPI de 400 ms con pre-buffering de 48 ms**, **`GuestRangeCache` (`>3.5M` hits en 120 s Release)**, **detiling Morton 8x8 + subida VMA con caché de `T#`/`V#` y transición post-splash automática**, y **entrada `libScePad` con XInput/Steam Input + teclado Win32** (`848` NIDs / `771` handlers, `66/66` tests Rust, `validation_msgs=0`).
+
+### Audio ATRAC9 (`LibAtrac9` MIT), mezcla por grano y `WasapiAudioOut` (`CMakeLists.txt`, `cpp/audio/`, `rust/hle/src/{ajm,audio_out2}.rs`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/phase4_probes.cpp`)
+
+- Integrado `Thealexbarney/LibAtrac9` (commit `efca2e3af35562a09a9bb6deed90e45b4b824dc4`, MIT) como librería estática `libatrac9_static` vía `FetchContent` y wrapper thread-safe `Atrac9HostDecoderManager` conectado por hooks FFI `YoteiAjmAt9Hooks` fuera de `Mutex<HleDispatcher>` con apagado anti-UAF (`BLK-015`/`BLK-028`).
+- Añadida validación `ChannelConfigIndex < 6` previa a `InitDecoder` y avance limpio con silencio PCM ante `configData` PS5 propietario (`ch_cfg=7`, `inst=1` 12 ch con superframes partidos) para eliminar tanto la estática (`peak=1.0`) como el atasco en `frame 13` (`BLK-033`).
+- Añadida mezcla por grano estéreo `float32` en `AudioOut2State` y ampliado `WasapiAudioOut` a ring de `400 ms` (`19.200` frames) con pre-buffering de `48 ms` (`2.304` frames), re-prebuffering automático y fade-in de 32 muestras (reduciendo underruns de `2.192` en 45 s a `481` en 120 s).
+
+### Texturas RDNA2 `T#`/`V#`, `GuestRangeCache` y transición post-splash (`rust/hle/src/{pm4,guest_heap}.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`)
+
+- Implementado `Rdna2ImageDesc::decode_to_rgba8` con detiling Morton 8x8, hash `FNV-64` muestreado y detección de píxeles no nulos, junto a caché VMA de `T#` (`256x256` RGBA8) y subida de payload `V#` de hasta `4032 B` al SSBO de Set 0.
+- Implementado `GuestRangeCache` thread-safe en `rust/hle/src/guest_heap.rs`, eliminando el lag por `VirtualQuery` en PM4 (`3.575.383` hits en 120 s Release sobre `1.262.572` paquetes PM4, `14.751` draws y `84.835` dispatches).
+- Corregida la retención indefinida del último cuadro negro de `v_splash_america.bsf` tras `vd2.flush_calls > 0` (`BLK-034`), habilitando la transición automática `[LIVE-T#]`/`[CLEAR]` al finalizar el splash.
+
+### Entrada `libScePad` y verificación (`cpp/input/pad_input.{hpp,cpp}`, `rust/hle/src/subsystems.rs`, `docs/phase13_atrac9_live_menu_perf_and_pad_report.md`)
+
+- Implementado puente lock-free `PadSharedState` + `PadInputPoller` con carga dinámica de `xinput1_4`/`xinput1_3`/`xinput9_1_0` (XInput/Steam Input) y teclado Win32 conectado a `scePadReadState` (`555` lecturas en 120 s Release).
+- **Bloqueos superados:** `BLK-033` y `BLK-034` en `BLOQUEOS_SUPERADOS.md`.
+- **Verificación:** `66/66` tests Rust en verde, 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y corrida Release de 120 s (`15.154.232` despachos, `flips=554`, `frames_decoded=582/582`, `18.281` frames Vulkan, `0` fallos, `0` fallbacks).
+
 ## [pre-v0.13] - 2026-12-18
 
 Decimotercer corte: **salida de audio nativa Windows WASAPI** conectada a `libSceAudioOut2` fuera de lock, **decodificación y enlazado en Vulkan 1.3 de descriptores RDNA2 (`V#`/`T#`/`S#` y SRTs)** con `validation_msgs=0`, **soporte de compilación `--release` aislado** (`build-release/`) y **cruce completo de `/app0/movies/cutscene/v_splash_america.bsf` (582 cuadros)** abriendo los primeros recursos post-splash/UI (`/app0/cache_ps5/load_menu_catalog.log` y `/app0/sounds/scream/_streams/music/silence_5sec.at9`).

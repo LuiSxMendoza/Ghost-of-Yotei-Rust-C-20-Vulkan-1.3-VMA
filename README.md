@@ -1,6 +1,6 @@
 # yotei-vk
 
-**Versión actual:** `pre-v0.13` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
+**Versión actual:** `pre-v0.14` · **Repositorio:** [LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA](https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA)
 
 Runtime de portabilidad híbrido de investigación técnica para ejecutar binarios y assets de **Ghost of Yotei** (PS5, `PPSA26344`) en PC Windows x64.
 
@@ -10,18 +10,18 @@ Runtime de portabilidad híbrido de investigación técnica para ejecutar binari
 
 ## Estado Actual y Progreso de Arranque
 
-| Área | Semáforo | Estado real (`pre-v0.13`) |
+| Área | Semáforo | Estado real (`pre-v0.14`) |
 | --- | --- | --- |
-| **¿Bootea el juego?** | Cruce completo de `v_splash_america.bsf` (582 cuadros) + entrada a recursos post-splash/UI | En build `--release` aislado (`build-release/`), completa los **582 cuadros** H.264 `1920x1080` de `/app0/movies/cutscene/v_splash_america.bsf` (`flush=3`, `reset=2`, `flips=109`, `buffers=12`) y abre los primeros archivos post-splash (`/app0/cache_ps5/load_menu_catalog.log [UI]` y `/app0/sounds/scream/_streams/music/silence_5sec.at9`), con `35` hilos Win32 (`fallos=0`, `fallbacks=0`). Tras el splash la pantalla queda en negro mientras `CB0` sigue sin composición `[LIVE]` real. |
-| **Ventana y Render** | Vulkan 1.3 + descriptores RDNA2 Set 0 enlazados (`--boot-window`) | Win32 `1280x720` + Vulkan 1.3 + `volk` + blit lineal VMA (`[LIVE]>[VIDEO]>[CLEAR]`) + `VkLiftedPipeline`/`VkSwapchain` con `VkDescriptorSetLayout` Set 0 (`V#` SSBO + `T#`/`S#` combined sampler); `--boot-window-smoke` presenta `1.622` frames Vulkan (`pm4_draws_vk=7`, `pm4_dispatches_vk=33`, `pm4_desc_binds=40`) con `validation_msgs=0`. |
-| **Shaders y Descriptores RDNA2** | `V#`/`T#`/`S#` + SRTs decodificados en 100% de draws/dispatches | `SPI_SHADER_USER_DATA_*` (`VS`/`PS`/`GS`/`CS`) + hasta 2 SRTs decodificados por draw/dispatch (`V#=32.777`, `T#=13.149` incl. `3840x2160 fmt=0x32`, `S#=45.286`, `SRTs=15.717` en 160 s Release) sobre `CB0=0x5056b90000`, con 100% shader match (`256/256` shaders auditados levantados a SPIR-V 1.6, `94.3%` ISA RDNA2). |
-| **Vídeo y Audio (WASAPI)** | WASAPI nativo activo + `Videodec2` MFT + diagnóstico `AJM` ATRAC9 | `WasapiAudioOut` (`48000 Hz, 2 ch, ring=150 ms`, `--mute`) activo en `--boot-window` (`pushed_frames=435.712`, `played_frames=420.896`) recibiendo bloques PCM reales `48000Hz/2ch/f32 (2048 B)` desde `libSceAudioOut2` fuera de lock (`PendingBlockingOp::AudioOut2Push`). Sale en silencio porque `libSceAjm` (`codecs_mask=0x2`) requiere decodificador ATRAC9 real. |
-| **Carga de `eboot.bin`, PRX y VFS/APR/AIO** | Multimódulo + APR ordenado + 16 archivos `/app0/` | `eboot.bin` (`id=1`) + `libc.prx` LLE (`id=2`) + VFS/APR/AIO solo lectura (`16` archivos únicos, `77.915.737 B` leídos en 160 s Release incl. `load_menu_catalog.log` y `silence_5sec.at9`; `writes_rejected=0`). |
-| **CPU / ABI / HLE / PM4** | Fast-path concurrente + PM4 Oberon + build `--release` aislado | `847` NIDs registrados / `770` handlers implementados (`fallbacks=0`), `60/60` tests Rust en verde, `35` hilos Win32 sin fallos, filtro canónico `mov r10, rcx; syscall`, fast-path lock-free (`RwLock`), `207.298` pkts PM4 (19 opcodes) y `scripts\build.cmd --release` aislado en `build-release/`. |
+| **¿Bootea el juego?** | Cruce completo de `v_splash_america.bsf` (`582/582`) + transición post-splash | En corrida Release de 120 s (`build-release/`), completa los **582 cuadros** H.264 `1920x1080` de `/app0/movies/cutscene/v_splash_america.bsf` (`flush=3`, `reset=2`, `flips=554`, `15.154.232` despachos HLE, `35` hilos con `fallos=0`, `fallbacks=0`), abre `/app0/cache_ps5/load_menu_catalog.log [UI]` y `/app0/sounds/scream/_streams/music/silence_5sec.at9`, y libera automáticamente el último cuadro negro del vídeo para transicionar fuera del splash. |
+| **Ventana y Render** | Vulkan 1.3 + detiling `T#` Morton 8x8 + caché VMA + SSBO `V#` | Win32 `1280x720` + Vulkan 1.3 + `volk` + subida VMA de `T#` (`256x256` RGBA8 con detiling Morton 8x8 y caché por hash `FNV-64`: `1.276` subidas, `69` hits) + payload `V#` 4 KiB en Set 0 (`18.281` frames Vulkan en 120 s Release, `pm4_desc_binds=1.825`, `validation_msgs=0`) y liberación post-splash `[LIVE-T#]`/`[CLEAR]`. |
+| **Shaders y Descriptores RDNA2** | `GuestRangeCache` (`>3.5M` hits) + `V#`/`T#`/`S#` al 100% | `GuestRangeCache` elimina el overhead de `VirtualQuery` en PM4 (`3.575.383` hits en 120 s Release), procesando `1.262.572` paquetes PM4 (`14.751` draws, `84.835` dispatches, `V#=172.175`, `T#=78.499`, `S#=338.217`, `SRTs=121.406`) sobre `CB0=0x5056b90000` (`VS=0x80003f9b00`, `PS=0x8000416a00`, `CS=0x80003afe00`) con `256/256` shaders auditados levantados a SPIR-V 1.6 (`94.3%` ISA). |
+| **Vídeo y Audio (`LibAtrac9` + WASAPI)** | `LibAtrac9` (MIT) en `libSceAjm` fuera de lock + WASAPI 400 ms | `Atrac9HostDecoderManager` (`LibAtrac9` MIT vía `FetchContent`) conectado por hooks FFI `YoteiAjmAt9Hooks` fuera de `Mutex<HleDispatcher>`, mezcla por grano en `AudioOut2State` y `WasapiAudioOut` ampliado a ring de `400 ms` con pre-buffering de `48 ms` y fade-in (`16.764` bloques sin estática, `underruns=481` en 120 s). El arranque sale en silencio limpio por `configData` PS5 propietario (`ch_cfg=7` y superframes partidos en `RunSplit`). |
+| **Entrada (`libScePad`) y VFS/APR/AIO** | XInput/Steam Input + teclado Win32 + 16 archivos `/app0/` solo lectura | `PadSharedState` lock-free + `PadInputPoller` (`xinput1_4`/`1_3`/`9_1_0` dinámico + teclado Win32: Enter/Z=Cross, Esc/X=Circle, flechas/WASD=D-Pad, Tab/Space=Options) con `555` lecturas en 120 s; `eboot.bin` + `libc.prx` LLE + VFS/APR/AIO solo lectura (`16` archivos, `72.302.169 B`, `writes_rejected=0`). |
+| **CPU / ABI / HLE** | Fast-path concurrente + 66 tests Rust en verde | `848` NIDs registrados / `771` handlers implementados (`fallbacks=0`), `66/66` tests Rust en verde, `35` hilos Win32 (`fallos=0`), filtro canónico `mov r10, rcx; syscall` y build `--release` aislado en `build-release/`. |
 
-**Qué hace hoy:** `--boot-window` ejecuta `eboot.bin` + `libc.prx` LLE en `35` hilos Win32 (`0` fallos, `0` fallbacks), reproduce de extremo a extremo `/app0/movies/cutscene/v_splash_america.bsf` (`582` cuadros H.264 `1920x1080` en Release) hasta abrir `/app0/cache_ps5/load_menu_catalog.log` y `/app0/sounds/scream/_streams/music/silence_5sec.at9`, envía bloques PCM reales (`48000Hz/2ch/f32`) de `libSceAudioOut2` al sink nativo **WASAPI** (`--mute` opcional), decodifica `SPI_SHADER_USER_DATA_*` (`V#`/`T#`/`S#` y SRTs) en el 100% de `DRAWS`/`DISPATCHES` PM4 y los enlaza en Vulkan 1.3 Set 0 con `validation_msgs=0` (`--boot-window-smoke`: `1.622` frames, `pm4_draws_vk=7`, `pm4_dispatches_vk=33`, `pm4_desc_binds=40`).
+**Qué hace hoy:** `--boot-window` ejecuta `eboot.bin` + `libc.prx` LLE en `35` hilos Win32 (`0` fallos, `0` fallbacks), reproduce completo `/app0/movies/cutscene/v_splash_america.bsf` (`582/582` cuadros H.264 `1920x1080`), acelera el análisis PM4 con `GuestRangeCache` (`>3.57M` hits en 120 s), decodifica y sube texturas `T#` (detiling Morton 8x8 + caché VMA) y payloads `V#` al Set 0 de Vulkan 1.3 (`validation_msgs=0`), enruta `libSceAjm` hacia `LibAtrac9` (MIT) fuera de lock con mezcla por grano y pre-buffering WASAPI de `48 ms` sin estática, y sondea mando XInput/Steam Input + teclado Win32 hacia `libScePad`.
 
-**Hasta dónde arranca y qué lo detiene:** cruza por completo el vídeo introductorio y entra a la fase post-splash/UI (`buffers=12`, `load_menu_catalog.log`), pero la imagen posterior queda en pantalla negra porque los shaders levantados aún no leen las texturas `T#` reales de VRAM invitada para componer el framebuffer `[LIVE]` sobre `CB0`, y el audio WASAPI sale en silencio porque `libSceAjm` (`codecs_mask=0x2`) aún entrega silencio en lugar de decodificar ATRAC9. Siguiente hito (Fase 13): implementar decodificación ATRAC9 real en `rust/hle/src/ajm.rs`, añadir lectura real de texturas `T#` y composición `[LIVE]` en Vulkan 1.3, y añadir caché de rangos de memoria para eliminar el lag en la validación PM4.
+**Hasta dónde arranca y qué lo detiene:** tras completar el splash y abrir `load_menu_catalog.log`, el visor libera automáticamente el último cuadro negro del vídeo y cae al fallback `[CLEAR]` (triángulo RDNA2) porque `CB0=0x5056b90000` aún no recibe la ejecución real en Vulkan 1.3 de los shaders de composición del juego; y el audio permanece en silencio limpio porque `eboot.bin` envía a `sceAjmBatchJobControl` streams PS5 con `configData` no estándar (`ch_cfg=7`, `inst=1` 12 ch con superframes partidos). **Siguiente hito (Fase 14, rumbo a `v0.1`):** resolver el layout `pInput`/`RunSplit` de ATRAC9 PS5 para audio audible real sin silencio y ejecutar los shaders reales `VS=0x80003f9b00`, `PS=0x8000416a00` y `CS=0x80003afe00` sobre `CB0` para renderizar el menú visible en `[LIVE]`.
 
 ---
 
@@ -51,7 +51,7 @@ Runtime de portabilidad híbrido de investigación técnica para ejecutar binari
 - **CMake** >= 3.24 y **Ninja**.
 - **Vulkan SDK** 1.3+ (headers, `vulkan-1.lib`, capa de validación y `glslc`).
 - **Rust** con toolchain MSVC (`x86_64-pc-windows-msvc`), `cargo` en el `PATH`.
-- **Git** (CMake usa `FetchContent` para descargar `volk` `vulkan-sdk-1.4.363.0` y VMA 3.1.0).
+- **Git** (CMake usa `FetchContent` para descargar `volk` `vulkan-sdk-1.4.363.0`, VMA `v3.3.0` y `LibAtrac9`).
 
 Versiones verificadas en la máquina de referencia: MSVC 19.52, CMake 4.5.1, Ninja 1.13.2, Rust 1.100.0, Vulkan SDK 1.4.363, Windows SDK 10.0.26100.
 
@@ -118,7 +118,8 @@ scripts\build.cmd --run
 | Fase 10 | Completada | `libSceVideodec2` completo (9/9 NIDs) + Windows Media Foundation MFT nativo (`mfplat.dll` dinámico, sin FFmpeg) decodificando 10 cuadros reales H.264 `1920x1080` de `v_splash_america.bsf`, `libSceSystemService::3RQ5aQfnstU`, `sceKernelIsTrinityMode`, `libSceAmpr::j0+3uJMxYJY` (`847` NIDs / `759` handlers, `0` fallbacks), avance a `20` flips estables (`37` flips / `33.958` PM4 extendidos) y puente visual `[LIVE]>[VIDEO]>[CLEAR]` en `--boot-window` (`2.642` frames Vulkan, `1.797` blits `[VIDEO]`, `0` warnings, pausa `[PAUSED - ESC/X]`, corte `pre-v0.11`). |
 | Fase 11 | Completada | Reproducción continua de `v_splash_america.bsf` (`CODECAPI_AVLowLatencyMode` + `NO_PTS` en MFT, `DPB=2 AUs`, 26 cuadros en 15 s Debug y >120 continuos), módulo `libSceAjm` (17 NIDs), `libkernel` AIO, `libSceAmpr` ordenado, filtro canónico `mov r10, rcx; syscall`, fast-path concurrente (`RwLock`), auditoría PM4 Oberon (19 opcodes, `20.668` pkts, `261` `DRAWS` y `1.396` `DISPATCHES` con 100% shader match sobre `CB0=0x5056b90000`) y puente Vulkan 1.3 inicial (`pm4_draws_vk=8`, `pm4_dispatches_vk=32`, `validation_msgs=0`, `847` NIDs / `770` handlers, corte `pre-v0.12`). |
 | Fase 12 | Completada | Salida de audio nativa Windows WASAPI (`cpp/audio/wasapi_audio_out.{hpp,cpp}`, `--mute`) conectada a `libSceAudioOut2` fuera de lock (`48000Hz/2ch/f32`, diagnóstico `libSceAjm codecs_mask=0x2` ATRAC9), decodificación de `SPI_SHADER_USER_DATA_*` + `V#`/`T#`/`S#`/SRTs en `pm4.rs` (`BLK-032`) y enlazado Set 0 en Vulkan 1.3 (`pm4_desc_binds=40`, `validation_msgs=0`), build `--release` aislado (`build-release/`), `60/60` tests Rust y cruce completo de `v_splash_america.bsf` (`582` cuadros, apertura de `load_menu_catalog.log` y `silence_5sec.at9`, corte `pre-v0.13`). |
-| Fase 13 | Siguiente | Decodificación real ATRAC9 en `rust/hle/src/ajm.rs` para audio audible en WASAPI, lectura real de texturas `T#` y composición `[LIVE]` para resolver la pantalla negra post-splash, caché de rangos de memoria para eliminar lag PM4 y entrada básica `libScePad`. |
+| Fase 13 | Completada | Integración de `LibAtrac9` (MIT) fuera de lock en `libSceAjm`, mezcla por grano + ring WASAPI 400 ms con pre-buffering 48 ms, `GuestRangeCache` (`>3.5M` hits en 120 s Release), detiling Morton 8x8 + subida VMA con caché de `T#`/`V#` y transición post-splash, y `libScePad` con XInput/Steam Input + teclado Win32 (`848` NIDs / `771` handlers, `66/66` tests Rust, corte `pre-v0.14`). |
+| Fase 14 | Siguiente (rumbo a `v0.1`) | Layout `pInput`/`RunSplit` de ATRAC9 en PS5 (`ch_cfg=7` y superframes partidos) para audio real audible sin silencio, y ejecución real de `VS=0x80003f9b00`, `PS=0x8000416a00` y `CS=0x80003afe00` sobre `CB0` en Vulkan 1.3 para menú visible en `[LIVE]`. |
 
 ---
 
@@ -134,7 +135,8 @@ scripts\build.cmd --run
 | --- | --- |
 | Vulkan SDK / Headers | Apache-2.0 |
 | volk (`vulkan-sdk-1.4.363.0`) | MIT |
-| VulkanMemoryAllocator (VMA) 3.1.0 | MIT |
+| VulkanMemoryAllocator (VMA) 3.3.0 | MIT |
+| LibAtrac9 (`Thealexbarney/LibAtrac9`) | MIT |
 | Rust std / toolchain | MIT / Apache-2.0 |
 | cbindgen 0.27 | MPL-2.0 (solo herramienta de compilación, no enlazada al binario final) |
 
