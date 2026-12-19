@@ -5,6 +5,7 @@
 #include "sysvec.hpp"
 #include "tls_context.hpp"
 #include "veh_guard.hpp"
+#include "audio/atrac9_host_decoder.hpp"
 #include "media/mft_video_decoder.hpp"
 
 #ifndef NOMINMAX
@@ -1272,6 +1273,15 @@ bool run_boot_probe(YoteiRuntime* runtime,
     vd2_hooks.user_ctx = &mft_mgr;
     yotei_runtime_set_videodec2_hooks(runtime, &vd2_hooks);
 
+    // Fase 13: registrar decodificador nativo LibAtrac9 (MIT) para `libSceAjm`.
+    yotei::audio::Atrac9HostDecoderManager at9_mgr;
+    YoteiAjmAt9Hooks at9_hooks{};
+    at9_hooks.create_fn = &yotei::audio::Atrac9HostDecoderManager::ffi_create;
+    at9_hooks.destroy_fn = &yotei::audio::Atrac9HostDecoderManager::ffi_destroy;
+    at9_hooks.decode_fn = &yotei::audio::Atrac9HostDecoderManager::ffi_decode;
+    at9_hooks.user_ctx = &at9_mgr;
+    yotei_runtime_set_ajm_at9_hooks(runtime, &at9_hooks);
+
     bridge_ctx.thread_manager = &thread_mgr;
     libc_bridge_ctx.thread_manager = &thread_mgr;
     bridge_ctx.stop_on_hle_limit.store(true, std::memory_order_release);
@@ -1389,6 +1399,8 @@ bool run_boot_probe(YoteiRuntime* runtime,
             std::cerr << "[ERROR] boot-window: CreateThread fallo para hilo invitado principal\n";
             yotei_runtime_request_stop(runtime);
             thread_mgr.shutdown_and_join_all(1000);
+            yotei_runtime_set_ajm_at9_hooks(runtime, nullptr);
+            at9_mgr.shutdown();
             yotei_runtime_set_videodec2_hooks(runtime, nullptr);
             mft_mgr.shutdown();
             yotei_runtime_set_thread_hooks(runtime, nullptr, false);
@@ -1448,7 +1460,9 @@ bool run_boot_probe(YoteiRuntime* runtime,
     // hilos trabajadores Win32 ANTES de leer reportes finales o liberar pilas/VEH/TLS/runtime.
     yotei_runtime_request_stop(runtime);
     thread_mgr.shutdown_and_join_all(1000);
-    // Libera instancias MFT vivas antes de cerrar Media Foundation (preserva telemetria y snapshot RGBA8).
+    // Libera instancias LibAtrac9 y MFT vivas tras unir todos los hilos invitados (anti-UAF).
+    yotei_runtime_set_ajm_at9_hooks(runtime, nullptr);
+    at9_mgr.shutdown();
     yotei_runtime_set_videodec2_hooks(runtime, nullptr);
     mft_mgr.shutdown();
     yotei_runtime_set_thread_hooks(runtime, nullptr, false);

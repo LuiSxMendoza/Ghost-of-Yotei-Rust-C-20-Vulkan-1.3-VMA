@@ -40,6 +40,8 @@
 | [BLK-030](#blk-030) | 2026-12-18 | HLE `libkernel` AIO + `libSceAmpr` (`vfs.rs`, `ampr.rs`, `kernel.rs`) | Anillo APR de SCREAM bloqueado (`vidx=-1`, `play_t=0`) por AIO en stub y falta de `sceAmprCommandBufferWriteAddress_04_00` ordenado | (Fase 11) |
 | [BLK-031](#blk-031) | 2026-12-18 | Escáner `syscall` (`rust/ffi/src/lib.rs`) + `libSceAjm` (`ajm.rs`) | Falsos positivos `0F 05` corrompiendo `call 0x313550` (`#UD` en `ScreamWorker1`) y `numChannels`/alineación en `RunSplit` (`AV` en `ScreamWorker2`) | (Fase 11) |
 | [BLK-032](#blk-032) | 2026-12-18 | PM4 Descriptores RDNA2 (`pm4.rs`) + `libSceAudioOut2` (`audio_out2.rs`) | Overhead de `VirtualQuery` por descriptor en `decode_user_data_resources` y captura PCM vacía (`blocks=0`) en `sceAudioOut2ContextPush`/`PortSetAttributes` | (Fase 12) |
+| [BLK-033](#blk-033) | 2026-12-18 | `libSceAjm` (`LibAtrac9`) + `WasapiAudioOut` | Estática fuerte (`peak=1.0`) por parser aproximado, `ChannelConfigIndex=7` OOB en `LibAtrac9`, atasco en `frame 13` al devolver `(0, 0)` y `2.192` underruns WASAPI | (Fase 13) |
+| [BLK-034](#blk-034) | 2026-12-18 | Puente visual `--boot-window` (`cpp/main.cpp`) + `libSceVideodec2` | Último frame negro de `v_splash_america.bsf` retenido indefinidamente tras `flush > 0`, bloqueando la transición post-splash `[LIVE-T#]`/`[CLEAR]` | (Fase 13) |
 
 ---
 
@@ -428,3 +430,27 @@
 - **Solución:** (1) acotado el recorrido SRT a 2 tablas de 32 dwords con un único `VirtualQuery` por SRT y por primer `T#`/`V#` válido (usando `looks_like_guest_resource_addr` para el resto) en `rust/hle/src/pm4.rs`; (2) soporte de atributos indirectos de 8 y 16 bytes en `hle_audio2_port_set_attributes` y layout `SceAudioOut2Data` (16 B) en `hle_audio2_context_advance` dentro de `rust/hle/src/audio_out2.rs`.
 - **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/audio_out2.rs`.
 - **Verificación:** corrida Release extendida (160 s) completa sin latencia anómala con **`V#=32.777, T#=13.149, S#=45.286, SRTs=15.717`**, **`AudioOut2 blocks=32.776 (48000Hz/2ch/f32, 2048 B)`**, cruce de `v_splash_america.bsf` (`frames_decoded=582`) y `60/60` tests Rust en verde.
+
+### [BLK-033] Estática ATRAC9 (`peak=1.0`), `ChannelConfigIndex=7` OOB en `LibAtrac9`, atasco en `frame 13` y `2.192` underruns WASAPI
+
+- **ID:** `BLK-033`
+- **Fecha:** 2026-12-18
+- **Categoría:** `libSceAjm` (`LibAtrac9`) + `WasapiAudioOut`
+- **Commit:** (Fase 13)
+- **Síntoma:** (1) el parser ATRAC9 aproximado generaba ruido fuerte (`peak=1.0`) y `2.192` underruns WASAPI en 45 s; (2) al conectar `LibAtrac9` (MIT), `eboot.bin` envió `configData` con `ChannelConfigIndex=7` (`fe 7e 03 f0`, fuera de las 6 entradas de `tables.c`) y buffers parciales menores a `sf_bytes` (`30 72 c0 fe`), devolviendo `(0, 0)` y frenando el reloj audiovisual de SCREAM en `frame 13`.
+- **Causa raíz:** falta de decodificador ATRAC9 estándar con tablas Huffman reales, ausencia de validación `ch_cfg_idx < 6` previa a `InitDecoder`, retorno `(0, 0)` sin consumir superframes ante `configData` no estándar/paquetes parciales, y anillo WASAPI corto (150 ms) sin pre-buffering.
+- **Solución:** integrado `Thealexbarney/LibAtrac9` (MIT) vía `FetchContent` (`libatrac9_static`) y wrapper thread-safe `Atrac9HostDecoderManager` con hooks FFI `YoteiAjmAt9Hooks` fuera de `Mutex<HleDispatcher>` + validación `ch_cfg_idx < 6` + avance en silencio PCM limpio ante `configData` propietario o paquetes parciales; ampliado `WasapiAudioOut` a ring de 400 ms con pre-buffering de 48 ms, re-prebuffering automático y rampa fade-in de 32 muestras, más mezcla por grano en `AudioOut2State`.
+- **Archivos afectados:** `CMakeLists.txt`, `cpp/audio/atrac9_host_decoder.{hpp,cpp}`, `cpp/audio/wasapi_audio_out.{hpp,cpp}`, `cpp/abi-sys/phase4_probes.cpp`, `rust/hle/src/ajm.rs`, `rust/hle/src/audio_out2.rs`, `rust/ffi/src/lib.rs`.
+- **Verificación:** corrida Release de 90 s cruza `v_splash_america.bsf` completo (`582/582` frames, `flips=381`) sin estática ni bloqueos, reduciendo underruns de `2.192` (en 45 s) a `324` (en 90 s), con `66/66` tests Rust en verde.
+
+### [BLK-034] Último cuadro negro de `Videodec2` retenido indefinidamente tras `flush > 0`
+
+- **ID:** `BLK-034`
+- **Fecha:** 2026-12-18
+- **Categoría:** Puente visual `--boot-window` (`cpp/main.cpp`) + `libSceVideodec2`
+- **Commit:** (Fase 13)
+- **Síntoma:** al finalizar `v_splash_america.bsf` (`frames_decoded=582`, `flush=3`), la ventana permanecía en negro indefinidamente aunque el juego ya había abierto `load_menu_catalog.log` y emitido `831` subidas `T#`.
+- **Causa raíz:** `has_valid_video_rgba` nunca se limpiaba tras concluir el stream de vídeo, manteniendo el último cuadro negro de `Videodec2` por encima de `[LIVE-T#]` y `[CLEAR]`.
+- **Solución:** añadido seguimiento temporal `last_video_frame_tick_ms` en `cpp/main.cpp`; cuando `vd2.flush_calls > 0` y transcurren `>= 1.5 s` sin nuevos cuadros, se desactiva `has_valid_video_rgba` para ceder el paso a `[LIVE-T#]`/`[CLEAR]`.
+- **Archivos afectados:** `cpp/main.cpp`.
+- **Verificación:** compilación Debug/Release limpia, `--boot-window-smoke` (`validation_msgs=0`) y transición verificada al finalizar el vídeo del splash en `--boot-window`.

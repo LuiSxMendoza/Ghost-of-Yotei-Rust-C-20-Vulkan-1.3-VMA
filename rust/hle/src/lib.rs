@@ -9,6 +9,7 @@ pub mod agc;
 pub mod agc_driver;
 pub mod ajm;
 pub mod ampr;
+pub mod atrac9;
 pub mod audio_out2;
 pub mod dispatcher;
 pub mod guest_heap;

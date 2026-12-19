@@ -16,9 +16,14 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use yotei_hle::ajm::{AjmAt9HostHooks, AjmHostShared};
 use yotei_hle::audio_out2::{AudioOut2HostHooks, AudioOut2Shared};
 use yotei_hle::dispatcher::HleDispatcher;
-use yotei_hle::guest_heap::ensure_guest_range_readable;
+use yotei_hle::guest_heap::{
+    ensure_guest_range_readable, guest_range_cache_stats, register_guest_readable_range,
+    unregister_guest_range,
+};
+use yotei_hle::subsystems::PadSharedState;
 use yotei_hle::sync::{SyncEngine, ThreadHostHooks};
 use yotei_hle::videodec2::{Videodec2HostHooks, Videodec2Shared};
 use yotei_hle::HleContext;
@@ -715,6 +720,28 @@ pub struct YoteiVideodec2Report {
     pub last_frame_checksum: u64,
 }
 
+/// Fase 13: callbacks C++ del decodificador nativo LibAtrac9 (MIT) para `libSceAjm`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct YoteiAjmAt9Hooks {
+    pub create_fn: Option<unsafe extern "C" fn(config_bytes: *const u8, user_ctx: *mut c_void) -> u64>,
+    pub destroy_fn: Option<unsafe extern "C" fn(handle: u64, user_ctx: *mut c_void)>,
+    pub decode_fn: Option<
+        unsafe extern "C" fn(
+            handle: u64,
+            in_ptr: *const u8,
+            in_len: usize,
+            out_s16: *mut i16,
+            out_cap_samples: usize,
+            out_channels: u32,
+            out_consumed: *mut usize,
+            out_samples: *mut usize,
+            user_ctx: *mut c_void,
+        ) -> i32,
+    >,
+    pub user_ctx: *mut c_void,
+}
+
 /// Fase 12: callbacks C++ del sink WASAPI para `libSceAudioOut2` (ejecutados fuera de lock).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -775,6 +802,10 @@ pub struct YoteiRuntime {
     videodec2_shared: Arc<Videodec2Shared>,
     /// Fase 12: referencia directa a `AudioOut2Shared` para hooks WASAPI y telemetria PCM sin bloquear HLE.
     audio_out2_shared: Arc<AudioOut2Shared>,
+    /// Fase 13: referencia directa a `AjmHostShared` para hooks LibAtrac9 sin bloquear HLE.
+    ajm_host_shared: Arc<AjmHostShared>,
+    /// Fase 13: referencia directa a `PadSharedState` para entrada XInput/teclado lock-free.
+    pad_shared: Arc<PadSharedState>,
     probe: Option<GameRootSummary>,
     mapped_image: Option<MappedImage>,
     /// Modulo LLE `sce_module/libc.prx` mapeado con `module_id = 2` (Fase 5).
@@ -840,6 +871,8 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
     let sync = Arc::clone(&dispatcher.state.sync);
     let videodec2_shared = Arc::clone(&dispatcher.state.videodec2.shared);
     let audio_out2_shared = Arc::clone(&dispatcher.state.audio_out2.shared);
+    let ajm_host_shared = Arc::clone(&dispatcher.state.ajm.host_shared);
+    let pad_shared = Arc::clone(&dispatcher.state.pad_shared);
 
     let runtime = Box::new(YoteiRuntime {
         game_root: Some(game_root),
@@ -850,6 +883,8 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
         sync,
         videodec2_shared,
         audio_out2_shared,
+        ajm_host_shared,
+        pad_shared,
         probe: None,
         mapped_image: None,
         libc_module: None,
@@ -866,6 +901,18 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
 /// # Safety
 /// `runtime` debe ser un puntero devuelto por `yotei_runtime_create` y no
 /// haberse liberado antes.
+impl Drop for YoteiRuntime {
+    fn drop(&mut self) {
+        // Desregistrar rangos de imagenes mapeadas antes de liberarlas con VirtualFree.
+        if let Some(img) = self.libc_module.take() {
+            unregister_guest_range(img.base_addr(), img.reserved_bytes());
+        }
+        if let Some(img) = self.mapped_image.take() {
+            unregister_guest_range(img.base_addr(), img.reserved_bytes());
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn yotei_runtime_destroy(runtime: *mut YoteiRuntime) {
     if !runtime.is_null() {
@@ -1003,9 +1050,15 @@ pub unsafe extern "C" fn yotei_runtime_map_and_relocate_eboot(
                 hle_implemented_nids: implemented_nids,
                 protected_segments: stats.protected_segments,
             };
+            if let Some(prev) = runtime.mapped_image.take() {
+                unregister_guest_range(prev.base_addr(), prev.reserved_bytes());
+            }
+            if let Some(prev_libc) = runtime.libc_module.take() {
+                unregister_guest_range(prev_libc.base_addr(), prev_libc.reserved_bytes());
+            }
+            // Registrar toda la imagen mapeada en el cache de rangos legibles para acelerar PM4/SRT.
+            register_guest_readable_range(mapped.base_addr(), mapped.reserved_bytes());
             runtime.mapped_image = Some(mapped);
-            // Un nuevo mapeo de eboot invalida cualquier enlace LLE previo de libc.prx.
-            runtime.libc_module = None;
             runtime.libc_jmprel_slot_strings.clear();
             runtime.libc_linked_eboot_slots.clear();
             // Fase 4: exponer tabla de slots JMPREL + TLS al puente C++ (thunks vivos).
@@ -2246,6 +2299,34 @@ pub unsafe extern "C" fn yotei_runtime_copy_last_video_frame_rgba8(
     YoteiStatus::Ok
 }
 
+/// Fase 13: registra o desregistra los callbacks del decodificador nativo LibAtrac9 para `libSceAjm`.
+/// Pasar `hooks == NULL` desactiva los callbacks antes de destruir `Atrac9HostDecoderManager`.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido; `hooks` puede ser nulo o apuntar a una tabla valida.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_set_ajm_at9_hooks(
+    runtime: *mut YoteiRuntime,
+    hooks: *const YoteiAjmAt9Hooks,
+) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    if hooks.is_null() {
+        runtime.ajm_host_shared.set_hooks(AjmAt9HostHooks::default());
+    } else {
+        let h = *hooks;
+        runtime.ajm_host_shared.set_hooks(AjmAt9HostHooks {
+            create_fn: h.create_fn,
+            destroy_fn: h.destroy_fn,
+            decode_fn: h.decode_fn,
+            user_ctx: h.user_ctx,
+        });
+    }
+    YoteiStatus::Ok
+}
+
 /// Fase 12: registra o desregistra los callbacks del sink WASAPI para `libSceAudioOut2`.
 /// Pasar `hooks == NULL` desactiva el reenvio de muestras antes de destruir `WasapiAudioOut`.
 ///
@@ -2290,9 +2371,15 @@ pub unsafe extern "C" fn yotei_runtime_audio_out2_report(
     let t = runtime.audio_out2_shared.telemetry();
     let (ajm_run_split_calls, ajm_samples_produced, ajm_codecs_mask) = {
         let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        let async_samples = disp
+            .state
+            .ajm
+            .shared_counters
+            .samples_produced
+            .load(std::sync::atomic::Ordering::Relaxed);
         (
             disp.state.ajm.run_split_calls,
-            disp.state.ajm.total_samples_produced,
+            disp.state.ajm.total_samples_produced.saturating_add(async_samples),
             disp.state.ajm.codecs_mask,
         )
     };
@@ -2311,6 +2398,211 @@ pub unsafe extern "C" fn yotei_runtime_audio_out2_report(
         ajm_samples_produced,
         ajm_codecs_mask,
     };
+    YoteiStatus::Ok
+}
+
+/// Metadatos de una textura `T#` RDNA2 decodificada a RGBA8 (Fase 13).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiTSharpDecodedInfo {
+    pub base_addr: u64,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub dst_width: u32,
+    pub dst_height: u32,
+    pub format: u16,
+    pub sw_mode: u8,
+    pub bytes_per_pixel: u8,
+    pub has_nonzero_pixels: bool,
+    pub fnv64: u64,
+}
+
+/// Telemetria de entrada `libScePad` (Fase 13).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiPadReport {
+    pub buttons: u32,
+    pub left_x: u8,
+    pub left_y: u8,
+    pub right_x: u8,
+    pub right_y: u8,
+    pub l2_analog: u8,
+    pub r2_analog: u8,
+    pub connected: bool,
+    pub xinput_connected: bool,
+    pub read_count: u64,
+}
+
+/// Estadisticas del cache global de rangos de memoria invitada (`GuestRangeCache`, Fase 13).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiGuestRangeCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+}
+
+/// Fase 13: actualiza de forma atomica y lock-free el estado del mando `libScePad`
+/// desde XInput/Steam Input + teclado Win32 en `--boot-window`.
+///
+/// # Safety
+/// `runtime` debe ser un handle valido.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_set_pad_state(
+    runtime: *mut YoteiRuntime,
+    buttons: u32,
+    left_x: u8,
+    left_y: u8,
+    right_x: u8,
+    right_y: u8,
+    l2_analog: u8,
+    r2_analog: u8,
+    connected: bool,
+    xinput_connected: bool,
+) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    runtime.pad_shared.update(
+        buttons,
+        left_x,
+        left_y,
+        right_x,
+        right_y,
+        l2_analog,
+        r2_analog,
+        connected,
+        xinput_connected,
+    );
+    YoteiStatus::Ok
+}
+
+/// Fase 13: consulta el estado y contadores de lectura de `libScePad` sin tomar locks.
+///
+/// # Safety
+/// `runtime` y `out_report` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pad_report(
+    runtime: *mut YoteiRuntime,
+    out_report: *mut YoteiPadReport,
+) -> YoteiStatus {
+    if runtime.is_null() || out_report.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let snap = runtime.pad_shared.snapshot();
+    *out_report = YoteiPadReport {
+        buttons: snap.buttons,
+        left_x: snap.left_x,
+        left_y: snap.left_y,
+        right_x: snap.right_x,
+        right_y: snap.right_y,
+        l2_analog: snap.l2_analog,
+        r2_analog: snap.r2_analog,
+        connected: snap.connected,
+        xinput_connected: snap.xinput_connected,
+        read_count: snap.read_count,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 13: decodifica la ultima textura `T#` RDNA2 capturada en PM4 a RGBA8 con detiling
+/// 2D y hash FNV-64 para subirla a Vulkan 1.3 (Set 0 binding 1 y ruta `[LIVE]`).
+///
+/// # Safety
+/// `runtime`, `dst_rgba` y `out_info` deben ser validos; `dst_rgba` debe tener `dst_w * dst_h * 4` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_copy_last_tsharp_rgba8(
+    runtime: *mut YoteiRuntime,
+    dst_rgba: *mut u8,
+    dst_w: u32,
+    dst_h: u32,
+    out_info: *mut YoteiTSharpDecodedInfo,
+) -> YoteiStatus {
+    if runtime.is_null() || dst_rgba.is_null() || out_info.is_null() || dst_w == 0 || dst_h == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    let Some(byte_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return YoteiStatus::InvalidArg;
+    };
+    let runtime = &*runtime;
+    let last_tsharp = {
+        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        disp.state.agc.pm4.last_tsharp
+    };
+    let Some(t_desc) = last_tsharp else {
+        *out_info = YoteiTSharpDecodedInfo::default();
+        return YoteiStatus::NotFound;
+    };
+    let dst = std::slice::from_raw_parts_mut(dst_rgba, byte_len);
+    let Some(info) = t_desc.decode_to_rgba8(dst, dst_w, dst_h) else {
+        *out_info = YoteiTSharpDecodedInfo::default();
+        return YoteiStatus::NotFound;
+    };
+    *out_info = YoteiTSharpDecodedInfo {
+        base_addr: info.base_addr,
+        src_width: info.src_width,
+        src_height: info.src_height,
+        dst_width: info.dst_width,
+        dst_height: info.dst_height,
+        format: info.format,
+        sw_mode: info.sw_mode,
+        bytes_per_pixel: info.bytes_per_pixel,
+        has_nonzero_pixels: info.has_nonzero_pixels,
+        fnv64: info.fnv64,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 13: copia de forma segura hasta `max_bytes` del ultimo buffer `V#` RDNA2 capturado
+/// en PM4 para poblar el SSBO real (Set 0 binding 0) en Vulkan 1.3.
+///
+/// # Safety
+/// `runtime`, `dst_buf` y `out_copied_bytes` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_copy_last_vsharp_bytes(
+    runtime: *mut YoteiRuntime,
+    dst_buf: *mut u8,
+    max_bytes: usize,
+    out_copied_bytes: *mut usize,
+) -> YoteiStatus {
+    if runtime.is_null() || dst_buf.is_null() || out_copied_bytes.is_null() || max_bytes == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_copied_bytes = 0;
+    let runtime = &*runtime;
+    let last_vsharp = {
+        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        disp.state.agc.pm4.last_vsharp
+    };
+    let Some(v_desc) = last_vsharp else {
+        return YoteiStatus::NotFound;
+    };
+    let copy_len = (v_desc.byte_size() as usize).min(max_bytes);
+    if copy_len == 0 || !ensure_guest_range_readable(v_desc.base_addr, copy_len) {
+        return YoteiStatus::NotFound;
+    }
+    std::ptr::copy_nonoverlapping(v_desc.base_addr as usize as *const u8, dst_buf, copy_len);
+    *out_copied_bytes = copy_len;
+    YoteiStatus::Ok
+}
+
+/// Fase 13: consulta aciertos/fallos del cache global de rangos de memoria invitada.
+///
+/// # Safety
+/// `out_stats` debe ser un puntero valido.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_guest_range_cache_report(
+    out_stats: *mut YoteiGuestRangeCacheStats,
+) -> YoteiStatus {
+    if out_stats.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let (hits, misses) = guest_range_cache_stats();
+    *out_stats = YoteiGuestRangeCacheStats { hits, misses };
     YoteiStatus::Ok
 }
 
@@ -2511,6 +2803,10 @@ pub unsafe extern "C" fn yotei_runtime_load_lle_libc(
     };
     runtime.libc_linked_eboot_slots = link.linked_slot_indices;
     runtime.libc_jmprel_slot_strings = strings;
+    if let Some(prev_libc) = runtime.libc_module.take() {
+        unregister_guest_range(prev_libc.base_addr(), prev_libc.reserved_bytes());
+    }
+    register_guest_readable_range(mapped.base_addr(), mapped.reserved_bytes());
     runtime.libc_module = Some(mapped);
     *out_report = report;
     YoteiStatus::Ok

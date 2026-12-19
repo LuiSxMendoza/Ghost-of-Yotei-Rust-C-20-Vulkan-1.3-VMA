@@ -61,6 +61,14 @@ struct GuestFramePresentData {
     std::uint64_t pm4_tsharp_addr = 0;
     std::uint32_t pm4_tsharp_width = 0;
     std::uint32_t pm4_tsharp_height = 0;
+    /// Fase 13: textura T# decodificada a RGBA8 (con detiling RDNA2) y hash FNV-64 para cache VMA.
+    const std::uint8_t* pm4_tsharp_rgba = nullptr;
+    std::uint32_t pm4_tsharp_rgba_w = 0;
+    std::uint32_t pm4_tsharp_rgba_h = 0;
+    std::uint64_t pm4_tsharp_hash = 0;
+    /// Fase 13: carga util real del buffer V# (hasta 4032 B) para el SSBO Set 0 binding 0.
+    const std::uint8_t* pm4_vsharp_bytes = nullptr;
+    std::size_t pm4_vsharp_bytes_len = 0;
 };
 
 class VkSwapchain {
@@ -107,6 +115,8 @@ public:
     [[nodiscard]] std::uint64_t pm4_draws_executed() const noexcept { return pm4_draw_counter_; }
     [[nodiscard]] std::uint64_t pm4_dispatches_executed() const noexcept { return pm4_dispatch_counter_; }
     [[nodiscard]] std::uint64_t pm4_descriptor_binds() const noexcept { return pm4_descriptor_bind_counter_; }
+    [[nodiscard]] std::uint64_t pm4_tsharp_uploads() const noexcept { return pm4_tsharp_upload_counter_; }
+    [[nodiscard]] std::uint64_t pm4_tsharp_cache_hits() const noexcept { return pm4_tsharp_cache_hit_counter_; }
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
 private:
@@ -164,11 +174,19 @@ private:
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_ssbo_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_ssbo_allocs_{};
     std::array<void*, kMaxFramesInFlight> rdna2_ssbo_mapped_{};
+    static constexpr std::uint32_t kRdna2TexWidth = 256;
+    static constexpr std::uint32_t kRdna2TexHeight = 256;
+    static constexpr VkDeviceSize kRdna2SsboBytes = 4096;
     VkImage rdna2_tex_image_ = VK_NULL_HANDLE;
     VmaAllocation rdna2_tex_alloc_ = nullptr;
     VkImageView rdna2_tex_view_ = VK_NULL_HANDLE;
     VkSampler rdna2_sampler_ = VK_NULL_HANDLE;
+    std::array<VkBuffer, kMaxFramesInFlight> rdna2_tex_staging_buffers_{};
+    std::array<VmaAllocation, kMaxFramesInFlight> rdna2_tex_staging_allocs_{};
+    std::array<void*, kMaxFramesInFlight> rdna2_tex_staging_mapped_{};
     bool rdna2_tex_layout_ready_ = false;
+    std::uint64_t rdna2_tex_cached_addr_ = 0;
+    std::uint64_t rdna2_tex_cached_hash_ = 0;
 
     std::uint32_t current_frame_ = 0;
     std::uint64_t frame_counter_ = 0;
@@ -176,6 +194,8 @@ private:
     std::uint64_t pm4_draw_counter_ = 0;
     std::uint64_t pm4_dispatch_counter_ = 0;
     std::uint64_t pm4_descriptor_bind_counter_ = 0;
+    std::uint64_t pm4_tsharp_upload_counter_ = 0;
+    std::uint64_t pm4_tsharp_cache_hit_counter_ = 0;
     bool supports_transfer_dst_ = false;
     bool needs_recreate_ = false;
     std::string last_error_;

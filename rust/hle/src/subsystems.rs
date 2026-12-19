@@ -98,7 +98,175 @@ fn hle_user_service_get_event(_state: &mut HleRuntimeState, _args: &[u64]) -> u6
     SCE_USER_SERVICE_ERROR_NO_EVENT
 }
 
-// --- libScePad ---
+// --- libScePad (Fase 13: estado atomico lock-free XInput/Steam Input + teclado Win32) ---
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+/// Bits de botones `ScePadButtonDataOffset` (SDK PS4/PS5 DualSense).
+pub mod sce_pad_buttons {
+    pub const L3: u32 = 0x0000_0002;
+    pub const R3: u32 = 0x0000_0004;
+    pub const OPTIONS: u32 = 0x0000_0008;
+    pub const UP: u32 = 0x0000_0010;
+    pub const RIGHT: u32 = 0x0000_0020;
+    pub const DOWN: u32 = 0x0000_0040;
+    pub const LEFT: u32 = 0x0000_0080;
+    pub const L2: u32 = 0x0000_0100;
+    pub const R2: u32 = 0x0000_0200;
+    pub const L1: u32 = 0x0000_0400;
+    pub const R1: u32 = 0x0000_0800;
+    pub const TRIANGLE: u32 = 0x0000_1000;
+    pub const CIRCLE: u32 = 0x0000_2000;
+    pub const CROSS: u32 = 0x0000_4000;
+    pub const SQUARE: u32 = 0x0000_8000;
+    pub const TOUCH_PAD: u32 = 0x0010_0000;
+}
+
+/// Instantanea inmutable del estado del mando DualSense emulado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadInputSnapshot {
+    pub buttons: u32,
+    pub left_x: u8,
+    pub left_y: u8,
+    pub right_x: u8,
+    pub right_y: u8,
+    pub l2_analog: u8,
+    pub r2_analog: u8,
+    pub connected: bool,
+    pub xinput_connected: bool,
+    pub read_count: u64,
+}
+
+impl Default for PadInputSnapshot {
+    fn default() -> Self {
+        Self {
+            buttons: 0,
+            left_x: 0x80,
+            left_y: 0x80,
+            right_x: 0x80,
+            right_y: 0x80,
+            l2_analog: 0,
+            r2_analog: 0,
+            connected: true,
+            xinput_connected: false,
+            read_count: 0,
+        }
+    }
+}
+
+/// Estado atomico lock-free de entrada `libScePad` compartido entre el hilo de ventana
+/// Win32 (`--boot-window`, que actualiza XInput + teclado en cada frame) y los hilos
+/// invitados PS5 que invocan `scePadReadState` / `scePadRead`.
+#[derive(Debug)]
+pub struct PadSharedState {
+    buttons: AtomicU32,
+    left_x: AtomicU8,
+    left_y: AtomicU8,
+    right_x: AtomicU8,
+    right_y: AtomicU8,
+    l2_analog: AtomicU8,
+    r2_analog: AtomicU8,
+    connected: AtomicBool,
+    xinput_connected: AtomicBool,
+    read_count: AtomicU64,
+}
+
+impl Default for PadSharedState {
+    fn default() -> Self {
+        Self {
+            buttons: AtomicU32::new(0),
+            left_x: AtomicU8::new(0x80),
+            left_y: AtomicU8::new(0x80),
+            right_x: AtomicU8::new(0x80),
+            right_y: AtomicU8::new(0x80),
+            l2_analog: AtomicU8::new(0),
+            r2_analog: AtomicU8::new(0),
+            connected: AtomicBool::new(true),
+            xinput_connected: AtomicBool::new(false),
+            read_count: AtomicU64::new(0),
+        }
+    }
+}
+
+impl PadSharedState {
+    /// Actualiza el estado del mando de forma lock-free (llamado desde el host C++).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &self,
+        buttons: u32,
+        left_x: u8,
+        left_y: u8,
+        right_x: u8,
+        right_y: u8,
+        l2_analog: u8,
+        r2_analog: u8,
+        connected: bool,
+        xinput_connected: bool,
+    ) {
+        self.buttons.store(buttons, Ordering::Relaxed);
+        self.left_x.store(left_x, Ordering::Relaxed);
+        self.left_y.store(left_y, Ordering::Relaxed);
+        self.right_x.store(right_x, Ordering::Relaxed);
+        self.right_y.store(right_y, Ordering::Relaxed);
+        self.l2_analog.store(l2_analog, Ordering::Relaxed);
+        self.r2_analog.store(r2_analog, Ordering::Relaxed);
+        self.xinput_connected.store(xinput_connected, Ordering::Relaxed);
+        self.connected.store(connected, Ordering::Release);
+    }
+
+    /// Restablece el estado neutro determinista (usado en `--boot-probe` y smoke).
+    pub fn reset_neutral(&self) {
+        self.update(0, 0x80, 0x80, 0x80, 0x80, 0, 0, true, false);
+    }
+
+    /// Lee la instantanea actual del mando de forma lock-free.
+    pub fn snapshot(&self) -> PadInputSnapshot {
+        let connected = self.connected.load(Ordering::Acquire);
+        PadInputSnapshot {
+            buttons: self.buttons.load(Ordering::Relaxed),
+            left_x: self.left_x.load(Ordering::Relaxed),
+            left_y: self.left_y.load(Ordering::Relaxed),
+            right_x: self.right_x.load(Ordering::Relaxed),
+            right_y: self.right_y.load(Ordering::Relaxed),
+            l2_analog: self.l2_analog.load(Ordering::Relaxed),
+            r2_analog: self.r2_analog.load(Ordering::Relaxed),
+            connected,
+            xinput_connected: self.xinput_connected.load(Ordering::Relaxed),
+            read_count: self.read_count.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Escribe la estructura `ScePadData` en memoria invitada validada.
+    fn write_sce_pad_data(&self, data_ptr: u64, timestamp_us: u64) {
+        if data_ptr == 0 || !crate::guest_heap::ensure_guest_range_writable(data_ptr, 128) {
+            return;
+        }
+        let snap = self.snapshot();
+        self.read_count.fetch_add(1, Ordering::Relaxed);
+        unsafe {
+            let base = data_ptr as usize as *mut u8;
+            // Limpiar 128 bytes (ScePadData en PS4/PS5 <= 112 bytes).
+            std::ptr::write_bytes(base, 0, 128);
+            // +0x00: buttons (u32, mascara ScePadButtonDataOffset)
+            std::ptr::write_unaligned(base as *mut u32, snap.buttons);
+            // +0x04..+0x07: leftStick (x, y) y rightStick (x, y) en 0..255 (centro 0x80)
+            *base.add(4) = snap.left_x;
+            *base.add(5) = snap.left_y;
+            *base.add(6) = snap.right_x;
+            *base.add(7) = snap.right_y;
+            // +0x08..+0x09: analogButtons (l2, r2) en 0..255
+            *base.add(8) = snap.l2_analog;
+            *base.add(9) = snap.r2_analog;
+            // +0x0C..+0x1B: orientation quaternion identidad (0, 0, 0, 1.0)
+            std::ptr::write_unaligned(base.add(0x18) as *mut f32, 1.0f32);
+            // +0x40: connected (bool/u8), +0x48: timestamp (u64 us)
+            *base.add(0x40) = u8::from(snap.connected);
+            std::ptr::write_unaligned(base.add(0x48) as *mut u64, timestamp_us);
+            // +0x50: connectedCount (u8 = 1)
+            *base.add(0x50) = u8::from(snap.connected);
+        }
+    }
+}
 
 fn hle_pad_init(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     state.pad_initialized = true;
@@ -110,24 +278,22 @@ fn hle_pad_open(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     state.alloc_handle()
 }
 
-/// `scePadReadState(handle, ScePadData *data)`: rellena estado neutro conectado
-/// (sticks centrados en 0x80, sin botones pulsados, `connected = 1`).
+/// `scePadReadState(handle, ScePadData *data)`: lee el estado atomico lock-free del mando
+/// (XInput/Steam Input + teclado Win32 en `--boot-window`, o neutro en probes/smoke).
 fn hle_pad_read_state(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let data_ptr = args.get(1).copied().unwrap_or(0);
-    if data_ptr != 0 {
-        unsafe {
-            let base = data_ptr as usize as *mut u8;
-            // Limpiamos 128 bytes (ScePadData en PS4/PS5 <= 112 bytes) y fijamos valores neutros.
-            std::ptr::write_bytes(base, 0, 128);
-            // Sticks L/R en offsets +4..+7 centrados en 0x80.
-            *base.add(4) = 0x80;
-            *base.add(5) = 0x80;
-            *base.add(6) = 0x80;
-            *base.add(7) = 0x80;
-            // `connected` tipico en offset +0x40 (bool/u8 = 1) y timestamp en +0x48.
-            *base.add(0x40) = 1;
-            *(base.add(0x48) as *mut u64) = state.elapsed_micros();
-        }
+    state.pad_shared.write_sce_pad_data(data_ptr, state.elapsed_micros());
+    0
+}
+
+/// `scePadRead(handle, ScePadData *pData, int32_t num)`: rellena 1 muestra del estado
+/// atomico del mando y devuelve `1` (numero de muestras escritas).
+fn hle_pad_read(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let data_ptr = args.get(1).copied().unwrap_or(0);
+    let num = args.get(2).copied().unwrap_or(1) as i32;
+    if data_ptr != 0 && num > 0 {
+        state.pad_shared.write_sce_pad_data(data_ptr, state.elapsed_micros());
+        return 1;
     }
     0
 }
@@ -576,6 +742,7 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
     entry("libScePad", "xk0AcarP3V4", "scePadOpen", hle_pad_open),
     entry("libScePad", "6ncge5+l5Qs", "scePadClose", stub_return_zero),
     entry("libScePad", "YndgXqQVV7c", "scePadReadState", hle_pad_read_state),
+    entry("libScePad", "ABgVea0R+Dw", "scePadRead", hle_pad_read),
     entry(
         "libScePad",
         "gjP9-KQzoUk",
@@ -861,4 +1028,35 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
 /// `libSceSystemService` en el despachador HLE.
 pub fn register(dispatcher: &mut HleDispatcher) {
     dispatcher.register_entries(SUBSYSTEM_ENTRIES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_shared_state_updates_and_writes_sce_pad_data() {
+        let pad = PadSharedState::default();
+        let snap0 = pad.snapshot();
+        assert_eq!(snap0.buttons, 0);
+        assert_eq!(snap0.left_x, 0x80);
+        assert!(snap0.connected);
+
+        let mask = sce_pad_buttons::CROSS | sce_pad_buttons::OPTIONS | sce_pad_buttons::R2;
+        pad.update(mask, 0x10, 0xF0, 0x90, 0x70, 0x20, 0xFF, true, true);
+        let mut buf = [0u8; 128];
+        pad.write_sce_pad_data(buf.as_mut_ptr() as usize as u64, 123_456);
+        let written_buttons = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        assert_eq!(written_buttons, mask);
+        assert_eq!(buf[4], 0x10);
+        assert_eq!(buf[5], 0xF0);
+        assert_eq!(buf[6], 0x90);
+        assert_eq!(buf[7], 0x70);
+        assert_eq!(buf[8], 0x20);
+        assert_eq!(buf[9], 0xFF);
+        assert_eq!(buf[0x40], 1);
+        let ts = u64::from_le_bytes(buf[0x48..0x50].try_into().unwrap());
+        assert_eq!(ts, 123_456);
+        assert_eq!(pad.snapshot().read_count, 1);
+    }
 }

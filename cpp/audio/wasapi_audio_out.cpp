@@ -128,6 +128,7 @@ bool WasapiAudioOut::initialize(bool muted) {
         ring_read_frame_ = 0;
         ring_write_frame_ = 0;
         ring_count_frames_ = 0;
+        prebuffering_ = true;
         last_out_l_ = 0.0f;
         last_out_r_ = 0.0f;
     }
@@ -500,13 +501,21 @@ void WasapiAudioOut::playback_thread_proc() {
 
         std::size_t got_frames = 0;
         bool had_underrun = false;
+        bool apply_fade_in = false;
         float fade_l = 0.0f;
         float fade_r = 0.0f;
         pull_stereo.resize(static_cast<std::size_t>(avail) * 2u);
 
         {
             std::lock_guard<std::mutex> lk(ring_mutex_);
-            got_frames = std::min<std::size_t>(avail, ring_count_frames_);
+            // Pre-buffering de ~48 ms al arrancar o tras vaciado para evitar tartamudeo continuo.
+            if (prebuffering_) {
+                if (ring_count_frames_ >= kPrebufferFrames) {
+                    prebuffering_ = false;
+                    need_fade_in_ = true;
+                }
+            }
+            got_frames = prebuffering_ ? 0u : std::min<std::size_t>(avail, ring_count_frames_);
             if (got_frames > 0) {
                 const std::size_t first_chunk = std::min(got_frames, kRingCapacityFrames - ring_read_frame_);
                 std::memcpy(pull_stereo.data(), ring_stereo_.data() + ring_read_frame_ * 2u, first_chunk * 2u * sizeof(float));
@@ -516,6 +525,10 @@ void WasapiAudioOut::playback_thread_proc() {
                 }
                 ring_read_frame_ = (ring_read_frame_ + got_frames) % kRingCapacityFrames;
                 ring_count_frames_ -= got_frames;
+                if (need_fade_in_) {
+                    apply_fade_in = true;
+                    need_fade_in_ = false;
+                }
                 last_out_l_ = pull_stereo[(got_frames - 1u) * 2u];
                 last_out_r_ = pull_stereo[(got_frames - 1u) * 2u + 1u];
             }
@@ -525,13 +538,27 @@ void WasapiAudioOut::playback_thread_proc() {
                 fade_r = last_out_r_;
                 last_out_l_ = 0.0f;
                 last_out_r_ = 0.0f;
+                if (!prebuffering_ && ring_count_frames_ == 0u) {
+                    // Re-activar pre-buffering suave tras un vaciado real del anillo.
+                    prebuffering_ = true;
+                    need_fade_in_ = true;
+                }
+            }
+        }
+
+        if (apply_fade_in && got_frames > 0) {
+            const std::size_t ramp = std::min<std::size_t>(got_frames, 32u);
+            for (std::size_t i = 0; i < ramp; ++i) {
+                const float t = static_cast<float>(i + 1u) / static_cast<float>(ramp + 1u);
+                pull_stereo[i * 2u] *= t;
+                pull_stereo[i * 2u + 1u] *= t;
             }
         }
 
         if (got_frames == 0 && std::fabs(fade_l) < 1e-5f && std::fabs(fade_r) < 1e-5f) {
-            // Silencio limpio sin chasquidos cuando no hay audio en el ring.
+            // Silencio limpio sin chasquidos cuando no hay audio en el ring o esta pre-buffereando.
             render_client->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
-            if (frames_pushed_.load(std::memory_order_relaxed) > 0) {
+            if (!prebuffering_ && frames_pushed_.load(std::memory_order_relaxed) > 0) {
                 underruns_.fetch_add(1, std::memory_order_relaxed);
             }
             continue;

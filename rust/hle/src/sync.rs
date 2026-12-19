@@ -1632,6 +1632,8 @@ pub enum PendingBlockingOp {
     AgcExpandAndEmit(crate::agc::AgcExpandJob),
     /// Fase 12: envio no bloqueante de bloques PCM de `libSceAudioOut2` hacia WASAPI fuera de lock.
     AudioOut2Push(crate::audio_out2::AudioOut2PushJob),
+    /// Fase 13: decodificacion ATRAC9 de `libSceAjm` fuera de `Mutex<HleDispatcher>` (BLK-015).
+    AjmDecode(crate::ajm::AjmDecodeJob),
 }
 
 impl PendingBlockingOp {
@@ -1781,6 +1783,7 @@ impl PendingBlockingOp {
             Self::Videodec2Decode(job) => job.execute(),
             Self::AgcExpandAndEmit(job) => job.execute(),
             Self::AudioOut2Push(job) => job.execute(),
+            Self::AjmDecode(job) => job.execute(),
         }
     }
 }

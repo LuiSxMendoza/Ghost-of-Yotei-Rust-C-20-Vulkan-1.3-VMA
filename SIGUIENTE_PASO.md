@@ -1,26 +1,27 @@
-# SIGUIENTE_PASO — Fase 13: Decodificación ATRAC9 Real, Render `[LIVE]` Post-Splash y `libScePad`
+# SIGUIENTE_PASO — Fase 14: Audio ATRAC9 Audible (`SceAjmBatchJobControl` PS5) y Composición Real de Shaders en `CB0`
 
-## Punto de partida exacto (cierre de Fase 12)
+## Punto de partida exacto (cierre de Fase 13)
 
-Al cierre de la Fase 12, `yotei-vk` cuenta con:
+Al cierre de la Fase 13, `yotei-vk` cuenta con:
 
-- **Audio WASAPI de extremo a extremo:** `cpp/audio/wasapi_audio_out.{hpp,cpp}` operativo en `--boot-window` (`48000 Hz, 2 ch, ring=150 ms`, `pushed_frames=435.712`, `played_frames=420.896`, silenciado con `--mute` y en `--boot-probe`/`--boot-window-smoke`), alimentado por `libSceAudioOut2` fuera de lock (`48000Hz/2ch/f32`, `2048 B`). Sale en silencio porque `libSceAjm` (`codecs_mask=0x2`, ATRAC9) aún rellena silencio.
-- **Descriptores RDNA2 (`V#`/`T#`/`S#`) enlazados en Vulkan 1.3:** decodificación de `SPI_SHADER_USER_DATA_*` y SRTs (`V#=32.777`, `T#=13.149`, `S#=45.286` en 160 s Release; `T#=0x5000860000 3840x2160 fmt=0x32`) y enlazado Set 0 (`SSBO V#` + `CombinedImageSampler T#/S#`) en `VkLiftedPipeline`/`VkSwapchain` con `pm4_desc_binds=40` y `validation_msgs=0`.
-- **Cruce completo de `v_splash_america.bsf`:** `frames_decoded=582` (`flush=3`, `reset=2`), `flips=109`, apertura de `/app0/cache_ps5/load_menu_catalog.log [UI]` y `/app0/sounds/scream/_streams/music/silence_5sec.at9`, `35` hilos sin fallos y `60/60` tests Rust en verde.
+- **Puente `LibAtrac9` (MIT) y `WasapiAudioOut` estable:** `libatrac9_static` integrado vía `FetchContent` con `Atrac9HostDecoderManager` y hooks FFI `YoteiAjmAt9Hooks` fuera de `Mutex<HleDispatcher>`, mezcla por grano en `AudioOut2State` y ring WASAPI de `400 ms` con pre-buffering de `48 ms` (`underruns` reducidos de `2.192` en 45 s a `324` en 90 s). El audio sale en silencio limpio porque `eboot.bin` pasa `configData` no estándar (`inst=1` con `30 72 c0 fe` y superframes partidos; `inst=2` con `fe 7e 03 f0`, `ch_cfg=7`).
+- **Subida `T#`/`V#` con caché VMA, `GuestRangeCache` y transición post-splash:** `Rdna2ImageDesc::decode_to_rgba8` (Morton 8x8 + FNV-64), `tsharp_uploads=831` (`cache_hits=67`), `GuestRangeCache hits=2.440.006` en 90 s Release, y liberación automática del último frame negro de `v_splash_america.bsf` tras `flush > 0`.
+- **Entrada `libScePad` activa:** `PadSharedState` + `PadInputPoller` (XInput/Steam Input + teclado Win32) con `reads=382` en 90 s Release.
+- **Pruebas y validación:** `848` NIDs / `771` handlers, `66/66` tests Rust, y puertas Debug con `validation_msgs=0` y `0` fallbacks.
 
-## Pasos concretos de Fase 13
+## Pasos concretos de Fase 14
 
-1. **Decodificación ATRAC9 real en `libSceAjm` (`rust/hle/src/ajm.rs`):**
-   - Integrar un decodificador ATRAC9 real (basado en el config word de 32 bits `config_data` ya capturado en `sceAjmInstanceCreate` / `RunSplit`) para transformar los superframes ATRAC9 de SCREAM en muestras PCM S16LE/Float32 reales.
-   - Verificar en `--boot-window` que `AudioOut2` reporte `nonzero > 0`, `peak > 0`, `rms > 0` y audio audible limpio en Windows vía WASAPI sin underruns graves ni bloqueos en `ScreamWorker1/2`.
-2. **Investigar pantalla negra post-splash y activar render `[LIVE]` real (`CB0` / `T#`):**
-   - Auditar qué ocurre tras `frames_decoded=582` (`load_menu_catalog.log` y `buffers=12` en `VideoOut`): comprobar si la pantalla negra post-splash se debe a que `CB0` (`0x5056b90000 3840x2160`) sigue recibiendo draws PM4 que aún no escriben píxeles en memoria/textura Vulkan o si el juego espera entrada de usuario / evento de sistema.
-   - Ampliar `rust/shader-lifter/` y `VkLiftedPipeline`/`VkSwapchain` para levantar los shaders reales de composición (`VS=0x80003f9b00`, `PS=0x8000416a00`, `CS=0x80003afe00`), subir datos reales de `T#` (detiling / lectura segura desde VRAM invitada) y renderizar a un color attachment `[LIVE]` real en Vulkan 1.3 con `validation_msgs=0`.
-3. **Entrada básica `libScePad` (`scePadReadState`) en `--boot-window`:**
-   - Mapear teclas Win32 básicas (Enter/Cross, Esc/Circle, flechas/D-Pad, Start/Options) a `libScePad` para poder saltar el splash o interactuar con las pantallas iniciales de UI/menú.
+1. **Desbloquear audio ATRAC9 audible real en `libSceAjm`:**
+   - Desensamblar en solo lectura las llamadas de `eboot.bin` a `sceAjmBatchJobControl` (`0x35010b`) y `sceAjmDecAt9ParseConfigData` para determinar el offset/layout exacto de `ucConfigData[4]` en `pInput` (16 B) y el significado de `ch_cfg=7` / `inst=1` (12 ch) en PS5 SDK 9.04.
+   - Añadir búfer de acumulación por instancia en `AjmInstance`/`Atrac9HostDecoderManager` para reensamblar superframes partidos entre llamadas `sceAjmBatchJobRunSplit` y verificar PCM audible limpio (`nonzero > 0`, `peak > 0.001`, `rms > 0.0001`) en WASAPI.
+2. **Renderizado real de composición UI/menú sobre `CB0` en Vulkan 1.3 (`[LIVE]`):**
+   - Auditar y levantar los shaders reales capturados en los draws de composición post-splash (`VS=0x80003f9b00`, `PS=0x8000416a00`, `CS=0x80003afe00`) ampliando los opcodes RDNA2 soportados en `rust/shader-lifter/`.
+   - Ejecutar esos pipelines sobre un render target `CB0` en Vulkan 1.3 enlazando las texturas `T#` (`fmt=0x32` y formatos reales del motor) y buffers `V#` decodificados para mostrar la pantalla de menú real en lugar del fallback `[CLEAR]`.
+3. **Verificar interacción de menú con `libScePad`:**
+   - Comprobar navegación/confirmación con mando XInput (Steam Input) o teclado Win32 sobre las pantallas iniciales tras el splash.
 
-## Criterios de salida de Fase 13
+## Criterios de salida de Fase 14
 
-- Audio audible real verificado desde `libSceAjm` (ATRAC9) -> `libSceAudioOut2` -> `WasapiAudioOut` (`nonzero > 0`, `peak > 0`, `rms > 0`).
-- Diagnóstico y avance sobre la pantalla negra post-splash con primeros píxeles reales `[LIVE]` o transición verificada hacia UI/menú principal, manteniendo `validation_msgs=0`, `fallos=0` y `fallbacks=0`.
-- Tests unitarios Rust ampliados (ATRAC9 + `libScePad`/lifter), 4 puertas en Debug en verde, informe `docs/phase13_*.md` y actualización append-only de `BLOQUEOS_SUPERADOS.md`.
+- Audio ATRAC9 audible limpio verificado en `AudioOut2` + WASAPI (`nonzero > 0`, `peak > 0.001`, `rms > 0.0001`, sin estática ni bloqueos en `ScreamWorker1/2`).
+- Primeros píxeles reales de UI/menú post-splash en `[LIVE]` desde shaders levantados sobre `CB0`, manteniendo `validation_msgs=0`, `fallos=0` y `fallbacks=0`.
+- `cargo test --workspace` y puertas Debug en verde, informe `docs/phase14_*.md` y actualización append-only de `BLOQUEOS_SUPERADOS.md`.

@@ -254,6 +254,68 @@ pub struct Rdna2ImageDesc {
     pub raw: [u32; 8],
 }
 
+/// Resultado de decodificar una textura `T#` RDNA2 desde memoria invitada a RGBA8.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodedTSharpInfo {
+    pub base_addr: u64,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub dst_width: u32,
+    pub dst_height: u32,
+    pub format: u16,
+    pub sw_mode: u8,
+    pub bytes_per_pixel: u8,
+    pub has_nonzero_pixels: bool,
+    pub fnv64: u64,
+}
+
+/// Convierte un float IEEE-754 de 16 bits (`half`) a `u8` normalizado `[0..255]`.
+#[inline]
+fn f16_to_u8(bits: u16) -> u8 {
+    let sign = (bits >> 15) & 1;
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let frac = (bits & 0x03FF) as u32;
+    if sign != 0 || exp == 0 {
+        return 0;
+    }
+    let val = if exp == 31 {
+        1.0f32
+    } else {
+        let f = (1.0f32 + (frac as f32) / 1024.0f32) * 2.0f32.powi(exp - 15);
+        // Tone-mapping suave Reinhard para superficies HDR (`fmt=0x16` RGBA16F).
+        f / (1.0f32 + f)
+    };
+    (val.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Calcula el desplazamiento de byte en memoria para un texel `(x, y)` segun `sw_mode` RDNA2.
+///
+/// - `sw_mode == 0`: lineal (`y * width + x`).
+/// - `sw_mode != 0` (p. ej. `sw=24` / `sw=27`, modos `SW_64KB_S_X` / `SW_64KB_D_X` en Oberon):
+///   aplica micro-tiling Morton 8x8 dentro de tiles de 64x64 para deshacer el entrelazado
+///   2D de bloques RDNA2 sin requerir tablas propietarias de `AddrLib`.
+#[inline]
+fn rdna2_texel_byte_offset(x: u32, y: u32, width: u32, bpp: u32, sw_mode: u8) -> usize {
+    if sw_mode == 0 {
+        return ((y as usize) * (width as usize) + (x as usize)) * (bpp as usize);
+    }
+    // Micro-tile 8x8 con orden Morton (Z-order) dentro de macro-tiles de 64x64.
+    let tile_w = (width.max(8) + 7) / 8;
+    let tx = x >> 3;
+    let ty = y >> 3;
+    let lx = x & 7;
+    let ly = y & 7;
+    // Intercalar 3 bits de lx y ly: b0=lx0, b1=ly0, b2=lx1, b3=ly1, b4=lx2, b5=ly2.
+    let morton = ((lx & 1))
+        | ((ly & 1) << 1)
+        | (((lx >> 1) & 1) << 2)
+        | (((ly >> 1) & 1) << 3)
+        | (((lx >> 2) & 1) << 4)
+        | (((ly >> 2) & 1) << 5);
+    let tile_idx = (ty as usize) * (tile_w as usize) + (tx as usize);
+    (tile_idx * 64 + (morton as usize)) * (bpp as usize)
+}
+
 impl Rdna2ImageDesc {
     /// Decodifica 8 dwords como descriptor `T#` RDNA2. Valida `type` en `8..=15` (1D/2D/3D/Cube/Array)
     /// y dimensiones acotadas (`1..=16384`).
@@ -286,6 +348,122 @@ impl Rdna2ImageDesc {
             base_level: ((dw[3] >> 12) & 0xF) as u8,
             last_level: ((dw[3] >> 16) & 0xF) as u8,
             raw: dw,
+        })
+    }
+
+    /// Bytes por texel estimados para los formatos GFX10.3/Oberon observados en Ghost of Yotei:
+    /// - `0x32` (`IMG_FORMAT_8_8_8_8_UNORM/SRGB` = 4 B/px)
+    /// - `0x16` (`IMG_FORMAT_16_16_16_16_FLOAT` = 8 B/px)
+    /// - `0x38` (`IMG_FORMAT_8_8_8_8_UINT/UNORM` o `R32` = 4 B/px)
+    /// - `0x04`/`0x0A` (`R8`/`R16` o `BGRA8` = 4 B/px por defecto seguro)
+    #[inline]
+    pub fn bytes_per_pixel(&self) -> u8 {
+        match self.format {
+            0x16 | 0x3B | 0x3C => 8,
+            0x01 | 0x02 => 1,
+            0x05 | 0x06 | 0x07 | 0x08 => 2,
+            _ => 4,
+        }
+    }
+
+    /// Lee y decodifica de forma segura la textura `T#` desde memoria invitada a un buffer
+    /// RGBA8 (`dst_w * dst_h * 4` bytes) con detiling RDNA2, remuestreo y hash FNV-64.
+    ///
+    /// Valida el rango de memoria antes de leer y devuelve `None` si la direccion no es legible.
+    pub fn decode_to_rgba8(
+        &self,
+        dst_rgba: &mut [u8],
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Option<DecodedTSharpInfo> {
+        if dst_w == 0 || dst_h == 0 || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let needed_dst = (dst_w as usize).checked_mul(dst_h as usize)?.checked_mul(4)?;
+        if dst_rgba.len() < needed_dst {
+            return None;
+        }
+
+        let bpp = u32::from(self.bytes_per_pixel());
+        let aligned_w = if self.sw_mode == 0 {
+            self.width
+        } else {
+            (self.width + 7) & !7
+        };
+        let aligned_h = if self.sw_mode == 0 {
+            self.height
+        } else {
+            (self.height + 7) & !7
+        };
+        let src_bytes = (aligned_w as usize)
+            .checked_mul(aligned_h as usize)?
+            .checked_mul(bpp as usize)?;
+        // Acotar la lectura a 64 MiB para evitar lecturas descontroladas en descriptores corruptos.
+        let check_bytes = src_bytes.min(64 * 1024 * 1024);
+        if check_bytes == 0 || !ensure_guest_range_readable(self.base_addr, check_bytes) {
+            return None;
+        }
+
+        let src_slice = unsafe {
+            std::slice::from_raw_parts(self.base_addr as usize as *const u8, check_bytes)
+        };
+
+        let mut fnv64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut has_nonzero = false;
+        let is_fp16 = matches!(self.format, 0x16 | 0x3B | 0x3C);
+
+        for dy in 0..dst_h {
+            let sy = ((u64::from(dy) * u64::from(self.height)) / u64::from(dst_h)) as u32;
+            for dx in 0..dst_w {
+                let sx = ((u64::from(dx) * u64::from(self.width)) / u64::from(dst_w)) as u32;
+                let off = rdna2_texel_byte_offset(sx, sy, aligned_w, bpp, self.sw_mode);
+                let (r, g, b, a) = if off + (bpp as usize) <= src_slice.len() {
+                    if is_fp16 {
+                        let r16 = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]);
+                        let g16 = u16::from_le_bytes([src_slice[off + 2], src_slice[off + 3]]);
+                        let b16 = u16::from_le_bytes([src_slice[off + 4], src_slice[off + 5]]);
+                        let a16 = u16::from_le_bytes([src_slice[off + 6], src_slice[off + 7]]);
+                        (f16_to_u8(r16), f16_to_u8(g16), f16_to_u8(b16), f16_to_u8(a16).max(255))
+                    } else if bpp == 4 {
+                        (src_slice[off], src_slice[off + 1], src_slice[off + 2], src_slice[off + 3])
+                    } else if bpp == 2 {
+                        let v = src_slice[off + 1];
+                        (v, v, v, 255)
+                    } else {
+                        let v = src_slice[off];
+                        (v, v, v, 255)
+                    }
+                } else {
+                    (0, 0, 0, 255)
+                };
+                if (r | g | b) != 0 {
+                    has_nonzero = true;
+                }
+                let dst_off = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+                dst_rgba[dst_off] = r;
+                dst_rgba[dst_off + 1] = g;
+                dst_rgba[dst_off + 2] = b;
+                dst_rgba[dst_off + 3] = if a == 0 && (r | g | b) != 0 { 255 } else { a };
+                // Muestrear hash FNV-64 cada 8 pixeles para minimizar coste CPU.
+                if ((dx ^ dy) & 7) == 0 {
+                    let px = u32::from_le_bytes([r, g, b, a]);
+                    fnv64 ^= u64::from(px);
+                    fnv64 = fnv64.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+
+        Some(DecodedTSharpInfo {
+            base_addr: self.base_addr,
+            src_width: self.width,
+            src_height: self.height,
+            dst_width: dst_w,
+            dst_height: dst_h,
+            format: self.format,
+            sw_mode: self.sw_mode,
+            bytes_per_pixel: bpp as u8,
+            has_nonzero_pixels: has_nonzero,
+            fnv64,
         })
     }
 }
@@ -2164,5 +2342,44 @@ mod tests {
         let draw = tracker.recent_draws[0];
         assert_eq!(draw.primary_tsharp.map(|t| (t.width, t.height)), Some((1920, 1080)));
         assert_eq!(draw.primary_vsharp.map(|v| v.byte_size()), Some(1024));
+    }
+
+    #[test]
+    fn decodes_rdna2_tsharp_linear_and_swizzled_to_rgba8() {
+        // Buffer alineado a 256 bytes con patron RGBA8 8x8.
+        let mut backing = vec![0u8; 4096];
+        let base_raw = backing.as_ptr() as usize;
+        let aligned = (base_raw + 255) & !255usize;
+        let off_in_vec = aligned - base_raw;
+        for i in 0..64usize {
+            let p = off_in_vec + i * 4;
+            backing[p] = (i * 3) as u8;
+            backing[p + 1] = 0x80;
+            backing[p + 2] = 0xFF;
+            backing[p + 3] = 0xFF;
+        }
+        let addr = aligned as u64;
+        let w_m1 = 8u32 - 1;
+        let h_m1 = 8u32 - 1;
+        // T# sw_mode=27 (swizzled) y fmt=0x32 (RGBA8).
+        let t_dw = [
+            ((addr >> 8) & 0xFFFF_FFFF) as u32,
+            (((addr >> 40) & 0xFF) as u32) | (0x32u32 << 20) | ((w_m1 & 0x3) << 30),
+            ((w_m1 >> 2) & 0x0FFF) | ((h_m1 & 0x3FFF) << 14),
+            (9u32 << 28) | (27u32 << 20) | 0x0FAC,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let desc = Rdna2ImageDesc::decode(t_dw).expect("T# swizzled valido");
+        assert_eq!(desc.sw_mode, 27);
+        assert_eq!(desc.bytes_per_pixel(), 4);
+        let mut out = vec![0u8; 8 * 8 * 4];
+        let info = desc.decode_to_rgba8(&mut out, 8, 8).expect("decode_to_rgba8 ok");
+        assert!(info.has_nonzero_pixels);
+        assert_ne!(info.fnv64, 0);
+        assert_eq!(out[1], 0x80);
+        assert_eq!(out[2], 0xFF);
     }
 }

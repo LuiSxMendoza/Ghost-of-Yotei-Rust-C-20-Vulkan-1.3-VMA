@@ -725,12 +725,12 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         return false;
     }
 
-    // 2) Textura 2D residente y sampler para enlazar T# + S# (binding 1).
+    // 2) Textura 2D residente (256x256 RGBA8) y staging por frame para subir T# reales sin stalls (binding 1).
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ici.extent = {4, 4, 1};
+    ici.extent = {kRdna2TexWidth, kRdna2TexHeight, 1};
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -774,8 +774,30 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         return false;
     }
 
-    // 3) SSBO por frame en vuelo (256 B) para metadatos/carga de descriptores V# (binding 0).
-    constexpr VkDeviceSize kSsboBytes = 256;
+    // 2b) Buffers staging VMA por frame en vuelo (256x256x4 = 256 KiB) para subir T# decodificada.
+    const VkDeviceSize kTexStagingBytes = static_cast<VkDeviceSize>(kRdna2TexWidth) * kRdna2TexHeight * 4u;
+    for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        VkBufferCreateInfo sbci{};
+        sbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        sbci.size = kTexStagingBytes;
+        sbci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        sbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationCreateInfo s_alloc_ci{};
+        s_alloc_ci.usage = VMA_MEMORY_USAGE_AUTO;
+        s_alloc_ci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+        VmaAllocationInfo s_info{};
+        if (vmaCreateBuffer(alloc, &sbci, &s_alloc_ci, &rdna2_tex_staging_buffers_[i], &rdna2_tex_staging_allocs_[i], &s_info) != VK_SUCCESS) {
+            last_error_ = "vmaCreateBuffer (RDNA2 T# staging) fallo";
+            destroy_rdna2_descriptors();
+            return false;
+        }
+        rdna2_tex_staging_mapped_[i] = s_info.pMappedData;
+    }
+
+    // 3) SSBO por frame en vuelo (4 KiB: 64 B cabecera + hasta 4032 B carga util V#) en binding 0.
+    constexpr VkDeviceSize kSsboBytes = kRdna2SsboBytes;
     for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -857,6 +879,12 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
             rdna2_tex_alloc_ = nullptr;
         }
         for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+            if (rdna2_tex_staging_buffers_[i] != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(alloc, rdna2_tex_staging_buffers_[i], rdna2_tex_staging_allocs_[i]);
+                rdna2_tex_staging_buffers_[i] = VK_NULL_HANDLE;
+                rdna2_tex_staging_allocs_[i] = nullptr;
+                rdna2_tex_staging_mapped_[i] = nullptr;
+            }
             if (rdna2_ssbo_buffers_[i] != VK_NULL_HANDLE) {
                 vmaDestroyBuffer(alloc, rdna2_ssbo_buffers_[i], rdna2_ssbo_allocs_[i]);
                 rdna2_ssbo_buffers_[i] = VK_NULL_HANDLE;
@@ -868,6 +896,8 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
     rdna2_desc_sets_.fill(VK_NULL_HANDLE);
     rdna2_desc_layout_cached_ = VK_NULL_HANDLE;
     rdna2_tex_layout_ready_ = false;
+    rdna2_tex_cached_addr_ = 0;
+    rdna2_tex_cached_hash_ = 0;
 }
 
 bool VkSwapchain::render_guest_frame(Win32Window& window,
@@ -968,6 +998,72 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             vkCmdPipelineBarrier2(cmd, &dep_tex);
             rdna2_tex_layout_ready_ = true;
         }
+        // Fase 13: subir textura T# real via staging VMA con cache por direccion+hash FNV-64.
+        if (have_rdna2_set && frame.pm4_tsharp_rgba != nullptr &&
+            frame.pm4_tsharp_rgba_w == kRdna2TexWidth && frame.pm4_tsharp_rgba_h == kRdna2TexHeight &&
+            rdna2_tex_staging_mapped_[current_frame_] != nullptr) {
+            if (frame.pm4_tsharp_addr == rdna2_tex_cached_addr_ &&
+                frame.pm4_tsharp_hash == rdna2_tex_cached_hash_ && rdna2_tex_cached_addr_ != 0) {
+                ++pm4_tsharp_cache_hit_counter_;
+            } else {
+                const std::size_t bytes = static_cast<std::size_t>(kRdna2TexWidth) * kRdna2TexHeight * 4u;
+                std::memcpy(rdna2_tex_staging_mapped_[current_frame_], frame.pm4_tsharp_rgba, bytes);
+                vmaFlushAllocation(ctx_->allocator_handle(), rdna2_tex_staging_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
+
+                VkImageMemoryBarrier2 to_dst{};
+                to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                to_dst.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                to_dst.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                to_dst.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                to_dst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                to_dst.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_dst.image = rdna2_tex_image_;
+                to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+                VkDependencyInfo dep_dst{};
+                dep_dst.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_dst.imageMemoryBarrierCount = 1;
+                dep_dst.pImageMemoryBarriers = &to_dst;
+                vkCmdPipelineBarrier2(cmd, &dep_dst);
+
+                VkBufferImageCopy region{};
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageExtent = {kRdna2TexWidth, kRdna2TexHeight, 1};
+                vkCmdCopyBufferToImage(
+                    cmd,
+                    rdna2_tex_staging_buffers_[current_frame_],
+                    rdna2_tex_image_,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &region);
+
+                VkImageMemoryBarrier2 to_read{};
+                to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                to_read.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                to_read.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                to_read.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                to_read.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_read.image = rdna2_tex_image_;
+                to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+                VkDependencyInfo dep_read{};
+                dep_read.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_read.imageMemoryBarrierCount = 1;
+                dep_read.pImageMemoryBarriers = &to_read;
+                vkCmdPipelineBarrier2(cmd, &dep_read);
+
+                rdna2_tex_cached_addr_ = frame.pm4_tsharp_addr;
+                rdna2_tex_cached_hash_ = frame.pm4_tsharp_hash;
+                ++pm4_tsharp_upload_counter_;
+            }
+        }
         if (have_rdna2_set && frame.has_rdna2_descriptors && rdna2_ssbo_mapped_[current_frame_] != nullptr) {
             struct Rdna2DescriptorMetadataBlock {
                 std::uint64_t vsharp_addr;
@@ -978,8 +1074,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 std::uint32_t vsharp_count;
                 std::uint32_t tsharp_count;
                 std::uint32_t ssharp_count;
-                std::uint32_t reserved;
+                std::uint32_t vsharp_payload_bytes;
+                std::uint64_t tsharp_hash;
+                std::uint64_t reserved;
             };
+            static_assert(sizeof(Rdna2DescriptorMetadataBlock) == 64);
             Rdna2DescriptorMetadataBlock meta{};
             meta.vsharp_addr = frame.pm4_vsharp_addr;
             meta.vsharp_size = frame.pm4_vsharp_size;
@@ -989,7 +1088,17 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             meta.vsharp_count = frame.pm4_vsharp_count;
             meta.tsharp_count = frame.pm4_tsharp_count;
             meta.ssharp_count = frame.pm4_ssharp_count;
-            std::memcpy(rdna2_ssbo_mapped_[current_frame_], &meta, sizeof(meta));
+            const std::size_t max_payload = static_cast<std::size_t>(kRdna2SsboBytes) - sizeof(meta);
+            const std::size_t copy_len = (frame.pm4_vsharp_bytes != nullptr)
+                ? std::min(frame.pm4_vsharp_bytes_len, max_payload)
+                : 0u;
+            meta.vsharp_payload_bytes = static_cast<std::uint32_t>(copy_len);
+            meta.tsharp_hash = frame.pm4_tsharp_hash;
+            auto* dst = static_cast<std::uint8_t*>(rdna2_ssbo_mapped_[current_frame_]);
+            std::memcpy(dst, &meta, sizeof(meta));
+            if (copy_len > 0) {
+                std::memcpy(dst + sizeof(meta), frame.pm4_vsharp_bytes, copy_len);
+            }
             vmaFlushAllocation(ctx_->allocator_handle(), rdna2_ssbo_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
         }
     }

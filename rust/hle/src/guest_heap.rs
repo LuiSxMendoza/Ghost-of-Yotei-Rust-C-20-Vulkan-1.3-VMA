@@ -20,6 +20,8 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 const MEM_COMMIT: u32 = 0x0000_1000;
 const MEM_RESERVE: u32 = 0x0000_2000;
@@ -51,6 +53,160 @@ const ARENA_SIZE_BYTES: usize = 4 * 1024 * 1024;
 const DIRECT_ALLOC_THRESHOLD: usize = 256 * 1024;
 /// Tamano de pagina x86-64.
 const PAGE_SIZE: usize = 4096;
+
+// ---------------------------------------------------------------------------
+// Cache ligero de rangos de memoria invitada (Fase 13 — anti-lag PM4 / BLK-032)
+// ---------------------------------------------------------------------------
+// Mantiene intervalos ordenados y fusionados `[start, end)` de regiones
+// comprometidas cuyo ciclo de vida controlan `GuestAllocator` (arenas, mmap,
+// DirectMemory/FlexibleMemory) y el loader ELF/PRX (`MappedImage`).
+// En el camino caliente de PM4/SRT/AJM, una busqueda binaria bajo `RwLock::read`
+// evita syscalls `VirtualQuery` repetitivas sin riesgo de falsos positivos
+// porque toda liberacion (`free`/`munmap`/`Drop`) desregistra el rango antes
+// de llamar a `VirtualFree`.
+
+#[derive(Debug, Default)]
+struct GuestRangeCache {
+    readable: Vec<(u64, u64)>,
+    writable: Vec<(u64, u64)>,
+}
+
+impl GuestRangeCache {
+    fn insert_range(list: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let idx = list.partition_point(|&(s, _)| s < start);
+        list.insert(idx, (start, end));
+        // Fusionar con vecinos solapados o adyacentes.
+        let mut i = idx.saturating_sub(1);
+        while i + 1 < list.len() {
+            if list[i].1 >= list[i + 1].0 {
+                list[i].1 = list[i].1.max(list[i + 1].1);
+                list.remove(i + 1);
+            } else {
+                i += 1;
+                if i > idx + 1 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn remove_range(list: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+        if start >= end || list.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(list.len());
+        for &(s, e) in list.iter() {
+            if e <= start || s >= end {
+                out.push((s, e));
+            } else {
+                if s < start {
+                    out.push((s, start));
+                }
+                if e > end {
+                    out.push((end, e));
+                }
+            }
+        }
+        *list = out;
+    }
+
+    #[inline]
+    fn contains(list: &[(u64, u64)], start: u64, end: u64) -> bool {
+        if list.is_empty() || start >= end {
+            return false;
+        }
+        let idx = list.partition_point(|&(s, _)| s <= start);
+        if idx == 0 {
+            return false;
+        }
+        let (s, e) = list[idx - 1];
+        s <= start && end <= e
+    }
+}
+
+static GUEST_RANGE_CACHE: OnceLock<RwLock<GuestRangeCache>> = OnceLock::new();
+static GUEST_RANGE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static GUEST_RANGE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn range_cache() -> &'static RwLock<GuestRangeCache> {
+    GUEST_RANGE_CACHE.get_or_init(|| RwLock::new(GuestRangeCache::default()))
+}
+
+/// Registra un rango comprometido de solo lectura (p. ej. segmentos RO/RX de `eboot.bin`/`libc.prx`).
+pub fn register_guest_readable_range(start: u64, len: usize) {
+    if start < 0x10000 || len == 0 {
+        return;
+    }
+    let Some(end) = start.checked_add(len as u64) else {
+        return;
+    };
+    if let Ok(mut guard) = range_cache().write() {
+        GuestRangeCache::insert_range(&mut guard.readable, start, end);
+    }
+}
+
+/// Registra un rango comprometido de lectura y escritura (arenas, `mmap`, DirectMemory, BSS).
+pub fn register_guest_rw_range(start: u64, len: usize) {
+    if start < 0x10000 || len == 0 {
+        return;
+    }
+    let Some(end) = start.checked_add(len as u64) else {
+        return;
+    };
+    if let Ok(mut guard) = range_cache().write() {
+        GuestRangeCache::insert_range(&mut guard.readable, start, end);
+        GuestRangeCache::insert_range(&mut guard.writable, start, end);
+    }
+}
+
+/// Desregistra un rango antes de liberarlo con `VirtualFree` / `munmap` / `Drop`.
+pub fn unregister_guest_range(start: u64, len: usize) {
+    if start < 0x10000 || len == 0 {
+        return;
+    }
+    let Some(end) = start.checked_add(len as u64) else {
+        return;
+    };
+    if let Ok(mut guard) = range_cache().write() {
+        GuestRangeCache::remove_range(&mut guard.readable, start, end);
+        GuestRangeCache::remove_range(&mut guard.writable, start, end);
+    }
+}
+
+/// Devuelve `(hits, misses)` acumulados del cache de rangos de memoria invitada.
+pub fn guest_range_cache_stats() -> (u64, u64) {
+    (
+        GUEST_RANGE_CACHE_HITS.load(Ordering::Relaxed),
+        GUEST_RANGE_CACHE_MISSES.load(Ordering::Relaxed),
+    )
+}
+
+#[inline]
+fn cached_range_is_readable(addr: u64, end: u64) -> bool {
+    if let Ok(guard) = range_cache().read() {
+        if GuestRangeCache::contains(&guard.readable, addr, end) {
+            GUEST_RANGE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    GUEST_RANGE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    false
+}
+
+#[inline]
+fn cached_range_is_writable(addr: u64, end: u64) -> bool {
+    if let Ok(guard) = range_cache().read() {
+        if GuestRangeCache::contains(&guard.writable, addr, end) {
+            GUEST_RANGE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    GUEST_RANGE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    false
+}
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -201,6 +357,7 @@ impl GuestAllocator {
             return ptr::null_mut();
         }
         self.globals_page = page;
+        register_guest_rw_range(page as usize as u64, PAGE_SIZE);
         unsafe {
             let base = page as usize as u64;
             // Heap size / max heap size para `_sceLibcParam` (512 MiB por defecto).
@@ -313,6 +470,7 @@ impl GuestAllocator {
         let base_addr = base as usize;
         let aligned_abs = align_up(base_addr, effective_align).unwrap_or(base_addr);
         let cursor = (aligned_abs - base_addr) + effective_size;
+        register_guest_rw_range(base as usize as u64, arena_size);
         self.arenas.push(Arena {
             base,
             size: arena_size,
@@ -401,6 +559,7 @@ impl GuestAllocator {
                         if p.is_null() {
                             return 0;
                         }
+                        register_guest_rw_range(cur as u64, seg_len);
                     } else {
                         let head = (64 * 1024 * 1024).min(seg_len);
                         let p = unsafe {
@@ -409,6 +568,7 @@ impl GuestAllocator {
                         if p.is_null() {
                             return 0;
                         }
+                        register_guest_rw_range(cur as u64, head);
                     }
                 } else if mbi.state == MEM_FREE {
                     let base_64k = cur & !(0xFFFFusize);
@@ -471,6 +631,16 @@ impl GuestAllocator {
                     if raw.is_null() {
                         return 0;
                     }
+                    if reserve_len <= max_eager_commit {
+                        register_guest_rw_range(raw as usize as u64, reserve_len);
+                    } else {
+                        let head_commit = (64 * 1024 * 1024).min(reserve_len);
+                        register_guest_rw_range(raw as usize as u64, head_commit);
+                        let tail_commit = (4 * 1024 * 1024).min(reserve_len.saturating_sub(head_commit));
+                        if tail_commit > 0 {
+                            register_guest_rw_range((raw as usize + reserve_len - tail_commit) as u64, tail_commit);
+                        }
+                    }
                     if !newly_reserved {
                         newly_reserved = true;
                         first_raw_base = raw as usize;
@@ -523,6 +693,7 @@ impl GuestAllocator {
             return 0;
         }
         let raw_addr = raw_base as usize;
+        register_guest_rw_range(raw_addr as u64, raw_size);
         let aligned_addr = align_up(raw_addr, align).unwrap_or(raw_addr);
         if is_mmap {
             self.stats.mmap_count = self.stats.mmap_count.saturating_add(1);
@@ -624,6 +795,7 @@ impl GuestAllocator {
         self.stats.bytes_in_use = self.stats.bytes_in_use.saturating_sub(sz);
 
         if is_direct && raw_base != 0 {
+            unregister_guest_range(raw_base as u64, raw_size);
             unsafe { os_free(raw_base as *mut u8, raw_size) };
             self.records.remove(&ptr_addr);
         }
@@ -686,6 +858,9 @@ pub fn ensure_guest_range_writable(addr: u64, len: usize) -> bool {
     let Some(end) = (addr as usize).checked_add(len) else {
         return false;
     };
+    if cached_range_is_writable(addr, end as u64) {
+        return true;
+    }
     #[cfg(windows)]
     {
         let mut cur = addr as usize;
@@ -727,6 +902,7 @@ pub fn ensure_guest_range_writable(addr: u64, len: usize) -> bool {
                 if p.is_null() {
                     return false;
                 }
+                register_guest_rw_range(page_start as u64, commit_len);
             } else {
                 return false;
             }
@@ -753,6 +929,9 @@ pub fn ensure_guest_range_readable(addr: u64, len: usize) -> bool {
     let Some(end) = (addr as usize).checked_add(len) else {
         return false;
     };
+    if cached_range_is_readable(addr, end as u64) {
+        return true;
+    }
     #[cfg(windows)]
     {
         let mut cur = addr as usize;
@@ -805,6 +984,9 @@ pub fn ensure_guest_range_readable_commit_rw(addr: u64, len: usize) -> bool {
     let Some(end) = (addr as usize).checked_add(len) else {
         return false;
     };
+    if cached_range_is_readable(addr, end as u64) {
+        return true;
+    }
     #[cfg(windows)]
     {
         let mut cur = addr as usize;
@@ -850,6 +1032,7 @@ pub fn ensure_guest_range_readable_commit_rw(addr: u64, len: usize) -> bool {
                 if p.is_null() {
                     return false;
                 }
+                register_guest_rw_range(page_start as u64, commit_len);
             } else {
                 return false;
             }
@@ -869,6 +1052,7 @@ impl Drop for GuestAllocator {
         // 1. Liberar todas las asignaciones directas aun activas.
         for rec in self.records.values() {
             if rec.is_direct && !rec.freed && rec.raw_base != 0 {
+                unregister_guest_range(rec.raw_base as u64, rec.raw_size);
                 unsafe { os_free(rec.raw_base as *mut u8, rec.raw_size) };
             }
         }
@@ -876,11 +1060,13 @@ impl Drop for GuestAllocator {
 
         // 2. Liberar todas las arenas.
         for arena in self.arenas.drain(..) {
+            unregister_guest_range(arena.base as usize as u64, arena.size);
             unsafe { os_free(arena.base, arena.size) };
         }
 
         // 3. Liberar la pagina de globals invitados.
         if !self.globals_page.is_null() {
+            unregister_guest_range(self.globals_page as usize as u64, PAGE_SIZE);
             unsafe { os_free(self.globals_page, PAGE_SIZE) };
             self.globals_page = ptr::null_mut();
         }
@@ -947,5 +1133,18 @@ mod tests {
             assert_eq!(ptr::read_unaligned(err_p as usize as *const i32), 22);
             assert_eq!(ptr::read_unaligned((pp + 8) as usize as *const u32), 0x4942_524F);
         }
+    }
+
+    #[test]
+    fn guest_range_cache_acierta_y_desregistra() {
+        let mut heap = GuestAllocator::new();
+        let big = heap.alloc(512 * 1024, 4096);
+        assert_ne!(big, 0);
+        let (hits_before, _) = guest_range_cache_stats();
+        assert!(ensure_guest_range_readable(big, 4096));
+        assert!(ensure_guest_range_writable(big + 4096, 4096));
+        let (hits_after, _) = guest_range_cache_stats();
+        assert!(hits_after >= hits_before + 2);
+        assert!(heap.free(big));
     }
 }

@@ -8,9 +8,14 @@
 //! S16LE valido para que el reloj de audio de SCREAM avance a tiempo real.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use crate::atrac9::{At9Config, At9Decoder};
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry};
 use crate::guest_heap::{ensure_guest_range_readable, ensure_guest_range_writable};
+use crate::sync::PendingBlockingOp;
 
 /// Codigos de codec de `libSceAjm` (SDK PS4/PS5).
 pub const SCE_AJM_CODEC_MP3_DEC: u32 = 0x00;
@@ -28,6 +33,249 @@ pub struct At9ConfigInfo {
     pub superframe_size: u32,
 }
 
+/// Callbacks FFI del decodificador nativo LibAtrac9 (MIT) para decodificacion exacta bit a bit.
+pub type AjmAt9CreateFn = unsafe extern "C" fn(config_bytes: *const u8, user_ctx: *mut c_void) -> u64;
+pub type AjmAt9DestroyFn = unsafe extern "C" fn(handle: u64, user_ctx: *mut c_void);
+pub type AjmAt9DecodeFn = unsafe extern "C" fn(
+    handle: u64,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_s16: *mut i16,
+    out_cap_samples: usize,
+    out_channels: u32,
+    out_consumed: *mut usize,
+    out_samples: *mut usize,
+    user_ctx: *mut c_void,
+) -> i32;
+
+#[derive(Clone, Copy, Default)]
+pub struct AjmAt9HostHooks {
+    pub create_fn: Option<AjmAt9CreateFn>,
+    pub destroy_fn: Option<AjmAt9DestroyFn>,
+    pub decode_fn: Option<AjmAt9DecodeFn>,
+    pub user_ctx: *mut c_void,
+}
+
+// Safety: `user_ctx` apunta a `Atrac9HostDecoderManager` protegido internamente con mutex.
+unsafe impl Send for AjmAt9HostHooks {}
+unsafe impl Sync for AjmAt9HostHooks {}
+
+impl std::fmt::Debug for AjmAt9HostHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AjmAt9HostHooks")
+            .field("has_decode_fn", &self.decode_fn.is_some())
+            .finish()
+    }
+}
+
+/// Estado compartido thread-safe de hooks LibAtrac9 accesible fuera de `Mutex<HleDispatcher>`.
+#[derive(Debug, Default)]
+pub struct AjmHostShared {
+    hooks: Mutex<AjmAt9HostHooks>,
+    pub host_at9_active: AtomicBool,
+}
+
+impl AjmHostShared {
+    pub fn set_hooks(&self, hooks: AjmAt9HostHooks) {
+        let active = hooks.create_fn.is_some() && hooks.decode_fn.is_some();
+        let mut g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        *g = hooks;
+        self.host_at9_active.store(active, Ordering::Release);
+    }
+
+    pub fn hooks(&self) -> AjmAt9HostHooks {
+        *self.hooks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Handle persistente de LibAtrac9 por instancia AJM (se recrea si cambia `configData`).
+#[derive(Debug, Default)]
+pub struct HostAt9Handle {
+    pub handle: u64,
+    pub config_bytes: [u8; 4],
+}
+
+/// Contadores atomicos compartidos de `libSceAjm` actualizables fuera de `Mutex<HleDispatcher>`.
+#[derive(Debug, Default)]
+pub struct AjmSharedCounters {
+    pub bytes_consumed: AtomicU64,
+    pub bytes_produced: AtomicU64,
+    pub samples_produced: AtomicU64,
+    pub at9_jobs_decoded: AtomicU64,
+}
+
+/// Trabajo diferido de decodificacion ATRAC9 ejecutado en `PendingBlockingOp::AjmDecode`
+/// fuera de `Mutex<HleDispatcher>` (respetando la barandilla `BLK-015`).
+#[derive(Debug)]
+pub struct AjmDecodeJob {
+    pub decoder: Arc<Mutex<At9Decoder>>,
+    pub host_shared: Arc<AjmHostShared>,
+    pub host_handle: Arc<Mutex<HostAt9Handle>>,
+    pub config_bytes: [u8; 4],
+    pub out_channels: u32,
+    pub superframe_bytes: usize,
+    pub frame_samples: usize,
+    pub total_decoded_samples: Arc<AtomicU32>,
+    pub counters: Arc<AjmSharedCounters>,
+    pub in_bytes: Vec<u8>,
+    pub out_descs: Vec<(u64, usize)>,
+    pub max_out_samples: usize,
+    pub bytes_per_sample_frame: usize,
+    pub sideband_ptr: u64,
+    pub sideband_sz: usize,
+    pub batch_ptr: u64,
+}
+
+impl AjmDecodeJob {
+    /// Decodifica el lote ATRAC9 a PCM S16LE real usando LibAtrac9 (MIT) cuando el host
+    /// registra los hooks nativos, rellena los buffers de salida del ring de SCREAM y
+    /// actualiza `SceAjmSidebandResult` + `SceAjmSidebandStream`.
+    pub fn execute(self) -> u64 {
+        let mut pcm_buf = Vec::new();
+        let hooks = self.host_shared.hooks();
+        let (consumed, samples_out) = if let (Some(create_fn), Some(decode_fn)) =
+            (hooks.create_fn, hooks.decode_fn)
+        {
+            let mut hh = self.host_handle.lock().unwrap_or_else(|e| e.into_inner());
+            if hh.handle == 0 || hh.config_bytes != self.config_bytes {
+                if hh.handle != 0 {
+                    if let Some(destroy_fn) = hooks.destroy_fn {
+                        unsafe { destroy_fn(hh.handle, hooks.user_ctx) };
+                    }
+                }
+                hh.handle = unsafe { create_fn(self.config_bytes.as_ptr(), hooks.user_ctx) };
+                hh.config_bytes = self.config_bytes;
+            }
+            if hh.handle != 0 {
+                let cap_smp = self.max_out_samples.min(65_536);
+                let ch = self.out_channels.clamp(1, 16) as usize;
+                let mut s16_buf = vec![0i16; cap_smp.saturating_mul(ch)];
+                let mut c_used: usize = 0;
+                let mut s_out: usize = 0;
+                let rc = unsafe {
+                    decode_fn(
+                        hh.handle,
+                        self.in_bytes.as_ptr(),
+                        self.in_bytes.len(),
+                        s16_buf.as_mut_ptr(),
+                        cap_smp,
+                        self.out_channels.clamp(1, 16),
+                        &mut c_used,
+                        &mut s_out,
+                        hooks.user_ctx,
+                    )
+                };
+                if rc == 0 && s_out > 0 {
+                    let total_i16 = s_out.saturating_mul(ch).min(s16_buf.len());
+                    pcm_buf.reserve(total_i16 * 2);
+                    for &s in &s16_buf[..total_i16] {
+                        pcm_buf.extend_from_slice(&s.to_le_bytes());
+                    }
+                    (c_used, s_out)
+                } else {
+                    // Paquete parcial o superframe no decodificable: avanzar con silencio limpio
+                    // para mantener el reloj audiovisual de SCREAM sin emitir ruido.
+                    let sf_b = self.superframe_bytes.max(16);
+                    let sf_s = self.frame_samples.max(256);
+                    let (c_sil, s_sil) = if self.in_bytes.len() >= sf_b && self.max_out_samples >= sf_s {
+                        let n_sf = (self.in_bytes.len() / sf_b)
+                            .min(self.max_out_samples / sf_s)
+                            .max(1);
+                        (n_sf * sf_b, n_sf * sf_s)
+                    } else {
+                        let prop = ((self.in_bytes.len() as u64 * sf_s as u64) / sf_b as u64) as usize;
+                        let smp = prop.max(256).min(self.max_out_samples);
+                        (self.in_bytes.len(), smp)
+                    };
+                    pcm_buf.resize(s_sil.saturating_mul(self.bytes_per_sample_frame), 0);
+                    (c_sil, s_sil)
+                }
+            } else {
+                // `configData` propietario/no soportado por LibAtrac9 (p. ej. ch_cfg=7): consumir
+                // superframes con silencio limpio para no frenar SCREAM ni generar estatica.
+                let sf_b = self.superframe_bytes.max(16);
+                let sf_s = self.frame_samples.max(256);
+                let (c_sil, s_sil) = if self.in_bytes.len() >= sf_b && self.max_out_samples >= sf_s {
+                    let n_sf = (self.in_bytes.len() / sf_b)
+                        .min(self.max_out_samples / sf_s)
+                        .max(1);
+                    (n_sf * sf_b, n_sf * sf_s)
+                } else {
+                    let prop = ((self.in_bytes.len() as u64 * sf_s as u64) / sf_b as u64) as usize;
+                    let smp = prop.max(256).min(self.max_out_samples);
+                    (self.in_bytes.len(), smp)
+                };
+                pcm_buf.resize(s_sil.saturating_mul(self.bytes_per_sample_frame), 0);
+                (c_sil, s_sil)
+            }
+        } else {
+            let mut dec = self.decoder.lock().unwrap_or_else(|e| e.into_inner());
+            dec.decode_to_s16le(&self.in_bytes, self.max_out_samples, &mut pcm_buf)
+        };
+
+        let produced = samples_out.saturating_mul(self.bytes_per_sample_frame).min(pcm_buf.len());
+
+        // Copiar el PCM S16LE decodificado hacia los descriptores de salida del ring invitado.
+        if produced > 0 {
+            let mut offset = 0usize;
+            for (addr, sz) in self.out_descs {
+                if offset >= produced {
+                    break;
+                }
+                let to_copy = (produced - offset).min(sz);
+                if to_copy > 0 && ensure_guest_range_writable(addr, to_copy) {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            pcm_buf.as_ptr().add(offset),
+                            addr as usize as *mut u8,
+                            to_copy,
+                        );
+                    }
+                }
+                offset += to_copy;
+            }
+        }
+
+        let prev_total = self
+            .total_decoded_samples
+            .fetch_add(samples_out as u32, Ordering::Relaxed);
+        let total_decoded = prev_total.wrapping_add(samples_out as u32);
+
+        self.counters
+            .bytes_consumed
+            .fetch_add(consumed as u64, Ordering::Relaxed);
+        self.counters
+            .bytes_produced
+            .fetch_add(produced as u64, Ordering::Relaxed);
+        self.counters
+            .samples_produced
+            .fetch_add(samples_out as u64, Ordering::Relaxed);
+        self.counters
+            .at9_jobs_decoded
+            .fetch_add(1, Ordering::Relaxed);
+
+        // Rellenar SceAjmSidebandResult (8 B) + SceAjmSidebandStream (12 B+) en `sideband_ptr`.
+        let sb_len = self.sideband_sz.min(64);
+        if self.sideband_ptr != 0
+            && sb_len >= 20
+            && ensure_guest_range_writable(self.sideband_ptr, sb_len)
+        {
+            unsafe {
+                std::ptr::write_bytes(self.sideband_ptr as usize as *mut u8, 0, sb_len);
+                let base = self.sideband_ptr as usize as *mut u32;
+                std::ptr::write_unaligned(base, 0); // +0x00 iResult = SCE_OK
+                std::ptr::write_unaligned(base.add(1), 0); // +0x04 iInternalResult = 0
+                std::ptr::write_unaligned(base.add(2), consumed as u32); // +0x08 iSizeConsumed
+                std::ptr::write_unaligned(base.add(3), produced as u32); // +0x0C iSizeProduced
+                std::ptr::write_unaligned(base.add(4), total_decoded); // +0x10 iTotalDecodedSamples
+            }
+        }
+
+        bump_batch_size(self.batch_ptr, 32);
+        0
+    }
+}
+
 /// Estado de una instancia de decodificacion `SceAjmInstanceId`.
 #[derive(Debug, Clone)]
 pub struct AjmInstance {
@@ -39,7 +287,10 @@ pub struct AjmInstance {
     pub sample_rate: u32,
     pub frame_samples: u32,
     pub superframe_bytes: u32,
-    pub total_decoded_samples: u32,
+    pub config_bytes: [u8; 4],
+    pub total_decoded_samples: Arc<AtomicU32>,
+    pub at9_decoder: Option<Arc<Mutex<At9Decoder>>>,
+    pub host_handle: Arc<Mutex<HostAt9Handle>>,
 }
 
 /// Estado global del subsistema `libSceAjm` dentro de `HleRuntimeState`.
@@ -56,6 +307,8 @@ pub struct AjmState {
     pub total_bytes_consumed: u64,
     pub total_bytes_produced: u64,
     pub total_samples_produced: u64,
+    pub shared_counters: Arc<AjmSharedCounters>,
+    pub host_shared: Arc<AjmHostShared>,
     /// Mascara de codecs instanciados (bit 0=MP3, bit 1=AT9, bit 2=AAC, bit 3=Opus).
     pub codecs_mask: u32,
 }
@@ -78,35 +331,15 @@ impl AjmState {
     }
 }
 
-/// Decodifica los 4 bytes de configuracion ATRAC9 (formato estandar Sony).
+/// Decodifica los 4 bytes de configuracion ATRAC9 (formato estandar Sony, BE o LE).
 pub fn parse_at9_config_bytes(cfg: [u8; 4]) -> At9ConfigInfo {
-    const SAMPLE_RATES: [u32; 16] = [
-        11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 44100, 48000, 64000, 88200, 96000,
-        128000, 176400, 192000,
-    ];
-    const CHANNELS: [u32; 8] = [1, 2, 2, 4, 6, 8, 2, 2];
-
-    if cfg[0] == 0xFE {
-        let sr_idx = ((cfg[1] >> 4) & 0x0F) as usize;
-        let ch_idx = ((cfg[1] >> 1) & 0x07) as usize;
-        let frame_bytes = (((cfg[2] as u32) << 3) | ((cfg[3] as u32) >> 5)) + 1;
-        let sf_idx = ((cfg[3] >> 3) & 0x03) as u32;
-        let frames_in_sf = 1u32 << sf_idx;
-        let samples_per_frame = match sr_idx {
-            0..=7 => 256,
-            8..=11 => 512,
-            _ => 1024,
-        };
-        let channels = CHANNELS[ch_idx].max(1);
-        let sample_rate = SAMPLE_RATES[sr_idx];
-        let superframe_samples = (samples_per_frame * frames_in_sf).max(256);
-        let superframe_size = (frame_bytes * frames_in_sf).max(16);
+    if let Some(parsed) = At9Config::from_config_bytes(cfg) {
         return At9ConfigInfo {
-            channels,
-            channel_config: ch_idx as u32,
-            sample_rate,
-            superframe_samples,
-            superframe_size,
+            channels: parsed.channels,
+            channel_config: parsed.channel_config_index as u32,
+            sample_rate: parsed.sample_rate,
+            superframe_samples: parsed.superframe_samples as u32,
+            superframe_size: parsed.superframe_bytes as u32,
         };
     }
 
@@ -215,6 +448,17 @@ fn hle_ajm_instance_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         _ => (1024, 512),
     };
 
+    let at9_decoder = if codec == SCE_AJM_CODEC_AT9_DEC {
+        let cfg = At9Config::default_stereo_48k(
+            channels,
+            superframe_bytes as usize,
+            frame_samples as usize,
+        );
+        Some(Arc::new(Mutex::new(At9Decoder::new(cfg, channels))))
+    } else {
+        None
+    };
+
     state.ajm.instances.insert(
         id,
         AjmInstance {
@@ -226,7 +470,10 @@ fn hle_ajm_instance_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             sample_rate: 48_000,
             frame_samples,
             superframe_bytes,
-            total_decoded_samples: 0,
+            config_bytes: [0xFE, 0x74, 0x0F, 0xF0],
+            total_decoded_samples: Arc::new(AtomicU32::new(0)),
+            at9_decoder,
+            host_handle: Arc::new(Mutex::new(HostAt9Handle::default())),
         },
     );
 
@@ -241,7 +488,16 @@ fn hle_ajm_instance_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 /// `sceAjmInstanceDestroy(uiContext, uiInstance)` (`RbLbuKv8zho`).
 fn hle_ajm_instance_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let instance_id = args.get(1).copied().unwrap_or(0) as u32;
-    state.ajm.instances.remove(&instance_id);
+    if let Some(inst) = state.ajm.instances.remove(&instance_id) {
+        let hooks = state.ajm.host_shared.hooks();
+        if let Some(destroy_fn) = hooks.destroy_fn {
+            let mut hh = inst.host_handle.lock().unwrap_or_else(|e| e.into_inner());
+            if hh.handle != 0 {
+                unsafe { destroy_fn(hh.handle, hooks.user_ctx) };
+                hh.handle = 0;
+            }
+        }
+    }
     0
 }
 
@@ -336,14 +592,29 @@ fn hle_ajm_batch_job_control(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
                         // En eboot+0x35010b: +0x08 = configData[4] (decoder+0x1EC).
                         // Conservamos `inst.channels` si vino explicito en `flags & 0x7F`
                         // para mantener paridad exacta con `numChannels` del ring PCM de SCREAM.
-                        let cfg = [raw[8], raw[9], raw[10], raw[11]];
-                        let info = parse_at9_config_bytes(cfg);
+                        let cfg_bytes = [raw[8], raw[9], raw[10], raw[11]];
+                        inst.config_bytes = cfg_bytes;
+                        let info = parse_at9_config_bytes(cfg_bytes);
                         if (inst.flags & 0x7F) == 0 {
                             inst.channels = info.channels;
                         }
                         inst.sample_rate = info.sample_rate;
                         inst.frame_samples = info.superframe_samples;
                         inst.superframe_bytes = info.superframe_size;
+                        let at9_cfg = At9Config::from_config_bytes(cfg_bytes).unwrap_or_else(|| {
+                            At9Config::default_stereo_48k(
+                                inst.channels,
+                                inst.superframe_bytes as usize,
+                                inst.frame_samples as usize,
+                            )
+                        });
+                        if let Some(dec_arc) = &inst.at9_decoder {
+                            let mut dec = dec_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            dec.reconfigure(at9_cfg, inst.channels);
+                        } else {
+                            inst.at9_decoder =
+                                Some(Arc::new(Mutex::new(At9Decoder::new(at9_cfg, inst.channels))));
+                        }
                     }
                     _ => {}
                 }
@@ -415,20 +686,91 @@ fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64
         }
     }
 
-    let inst = state.ajm.instances.entry(instance_id).or_insert(AjmInstance {
-        id: instance_id,
-        context_id: 1,
-        codec: SCE_AJM_CODEC_AT9_DEC,
-        flags: 0,
-        channels: 2,
-        sample_rate: 48_000,
-        frame_samples: 1024,
-        superframe_bytes: 512,
-        total_decoded_samples: 0,
+    let inst = state.ajm.instances.entry(instance_id).or_insert_with(|| {
+        let cfg = At9Config::default_stereo_48k(2, 512, 1024);
+        AjmInstance {
+            id: instance_id,
+            context_id: 1,
+            codec: SCE_AJM_CODEC_AT9_DEC,
+            flags: 0,
+            channels: 2,
+            sample_rate: 48_000,
+            frame_samples: 1024,
+            superframe_bytes: 512,
+            config_bytes: [0xFE, 0x74, 0x0F, 0xF0],
+            total_decoded_samples: Arc::new(AtomicU32::new(0)),
+            at9_decoder: Some(Arc::new(Mutex::new(At9Decoder::new(cfg, 2)))),
+            host_handle: Arc::new(Mutex::new(HostAt9Handle::default())),
+        }
     });
 
     let bytes_per_sample_frame = (inst.channels.max(1) as usize) * 2; // PCM S16LE
     let max_out_samples = total_out / bytes_per_sample_frame;
+
+    // Fase 13: decodificacion real ATRAC9 fuera de `Mutex<HleDispatcher>` mediante
+    // `PendingBlockingOp::AjmDecode` (BLK-015). Copiamos el bitstream de entrada de forma
+    // segura mientras tenemos la memoria validada y diferimos la sintesis IMDCT.
+    if inst.codec == SCE_AJM_CODEC_AT9_DEC && total_in > 0 && max_out_samples > 0 {
+        let cap_in = total_in.min(256 * 1024);
+        let mut in_bytes = Vec::with_capacity(cap_in);
+        for &(addr, sz) in &in_descs {
+            if in_bytes.len() >= cap_in {
+                break;
+            }
+            let take = sz.min(cap_in - in_bytes.len());
+            if take > 0 && ensure_guest_range_readable(addr, take) {
+                let old_len = in_bytes.len();
+                in_bytes.resize(old_len + take, 0);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        addr as usize as *const u8,
+                        in_bytes.as_mut_ptr().add(old_len),
+                        take,
+                    );
+                }
+            }
+        }
+        if !in_bytes.is_empty() {
+            let dec_arc = inst
+                .at9_decoder
+                .get_or_insert_with(|| {
+                    let cfg = At9Config::default_stereo_48k(
+                        inst.channels,
+                        inst.superframe_bytes as usize,
+                        inst.frame_samples as usize,
+                    );
+                    Arc::new(Mutex::new(At9Decoder::new(cfg, inst.channels)))
+                })
+                .clone();
+            let total_decoded_arc = Arc::clone(&inst.total_decoded_samples);
+            let host_handle_arc = Arc::clone(&inst.host_handle);
+            let cfg_bytes = inst.config_bytes;
+            let out_channels = inst.channels.max(1);
+            let superframe_bytes = inst.superframe_bytes.max(16) as usize;
+            let frame_samples = inst.frame_samples.max(256) as usize;
+            let counters_arc = Arc::clone(&state.ajm.shared_counters);
+            let host_shared_arc = Arc::clone(&state.ajm.host_shared);
+            state.pending_blocking_op = Some(PendingBlockingOp::AjmDecode(AjmDecodeJob {
+                decoder: dec_arc,
+                host_shared: host_shared_arc,
+                host_handle: host_handle_arc,
+                config_bytes: cfg_bytes,
+                out_channels,
+                superframe_bytes,
+                frame_samples,
+                total_decoded_samples: total_decoded_arc,
+                counters: counters_arc,
+                in_bytes,
+                out_descs,
+                max_out_samples,
+                bytes_per_sample_frame,
+                sideband_ptr,
+                sideband_sz,
+                batch_ptr,
+            }));
+            return 0;
+        }
+    }
 
     let mut consumed: usize = 0;
     let mut samples_out: usize = 0;
@@ -466,7 +808,7 @@ fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64
         }
 
         if consumed == 0 {
-            // Ruta general (AT9/AAC/MP3/Opus crudo): eboot+0x35014c ya acoto `total_in` al
+            // Ruta general (AAC/MP3/Opus crudo o fallback sin datos): eboot+0x35014c ya acoto `total_in` al
             // espacio libre del ring de salida usando `[decoder+0x1D8]`.
             consumed = total_in;
             let sf_bytes = (inst.superframe_bytes.max(16)) as usize;
@@ -504,8 +846,10 @@ fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64
         }
     }
 
-    inst.total_decoded_samples = inst.total_decoded_samples.wrapping_add(samples_out as u32);
-    let total_decoded = inst.total_decoded_samples;
+    let prev_total = inst
+        .total_decoded_samples
+        .fetch_add(samples_out as u32, Ordering::Relaxed);
+    let total_decoded = prev_total.wrapping_add(samples_out as u32);
 
     state.ajm.total_bytes_consumed += consumed as u64;
     state.ajm.total_bytes_produced += produced as u64;

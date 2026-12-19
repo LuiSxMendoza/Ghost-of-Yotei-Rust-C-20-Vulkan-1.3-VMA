@@ -20,6 +20,7 @@
 #include "gpu-vk/vk_lifted_pipeline.hpp"
 #include "gpu-vk/vk_swapchain.hpp"
 #include "gpu-vk/win32_window.hpp"
+#include "input/pad_input.hpp"
 #include "vk-cache/pipeline_cache.hpp"
 #include "yotei_core.h"
 
@@ -531,10 +532,18 @@ int main(int argc, char** argv) {
                   << " timeout_ms=" << live_timeout_ms
                   << " max_hle_calls=" << live_max_hle << "\n";
 
+        // Fase 13: poller XInput (Steam Input) + teclado Win32 solo en `--boot-window` interactivo.
+        yotei::input::PadInputPoller pad_poller;
+        if (!boot_window_smoke_mode) {
+            pad_poller.initialize();
+        }
+
         struct LiveBridgeState {
             yotei::gpu::Win32Window* window = nullptr;
             yotei::gpu::VkSwapchain* swapchain = nullptr;
             const yotei::gpu::VkLiftedPipeline* overlay = nullptr;
+            const yotei::input::PadInputPoller* pad_poller = nullptr;
+            bool interactive_pad = false;
             std::uint32_t upload_w = 1280;
             std::uint32_t upload_h = 720;
             std::vector<std::uint8_t> rgba_buf;
@@ -545,7 +554,15 @@ int main(int argc, char** argv) {
             std::uint32_t video_h = 0;
             std::vector<std::uint8_t> video_rgba_buf;
             std::uint64_t last_copied_video_seq = 0;
+            std::uint64_t last_video_frame_tick_ms = 0;
             bool has_valid_video_rgba = false;
+            // Fase 13: buffer 256x256 RGBA8 de la ultima textura T# decodificada y carga util V# (4032 B).
+            enum : std::uint32_t { kTSharpW = 256, kTSharpH = 256 };
+            std::vector<std::uint8_t> tsharp_rgba_buf;
+            YoteiTSharpDecodedInfo last_tsharp_info{};
+            bool has_valid_tsharp = false;
+            std::vector<std::uint8_t> vsharp_payload_buf;
+            std::size_t last_vsharp_payload_len = 0;
             float last_clear_rgba[4] = {0.02f, 0.05f, 0.10f, 1.0f};
             std::string last_title = "yotei-vk | Ghost of Yotei";
             std::uint64_t last_title_tick_ms = 0;
@@ -561,7 +578,11 @@ int main(int argc, char** argv) {
         live.window = &window;
         live.swapchain = &swapchain;
         live.overlay = &lifted_pipeline;
+        live.pad_poller = &pad_poller;
+        live.interactive_pad = !boot_window_smoke_mode;
         live.rgba_buf.resize(static_cast<std::size_t>(live.upload_w) * live.upload_h * 4u, 0u);
+        live.tsharp_rgba_buf.resize(static_cast<std::size_t>(LiveBridgeState::kTSharpW) * LiveBridgeState::kTSharpH * 4u, 0u);
+        live.vsharp_payload_buf.resize(4032u, 0u);
         live.max_flips_limit = live_target_flips;
 
         // Construye el payload visual respetando la prioridad estricta de Fase 10:
@@ -609,6 +630,22 @@ int main(int argc, char** argv) {
                 return false;
             }
 
+            // Fase 13: sondear XInput/Steam Input + teclado Win32 y publicar estado atomico a libScePad.
+            if (st->interactive_pad && st->pad_poller != nullptr) {
+                const auto pad = st->pad_poller->poll(st->window->hwnd());
+                yotei_runtime_set_pad_state(
+                    rt,
+                    pad.buttons,
+                    pad.left_x,
+                    pad.left_y,
+                    pad.right_x,
+                    pad.right_y,
+                    pad.l2_analog,
+                    pad.r2_analog,
+                    pad.connected,
+                    pad.xinput_connected);
+            }
+
             YoteiVideoOutSnapshot vo{};
             YoteiPm4Report pm4{};
             YoteiVideodec2Report vd2{};
@@ -649,8 +686,15 @@ int main(int argc, char** argv) {
                     st->video_w = vw;
                     st->video_h = vh;
                     st->last_copied_video_seq = seq;
+                    st->last_video_frame_tick_ms = GetTickCount64();
                     st->has_valid_video_rgba = true;
                 }
+            } else if (st->has_valid_video_rgba && have_vd2 && vd2.flush_calls > 0 &&
+                       st->last_video_frame_tick_ms != 0 &&
+                       (GetTickCount64() - st->last_video_frame_tick_ms) >= 1500ULL) {
+                // Fase 13: al finalizar el video del splash (flush + 1.5 s sin nuevos cuadros),
+                // liberar el ultimo frame negro para permitir la composicion [LIVE] (T#) o [CLEAR].
+                st->has_valid_video_rgba = false;
             }
 
             const std::uint64_t flips = have_vo ? vo.flip_seq : 0ULL;
@@ -725,6 +769,49 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Fase 13: decodificar la ultima textura T# RDNA2 (detiling + hash FNV-64) y la carga
+            // util del buffer V# para subirlas via staging VMA al Set 0 de Vulkan 1.3.
+            if (frame.has_rdna2_descriptors) {
+                YoteiTSharpDecodedInfo tinfo{};
+                if (yotei_runtime_copy_last_tsharp_rgba8(
+                        rt,
+                        st->tsharp_rgba_buf.data(),
+                        LiveBridgeState::kTSharpW,
+                        LiveBridgeState::kTSharpH,
+                        &tinfo) == YoteiStatus::Ok) {
+                    st->last_tsharp_info = tinfo;
+                    st->has_valid_tsharp = true;
+                }
+                std::size_t vcopied = 0;
+                if (yotei_runtime_copy_last_vsharp_bytes(
+                        rt,
+                        st->vsharp_payload_buf.data(),
+                        st->vsharp_payload_buf.size(),
+                        &vcopied) == YoteiStatus::Ok) {
+                    st->last_vsharp_payload_len = vcopied;
+                }
+                if (st->has_valid_tsharp) {
+                    frame.pm4_tsharp_rgba = st->tsharp_rgba_buf.data();
+                    frame.pm4_tsharp_rgba_w = LiveBridgeState::kTSharpW;
+                    frame.pm4_tsharp_rgba_h = LiveBridgeState::kTSharpH;
+                    frame.pm4_tsharp_hash = st->last_tsharp_info.fnv64;
+                    // Si no hay framebuffer VideoOut ni video activo pero la textura T# contiene
+                    // pixeles no nulos reales, promoverla como superficie [LIVE] respetando [LIVE] > [VIDEO] > [CLEAR].
+                    if (!st->has_valid_guest_rgba && !st->has_valid_video_rgba &&
+                        st->last_tsharp_info.has_nonzero_pixels &&
+                        st->last_tsharp_info.src_width >= 16 && st->last_tsharp_info.src_height >= 16) {
+                        frame.rgba_pixels = st->tsharp_rgba_buf.data();
+                        frame.width = LiveBridgeState::kTSharpW;
+                        frame.height = LiveBridgeState::kTSharpH;
+                        frame.draw_lifted_overlay = false;
+                    }
+                }
+                if (st->last_vsharp_payload_len > 0) {
+                    frame.pm4_vsharp_bytes = st->vsharp_payload_buf.data();
+                    frame.pm4_vsharp_bytes_len = st->last_vsharp_payload_len;
+                }
+            }
+
             if (!st->swapchain->render_guest_frame(*st->window, frame, st->overlay)) {
                 std::cerr << "[ERROR] VkSwapchain::render_guest_frame: "
                           << st->swapchain->last_error() << "\n";
@@ -742,7 +829,11 @@ int main(int argc, char** argv) {
                 st->last_title_tick_ms = now_ms;
                 const char* mode_tag = st->has_valid_guest_rgba
                     ? " [LIVE]"
-                    : (st->has_valid_video_rgba ? " [VIDEO]" : " [CLEAR]");
+                    : (st->has_valid_video_rgba
+                           ? " [VIDEO]"
+                           : ((st->has_valid_tsharp && st->last_tsharp_info.has_nonzero_pixels)
+                                  ? " [LIVE-T#]"
+                                  : " [CLEAR]"));
                 std::string title = "yotei-vk | Ghost of Yotei | Flips: " + std::to_string(flips);
                 if (have_pm4) {
                     title += " | PM4: " + std::to_string(pm4.total_packets);
@@ -784,7 +875,7 @@ int main(int argc, char** argv) {
                 const auto init_stats = wasapi_audio.stats();
                 std::cout << "[BootWindow] WASAPI audio activo ("
                           << init_stats.mix_sample_rate << " Hz, "
-                          << init_stats.mix_channels << " ch, ring=150 ms)\n";
+                          << init_stats.mix_channels << " ch, ring=400 ms)\n";
             } else {
                 std::cerr << "[WARN] WASAPI no disponible (continuando silenciado): "
                           << wasapi_audio.last_error() << "\n";
@@ -834,12 +925,27 @@ int main(int argc, char** argv) {
             }
         }
 
+        YoteiPadReport pad_rep{};
+        YoteiGuestRangeCacheStats cache_rep{};
+        const bool have_pad_rep = (yotei_runtime_pad_report(runtime, &pad_rep) == YoteiStatus::Ok);
+        const bool have_cache_rep = (yotei_guest_range_cache_report(&cache_rep) == YoteiStatus::Ok);
         std::cout << "[BootWindow] Vulkan frames presented: " << swapchain.frames_presented()
                   << " (guest_blits=" << swapchain.guest_blits_presented()
                   << ", pm4_draws_vk=" << swapchain.pm4_draws_executed()
                   << ", pm4_dispatches_vk=" << swapchain.pm4_dispatches_executed()
-                  << ", pm4_desc_binds=" << swapchain.pm4_descriptor_binds() << ")"
+                  << ", pm4_desc_binds=" << swapchain.pm4_descriptor_binds()
+                  << ", tsharp_uploads=" << swapchain.pm4_tsharp_uploads()
+                  << ", tsharp_cache_hits=" << swapchain.pm4_tsharp_cache_hits() << ")"
                   << " | validation_msgs=" << vk.validation_message_count() << "\n";
+        if (have_pad_rep) {
+            std::cout << "[BootWindow] libScePad: reads=" << pad_rep.read_count
+                      << " xinput=" << (pad_rep.xinput_connected ? "yes" : "no")
+                      << " buttons=0x" << std::hex << pad_rep.buttons << std::dec << "\n";
+        }
+        if (have_cache_rep) {
+            std::cout << "[BootWindow] GuestRangeCache: hits=" << cache_rep.hits
+                      << " misses=" << cache_rep.misses << "\n";
+        }
 
         const bool cache_saved = pipeline_cache.save();
         std::cout << "Pipeline cache saved: " << (cache_saved ? "yes" : "no")

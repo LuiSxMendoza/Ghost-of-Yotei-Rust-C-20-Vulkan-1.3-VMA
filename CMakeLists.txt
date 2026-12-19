@@ -52,7 +52,40 @@ FetchContent_Declare(
   GIT_SHALLOW TRUE
   GIT_PROGRESS TRUE
 )
+FetchContent_Declare(
+  libatrac9
+  GIT_REPOSITORY https://github.com/Thealexbarney/LibAtrac9.git
+  GIT_TAG efca2e3af35562a09a9bb6deed90e45b4b824dc4
+  GIT_SHALLOW TRUE
+  GIT_PROGRESS TRUE
+)
 FetchContent_MakeAvailable(volk vulkan_memory_allocator)
+FetchContent_GetProperties(libatrac9)
+if(NOT libatrac9_POPULATED)
+  FetchContent_Populate(libatrac9)
+endif()
+
+# Libreria estatica C de LibAtrac9 (MIT) para decodificacion ATRAC9 exacta bit a bit.
+add_library(libatrac9_static STATIC
+  "${libatrac9_SOURCE_DIR}/C/src/band_extension.c"
+  "${libatrac9_SOURCE_DIR}/C/src/bit_allocation.c"
+  "${libatrac9_SOURCE_DIR}/C/src/bit_reader.c"
+  "${libatrac9_SOURCE_DIR}/C/src/decinit.c"
+  "${libatrac9_SOURCE_DIR}/C/src/decoder.c"
+  "${libatrac9_SOURCE_DIR}/C/src/huffCodes.c"
+  "${libatrac9_SOURCE_DIR}/C/src/imdct.c"
+  "${libatrac9_SOURCE_DIR}/C/src/libatrac9.c"
+  "${libatrac9_SOURCE_DIR}/C/src/quantization.c"
+  "${libatrac9_SOURCE_DIR}/C/src/scale_factors.c"
+  "${libatrac9_SOURCE_DIR}/C/src/tables.c"
+  "${libatrac9_SOURCE_DIR}/C/src/unpack.c"
+  "${libatrac9_SOURCE_DIR}/C/src/utility.c"
+)
+target_include_directories(libatrac9_static PUBLIC "${libatrac9_SOURCE_DIR}/C/src")
+target_compile_definitions(libatrac9_static PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS COMPILING_DLL)
+if(MSVC)
+  target_compile_options(libatrac9_static PRIVATE /w)
+endif()
 
 # ---------------------------------------------------------------------------
 # Integracion Cargo -> CMake (workspace Rust en la raiz)
@@ -106,12 +139,14 @@ add_executable(yotei_vk
   cpp/abi-sys/sysvec.cpp
   cpp/abi-sys/tls_context.cpp
   cpp/abi-sys/veh_guard.cpp
+  cpp/audio/atrac9_host_decoder.cpp
   cpp/audio/wasapi_audio_out.cpp
   cpp/gpu-vk/vk_context.cpp
   cpp/gpu-vk/vk_lifted_pipeline.cpp
   cpp/gpu-vk/vk_swapchain.cpp
   cpp/gpu-vk/win32_window.cpp
   cpp/gpu-vk/vma_impl.cpp
+  cpp/input/pad_input.cpp
   cpp/media/mft_video_decoder.cpp
   cpp/vk-cache/pipeline_cache.cpp
   cpp/futex_shim.cpp
@@ -136,6 +171,7 @@ target_compile_options(yotei_vk PRIVATE
 target_link_libraries(yotei_vk PRIVATE
   volk::volk
   VulkanMemoryAllocator
+  libatrac9_static
   "${YOTEI_RUST_LIB}"
   # Librerias de Windows requeridas por Win32 WSI y Rust std (staticlib)
   user32

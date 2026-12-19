@@ -1,4 +1,4 @@
-Compactaciones: 0/4 | Ciclo: 25
+Compactaciones: 0/4 | Ciclo: 26
 
 # AGENTS.md — Constitución operativa compartida (OpenCode + Antigravity)
 

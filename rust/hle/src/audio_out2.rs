@@ -280,6 +280,123 @@ pub struct AudioOut2State {
     pub pushes_total: u64,
     pub advances_total: u64,
     pub speaker_queries_total: u64,
+    /// Fase 13: acumulador de mezcla estereo por grano para combinar todos los puertos
+    /// entregados en `PortSetAttributes` antes de enviar un unico bloque en `ContextAdvance`.
+    pub grain_mix_stereo: Vec<f32>,
+    pub grain_mix_frames: usize,
+    pub grain_mix_sample_rate: u32,
+    pub grain_mix_ports: u32,
+}
+
+impl AudioOut2State {
+    /// Mezcla un bloque PCM (S16LE o Float32, 1..N canales) dentro del grano estereo actual.
+    pub fn mix_port_pcm(
+        &mut self,
+        bytes: &[u8],
+        sample_rate: u32,
+        channels: u32,
+        is_float32: bool,
+        volume: f32,
+    ) {
+        let ch = channels.clamp(1, 16) as usize;
+        let sample_bytes = if is_float32 { 4usize } else { 2usize };
+        let frame_bytes = ch.saturating_mul(sample_bytes);
+        if frame_bytes == 0 || bytes.len() < frame_bytes {
+            return;
+        }
+        let frames = (bytes.len() / frame_bytes).min(4096);
+        if frames == 0 {
+            return;
+        }
+        let vol = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        if self.grain_mix_stereo.len() < frames * 2 {
+            self.grain_mix_stereo.resize(frames * 2, 0.0);
+        }
+        for f in 0..frames {
+            let base = f * frame_bytes;
+            let mut ch_s = [0.0f32; 16];
+            if is_float32 {
+                for c in 0..ch {
+                    let off = base + c * 4;
+                    let s = f32::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                    ]);
+                    ch_s[c] = if s.is_finite() { s * vol } else { 0.0 };
+                }
+            } else {
+                for c in 0..ch {
+                    let off = base + c * 2;
+                    let s16 = i16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                    ch_s[c] = (f32::from(s16) / 32768.0) * vol;
+                }
+            }
+            let (l, r) = match ch {
+                1 => (ch_s[0], ch_s[0]),
+                2 => (ch_s[0], ch_s[1]),
+                6 => (
+                    ch_s[0] + 0.70710678 * ch_s[2] + 0.70710678 * ch_s[4],
+                    ch_s[1] + 0.70710678 * ch_s[2] + 0.70710678 * ch_s[5],
+                ),
+                c if c >= 8 => (
+                    ch_s[0] + 0.70710678 * ch_s[2] + 0.5 * (ch_s[4] + ch_s[6]),
+                    ch_s[1] + 0.70710678 * ch_s[2] + 0.5 * (ch_s[5] + ch_s[7]),
+                ),
+                _ => {
+                    let mut l = ch_s[0];
+                    let mut r = ch_s[1];
+                    for c in 2..ch {
+                        if (c & 1) == 0 {
+                            l += 0.5 * ch_s[c];
+                        } else {
+                            r += 0.5 * ch_s[c];
+                        }
+                    }
+                    (l, r)
+                }
+            };
+            self.grain_mix_stereo[f * 2] += l;
+            self.grain_mix_stereo[f * 2 + 1] += r;
+        }
+        self.grain_mix_frames = self.grain_mix_frames.max(frames);
+        self.grain_mix_sample_rate = sample_rate.max(8_000);
+        self.grain_mix_ports = self.grain_mix_ports.saturating_add(1);
+    }
+
+    /// Extrae el grano estereo mezclado como bytes Float32 intercalados y reinicia el acumulador.
+    pub fn take_mixed_grain_job(&mut self) -> Option<AudioOut2PushJob> {
+        if self.grain_mix_ports == 0 || self.grain_mix_frames == 0 {
+            return None;
+        }
+        let frames = self.grain_mix_frames;
+        let sr = if self.grain_mix_sample_rate >= 8_000 {
+            self.grain_mix_sample_rate
+        } else {
+            48_000
+        };
+        let mut pcm_bytes = Vec::with_capacity(frames * 2 * 4);
+        for &s in &self.grain_mix_stereo[..frames * 2] {
+            let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            pcm_bytes.extend_from_slice(&clamped.to_le_bytes());
+        }
+        self.grain_mix_stereo[..frames * 2].fill(0.0);
+        self.grain_mix_frames = 0;
+        self.grain_mix_ports = 0;
+        Some(AudioOut2PushJob {
+            shared: Arc::clone(&self.shared),
+            pcm_bytes,
+            sample_rate: sr,
+            channels: 2,
+            is_float32: true,
+            volume: 1.0,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -586,15 +703,11 @@ fn hle_audio2_context_advance(state: &mut HleRuntimeState, args: &[u64]) -> u64 
             }
         }
         if let Some((pcm_bytes, sample_rate, channels, is_float32, volume, _)) = best {
-            state.pending_blocking_op = Some(PendingBlockingOp::AudioOut2Push(AudioOut2PushJob {
-                shared: Arc::clone(&state.audio_out2.shared),
-                pcm_bytes,
-                sample_rate,
-                channels,
-                is_float32,
-                volume,
-            }));
+            state.audio_out2.mix_port_pcm(&pcm_bytes, sample_rate, channels, is_float32, volume);
         }
+    }
+    if let Some(job) = state.audio_out2.take_mixed_grain_job() {
+        state.pending_blocking_op = Some(PendingBlockingOp::AudioOut2Push(job));
     }
     SCE_OK
 }
@@ -784,14 +897,15 @@ fn hle_audio2_port_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> 
                         let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                         f.is_finite() && f.abs() <= 4.0
                     });
-                state.pending_blocking_op = Some(PendingBlockingOp::AudioOut2Push(AudioOut2PushJob {
-                    shared: Arc::clone(&state.audio_out2.shared),
-                    pcm_bytes: buf,
+                // Fase 13: acumular en el mezclador de grano en lugar de empujar 1 bloque por
+                // puerto directamente a WASAPI (evita saturar 6x el ring buffer de 48 kHz).
+                state.audio_out2.mix_port_pcm(
+                    &buf,
                     sample_rate,
                     channels,
-                    is_float32: looks_f32,
+                    looks_f32,
                     volume,
-                }));
+                );
                 break;
             }
         }

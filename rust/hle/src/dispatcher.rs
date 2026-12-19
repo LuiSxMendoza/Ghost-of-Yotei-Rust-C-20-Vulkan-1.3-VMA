@@ -22,6 +22,7 @@ use crate::agc::AgcState;
 use crate::ajm::AjmState;
 use crate::audio_out2::AudioOut2State;
 use crate::guest_heap::GuestAllocator;
+use crate::subsystems::PadSharedState;
 use crate::sync::{PendingBlockingOp, SyncEngine};
 use crate::vfs::ReadOnlyVfs;
 use crate::video_out::VideoOutState;
@@ -161,6 +162,8 @@ pub struct HleRuntimeState {
     pub user_service_initialized: bool,
     pub initial_user_id: u32,
     pub pad_initialized: bool,
+    /// Fase 13: estado atomico lock-free de entrada `libScePad` (XInput/teclado).
+    pub pad_shared: Arc<PadSharedState>,
     pub splash_screen_hidden: bool,
     /// Fase 6/7: numero de hilos secundarios solicitados via `scePthreadCreate`.
     pub spawned_thread_requests: u64,
@@ -221,6 +224,7 @@ impl Default for HleRuntimeState {
             user_service_initialized: false,
             initial_user_id: 0x1000_0001,
             pad_initialized: false,
+            pad_shared: Arc::new(PadSharedState::default()),
             splash_screen_hidden: false,
             spawned_thread_requests: 0,
             sync: Arc::new(SyncEngine::new()),
