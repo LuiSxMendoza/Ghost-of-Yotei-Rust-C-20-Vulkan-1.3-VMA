@@ -1,6 +1,6 @@
-# SIGUIENTE_PASO — Fase 18: Fidelidad de Muestreo `MimgOp::Load` / `BCn` en `CB0` e Interacción `libScePad`
+# SIGUIENTE_PASO — Fase 18: `MimgOp::Load`/`OpImageFetch`, `BCn`/`DST_SEL`, SRT y `DI_PT_RECTLIST` rumbo a `v0.1`
 
-## Punto de partida exacto (cierre de Fase 17)
+## Punto de partida exacto (corte `pre-v0.18`)
 
 Al cierre de la Fase 17, `yotei-vk` dispone de:
 
@@ -11,8 +11,8 @@ Al cierre de la Fase 17, `yotei-vk` dispone de:
 ## Plan concreto para Fase 18
 
 1. **Corregir muestreo `MimgOp::Load` vs. `Sample` en `rust/shader-lifter/`:** auditar en `ir.rs` y `spirv_emit.rs` si `MimgOp::Load` recibe coordenadas enteras (`OpImageFetch`) frente a `Sample` normalizado (`OpImageSampleExplicitLod`), causa probable del patrón geométrico triangular azul en `CB0=0x5056b90000`.
-2. **Decodificación `BCn` y swizzle RDNA2 en `T#`:** ampliar `Rdna2ImageDesc::decode_to_rgba8` (`pm4.rs`) para formatos comprimidos `BC1`..`BC7` y modos de swizzle/tiling usados por las texturas de interfaz del menú.
-3. **Alineación exacta de slots `T#` entre `pm4.rs` e `ir.rs`:** verificar que el orden de extracción `T#` en SRT de `256 B` coincide 1:1 con los offsets `SMEM` resueltos por `collect_sampled_tsharp_slots` en los Pixel Shaders de composición.
+2. **Decodificación `BCn` y swizzle `DST_SEL` en `T#`:** ampliar `Rdna2ImageDesc::decode_to_rgba8` (`pm4.rs`) para formatos comprimidos `BC1`..`BC7`, campos `DST_SEL_X/Y/Z/W` y modos de swizzle/tiling usados por las texturas de interfaz del menú.
+3. **Alineación exacta de slots SRT y topología `DI_PT_RECTLIST`:** verificar que el orden de extracción `T#` en SRT de `256 B` coincide 1:1 con los offsets `SMEM` resueltos por `collect_sampled_tsharp_slots` y soportar `DI_PT_RECTLIST` en los draws de composición de UI sobre `CB0=0x5056b90000`.
 4. **Interacción `libScePad` y audio residual:** validar respuesta en vivo de `libScePad` sobre el menú post-splash y diagnosticar los superframes residuales (`at9_sf_fail=769`, `inst=2`) en `LibAtrac9`.
 
 ## Criterios de salida

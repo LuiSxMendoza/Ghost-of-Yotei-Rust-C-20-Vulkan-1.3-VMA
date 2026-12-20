@@ -2,6 +2,27 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.18] - 2026-12-20
+
+Decimoctavo corte: **multi-textura real `T#`/`S#` indexada por SRT/SGPR (`LIFTER_ABI_VERSION=6`, `sampler2D[8]` en `Set 0` binding 1)**, **`LocalSize` dinámico desde `compute_num_threads` + `COMPUTE_PGM_RSRC2` (`LocalInvocationId`/`WorkgroupId`)**, **índice `reserved` O(log N) en `GuestRangeCache` preservando `BLK-040`**, **salto de `uav_writes` a `52.235` (+327%) y `chain_hits` a `60.000` (+1525%)**, **eliminación del *blue-noise* `0x9000020000` y los flashes rojo/amarillo iniciales**, **audio ATRAC9/WASAPI intacto (`drops=0`, `peak=0.533`, `at9_sf_ok=4.464`)** y **`78/78` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
+
+### Shader Lifter RDNA2 -> SPIR-V 1.6 (`rust/shader-lifter/`, `LIFTER_ABI_VERSION=6`)
+
+- Migrado `Set 0` binding 1 a arreglo fijo `sampler2D[8]` (`MAX_SAMPLED_TEXTURES = 8`) indexado determinísticamente por origen `SMEM`/SRT de `srsrc` (`collect_sampled_tsharp_slots` + `SampleTex2DComp { slot }`) (`BLK-044`).
+- Añadido `LiftOptions` (`workgroup_size`, `compute_pgm_rsrc2`) con `EXEC_MODE_LOCAL_SIZE` dinámico desde `compute_num_threads` y mapeo `LocalInvocationId` (`v0..v2`) + `WorkgroupId` (SGPRs desde `user_sgpr`) cuando `tgid_x/y/z_en` están activos (`BLK-044`).
+- Añadido test `fase17_multitex_sampler_array_and_dynamic_localsize_validate` validado con `spirv-val.exe --target-env vulkan1.3`.
+
+### PM4, `GuestRangeCache`, FFI y Vulkan 1.3 (`rust/hle/src/{pm4,guest_heap}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/`, `cpp/main.cpp`)
+
+- Ampliado escaneo SRT a `256 B` (`SRT_DWORDS_MAX = 64`, `tsharps[8]`), añadida captura de `REG_COMPUTE_PGM_RSRC2` (`0x2E13`) y añadido índice `reserved: Vec<(u64, u64)>` O(log N) en `GuestRangeCache` (sin cacheo automático `MEM_COMMIT`, preservando `BLK-040`) para eliminar falsos positivos `T#` y recuperar los `CB0` intermedios `0x506fca0000` y `0x506e8f0000` (`BLK-046`).
+- Añadidos `descriptorCount = 8` en binding 1, `CsKey(cs_addr, wg_x, wg_y, wg_z, rsrc2)`, propagación de `sampled_tex_slots`, banco residente `rdna2_tex_images_[8]` con deduplicación `write_gen`/`rdna2_tex_cached_gens_` y selección estable del `CB0` principal por `(resolución, draw_count)`, eliminando los flashes rojo/amarillo iniciales (`BLK-045`).
+- Añadidos tests `fase17_srt_256b_multitex_slots_and_compute_rsrc2` y `fase17_guest_range_cache_reserved_index`.
+
+### Bloqueos superados, documentación y verificación (`docs/phase17_multitex_localsize_and_intermediate_cb0_report.md`)
+
+- **Bloqueos superados:** `BLK-044`, `BLK-045` y `BLK-046` en `BLOQUEOS_SUPERADOS.md`.
+- **Verificación:** `78/78` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`17.928` frames Vulkan, `cb0_blits=14.890`, `cb0_surfaces=58`, `pm4_draws_vk=14.449 [guest=14.449]`, `pm4_dispatches_vk=82.954 [guest=82.954]`, `guest_pipes=22/22+cs=95/95`, `uav_writes=52.235`, `chain_hits=60.000`, `tsharp_uploads=3.559`, `tsharp_cache_hits=56.420`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.464`, `WASAPI drops=0`).
+
 ## [pre-v0.17] - 2026-12-20
 
 Decimoséptimo corte: **escritura GPU UAV en Compute Shaders (`LIFTER_ABI_VERSION=5`, `MimgOp::Store` vía `storageImage` `RGBA8` + `OpImageWrite` y `MubufOp::Store*` vía SSBO RW)**, **cobertura del 100% en pipelines invitados (`guest_pipes=22/22+cs=95/95` validados con `spirv-val.exe`)**, **GPU Surface Cache unificado de 64 entradas (`uav_writes=12.229`, `chain_hits=3.693`)**, **primera salida real no uniforme en `CB0=0x5056b90000` (`phase16_cb0_capture.png`: `unique_rgb=295`, `non_dominant=99.0516%`)**, **audio ATRAC9/WASAPI intacto (`drops=0`, `peak=0.533`, `at9_sf_ok=4.458`)** y **`75/75` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).

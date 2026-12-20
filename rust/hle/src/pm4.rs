@@ -716,7 +716,7 @@ fn scan_descriptor_words(words: &[u32], out: &mut DecodedStageResources) {
                 }
             }
         }
-        if out.samplers.len() < 4 {
+        if (i & 3) == 0 && out.samplers.len() < 4 {
             if let Some(samp) = Rdna2SamplerDesc::decode(dw4) {
                 if (samp.clamp_x | samp.clamp_y | samp.mag_filter | samp.min_filter | samp.mip_filter) != 0
                     && ((dw4[1] >> 12) & 0x0FFF) > 0
@@ -2675,6 +2675,11 @@ mod tests {
         srt[12..16].copy_from_slice(&s_dw);
         let srt_addr = srt.as_ptr() as usize as u64;
 
+        // Registrar rangos temporales en GuestRangeCache para aislar el test en ejecucion paralela.
+        let _g_v = ScopedGuestReadable::new(v_addr, v_backing.len());
+        let _g_t = ScopedGuestReadable::new(t_addr_raw, t_backing.len());
+        let _g_srt = ScopedGuestReadable::new(srt_addr, std::mem::size_of_val(&srt));
+
         let mut tracker = Pm4Tracker::default();
         let ps_addr: u64 = 0x0000_0008_0004_5600;
         let dcb = vec![
@@ -2880,6 +2885,26 @@ mod tests {
         assert!(ev.matched_cs_shader);
     }
 
+    /// Guard RAII para registrar y limpiar rangos de prueba en `GuestRangeCache`
+    /// evitando condiciones de carrera cuando `cargo test` ejecuta pruebas en paralelo.
+    struct ScopedGuestReadable {
+        start: u64,
+        len: usize,
+    }
+
+    impl ScopedGuestReadable {
+        fn new(start: u64, len: usize) -> Self {
+            crate::guest_heap::register_guest_readable_range(start, len);
+            Self { start, len }
+        }
+    }
+
+    impl Drop for ScopedGuestReadable {
+        fn drop(&mut self) {
+            crate::guest_heap::unregister_guest_range(self.start, self.len);
+        }
+    }
+
     #[test]
     fn fase17_srt_256b_multitex_slots_and_compute_rsrc2() {
         // Tres backing buffers reales en RAM para que los descriptores T# sean validos.
@@ -2903,6 +2928,12 @@ mod tests {
         srt[16..24].copy_from_slice(&make_tsharp(a1, 128, 128));
         srt[40..48].copy_from_slice(&make_tsharp(a2, 256, 256));
         let srt_ptr = srt.as_ptr() as u64;
+
+        // Registrar rangos temporales en GuestRangeCache para aislar el test en ejecucion paralela.
+        let _g0 = ScopedGuestReadable::new(tex0.as_ptr() as u64, tex0.len());
+        let _g1 = ScopedGuestReadable::new(tex1.as_ptr() as u64, tex1.len());
+        let _g2 = ScopedGuestReadable::new(tex2.as_ptr() as u64, tex2.len());
+        let _gs = ScopedGuestReadable::new(srt_ptr, srt.len() * 4);
 
         let mut ud = [0u32; USER_DATA_REG_COUNT];
         ud[0] = srt_ptr as u32;
