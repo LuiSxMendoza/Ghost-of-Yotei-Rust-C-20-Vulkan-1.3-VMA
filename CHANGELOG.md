@@ -2,6 +2,27 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.19] - 2026-12-20
+
+Decimonoveno corte: **`LIFTER_ABI_VERSION=7` con `OpImageFetch`/`OpImageQuerySizeLod` y `vaddr_y` NSA**, **ventana SRT de `1024 B` con alineación exacta 1:1 vía `sampled_tex_srt_dwords`**, **decodificación `BC1`/`BC3`/`BC4`/`BC5`/`BC7` + swizzle `DST_SEL` + formatos HDR GFX10.3**, **expansión `DI_PT_RECTLIST` con `VK_CULL_MODE_NONE`**, **salto en `CB0` a `unique_rgb=985` (+339.7%) y `non_dominant=16.14%` (+59.8%) con los 4 cuadrantes activos**, **audio ATRAC9/WASAPI intacto (`at9_sf_ok=4.631`, `peak=0.533`, `drops=0`)** y **`80/80` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
+
+### Shader Lifter RDNA2 -> SPIR-V 1.6 (`rust/shader-lifter/`, `LIFTER_ABI_VERSION=7`)
+
+- Separado `raw_op == 14` (`0x0E`) como `MimgOp::GetResInfo` (restringiendo `MimgOp::Store` a `8..=13`) y decodificado `vaddr_y` desde `offset + 8` cuando `nsa > 0` (`BLK-047`).
+- Añadidos `IrOp::FetchTex2DComp -> OpImageFetch` (`ivec2`, `Lod = 0`) e `IrOp::QueryImageSizeComp -> OpImageQuerySizeLod` (`Capability ImageQuery`) sobre `OpImage(sampler2D[slot])`, y exportado `sampled_tex_srt_dwords: [i32; 8]` en `IrModule` -> `YoteiLiftStats` -> `VkLiftedPipeline` (`BLK-047`, `BLK-048`).
+- Añadido test `fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate` validado con `spirv-val.exe --target-env vulkan1.3`.
+
+### PM4 `T#`, FFI y Vulkan 1.3 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/`, `cpp/main.cpp`)
+
+- Añadidos decodificadores `BC1`/`BC3`/`BC4`/`BC5`/`BC7`, swizzle hardware `apply_rdna2_dst_sel` y formatos HDR GFX10.3 (`RGBA16F` `0x47`, `RG16F` `0x1D`, `R11G11B10F` `0x24`, `R10G10B10A2`, `R32F`, `R16F`) en `Rdna2ImageDesc::decode_to_rgba8`; ampliada la ventana SRT a `1024 B` (256 dwords) con lectura exacta `yotei_runtime_peek_srt_tsharp`/`copy_srt_tsharp_rgba8` por offset SRT (`BLK-048`).
+- Añadido seguimiento de `VGT_PRIMITIVE_TYPE` (`0xC242` con respaldo Oberon `0xC003`), expansión `DI_PT_RECTLIST` (`3 -> 6` vértices sobre `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST`) en `VkSwapchain::execute_guest_draw_on_cb0` y `VK_CULL_MODE_NONE` en `VkLiftedPipeline` (`BLK-049`).
+- Añadido test unitario `fase18_bcn_dst_sel_rgba16f_exact_srt_and_rectlist`.
+
+### Bloqueos superados, documentación y verificación (`docs/phase18_image_fetch_rectlist_bcn_swizzle_and_srt_report.md`)
+
+- **Bloqueos superados:** `BLK-047`, `BLK-048` y `BLK-049` en `BLOQUEOS_SUPERADOS.md`.
+- **Verificación:** `80/80` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`17.650` frames Vulkan, `cb0_blits=14.819`, `cb0_surfaces=54`, `pm4_draws_vk=15.051 [guest=15.051]`, `pm4_dispatches_vk=86.650 [guest=86.650]`, `guest_pipes=22/22+cs=95/95`, `uav_writes=55.265`, `chain_hits=65.873`, `tsharp_uploads=5.584`, `tsharp_cache_hits=47.182`, `phase18_cb0_capture.png`: `unique_rgb=985` [+339.7%], `non_dominant=16.14%` [+59.8%], `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.631`, `WASAPI drops=0`, `libScePad reads=566`).
+
 ## [pre-v0.18] - 2026-12-20
 
 Decimoctavo corte: **multi-textura real `T#`/`S#` indexada por SRT/SGPR (`LIFTER_ABI_VERSION=6`, `sampler2D[8]` en `Set 0` binding 1)**, **`LocalSize` dinámico desde `compute_num_threads` + `COMPUTE_PGM_RSRC2` (`LocalInvocationId`/`WorkgroupId`)**, **índice `reserved` O(log N) en `GuestRangeCache` preservando `BLK-040`**, **salto de `uav_writes` a `52.235` (+327%) y `chain_hits` a `60.000` (+1525%)**, **eliminación del *blue-noise* `0x9000020000` y los flashes rojo/amarillo iniciales**, **audio ATRAC9/WASAPI intacto (`drops=0`, `peak=0.533`, `at9_sf_ok=4.464`)** y **`78/78` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
