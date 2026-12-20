@@ -1,6 +1,7 @@
 #include "gpu-vk/vk_lifted_pipeline.hpp"
 
 #include <array>
+#include <cstring>
 
 namespace yotei::gpu {
 
@@ -393,17 +394,26 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     bool blend_enable,
     std::uint8_t cull_mode,
     std::uint32_t primitive_type,
-    std::uint8_t* out_sampled_tex_slots) {
+    std::uint8_t* out_sampled_tex_slots,
+    std::int32_t* out_sampled_tex_srt_dwords) {
     if (out_sampled_tex_slots != nullptr) {
         *out_sampled_tex_slots = 0;
+    }
+    if (out_sampled_tex_srt_dwords != nullptr) {
+        for (int i = 0; i < 8; ++i) {
+            out_sampled_tex_srt_dwords[i] = -1;
+        }
     }
     if (runtime == nullptr || device_ == VK_NULL_HANDLE || layout_ == VK_NULL_HANDLE ||
         vs_addr < 0x10000ULL || ps_addr < 0x10000ULL) {
         return VK_NULL_HANDLE;
     }
-    // Mapeo PM4 VGT_PRIMITIVE_TYPE (0xC242) -> topologia Vulkan 1.3.
+    // Mapeo PM4 VGT_PRIMITIVE_TYPE (0xC242 / 0xC003) -> topologia Vulkan 1.3.
+    // Fase 18: DI_PT_RECTLIST (0x11) se expande a 2 triangulos (6 vertices) en vk_swapchain.cpp
+    // y fuerza VK_CULL_MODE_NONE para evitar descarte por orientacion en quads 2D/UI.
     VkPrimitiveTopology vk_topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     std::uint8_t topo_key = 0;
+    std::uint8_t effective_cull = cull_mode;
     if (primitive_type == 6u) {
         vk_topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
         topo_key = 1;
@@ -413,12 +423,19 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     } else if (primitive_type == 1u) {
         vk_topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
         topo_key = 3;
+    } else if (primitive_type == 0x11u) {
+        vk_topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        topo_key = 4;
+        effective_cull = 0u;
     }
-    const GfxKey key{vs_addr, ps_addr, blend_enable, cull_mode, topo_key};
+    const GfxKey key{vs_addr, ps_addr, blend_enable, effective_cull, topo_key};
     if (const auto it = guest_gfx_cache_.find(key); it != guest_gfx_cache_.end()) {
         ++guest_cache_hits_;
         if (out_sampled_tex_slots != nullptr) {
             *out_sampled_tex_slots = it->second.sampled_tex_slots;
+        }
+        if (out_sampled_tex_srt_dwords != nullptr) {
+            std::memcpy(out_sampled_tex_srt_dwords, it->second.sampled_tex_srt_dwords.data(), 8 * sizeof(std::int32_t));
         }
         return it->second.pipeline;
     }
@@ -459,7 +476,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         if (vs_mod != VK_NULL_HANDLE) {
             vkDestroyShaderModule(device_, vs_mod, nullptr);
         }
-        guest_gfx_cache_.emplace(key, VK_NULL_HANDLE);
+        guest_gfx_cache_.emplace(key, CachedGfxEntry{});
         return VK_NULL_HANDLE;
     }
 
@@ -489,9 +506,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     VkPipelineRasterizationStateCreateInfo raster{};
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = (cull_mode == 1u)
+    raster.cullMode = (effective_cull == 1u)
         ? VK_CULL_MODE_FRONT_BIT
-        : ((cull_mode == 2u) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
+        : ((effective_cull == 2u) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
 
@@ -561,9 +578,23 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     const std::uint8_t sampled_slots = (compiled != VK_NULL_HANDLE)
         ? (fs_st.sampled_tex_slots > vs_st.sampled_tex_slots ? fs_st.sampled_tex_slots : vs_st.sampled_tex_slots)
         : 0u;
-    guest_gfx_cache_.emplace(key, CachedGfxEntry{compiled, sampled_slots});
+    CachedGfxEntry entry{};
+    entry.pipeline = compiled;
+    entry.sampled_tex_slots = sampled_slots;
+    if (compiled != VK_NULL_HANDLE) {
+        const auto& src_dwords = (fs_st.sampled_tex_slots >= vs_st.sampled_tex_slots)
+            ? fs_st.sampled_tex_srt_dwords
+            : vs_st.sampled_tex_srt_dwords;
+        for (int i = 0; i < 8; ++i) {
+            entry.sampled_tex_srt_dwords[static_cast<std::size_t>(i)] = src_dwords[i];
+        }
+    }
+    guest_gfx_cache_.emplace(key, entry);
     if (out_sampled_tex_slots != nullptr) {
         *out_sampled_tex_slots = sampled_slots;
+    }
+    if (out_sampled_tex_srt_dwords != nullptr) {
+        std::memcpy(out_sampled_tex_srt_dwords, entry.sampled_tex_srt_dwords.data(), 8 * sizeof(std::int32_t));
     }
     return compiled;
 }
@@ -576,12 +607,18 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     std::uint32_t threads_z,
     std::uint32_t compute_pgm_rsrc2,
     bool* out_writes_uav,
-    std::uint8_t* out_sampled_tex_slots) {
+    std::uint8_t* out_sampled_tex_slots,
+    std::int32_t* out_sampled_tex_srt_dwords) {
     if (out_writes_uav != nullptr) {
         *out_writes_uav = false;
     }
     if (out_sampled_tex_slots != nullptr) {
         *out_sampled_tex_slots = 0;
+    }
+    if (out_sampled_tex_srt_dwords != nullptr) {
+        for (int i = 0; i < 8; ++i) {
+            out_sampled_tex_srt_dwords[i] = -1;
+        }
     }
     if (runtime == nullptr || device_ == VK_NULL_HANDLE || compute_layout_ == VK_NULL_HANDLE ||
         cs_addr < 0x10000ULL) {
@@ -609,6 +646,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         }
         if (out_sampled_tex_slots != nullptr) {
             *out_sampled_tex_slots = it->second.sampled_tex_slots;
+        }
+        if (out_sampled_tex_srt_dwords != nullptr) {
+            std::memcpy(out_sampled_tex_srt_dwords, it->second.sampled_tex_srt_dwords.data(), 8 * sizeof(std::int32_t));
         }
         return it->second.pipeline;
     }
@@ -656,12 +696,24 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     }
     const bool writes_uav = (compiled != VK_NULL_HANDLE) && st_info.uses_storage_image;
     const std::uint8_t sampled_slots = (compiled != VK_NULL_HANDLE) ? st_info.sampled_tex_slots : 0u;
-    guest_cs_cache_.emplace(key, CachedCsEntry{compiled, writes_uav, sampled_slots});
+    CachedCsEntry entry{};
+    entry.pipeline = compiled;
+    entry.writes_storage_image = writes_uav;
+    entry.sampled_tex_slots = sampled_slots;
+    if (compiled != VK_NULL_HANDLE) {
+        for (int i = 0; i < 8; ++i) {
+            entry.sampled_tex_srt_dwords[static_cast<std::size_t>(i)] = st_info.sampled_tex_srt_dwords[i];
+        }
+    }
+    guest_cs_cache_.emplace(key, entry);
     if (out_writes_uav != nullptr) {
         *out_writes_uav = writes_uav;
     }
     if (out_sampled_tex_slots != nullptr) {
         *out_sampled_tex_slots = sampled_slots;
+    }
+    if (out_sampled_tex_srt_dwords != nullptr) {
+        std::memcpy(out_sampled_tex_srt_dwords, entry.sampled_tex_srt_dwords.data(), 8 * sizeof(std::int32_t));
     }
     return compiled;
 }

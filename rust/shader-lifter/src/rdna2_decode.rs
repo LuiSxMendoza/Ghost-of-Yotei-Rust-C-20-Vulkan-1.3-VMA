@@ -320,8 +320,12 @@ pub enum VintrpOp {
 /// Operaciones de muestreo/carga/escritura de imagen (`MIMG`, 64 bits + NSA en GFX10.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MimgOp {
+    /// `image_load*` (opcodes 0..=7): carga directa de texel por coordenadas enteras (`OpImageFetch`).
     Load,
+    /// `image_store*` (opcodes 8..=13): escritura UAV de texel (`OpImageWrite`).
     Store,
+    /// `image_get_resinfo` (opcode 0x0E / 14): consulta dimensiones `(w, h, d, mips)` (`OpImageQuerySizeLod`).
+    GetResInfo,
     Sample,
     SampleLz,
     /// Variantes de muestreo GFX10.3 (`image_sample_b/c/d/l/o/lz_o`, opcodes 33..=63).
@@ -450,12 +454,15 @@ pub enum DecodedKind {
         attr_chan: u8,
         vsrc: Vgpr,
     },
-    /// Acceso a textura `T#`/`S#` (`image_sample*`, `image_load`, `image_store`).
+    /// Acceso a textura `T#`/`S#` (`image_sample*`, `image_load`, `image_store`, `image_get_resinfo`).
     Mimg {
         op: MimgOp,
         dmask: u8,
         vdata: Vgpr,
         vaddr: Vgpr,
+        /// Fase 18: segundo registro de coordenada (Y/V). En modo NSA (`nsa > 0`) proviene del
+        /// byte 0 del tercer dword; en modo contiguo (`nsa == 0`) equivale a `vaddr + 1`.
+        vaddr_y: Vgpr,
         srsrc: Sgpr,
         ssamp: Sgpr,
     },
@@ -1060,12 +1067,23 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
             let dmask = ((w0 >> 8) & 0x0F) as u8;
             let nsa = ((w0 >> 1) & 0x03) as usize;
             let vaddr = (w1 & 0xFF) as u8;
+            // Fase 18: en GFX10.3, cuando `nsa > 0` (Non-Sequential Address), el segundo VGPR
+            // de dirección (coordenada Y/V) está codificado en los bits [7:0] del dword `offset+8`.
+            let vaddr_y = if nsa > 0 {
+                read_u32_le(bytes, offset + 8)
+                    .map(|w2| (w2 & 0xFF) as u8)
+                    .unwrap_or_else(|| vaddr.saturating_add(1))
+            } else {
+                vaddr.saturating_add(1)
+            };
             let vdata = ((w1 >> 8) & 0xFF) as u8;
             let srsrc = (((w1 >> 16) & 0x1F) as u8).saturating_mul(4);
             let ssamp = (((w1 >> 21) & 0x1F) as u8).saturating_mul(4);
             let op = match raw_op {
                 0..=7 => MimgOp::Load,
-                8..=15 => MimgOp::Store,
+                8..=13 => MimgOp::Store,
+                // En RDNA2 / GFX10.3, opcode 0x0E (14) es `image_get_resinfo`, no `image_store`.
+                14 => MimgOp::GetResInfo,
                 32 => MimgOp::Sample,
                 39 => MimgOp::SampleLz,
                 33..=63 => MimgOp::SampleExt(raw_op),
@@ -1080,6 +1098,7 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                     dmask,
                     vdata,
                     vaddr,
+                    vaddr_y,
                     srsrc,
                     ssamp,
                 },

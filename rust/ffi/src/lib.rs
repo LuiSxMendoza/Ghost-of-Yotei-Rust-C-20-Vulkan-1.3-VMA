@@ -100,6 +100,8 @@ pub struct YoteiLiftStats {
     pub uses_storage_image: bool,
     /// Fase 17: numero de slots `T#` muestreados en `Set 0` binding 1 (`0..=8`).
     pub sampled_tex_slots: u8,
+    /// Fase 18: offset exacto de dword SRT por cada slot `sampler2D[0..7]` (`-1` si no aplica).
+    pub sampled_tex_srt_dwords: [i32; 8],
     pub shader_key: u64,
 }
 
@@ -2961,6 +2963,82 @@ pub unsafe extern "C" fn yotei_runtime_copy_event_tsharp_slot_rgba8(
     YoteiStatus::Ok
 }
 
+/// Fase 18: consulta metadatos (`base_addr`, `width`, `height`) de un descriptor `T#` en el
+/// offset exacto de dword SRT (`srt_ptr + dword_offset * 4`) sin adquirir `Mutex<HleDispatcher>`.
+/// Permite emparejar cada slot `sampler2D[slot]` emitido por `shader-lifter` con su textura real.
+///
+/// # Safety
+/// `out_base_addr`, `out_width` y `out_height` deben ser punteros escribibles validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_peek_srt_tsharp(
+    srt_ptr: u64,
+    dword_offset: i32,
+    out_base_addr: *mut u64,
+    out_width: *mut u32,
+    out_height: *mut u32,
+) -> YoteiStatus {
+    if out_base_addr.is_null() || out_width.is_null() || out_height.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_base_addr = 0;
+    *out_width = 0;
+    *out_height = 0;
+    let Some(desc) = yotei_hle::pm4::read_srt_tsharp_at_dword(srt_ptr, dword_offset) else {
+        return YoteiStatus::NotFound;
+    };
+    *out_base_addr = desc.base_addr;
+    *out_width = desc.width;
+    *out_height = desc.height;
+    YoteiStatus::Ok
+}
+
+/// Fase 18: lee y decodifica a RGBA8 (con BCn, swizzle `DST_SEL` y formatos HDR GFX10.3) el
+/// descriptor `T#` ubicado exactamente en `srt_ptr + dword_offset * 4`, sin sostener mutex.
+///
+/// # Safety
+/// `dst_rgba` y `out_info` deben ser validos; `dst_rgba` debe tener `dst_w * dst_h * 4` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_copy_srt_tsharp_rgba8(
+    srt_ptr: u64,
+    dword_offset: i32,
+    dst_rgba: *mut u8,
+    dst_w: u32,
+    dst_h: u32,
+    out_info: *mut YoteiTSharpDecodedInfo,
+) -> YoteiStatus {
+    if dst_rgba.is_null() || out_info.is_null() || dst_w == 0 || dst_h == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    let Some(byte_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return YoteiStatus::InvalidArg;
+    };
+    let Some(t_desc) = yotei_hle::pm4::read_srt_tsharp_at_dword(srt_ptr, dword_offset) else {
+        *out_info = YoteiTSharpDecodedInfo::default();
+        return YoteiStatus::NotFound;
+    };
+    let dst = std::slice::from_raw_parts_mut(dst_rgba, byte_len);
+    let Some(info) = t_desc.decode_to_rgba8(dst, dst_w, dst_h) else {
+        *out_info = YoteiTSharpDecodedInfo::default();
+        return YoteiStatus::NotFound;
+    };
+    *out_info = YoteiTSharpDecodedInfo {
+        base_addr: info.base_addr,
+        src_width: info.src_width,
+        src_height: info.src_height,
+        dst_width: info.dst_width,
+        dst_height: info.dst_height,
+        format: info.format,
+        sw_mode: info.sw_mode,
+        bytes_per_pixel: info.bytes_per_pixel,
+        has_nonzero_pixels: info.has_nonzero_pixels,
+        fnv64: info.fnv64,
+    };
+    YoteiStatus::Ok
+}
+
 /// Fase 13: consulta aciertos/fallos del cache global de rangos de memoria invitada.
 ///
 /// # Safety
@@ -3644,6 +3722,7 @@ pub unsafe extern "C" fn yotei_lift_shader_stage(
                     uses_push_constants: lifted.stats.uses_push_constants,
                     uses_storage_image: lifted.stats.uses_storage_image,
                     sampled_tex_slots: lifted.stats.sampled_tex_slots,
+                    sampled_tex_srt_dwords: lifted.stats.sampled_tex_srt_dwords,
                     shader_key: lifted.shader_key,
                 };
             }
@@ -3723,6 +3802,7 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_shader(
                     uses_push_constants: lifted.stats.uses_push_constants,
                     uses_storage_image: lifted.stats.uses_storage_image,
                     sampled_tex_slots: lifted.stats.sampled_tex_slots,
+                    sampled_tex_srt_dwords: lifted.stats.sampled_tex_srt_dwords,
                     shader_key: lifted.shader_key,
                 };
             }
@@ -3806,6 +3886,7 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_compute_shader(
                     uses_push_constants: lifted.stats.uses_push_constants,
                     uses_storage_image: lifted.stats.uses_storage_image,
                     sampled_tex_slots: lifted.stats.sampled_tex_slots,
+                    sampled_tex_srt_dwords: lifted.stats.sampled_tex_srt_dwords,
                     shader_key: lifted.shader_key,
                 };
             }

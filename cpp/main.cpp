@@ -768,14 +768,35 @@ int main(int argc, char** argv) {
             std::array<TickDecodedTex, LiveBridgeState::kMaxBatchTex> tick_tex_cache{};
             std::uint32_t tick_tex_entries = 0;
             std::uint32_t tex_used = 0;
+            // Fase 18: resuelve cada slot `sampler2D[slot_idx]` priorizando el descriptor `T#`
+            // ubicado exactamente en `srt_ptr + srt_dword_offset * 4` (emparejado 1:1 con
+            // `shader-lifter`) y cayendo al escaneo PM4 `tsharps[slot_idx]` cuando no hay offset SRT.
             auto resolve_tsharp_slot = [&](std::uint64_t event_seq,
                                            bool is_dispatch,
                                            std::uint32_t slot_idx,
-                                           std::uint64_t taddr,
-                                           std::uint32_t tw,
-                                           std::uint32_t th,
+                                           std::uint64_t srt_ptr,
+                                           std::int32_t srt_dword_offset,
+                                           std::uint64_t fallback_addr,
+                                           std::uint32_t fallback_w,
+                                           std::uint32_t fallback_h,
                                            std::uint64_t exclude_va,
                                            yotei::gpu::GuestFramePresentData::TexSlotBind& out_bind) {
+                std::uint64_t taddr = fallback_addr;
+                std::uint32_t tw = fallback_w;
+                std::uint32_t th = fallback_h;
+                bool use_exact_srt = false;
+                if (srt_ptr >= 0x10000ULL && srt_dword_offset >= 0) {
+                    std::uint64_t exact_addr = 0;
+                    std::uint32_t exact_w = 0;
+                    std::uint32_t exact_h = 0;
+                    if (yotei_runtime_peek_srt_tsharp(srt_ptr, srt_dword_offset, &exact_addr, &exact_w, &exact_h) == YoteiStatus::Ok &&
+                        exact_addr >= 0x10000ULL && exact_w >= 16u && exact_h >= 16u) {
+                        taddr = exact_addr;
+                        tw = exact_w;
+                        th = exact_h;
+                        use_exact_srt = true;
+                    }
+                }
                 out_bind.addr = taddr;
                 if (taddr < 0x10000ULL || taddr == exclude_va || tw < 16u || th < 16u) {
                     return;
@@ -802,16 +823,24 @@ int main(int argc, char** argv) {
                 auto& cache_slot = tick_tex_cache[tick_tex_entries++];
                 cache_slot.addr = taddr;
                 cache_slot.attempted = true;
-                if (yotei_runtime_copy_event_tsharp_slot_rgba8(
-                        rt,
-                        event_seq,
-                        is_dispatch,
-                        slot_idx,
-                        st->batch_draw_tsharp[tex_used].data(),
-                        LiveBridgeState::kTSharpW,
-                        LiveBridgeState::kTSharpH,
-                        &dinfo) == YoteiStatus::Ok &&
-                    dinfo.has_nonzero_pixels) {
+                const YoteiStatus copy_st = use_exact_srt
+                    ? yotei_runtime_copy_srt_tsharp_rgba8(
+                          srt_ptr,
+                          srt_dword_offset,
+                          st->batch_draw_tsharp[tex_used].data(),
+                          LiveBridgeState::kTSharpW,
+                          LiveBridgeState::kTSharpH,
+                          &dinfo)
+                    : yotei_runtime_copy_event_tsharp_slot_rgba8(
+                          rt,
+                          event_seq,
+                          is_dispatch,
+                          slot_idx,
+                          st->batch_draw_tsharp[tex_used].data(),
+                          LiveBridgeState::kTSharpW,
+                          LiveBridgeState::kTSharpH,
+                          &dinfo);
+                if (copy_st == YoteiStatus::Ok && dinfo.has_nonzero_pixels) {
                     cache_slot.rgba = st->batch_draw_tsharp[tex_used].data();
                     cache_slot.hash = dinfo.fnv64;
                     out_bind.rgba = cache_slot.rgba;
@@ -849,6 +878,7 @@ int main(int argc, char** argv) {
                         cmd_item.threads_z = ev.threads_z;
                         bool cs_writes_uav = false;
                         std::uint8_t cs_sampled_slots = 0;
+                        std::array<std::int32_t, 8> cs_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
                         if (st->overlay != nullptr && ev.cs_pgm != 0) {
                             cmd_item.pipeline = st->overlay->get_or_compile_guest_compute(
                                 rt,
@@ -858,7 +888,8 @@ int main(int argc, char** argv) {
                                 ev.threads_z,
                                 ev.compute_pgm_rsrc2,
                                 &cs_writes_uav,
-                                &cs_sampled_slots);
+                                &cs_sampled_slots,
+                                cs_srt_dwords.data());
                         }
                         // Fase 16: enlazar superficie UAV 2D (>= 16x16) en Set 0 binding 3 (storageImage)
                         // unicamente cuando el Compute Shader realmente emite `OpImageWrite`, evitando
@@ -869,20 +900,25 @@ int main(int argc, char** argv) {
                             cmd_item.uav_width = ev.primary_tsharp_width;
                             cmd_item.uav_height = ev.primary_tsharp_height;
                         }
-                        // Fase 17: poblar unicamente los slots `T#` que el Compute Shader realmente
-                        // muestrea (`cs_sampled_slots`), evitando blits y decodificaciones ociosas.
+                        // Fase 17/18: poblar los slots `T#` que el Compute Shader muestrea/lee
+                        // (`cs_sampled_slots`) emparejando cada slot por su offset exacto en la SRT.
                         const std::uint32_t cs_slot_cap = std::min<std::uint32_t>(
                             static_cast<std::uint32_t>(cs_sampled_slots),
                             yotei::gpu::GuestFramePresentData::kMaxSampledTexSlots);
-                        cmd_item.tex_slot_count = std::min(ev.tsharp_slot_count, cs_slot_cap);
+                        cmd_item.tex_slot_count = (ev.cs_srt_ptr >= 0x10000ULL)
+                            ? cs_slot_cap
+                            : std::min(ev.tsharp_slot_count, cs_slot_cap);
                         for (std::uint32_t t = 0; t < cmd_item.tex_slot_count; ++t) {
+                            const bool has_fb = (t < ev.tsharp_slot_count);
                             resolve_tsharp_slot(
                                 ev.dispatch_seq,
                                 true,
                                 t,
-                                ev.tsharp_addrs[t],
-                                ev.tsharp_widths[t],
-                                ev.tsharp_heights[t],
+                                ev.cs_srt_ptr,
+                                cs_srt_dwords[t],
+                                has_fb ? ev.tsharp_addrs[t] : 0ULL,
+                                has_fb ? ev.tsharp_widths[t] : 0u,
+                                has_fb ? ev.tsharp_heights[t] : 0u,
                                 cmd_item.uav_addr,
                                 cmd_item.tex_slots[t]);
                         }
@@ -948,11 +984,13 @@ int main(int argc, char** argv) {
                         yotei::gpu::GuestFramePresentData::GuestDrawCmd cmd_item{};
                         cmd_item.vertex_count = ev.count;
                         cmd_item.instance_count = ev.instance_count;
+                        cmd_item.primitive_type = ev.primitive_type;
                         cmd_item.cb0_addr = (ev.cb0_base != 0) ? ev.cb0_base : pm4.last_cb0_base;
                         cmd_item.cb0_width = (ev.cb0_width >= 16u) ? ev.cb0_width : pm4.last_cb0_width;
                         cmd_item.cb0_height = (ev.cb0_height >= 16u) ? ev.cb0_height : pm4.last_cb0_height;
                         cmd_item.clear_before = ev.cb0_cleared_before;
                         std::uint8_t gfx_sampled_slots = 0;
+                        std::array<std::int32_t, 8> gfx_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
                         if (st->overlay != nullptr && ev.vs_pgm != 0 && ev.ps_pgm != 0) {
                             cmd_item.pipeline = st->overlay->get_or_compile_guest_graphics(
                                 rt,
@@ -961,7 +999,8 @@ int main(int argc, char** argv) {
                                 ev.blend_enable,
                                 ev.cull_mode,
                                 ev.primitive_type,
-                                &gfx_sampled_slots);
+                                &gfx_sampled_slots,
+                                gfx_srt_dwords.data());
                         }
                         std::size_t vlen = 0;
                         if (ev.primary_vsharp_addr >= 0x10000ULL && ev.primary_vsharp_size > 0) {
@@ -991,21 +1030,26 @@ int main(int argc, char** argv) {
                             cmd_item.smem_bytes = st->batch_draw_smem[i].data();
                             cmd_item.smem_bytes_len = slen;
                         }
-                        // Fase 17: enlazar unicamente los slots `T#` muestreados por el shader grafico
-                        // (`gfx_sampled_slots`) en `sampler2D[8]` separando escena/UI del blue-noise.
+                        // Fase 17/18: enlazar los slots `T#` leidos/muestreados por el shader grafico
+                        // (`gfx_sampled_slots`) emparejando cada slot con su offset exacto de dword SRT.
                         cmd_item.tsharp_addr = ev.primary_tsharp_addr;
                         const std::uint32_t gfx_slot_cap = std::min<std::uint32_t>(
                             static_cast<std::uint32_t>(gfx_sampled_slots),
                             yotei::gpu::GuestFramePresentData::kMaxSampledTexSlots);
-                        cmd_item.tex_slot_count = std::min(ev.tsharp_slot_count, gfx_slot_cap);
+                        cmd_item.tex_slot_count = (srt_ptr >= 0x10000ULL)
+                            ? gfx_slot_cap
+                            : std::min(ev.tsharp_slot_count, gfx_slot_cap);
                         for (std::uint32_t t = 0; t < cmd_item.tex_slot_count; ++t) {
+                            const bool has_fb = (t < ev.tsharp_slot_count);
                             resolve_tsharp_slot(
                                 ev.draw_seq,
                                 false,
                                 t,
-                                ev.tsharp_addrs[t],
-                                ev.tsharp_widths[t],
-                                ev.tsharp_heights[t],
+                                srt_ptr,
+                                gfx_srt_dwords[t],
+                                has_fb ? ev.tsharp_addrs[t] : 0ULL,
+                                has_fb ? ev.tsharp_widths[t] : 0u,
+                                has_fb ? ev.tsharp_heights[t] : 0u,
                                 cmd_item.cb0_addr,
                                 cmd_item.tex_slots[t]);
                         }
@@ -1226,7 +1270,7 @@ int main(int argc, char** argv) {
                   << ", tsharp_cache_hits=" << swapchain.pm4_tsharp_cache_hits() << ")"
                   << " | validation_msgs=" << vk.validation_message_count() << "\n";
         if (!boot_window_smoke_mode && swapchain.cb0_surfaces_cached() > 0) {
-            const std::filesystem::path cap_path = cache_dir / "phase17_cb0_capture.png";
+            const std::filesystem::path cap_path = cache_dir / "phase18_cb0_capture.png";
             std::uint64_t nz_px = 0;
             std::uint64_t tot_px = 0;
             yotei::gpu::Cb0CaptureMetrics cm{};

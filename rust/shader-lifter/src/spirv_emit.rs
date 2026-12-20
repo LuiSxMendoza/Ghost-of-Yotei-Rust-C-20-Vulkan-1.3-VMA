@@ -58,7 +58,10 @@ mod spv {
     pub const OP_COMPOSITE_EXTRACT: u16 = 81;
     pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
     pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    pub const OP_IMAGE_FETCH: u16 = 95;
     pub const OP_IMAGE_WRITE: u16 = 99;
+    pub const OP_IMAGE: u16 = 100;
+    pub const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
 
     pub const OP_CONVERT_F_TO_U: u16 = 109;
     pub const OP_CONVERT_F_TO_S: u16 = 110;
@@ -105,6 +108,7 @@ mod spv {
     pub const OP_RETURN: u16 = 253;
 
     pub const CAPABILITY_SHADER: u32 = 1;
+    pub const CAPABILITY_IMAGE_QUERY: u32 = 50;
     pub const ADDRESSING_LOGICAL: u32 = 0;
     pub const MEMORY_MODEL_GLSL450: u32 = 1;
 
@@ -450,12 +454,26 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     let mut ptr_ssbo_u32_id: Option<u32> = None;
     let mut ssbo_u32_zero: Option<u32> = None;
     let mut var_sampled_image: Option<u32> = None;
+    let mut ty_image_2d_id: Option<u32> = None;
     let mut ty_sampled_image_id: Option<u32> = None;
     let mut ptr_sampled_image_elem_id: Option<u32> = None;
     let mut ty_vec2f32_id: Option<u32> = None;
+    let mut ty_vec2i32_id: Option<u32> = None;
     let mut var_storage_image: Option<u32> = None;
     let mut ty_storage_image_id: Option<u32> = None;
     let mut ty_vec2u32_id: Option<u32> = None;
+
+    let uses_image_fetch = ir
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, IrOp::FetchTex2DComp { .. }));
+    let uses_image_query = ir
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, IrOp::QueryImageSizeComp { .. }));
+    if uses_image_query {
+        push_inst(&mut e.capabilities, spv::OP_CAPABILITY, &[spv::CAPABILITY_IMAGE_QUERY]);
+    }
 
     // Fase 15/16: declaracion compartida del tipo SSBO u32[] para Set 0 binding 0 (V# RW, 64 KiB)
     // y Set 0 binding 2 (constantes SMEM/SRT, 4 KiB) sin duplicar tipos SPIR-V.
@@ -512,12 +530,24 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2_id, e.ty_f32, 2]);
         ty_vec2f32_id = Some(vec2_id);
 
+        if uses_image_fetch {
+            let vec2i_id = e.alloc_id();
+            push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2i_id, e.ty_i32, 2]);
+            ty_vec2i32_id = Some(vec2i_id);
+        }
+        if uses_image_query && ty_vec2u32_id.is_none() {
+            let vec2u_id = e.alloc_id();
+            push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2u_id, e.ty_u32, 2]);
+            ty_vec2u32_id = Some(vec2u_id);
+        }
+
         let img_ty = e.alloc_id();
         push_inst(
             &mut e.types_consts_vars,
             spv::OP_TYPE_IMAGE,
             &[img_ty, e.ty_f32, spv::DIM_2D, 0, 0, 0, 1, spv::IMAGE_FORMAT_UNKNOWN],
         );
+        ty_image_2d_id = Some(img_ty);
         let si_ty = e.alloc_id();
         push_inst(&mut e.types_consts_vars, spv::OP_TYPE_SAMPLED_IMAGE, &[si_ty, img_ty]);
         ty_sampled_image_id = Some(si_ty);
@@ -554,9 +584,11 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     // Fase 16: declaracion de imagen de almacenamiento UAV (Set 0 binding 3, RGBA8, Sampled=2)
     // para soportar `MimgOp::Store` (`OpImageWrite`) sin requerir `StorageImageWriteWithoutFormat`.
     if ir.uses_storage_image {
-        let vec2u_id = e.alloc_id();
-        push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2u_id, e.ty_u32, 2]);
-        ty_vec2u32_id = Some(vec2u_id);
+        if ty_vec2u32_id.is_none() {
+            let vec2u_id = e.alloc_id();
+            push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2u_id, e.ty_u32, 2]);
+            ty_vec2u32_id = Some(vec2u_id);
+        }
 
         let simg_ty = e.alloc_id();
         push_inst(
@@ -1099,6 +1131,98 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                     &mut e.functions,
                     spv::OP_COMPOSITE_EXTRACT,
                     &[res_ty, res_id, texel_id, (comp.min(3)) as u32],
+                );
+            }
+            IrOp::FetchTex2DComp { slot, x, y, comp } => {
+                // Fase 18: emisión de `OpImageFetch` con coordenadas enteras `ivec2(x, y)` y
+                // `Lod = 0` extrayendo `OpTypeImage` del `sampler2D[slot]` mediante `OpImage`.
+                let (Some(tv), Some(si_ty), Some(img_ty), Some(ptr_si_elem), Some(vec2i_ty)) = (
+                    var_sampled_image,
+                    ty_sampled_image_id,
+                    ty_image_2d_id,
+                    ptr_sampled_image_elem_id,
+                    ty_vec2i32_id,
+                )
+                else {
+                    return Err("missing sampled image declaration for OpImageFetch");
+                };
+                let slot_idx_id = e.get_const_32(
+                    ValueType::U32,
+                    (slot as usize).min(MAX_SAMPLED_TEXTURES - 1) as u32,
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_si_elem, elem_ptr, tv, slot_idx_id],
+                );
+                let si_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[si_ty, si_val, elem_ptr]);
+                let img_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_IMAGE, &[img_ty, img_val, si_val]);
+                let coord_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[vec2i_ty, coord_id, id_of(x), id_of(y)],
+                );
+                let c_i32_zero = e.get_const_32(ValueType::I32, 0);
+                let texel_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_IMAGE_FETCH,
+                    &[
+                        e.ty_vec4f32,
+                        texel_id,
+                        img_val,
+                        coord_id,
+                        spv::IMAGE_OPERAND_LOD,
+                        c_i32_zero,
+                    ],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_EXTRACT,
+                    &[res_ty, res_id, texel_id, (comp.min(3)) as u32],
+                );
+            }
+            IrOp::QueryImageSizeComp { slot, comp } => {
+                // Fase 18: emisión de `OpImageQuerySizeLod` sobre `OpImage(sampler2D[slot])` en LOD 0.
+                let (Some(tv), Some(si_ty), Some(img_ty), Some(ptr_si_elem), Some(vec2u_ty)) = (
+                    var_sampled_image,
+                    ty_sampled_image_id,
+                    ty_image_2d_id,
+                    ptr_sampled_image_elem_id,
+                    ty_vec2u32_id,
+                )
+                else {
+                    return Err("missing sampled image declaration for OpImageQuerySizeLod");
+                };
+                let slot_idx_id = e.get_const_32(
+                    ValueType::U32,
+                    (slot as usize).min(MAX_SAMPLED_TEXTURES - 1) as u32,
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_si_elem, elem_ptr, tv, slot_idx_id],
+                );
+                let si_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[si_ty, si_val, elem_ptr]);
+                let img_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_IMAGE, &[img_ty, img_val, si_val]);
+                let c_i32_zero = e.get_const_32(ValueType::I32, 0);
+                let size_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_IMAGE_QUERY_SIZE_LOD,
+                    &[vec2u_ty, size_id, img_val, c_i32_zero],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_EXTRACT,
+                    &[res_ty, res_id, size_id, (comp.min(1)) as u32],
                 );
             }
             IrOp::LoadSsboU32 { index } => {

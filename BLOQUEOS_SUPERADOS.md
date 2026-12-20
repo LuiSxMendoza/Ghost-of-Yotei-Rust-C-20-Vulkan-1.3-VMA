@@ -54,6 +54,9 @@
 | [BLK-044](#blk-044) | 2026-12-20 | `shader-lifter` (`ABI v6`) + PM4 SRT + Vulkan 1.3 | Colapso de multi-textura sobre *blue-noise* `0x9000020000` en `Set 0` binding 1 y `LocalSize(1,1,1)` fijo en Compute Shaders | (Fase 17) |
 | [BLK-045](#blk-045) | 2026-12-20 | Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline` | Flashes rojo/amarillo iniciales por secuestro de `last_cb0_rendered_va_` y blits GPU-to-GPU redundantes sin deduplicación `write_gen` | (Fase 17) |
 | [BLK-046](#blk-046) | 2026-12-20 | `GuestRangeCache` (`guest_heap.rs`) + PM4 SRT `256 B` (`pm4.rs`) | Falsos positivos `T#` y `CB0` intermedios vacíos (`0x506fca0000`, `0x506e8f0000`) por `VirtualQuery` sobre `MEM_RESERVE` | (Fase 17) |
+| [BLK-047](#blk-047) | 2026-12-20 | `shader-lifter` (`ABI v7`, `MIMG` `Load`/`GetResInfo`/NSA) | `MimgOp::Load` emitido como muestreo normalizado, `0x0E` confundido con `Store` y `vaddr_y` NSA omitido | (Fase 18) |
+| [BLK-048](#blk-048) | 2026-12-20 | PM4 `T#` (`pm4.rs`) + FFI (`rust/ffi/src/lib.rs`) + `main.cpp` | Texturas `BCn`/HDR sin decodificar, swizzle `DST_SEL` ignorado y desalineación de slots SRT > 256 B | (Fase 18) |
+| [BLK-049](#blk-049) | 2026-12-20 | PM4 `VGT_PRIMITIVE_TYPE` + Vulkan 1.3 (`vk_swapchain`/`vk_lifted_pipeline`) | Topología `DI_PT_RECTLIST` (`0x11`) dibujada como triángulo único de 3 vértices y falta de `<array>` en cabecera | (Fase 18) |
 
 ---
 
@@ -610,3 +613,39 @@
 - **Solución:** añadido índice `reserved: Vec<(u64, u64)>` separado en `GuestRangeCache` (`register_guest_reserved_range`, `is_guest_mapped_address`, `has_registered_guest_ranges`) y función `is_valid_guest_resource_addr` en `pm4.rs` con búsqueda binaria O(log N) sin `VirtualQuery` ni cacheo automático de `MEM_COMMIT`.
 - **Archivos afectados:** `rust/hle/src/guest_heap.rs`, `rust/hle/src/pm4.rs`.
 - **Verificación:** test `fase17_guest_range_cache_reserved_index` pasando (`78/78` total); las 57-58 superficies en `cb0_surface_cache_` pertenecen íntegramente a rangos DirectMemory `0x50xxxxxxxx` y `0x506fca0000`/`0x506e8f0000` recuperan `slots=2/3..6/6`.
+
+### [BLK-047] `MimgOp::Load` emitido como muestreo normalizado, `0x0E` (`GetResInfo`) confundido con `Store` y `vaddr_y` NSA omitido
+
+- **ID:** `BLK-047`
+- **Fecha:** 2026-12-20
+- **Categoría:** `shader-lifter` (`ABI v7`, `MIMG` `Load`/`GetResInfo`/NSA)
+- **Commit:** (Fase 18)
+- **Síntoma:** los shaders RDNA2 que leen texels por coordenadas enteras (`image_load`) o consultan dimensiones (`image_get_resinfo`, `op=0x0E`) muestreaban con coordenadas normalizadas erróneas o disparaban falsas escrituras UAV, produciendo patrones geométricos planos sobre `CB0=0x5056b90000`.
+- **Causa raíz:** `rdna2_decode.rs` agrupaba `raw_op == 14` (`0x0E`) dentro de `MimgOp::Store` y no decodificaba `vaddr_y` cuando `nsa > 0`; `ir.rs` y `spirv_emit.rs` emitían `OpImageSampleExplicitLod` para `MimgOp::Load` y carecían de `OpImageFetch` / `OpImageQuerySizeLod`.
+- **Solución:** separado `raw_op == 14` como `MimgOp::GetResInfo` (restringiendo `Store` a `8..=13`), decodificado `vaddr_y` NSA desde `offset+8`, añadidos `IrOp::FetchTex2DComp -> OpImageFetch` (`ivec2`, `Lod=0`) e `IrOp::QueryImageSizeComp -> OpImageQuerySizeLod` (`Capability ImageQuery`) sobre `OpImage(sampler2D[slot])`, e incrementado `LIFTER_ABI_VERSION` de `6` a `7`.
+- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`.
+- **Verificación:** `fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate` pasa `spirv-val.exe --target-env vulkan1.3` dentro de `cargo test --workspace` (`80/80`) y las 4 puertas Debug terminan con `validation_msgs=0`.
+
+### [BLK-048] Texturas `BCn`/HDR sin decodificar, swizzle `DST_SEL` ignorado y desalineación de slots SRT > 256 B
+
+- **ID:** `BLK-048`
+- **Fecha:** 2026-12-20
+- **Categoría:** PM4 `T#` (`pm4.rs`) + FFI (`rust/ffi/src/lib.rs`) + `cpp/main.cpp`
+- **Commit:** (Fase 18)
+- **Síntoma:** las texturas de interfaz/post-proceso comprimidas (`BC1`/`BC3`/`BC4`/`BC5`/`BC7`), en formatos flotantes HDR (`RGBA16F`, `RG16F`, `R11G11B10F`) o con swizzle `DST_SEL` no identidad se subían corruptas o vacías; además los PS/CS con descriptores `T#` en offsets SRT `> 0x100` (`0x140`, `0x1C0`, `0x338`) quedaban desalineados respecto al escaneo secuencial de `256 B`.
+- **Causa raíz:** `Rdna2ImageDesc::decode_to_rgba8` solo cubría formatos descomprimidos básicos sin aplicar `DST_SEL_X/Y/Z/W`, la ventana SRT estaba acotada a `256 B` y el puente C++ enlazaba `tsharps[slot_idx]` por orden de aparición en vez de por el offset `SMEM` exacto del shader.
+- **Solución:** añadidos decodificadores `BC1`/`BC3`/`BC4`/`BC5`/`BC7`, `apply_rdna2_dst_sel` y formatos HDR GFX10.3 en `rust/hle/src/pm4.rs`; ampliada la ventana SRT a `1024 B` (256 dwords); exportado `sampled_tex_srt_dwords: [i32; 8]` en `YoteiLiftStats`/`VkLiftedPipeline` y añadido acceso directo `yotei_runtime_peek_srt_tsharp` / `yotei_runtime_copy_srt_tsharp_rgba8` con respaldo al escaneo.
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp`.
+- **Verificación:** test `fase18_bcn_dst_sel_rgba16f_exact_srt_and_rectlist` pasando (`80/80`); en Release 120 s `phase18_cb0_capture.png` sube de `224` a `985` colores únicos (`+340%`) y de `10.10%` a `16.14%` píxeles no dominantes sin regresiones de audio (`WASAPI drops=0`).
+
+### [BLK-049] Topología `DI_PT_RECTLIST` (`0x11`) dibujada como triángulo único de 3 vértices
+
+- **ID:** `BLK-049`
+- **Fecha:** 2026-12-20
+- **Categoría:** PM4 `VGT_PRIMITIVE_TYPE` + Vulkan 1.3 (`vk_swapchain`/`vk_lifted_pipeline`)
+- **Commit:** (Fase 18)
+- **Síntoma:** los draws de composición UI con topología RDNA2 `DI_PT_RECTLIST` (`0x11`, 3 vértices definiendo un rectángulo alineado) dejaban medio quad sin cubrir o recortado por *backface culling*.
+- **Causa raíz:** `pm4.rs` no rastreaba el registro `VGT_PRIMITIVE_TYPE` (`0xC242` / Oberon `0xC003`) y `VkSwapchain::execute_guest_draw_on_cb0` emitía directamente `vkCmdDraw` con 3 vértices sin expansión ni `VK_CULL_MODE_NONE`.
+- **Solución:** añadido seguimiento de `VGT_PRIMITIVE_TYPE` (`0xC242` + respaldo Oberon `0xC003`) en `pm4.rs`, expansión `3 -> 6` vértices por rectángulo sobre `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST` en `vk_swapchain.cpp` y forzado de `VK_CULL_MODE_NONE` en `vk_lifted_pipeline.cpp` (incluyendo `#include <array>` en `vk_lifted_pipeline.hpp`).
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
+- **Verificación:** test `fase18_bcn_dst_sel_rgba16f_exact_srt_and_rectlist` pasando (`80/80`) y corrida Release 120 s con `pm4_draws_vk=15.051 [guest=15.051]` y `validation_msgs=0`.

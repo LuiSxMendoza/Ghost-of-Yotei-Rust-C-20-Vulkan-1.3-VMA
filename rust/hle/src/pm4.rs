@@ -134,6 +134,10 @@ pub const REG_DB_Z_WRITE_BASE_EXT: u32 = 0xA01C;
 pub const REG_CB_BLEND0_CONTROL: u32 = 0xA1E0;
 pub const REG_PA_SU_SC_MODE_CNTL: u32 = 0xA205;
 pub const REG_VGT_PRIMITIVE_TYPE: u32 = 0xC242;
+/// Fase 18: registro UCONFIG alternativo observado en PS5 Oberon para topologia de primitivas.
+pub const REG_VGT_PRIMITIVE_TYPE_OBERON: u32 = 0xC003;
+/// Fase 18: valor PM4 `DI_PT_RECTLIST` (rectangulos de 3 vertices -> expandir a 6 vertices / 2 triangulos).
+pub const DI_PT_RECTLIST: u32 = 0x11;
 
 // Programas de shader en espacio SH (offsets reales AMD RDNA2 / GFX10.3 / PS5 Oberon
 // verificados en `libSceAgc.sprx` y captura binaria Fase 14; alineados a 256 B, `addr >> 8`):
@@ -296,10 +300,266 @@ fn f16_to_u8(bits: u16) -> u8 {
         1.0f32
     } else {
         let f = (1.0f32 + (frac as f32) / 1024.0f32) * 2.0f32.powi(exp - 15);
-        // Tone-mapping suave Reinhard para superficies HDR (`fmt=0x16` RGBA16F).
+        // Tone-mapping suave Reinhard para superficies HDR (`fmt=0x47` RGBA16F / `0x1D` RG16F).
         f / (1.0f32 + f)
     };
     (val.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Fase 18: convierte un float sin signo de 11 bits (`e5m6`, R11G11B10F) a `u8`.
+#[inline]
+fn f11_to_u8(bits: u32) -> u8 {
+    let exp = ((bits >> 6) & 0x1F) as i32;
+    let frac = bits & 0x3F;
+    if exp == 0 {
+        return 0;
+    }
+    let val = if exp == 31 {
+        1.0f32
+    } else {
+        let f = (1.0f32 + (frac as f32) / 64.0f32) * 2.0f32.powi(exp - 15);
+        f / (1.0f32 + f)
+    };
+    (val.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Fase 18: convierte un float sin signo de 10 bits (`e5m5`, R11G11B10F) a `u8`.
+#[inline]
+fn f10_to_u8(bits: u32) -> u8 {
+    let exp = ((bits >> 5) & 0x1F) as i32;
+    let frac = bits & 0x1F;
+    if exp == 0 {
+        return 0;
+    }
+    let val = if exp == 31 {
+        1.0f32
+    } else {
+        let f = (1.0f32 + (frac as f32) / 32.0f32) * 2.0f32.powi(exp - 15);
+        f / (1.0f32 + f)
+    };
+    (val.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Fase 18: aplica el swizzle hardware RDNA2 `DST_SEL_X/Y/Z/W` (`dw3[11:0]`, 3 bits por canal).
+///
+/// Codificación `SQ_SEL_*` en GFX10.3:
+/// - `0`: constante `0.0` (0)
+/// - `1`: constante `1.0` (255)
+/// - `4`: canal X (R)
+/// - `5`: canal Y (G)
+/// - `6`: canal Z (B)
+/// - `7`: canal W (A)
+#[inline]
+pub fn apply_rdna2_dst_sel(raw: (u8, u8, u8, u8), dst_sel_12: u16) -> (u8, u8, u8, u8) {
+    // Fast-path: 0xFAC = (W=7, Z=6, Y=5, X=4) es identidad RGBA.
+    if dst_sel_12 == 0x0FAC || dst_sel_12 == 0 {
+        return raw;
+    }
+    let pick = |sel: u16| -> u8 {
+        match sel & 0x7 {
+            0 => 0,
+            1 => 255,
+            4 => raw.0,
+            5 => raw.1,
+            6 => raw.2,
+            7 => raw.3,
+            _ => 0,
+        }
+    };
+    (
+        pick(dst_sel_12),
+        pick(dst_sel_12 >> 3),
+        pick(dst_sel_12 >> 6),
+        pick(dst_sel_12 >> 9),
+    )
+}
+
+/// Fase 18: clasificación de formatos comprimidos por bloques 4x4 (`BCn`) en GFX10.3 / RDNA2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BcFormat {
+    Bc1,
+    Bc3,
+    Bc4,
+    Bc5,
+    Bc7,
+}
+
+impl BcFormat {
+    #[inline]
+    const fn block_bytes(self) -> usize {
+        match self {
+            Self::Bc1 | Self::Bc4 => 8,
+            Self::Bc3 | Self::Bc5 | Self::Bc7 => 16,
+        }
+    }
+}
+
+/// Expande un color RGB565 little-endian a `(r, g, b)` en `[0..255]`.
+#[inline]
+fn rgb565_to_rgb8(c: u16) -> (u8, u8, u8) {
+    let r5 = ((c >> 11) & 0x1F) as u8;
+    let g6 = ((c >> 5) & 0x3F) as u8;
+    let b5 = (c & 0x1F) as u8;
+    ((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2))
+}
+
+/// Decodifica un texel `(lx, ly)` (`0..3`) dentro de un bloque BC1 de 8 bytes.
+#[inline]
+fn decode_bc1_texel(blk: &[u8], lx: u32, ly: u32) -> (u8, u8, u8, u8) {
+    let c0 = u16::from_le_bytes([blk[0], blk[1]]);
+    let c1 = u16::from_le_bytes([blk[2], blk[3]]);
+    let (r0, g0, b0) = rgb565_to_rgb8(c0);
+    let (r1, g1, b1) = rgb565_to_rgb8(c1);
+    let idx_bits = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+    let shift = ((ly & 3) * 4 + (lx & 3)) * 2;
+    let code = (idx_bits >> shift) & 3;
+    if c0 > c1 {
+        match code {
+            0 => (r0, g0, b0, 255),
+            1 => (r1, g1, b1, 255),
+            2 => (
+                ((2 * u16::from(r0) + u16::from(r1) + 1) / 3) as u8,
+                ((2 * u16::from(g0) + u16::from(g1) + 1) / 3) as u8,
+                ((2 * u16::from(b0) + u16::from(b1) + 1) / 3) as u8,
+                255,
+            ),
+            _ => (
+                ((u16::from(r0) + 2 * u16::from(r1) + 1) / 3) as u8,
+                ((u16::from(g0) + 2 * u16::from(g1) + 1) / 3) as u8,
+                ((u16::from(b0) + 2 * u16::from(b1) + 1) / 3) as u8,
+                255,
+            ),
+        }
+    } else {
+        match code {
+            0 => (r0, g0, b0, 255),
+            1 => (r1, g1, b1, 255),
+            2 => (
+                ((u16::from(r0) + u16::from(r1)) / 2) as u8,
+                ((u16::from(g0) + u16::from(g1)) / 2) as u8,
+                ((u16::from(b0) + u16::from(b1)) / 2) as u8,
+                255,
+            ),
+            _ => (0, 0, 0, 0),
+        }
+    }
+}
+
+/// Decodifica un canal interpolado de 8 bytes (alfa de BC3 o canal de BC4/BC5) en `(lx, ly)`.
+#[inline]
+fn decode_bc4_channel(blk8: &[u8], lx: u32, ly: u32) -> u8 {
+    let a0 = blk8[0];
+    let a1 = blk8[1];
+    let mut bits: u64 = 0;
+    for k in 0..6 {
+        bits |= u64::from(blk8[2 + k]) << (k * 8);
+    }
+    let code = ((bits >> (((ly & 3) * 4 + (lx & 3)) * 3)) & 7) as u16;
+    if code == 0 {
+        return a0;
+    }
+    if code == 1 {
+        return a1;
+    }
+    if a0 > a1 {
+        (((8 - code) * u16::from(a0) + (code - 1) * u16::from(a1) + 3) / 7) as u8
+    } else if code < 6 {
+        (((6 - code) * u16::from(a0) + (code - 1) * u16::from(a1) + 2) / 5) as u8
+    } else if code == 6 {
+        0
+    } else {
+        255
+    }
+}
+
+/// Decodifica un texel `(lx, ly)` dentro de un bloque BC7 de 16 bytes (soporte para modos 0..7).
+///
+/// Para modos 4/5/6 (los mas frecuentes en UI/albedo de PS5) reconstruye endpoints RGB/RGBA
+/// e interpola los pesos; para los demas modos extrae un promedio representativo seguro sin pánico.
+#[inline]
+fn decode_bc7_texel(blk: &[u8], lx: u32, ly: u32) -> (u8, u8, u8, u8) {
+    let lo = u64::from_le_bytes([
+        blk[0], blk[1], blk[2], blk[3], blk[4], blk[5], blk[6], blk[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        blk[8], blk[9], blk[10], blk[11], blk[12], blk[13], blk[14], blk[15],
+    ]);
+    let raw128 = (u128::from(hi) << 64) | u128::from(lo);
+    let mode = (lo & 0xFF).trailing_zeros();
+    let read_bits = |pos: u32, len: u32| -> u32 {
+        if len == 0 || pos + len > 128 {
+            return 0;
+        }
+        ((raw128 >> pos) & ((1u128 << len) - 1)) as u32
+    };
+    let texel_idx = ((ly & 3) * 4 + (lx & 3)) as u32;
+    if mode == 6 {
+        // Modo 6: 1 particion, endpoints RGBA7777 + 2 p-bits (bits 7..65), indices 4-bit (65..128).
+        let r0 = (read_bits(7, 7) << 1) | read_bits(63, 1);
+        let r1 = (read_bits(14, 7) << 1) | read_bits(64, 1);
+        let g0 = (read_bits(21, 7) << 1) | read_bits(63, 1);
+        let g1 = (read_bits(28, 7) << 1) | read_bits(64, 1);
+        let b0 = (read_bits(35, 7) << 1) | read_bits(63, 1);
+        let b1 = (read_bits(42, 7) << 1) | read_bits(64, 1);
+        let a0 = (read_bits(49, 7) << 1) | read_bits(63, 1);
+        let a1 = (read_bits(56, 7) << 1) | read_bits(64, 1);
+        let w = if texel_idx == 0 {
+            read_bits(65, 3)
+        } else {
+            read_bits(68 + (texel_idx - 1) * 4, 4)
+        };
+        let lerp = |c0: u32, c1: u32| -> u8 { ((c0 * (15 - w) + c1 * w + 7) / 15) as u8 };
+        return (lerp(r0, r1), lerp(g0, g1), lerp(b0, b1), lerp(a0, a1));
+    }
+    if mode == 5 {
+        // Modo 5: 1 particion, rot(2), RGB777 + A8, indices 2-bit color y 2-bit alpha.
+        let r0 = read_bits(8, 7) << 1;
+        let r1 = read_bits(15, 7) << 1;
+        let g0 = read_bits(22, 7) << 1;
+        let g1 = read_bits(29, 7) << 1;
+        let b0 = read_bits(36, 7) << 1;
+        let b1 = read_bits(43, 7) << 1;
+        let a0 = read_bits(50, 8);
+        let a1 = read_bits(58, 8);
+        let wc = if texel_idx == 0 {
+            read_bits(66, 1)
+        } else {
+            read_bits(67 + (texel_idx - 1) * 2, 2)
+        };
+        let wa = if texel_idx == 0 {
+            read_bits(97, 1)
+        } else {
+            read_bits(98 + (texel_idx - 1) * 2, 2)
+        };
+        let lerp2 = |c0: u32, c1: u32, w: u32| -> u8 { ((c0 * (3 - w) + c1 * w + 1) / 3) as u8 };
+        return (lerp2(r0, r1, wc), lerp2(g0, g1, wc), lerp2(b0, b1, wc), lerp2(a0, a1, wa));
+    }
+    // Otros modos BC7 (0..4, 7): extraer aproximacion determinista de los primeros endpoints RGB.
+    let r = (read_bits(mode.min(7) + 1, 8) & 0xFF) as u8;
+    let g = (read_bits(mode.min(7) + 9, 8) & 0xFF) as u8;
+    let b = (read_bits(mode.min(7) + 17, 8) & 0xFF) as u8;
+    (r, g, b, 255)
+}
+
+/// Offset de byte para un bloque BCn `(bx, by)` con soporte lineal (`sw_mode == 0`) y Morton 8x8.
+#[inline]
+fn rdna2_bc_block_byte_offset(bx: u32, by: u32, blocks_w: u32, blk_bytes: usize, sw_mode: u8) -> usize {
+    if sw_mode == 0 {
+        return ((by as usize) * (blocks_w as usize) + (bx as usize)) * blk_bytes;
+    }
+    let tile_w = (blocks_w.max(8) + 7) / 8;
+    let tx = bx >> 3;
+    let ty = by >> 3;
+    let lx = bx & 7;
+    let ly = by & 7;
+    let morton = (lx & 1)
+        | ((ly & 1) << 1)
+        | (((lx >> 1) & 1) << 2)
+        | (((ly >> 1) & 1) << 3)
+        | (((lx >> 2) & 1) << 4)
+        | (((ly >> 2) & 1) << 5);
+    let tile_idx = (ty as usize) * (tile_w as usize) + (tx as usize);
+    (tile_idx * 64 + (morton as usize)) * blk_bytes
 }
 
 /// Calcula el desplazamiento de byte en memoria para un texel `(x, y)` segun `sw_mode` RDNA2.
@@ -365,23 +625,40 @@ impl Rdna2ImageDesc {
         })
     }
 
+    /// Fase 18: identifica si `self.format` corresponde a un formato comprimido BCn (GFX10.3).
+    #[inline]
+    fn bc_format(&self) -> Option<BcFormat> {
+        match self.format {
+            0x7A..=0x7D | 0x82..=0x83 => Some(BcFormat::Bc1),
+            0x7E..=0x81 | 0x84..=0x87 => Some(BcFormat::Bc3),
+            0x88..=0x8A => Some(BcFormat::Bc4),
+            0x8B..=0x8D => Some(BcFormat::Bc5),
+            0x8E..=0x94 => Some(BcFormat::Bc7),
+            _ => None,
+        }
+    }
+
     /// Bytes por texel estimados para los formatos GFX10.3/Oberon observados en Ghost of Yotei:
-    /// - `0x32` (`IMG_FORMAT_8_8_8_8_UNORM/SRGB` = 4 B/px)
-    /// - `0x16` (`IMG_FORMAT_16_16_16_16_FLOAT` = 8 B/px)
-    /// - `0x38` (`IMG_FORMAT_8_8_8_8_UINT/UNORM` o `R32` = 4 B/px)
-    /// - `0x04`/`0x0A` (`R8`/`R16` o `BGRA8` = 4 B/px por defecto seguro)
+    /// - `0x46`/`0x47`/`0x3B`/`0x3C` (`IMG_FORMAT_16_16_16_16_FLOAT` = 8 B/px)
+    /// - `0x32`..`0x38` (`IMG_FORMAT_8_8_8_8_UNORM/SRGB/UINT` = 4 B/px)
+    /// - `0x1D` (`RG16F` = 4 B/px), `0x24` (`R11G11B10F` = 4 B/px), `0x16`/`0x17` (`R32F` = 4 B/px)
+    /// - `0x05`..`0x0A` (`R16`/`R16F`/`RG8` = 2 B/px), `0x01`..`0x04` (`R8` = 1 B/px)
     #[inline]
     pub fn bytes_per_pixel(&self) -> u8 {
+        if let Some(bc) = self.bc_format() {
+            return bc.block_bytes() as u8;
+        }
         match self.format {
-            0x16 | 0x3B | 0x3C => 8,
-            0x01 | 0x02 => 1,
-            0x05 | 0x06 | 0x07 | 0x08 => 2,
+            0x3B | 0x3C | 0x46 | 0x47 | 0x48 => 8,
+            0x01..=0x04 => 1,
+            0x05..=0x0A => 2,
             _ => 4,
         }
     }
 
     /// Lee y decodifica de forma segura la textura `T#` desde memoria invitada a un buffer
-    /// RGBA8 (`dst_w * dst_h * 4` bytes) con detiling RDNA2, remuestreo y hash FNV-64.
+    /// RGBA8 (`dst_w * dst_h * 4` bytes) con decodificación `BCn`, swizzle `DST_SEL` RDNA2,
+    /// formatos HDR (`RGBA16F`/`RG16F`/`R11G11B10F`/`R16F`/`R32F`), detiling y hash FNV-64.
     ///
     /// Valida el rango de memoria antes de leer y devuelve `None` si la direccion no es legible.
     pub fn decode_to_rgba8(
@@ -398,6 +675,90 @@ impl Rdna2ImageDesc {
             return None;
         }
 
+        let dst_sel = (self.raw[3] & 0x0FFF) as u16;
+        let mut fnv64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut has_nonzero = false;
+
+        // Ruta 1 (Fase 18): texturas comprimidas por bloques 4x4 (`BC1`/`BC3`/`BC4`/`BC5`/`BC7`).
+        if let Some(bc) = self.bc_format() {
+            let blk_bytes = bc.block_bytes();
+            let blocks_w = self.width.div_ceil(4).max(1);
+            let blocks_h = self.height.div_ceil(4).max(1);
+            let aligned_bw = if self.sw_mode == 0 { blocks_w } else { (blocks_w + 7) & !7 };
+            let aligned_bh = if self.sw_mode == 0 { blocks_h } else { (blocks_h + 7) & !7 };
+            let src_bytes = (aligned_bw as usize)
+                .checked_mul(aligned_bh as usize)?
+                .checked_mul(blk_bytes)?;
+            let check_bytes = src_bytes.min(64 * 1024 * 1024);
+            if check_bytes < blk_bytes || !ensure_guest_range_readable(self.base_addr, check_bytes) {
+                return None;
+            }
+            let src_slice = unsafe {
+                std::slice::from_raw_parts(self.base_addr as usize as *const u8, check_bytes)
+            };
+            for dy in 0..dst_h {
+                let sy = ((u64::from(dy) * u64::from(self.height)) / u64::from(dst_h)) as u32;
+                let by = sy >> 2;
+                let ly = sy & 3;
+                for dx in 0..dst_w {
+                    let sx = ((u64::from(dx) * u64::from(self.width)) / u64::from(dst_w)) as u32;
+                    let bx = sx >> 2;
+                    let lx = sx & 3;
+                    let off = rdna2_bc_block_byte_offset(bx, by, aligned_bw, blk_bytes, self.sw_mode);
+                    let raw_rgba = if off + blk_bytes <= src_slice.len() {
+                        let blk = &src_slice[off..off + blk_bytes];
+                        match bc {
+                            BcFormat::Bc1 => decode_bc1_texel(blk, lx, ly),
+                            BcFormat::Bc3 => {
+                                let a = decode_bc4_channel(&blk[0..8], lx, ly);
+                                let (r, g, b, _) = decode_bc1_texel(&blk[8..16], lx, ly);
+                                (r, g, b, a)
+                            }
+                            BcFormat::Bc4 => {
+                                let r = decode_bc4_channel(blk, lx, ly);
+                                (r, 0, 0, 255)
+                            }
+                            BcFormat::Bc5 => {
+                                let r = decode_bc4_channel(&blk[0..8], lx, ly);
+                                let g = decode_bc4_channel(&blk[8..16], lx, ly);
+                                (r, g, 0, 255)
+                            }
+                            BcFormat::Bc7 => decode_bc7_texel(blk, lx, ly),
+                        }
+                    } else {
+                        (0, 0, 0, 255)
+                    };
+                    let (r, g, b, a) = apply_rdna2_dst_sel(raw_rgba, dst_sel);
+                    if (r | g | b) != 0 {
+                        has_nonzero = true;
+                    }
+                    let dst_off = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+                    dst_rgba[dst_off] = r;
+                    dst_rgba[dst_off + 1] = g;
+                    dst_rgba[dst_off + 2] = b;
+                    dst_rgba[dst_off + 3] = if a == 0 && (r | g | b) != 0 { 255 } else { a };
+                    if ((dx ^ dy) & 7) == 0 {
+                        let px = u32::from_le_bytes([r, g, b, a]);
+                        fnv64 ^= u64::from(px);
+                        fnv64 = fnv64.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+            return Some(DecodedTSharpInfo {
+                base_addr: self.base_addr,
+                src_width: self.width,
+                src_height: self.height,
+                dst_width: dst_w,
+                dst_height: dst_h,
+                format: self.format,
+                sw_mode: self.sw_mode,
+                bytes_per_pixel: blk_bytes as u8,
+                has_nonzero_pixels: has_nonzero,
+                fnv64,
+            });
+        }
+
+        // Ruta 2: formatos sin comprimir GFX10.3 (RGBA16F, RG16F, R11G11B10F, R10G10B10A2, RGBA8, R16F/R16, R8).
         let bpp = u32::from(self.bytes_per_pixel());
         let aligned_w = if self.sw_mode == 0 {
             self.width
@@ -422,34 +783,83 @@ impl Rdna2ImageDesc {
             std::slice::from_raw_parts(self.base_addr as usize as *const u8, check_bytes)
         };
 
-        let mut fnv64: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut has_nonzero = false;
-        let is_fp16 = matches!(self.format, 0x16 | 0x3B | 0x3C);
+        let is_rgba16f = matches!(self.format, 0x3B | 0x3C | 0x46 | 0x47 | 0x48);
+        let is_rg16f = self.format == 0x1D;
+        let is_r11g11b10f = self.format == 0x24;
+        let is_r10g10b10a2 = matches!(self.format, 0x2A..=0x30);
+        let is_r32f = matches!(self.format, 0x16 | 0x17);
+        let is_r16f = self.format == 0x07;
+        let is_rg8 = matches!(self.format, 0x09 | 0x0A);
 
         for dy in 0..dst_h {
             let sy = ((u64::from(dy) * u64::from(self.height)) / u64::from(dst_h)) as u32;
             for dx in 0..dst_w {
                 let sx = ((u64::from(dx) * u64::from(self.width)) / u64::from(dst_w)) as u32;
                 let off = rdna2_texel_byte_offset(sx, sy, aligned_w, bpp, self.sw_mode);
-                let (r, g, b, a) = if off + (bpp as usize) <= src_slice.len() {
-                    if is_fp16 {
+                let raw_rgba = if off + (bpp as usize) <= src_slice.len() {
+                    if is_rgba16f {
                         let r16 = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]);
                         let g16 = u16::from_le_bytes([src_slice[off + 2], src_slice[off + 3]]);
                         let b16 = u16::from_le_bytes([src_slice[off + 4], src_slice[off + 5]]);
                         let a16 = u16::from_le_bytes([src_slice[off + 6], src_slice[off + 7]]);
-                        (f16_to_u8(r16), f16_to_u8(g16), f16_to_u8(b16), f16_to_u8(a16).max(255))
+                        (f16_to_u8(r16), f16_to_u8(g16), f16_to_u8(b16), f16_to_u8(a16))
+                    } else if is_rg16f {
+                        let r16 = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]);
+                        let g16 = u16::from_le_bytes([src_slice[off + 2], src_slice[off + 3]]);
+                        (f16_to_u8(r16), f16_to_u8(g16), 0, 255)
+                    } else if is_r11g11b10f {
+                        let w = u32::from_le_bytes([
+                            src_slice[off],
+                            src_slice[off + 1],
+                            src_slice[off + 2],
+                            src_slice[off + 3],
+                        ]);
+                        (f11_to_u8(w & 0x7FF), f11_to_u8((w >> 11) & 0x7FF), f10_to_u8((w >> 22) & 0x3FF), 255)
+                    } else if is_r10g10b10a2 {
+                        let w = u32::from_le_bytes([
+                            src_slice[off],
+                            src_slice[off + 1],
+                            src_slice[off + 2],
+                            src_slice[off + 3],
+                        ]);
+                        let r = (((w & 0x3FF) * 255 + 511) / 1023) as u8;
+                        let g = ((((w >> 10) & 0x3FF) * 255 + 511) / 1023) as u8;
+                        let b = ((((w >> 20) & 0x3FF) * 255 + 511) / 1023) as u8;
+                        let a = (((w >> 30) & 0x3) * 85) as u8;
+                        (r, g, b, a)
+                    } else if is_r32f {
+                        let f = f32::from_le_bytes([
+                            src_slice[off],
+                            src_slice[off + 1],
+                            src_slice[off + 2],
+                            src_slice[off + 3],
+                        ]);
+                        let v = if f.is_finite() && f > 0.0 {
+                            ((f / (1.0 + f)).clamp(0.0, 1.0) * 255.0).round() as u8
+                        } else {
+                            0
+                        };
+                        (v, 0, 0, 255)
                     } else if bpp == 4 {
                         (src_slice[off], src_slice[off + 1], src_slice[off + 2], src_slice[off + 3])
                     } else if bpp == 2 {
-                        let v = src_slice[off + 1];
-                        (v, v, v, 255)
+                        if is_r16f {
+                            let r16 = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]);
+                            (f16_to_u8(r16), 0, 0, 255)
+                        } else if is_rg8 {
+                            (src_slice[off], src_slice[off + 1], 0, 255)
+                        } else {
+                            let v = src_slice[off + 1];
+                            (v, 0, 0, 255)
+                        }
                     } else {
                         let v = src_slice[off];
-                        (v, v, v, 255)
+                        (v, 0, 0, 255)
                     }
                 } else {
                     (0, 0, 0, 255)
                 };
+                let (r, g, b, a) = apply_rdna2_dst_sel(raw_rgba, dst_sel);
                 if (r | g | b) != 0 {
                     has_nonzero = true;
                 }
@@ -571,18 +981,26 @@ pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> Dec
             seen_ptrs[seen_count] = ptr;
             seen_count += 1;
         }
-        // Fase 17: descartar en O(log N) punteros no mapeados antes de tocar VirtualQuery
-        // y leer hasta 64 dwords (256 B) de la SRT (respaldo 32 dwords / 128 B).
-        const SRT_DWORDS_MAX: usize = 64;
+        // Fase 18: ampliar la ventana SRT hasta 256 dwords (1024 B) para cubrir shaders de
+        // composición que cargan `T#` hasta offset `0x338` (824 B), manteniendo validación O(log N).
+        const SRT_DWORDS_MAX: usize = 256;
+        const SRT_DWORDS_MID: usize = 128;
+        const SRT_DWORDS_LOW: usize = 64;
         const SRT_DWORDS_MIN: usize = 32;
         let srt_dwords = if has_registered_guest_ranges() {
             if is_guest_readable_cached(ptr, SRT_DWORDS_MAX * 4) {
                 SRT_DWORDS_MAX
+            } else if is_guest_readable_cached(ptr, SRT_DWORDS_MID * 4) {
+                SRT_DWORDS_MID
+            } else if is_guest_readable_cached(ptr, SRT_DWORDS_LOW * 4) {
+                SRT_DWORDS_LOW
             } else if is_guest_readable_cached(ptr, SRT_DWORDS_MIN * 4) {
                 SRT_DWORDS_MIN
             } else if is_guest_mapped_address(ptr, SRT_DWORDS_MIN * 4) {
                 if ensure_guest_range_readable(ptr, SRT_DWORDS_MAX * 4) {
                     SRT_DWORDS_MAX
+                } else if ensure_guest_range_readable(ptr, SRT_DWORDS_LOW * 4) {
+                    SRT_DWORDS_LOW
                 } else if ensure_guest_range_readable(ptr, SRT_DWORDS_MIN * 4) {
                     SRT_DWORDS_MIN
                 } else {
@@ -593,6 +1011,8 @@ pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> Dec
             }
         } else if ensure_guest_range_readable(ptr, SRT_DWORDS_MAX * 4) {
             SRT_DWORDS_MAX
+        } else if ensure_guest_range_readable(ptr, SRT_DWORDS_LOW * 4) {
+            SRT_DWORDS_LOW
         } else if ensure_guest_range_readable(ptr, SRT_DWORDS_MIN * 4) {
             SRT_DWORDS_MIN
         } else {
@@ -615,6 +1035,33 @@ pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> Dec
         }
     }
     out
+}
+
+/// Fase 18: lee un descriptor `T#` exacto (8 dwords = 32 B) en `srt_ptr + dword_offset * 4`
+/// para emparejar cada slot `sampler2D[slot]` emitido por `shader-lifter` con su descriptor
+/// real en la Shader Resource Table sin depender del orden heurístico del escaneo.
+pub fn read_srt_tsharp_at_dword(srt_ptr: u64, dword_offset: i32) -> Option<Rdna2ImageDesc> {
+    if srt_ptr < 0x0001_0000 || (srt_ptr & 0x3) != 0 || dword_offset < 0 || dword_offset > 1024 {
+        return None;
+    }
+    let addr = srt_ptr.checked_add((dword_offset as u64).checked_mul(4)?)?;
+    let readable = if has_registered_guest_ranges() {
+        is_guest_readable_cached(addr, 32) || (is_guest_mapped_address(addr, 32) && ensure_guest_range_readable(addr, 32))
+    } else {
+        ensure_guest_range_readable(addr, 32)
+    };
+    if !readable {
+        return None;
+    }
+    let mut dw8 = [0u32; 8];
+    unsafe {
+        std::ptr::copy_nonoverlapping(addr as usize as *const u32, dw8.as_mut_ptr(), 8);
+    }
+    let desc = Rdna2ImageDesc::decode(dw8)?;
+    if !is_valid_guest_resource_addr(desc.base_addr, 64) {
+        return None;
+    }
+    Some(desc)
 }
 
 /// Fase 15: copia de forma segura hasta `dst.len()` bytes de constantes SMEM/SRT desde la
@@ -1077,11 +1524,18 @@ impl Pm4QueueState {
         }
     }
 
-    /// Devuelve la topologia de primitivas configurada en `VGT_PRIMITIVE_TYPE` (`0xC242`).
+    /// Devuelve la topologia de primitivas configurada en `VGT_PRIMITIVE_TYPE` (`0xC242` o
+    /// offset alternativo Oberon `0xC003`, bits `[5:0]`).
     pub fn primitive_type(&self) -> u32 {
+        if let Some(&v) = self.uconfig_regs.get(&REG_VGT_PRIMITIVE_TYPE) {
+            if (v & 0x3F) != 0 {
+                return v & 0x3F;
+            }
+        }
         self.uconfig_regs
-            .get(&REG_VGT_PRIMITIVE_TYPE)
+            .get(&REG_VGT_PRIMITIVE_TYPE_OBERON)
             .copied()
+            .map(|v| v & 0x3F)
             .unwrap_or(0)
     }
 
@@ -2966,5 +3420,86 @@ mod tests {
         assert_eq!(tracker.recent_dispatches.len(), 1);
         assert_eq!(tracker.recent_dispatches[0].compute_pgm_rsrc2, rsrc2_val);
         let _ = (tex0[0], tex1[0], tex2[0], srt[0]);
+    }
+
+    #[test]
+    fn fase18_bcn_dst_sel_rgba16f_exact_srt_and_rectlist() {
+        // 1) Swizzle hardware RDNA2 `DST_SEL`: 0xFAC=RGBA identidad, 0x204=(0,0,0,R) -> B=0, G=0, A=1? -> X=4(R), Y=0(0), Z=0(0), W=1(1.0)
+        assert_eq!(apply_rdna2_dst_sel((10, 20, 30, 40), 0x0FAC), (10, 20, 30, 40));
+        // 0x204 = X=4(R), Y=0(0), Z=0(0), W=1(255)
+        assert_eq!(apply_rdna2_dst_sel((77, 88, 99, 11), 0x0204), (77, 0, 0, 255));
+        // 0x924 = X=4(R), Y=4(R), Z=4(R), W=4(R)
+        assert_eq!(apply_rdna2_dst_sel((55, 10, 20, 30), 0x0924), (55, 55, 55, 55));
+
+        // 2) Decodificación BC1 (fmt=0x82) lineal 4x4: c0=0xF800 (rojo puro), c1=0x001F (azul puro), todos índice 0.
+        let mut bc1_buf = vec![0u8; 512];
+        let bc1_addr = ((bc1_buf.as_ptr() as usize) + 255) & !255;
+        let bc1_off = bc1_addr - (bc1_buf.as_ptr() as usize);
+        bc1_buf[bc1_off..bc1_off + 8].copy_from_slice(&[0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let _g_bc1 = ScopedGuestReadable::new(bc1_buf.as_ptr() as u64, bc1_buf.len());
+        let bc1_dw = [
+            ((bc1_addr as u64) >> 8) as u32,
+            (((bc1_addr as u64) >> 40) as u32 & 0xFF) | (0x82u32 << 20) | ((3u32 & 0x3) << 30),
+            ((3u32 >> 2) & 0x0FFF) | ((3u32 & 0x3FFF) << 14),
+            (9u32 << 28) | 0x0FAC,
+            0, 0, 0, 0,
+        ];
+        let bc1_desc = Rdna2ImageDesc::decode(bc1_dw).expect("T# BC1 valido");
+        let mut bc1_rgba = vec![0u8; 4 * 4 * 4];
+        let bc1_info = bc1_desc.decode_to_rgba8(&mut bc1_rgba, 4, 4).expect("decode BC1 ok");
+        assert!(bc1_info.has_nonzero_pixels);
+        assert_eq!((bc1_rgba[0], bc1_rgba[1], bc1_rgba[2], bc1_rgba[3]), (255, 0, 0, 255));
+
+        // 3) Lectura exacta de T# en SRT > 256 B (offset 0x338 = dword 206) con RGBA16F (fmt=0x47).
+        let mut fp16_buf = vec![0u8; 4096];
+        let fp16_addr = ((fp16_buf.as_ptr() as usize) + 255) & !255;
+        let fp16_off = fp16_addr - (fp16_buf.as_ptr() as usize);
+        // 1.0 en half = 0x3C00 -> Reinhard(1.0)=0.5 -> ~128
+        for i in 0..64usize {
+            let p = fp16_off + i * 8;
+            fp16_buf[p..p + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+            fp16_buf[p + 2..p + 4].copy_from_slice(&0x0000u16.to_le_bytes());
+            fp16_buf[p + 4..p + 6].copy_from_slice(&0x3C00u16.to_le_bytes());
+            fp16_buf[p + 6..p + 8].copy_from_slice(&0x3C00u16.to_le_bytes());
+        }
+        let mut srt = vec![0u32; 256];
+        let w_m1 = 8u32 - 1;
+        let h_m1 = 8u32 - 1;
+        let fp16_dw = [
+            ((fp16_addr as u64) >> 8) as u32,
+            (((fp16_addr as u64) >> 40) as u32 & 0xFF) | (0x47u32 << 20) | ((w_m1 & 0x3) << 30),
+            ((w_m1 >> 2) & 0x0FFF) | ((h_m1 & 0x3FFF) << 14),
+            (9u32 << 28) | 0x0FAC,
+            0, 0, 0, 0,
+        ];
+        srt[206..214].copy_from_slice(&fp16_dw);
+        let srt_ptr = srt.as_ptr() as u64;
+        let _g_fp16 = ScopedGuestReadable::new(fp16_buf.as_ptr() as u64, fp16_buf.len());
+        let _g_srt = ScopedGuestReadable::new(srt_ptr, srt.len() * 4);
+        let exact = read_srt_tsharp_at_dword(srt_ptr, 206).expect("T# exacto en dword 206");
+        assert_eq!(exact.base_addr, fp16_addr as u64);
+        assert_eq!(exact.format, 0x47);
+        assert_eq!(exact.bytes_per_pixel(), 8);
+        let mut fp16_rgba = vec![0u8; 8 * 8 * 4];
+        let fp16_info = exact.decode_to_rgba8(&mut fp16_rgba, 8, 8).expect("decode RGBA16F ok");
+        assert!(fp16_info.has_nonzero_pixels);
+        assert!((120..=135).contains(&fp16_rgba[0]));
+        assert_eq!(fp16_rgba[1], 0);
+        assert!((120..=135).contains(&fp16_rgba[2]));
+
+        // 4) Topología DI_PT_RECTLIST (0x11) en UCONFIG Oberon (0xC003).
+        let mut tracker = Pm4Tracker::default();
+        let dcb = vec![
+            pm4_type3(IT_SET_UCONFIG_REG, 2),
+            REG_VGT_PRIMITIVE_TYPE_OBERON - PM4_UCONFIG_REG_BASE,
+            DI_PT_RECTLIST,
+            pm4_type3(IT_DRAW_INDEX_AUTO, 2),
+            3,
+            0,
+        ];
+        tracker.process_words(&dcb, false, 123, &|_| false);
+        assert_eq!(tracker.recent_draws.len(), 1);
+        assert_eq!(tracker.recent_draws[0].primitive_type, DI_PT_RECTLIST);
+        let _ = (bc1_buf[0], fp16_buf[0], srt[0]);
     }
 }

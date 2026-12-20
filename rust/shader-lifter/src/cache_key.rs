@@ -7,11 +7,11 @@
 
 use crate::ir::{LiftOptions, ShaderStage};
 
-/// Versión numérica explícita de la ABI del shader lifter (Fase 17: multi-textura 8 slots + LocalSize real).
-pub const LIFTER_ABI_VERSION: u32 = 6;
+/// Versión numérica explícita de la ABI del shader lifter (Fase 18: OpImageFetch, GetResInfo, NSA y offsets SRT exactos).
+pub const LIFTER_ABI_VERSION: u32 = 7;
 
 const ABI_SIGNATURE: &[u8] =
-    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=6:pushc=16B:smem-ssbo=4KB:vsharp-rw=64KB:multitex=8:uav-img=b3:localsize-dyn:vs-out4:ps-rt0:mubuf-idx:logical-glsl450";
+    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=7:pushc=16B:smem-ssbo=4KB:vsharp-rw=64KB:multitex=8:img-fetch:resinfo:nsa:srt-offsets:uav-img=b3:localsize-dyn:vs-out4:ps-rt0:mubuf-idx:logical-glsl450";
 
 /// Hash determinista FNV-1a de 64 bits de la ABI actual del lifter.
 pub const LIFTER_ABI_HASH: u64 = fnv1a_64_const(ABI_SIGNATURE);

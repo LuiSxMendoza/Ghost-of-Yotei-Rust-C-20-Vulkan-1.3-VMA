@@ -10,6 +10,7 @@
 
 #include "yotei_core.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -71,9 +72,10 @@ public:
         bool blend_enable = false,
         std::uint8_t cull_mode = 0,
         std::uint32_t primitive_type = 4,
-        std::uint8_t* out_sampled_tex_slots = nullptr);
+        std::uint8_t* out_sampled_tex_slots = nullptr,
+        std::int32_t* out_sampled_tex_srt_dwords = nullptr);
 
-    /// Fase 14/16/17: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
+    /// Fase 14/16/17/18: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
     /// SPIR-V 1.6 via FFI inyectando el `LocalSize` real (`threads_x/y/z`) y `COMPUTE_PGM_RSRC2`.
     /// Si `out_writes_uav != nullptr`, informa si el shader emite `OpImageWrite` (`storageImage`).
     VkPipeline get_or_compile_guest_compute(
@@ -84,7 +86,8 @@ public:
         std::uint32_t threads_z = 1,
         std::uint32_t compute_pgm_rsrc2 = 0,
         bool* out_writes_uav = nullptr,
-        std::uint8_t* out_sampled_tex_slots = nullptr);
+        std::uint8_t* out_sampled_tex_slots = nullptr,
+        std::int32_t* out_sampled_tex_srt_dwords = nullptr);
 
     /// Fase 14: asigna la `VkPipelineCache` persistente principal para la compilacion
     /// bajo demanda de shaders RDNA2 invitados (evita usar handles temporales de workers).
@@ -176,11 +179,15 @@ private:
     struct CachedGfxEntry {
         VkPipeline pipeline = VK_NULL_HANDLE;
         std::uint8_t sampled_tex_slots = 0;
+        /// Fase 18: offset exacto de dword SRT por cada slot `sampler2D[0..7]` (`-1` si no aplica).
+        std::array<std::int32_t, 8> sampled_tex_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
     };
     struct CachedCsEntry {
         VkPipeline pipeline = VK_NULL_HANDLE;
         bool writes_storage_image = false;
         std::uint8_t sampled_tex_slots = 0;
+        /// Fase 18: offset exacto de dword SRT por cada slot `sampler2D[0..7]` (`-1` si no aplica).
+        std::array<std::int32_t, 8> sampled_tex_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
     };
 
     std::unordered_map<GfxKey, CachedGfxEntry, GfxKeyHash> guest_gfx_cache_;

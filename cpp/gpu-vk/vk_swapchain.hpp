@@ -122,6 +122,8 @@ struct GuestFramePresentData {
         std::uint32_t cb0_height = 0;
         std::uint32_t vertex_count = 3;
         std::uint32_t instance_count = 1;
+        /// Fase 18: topologia PM4 `VGT_PRIMITIVE_TYPE` (`0x11` = `DI_PT_RECTLIST`).
+        std::uint32_t primitive_type = 4;
         bool clear_before = false;
         const std::uint8_t* vsharp_bytes = nullptr;
         std::size_t vsharp_bytes_len = 0;

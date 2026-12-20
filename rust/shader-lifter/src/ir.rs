@@ -151,6 +151,14 @@ pub enum IrOp {
     /// Fase 17: muestreo de textura 2D en `Set 0` binding 1 (`sampler2D[8]`, slot `0..7`),
     /// devolviendo el componente `0..3`.
     SampleTex2DComp { slot: u8, u: ValueId, v: ValueId, comp: u8 },
+    /// Fase 18: carga directa de texel sin filtrar (`MimgOp::Load` -> `OpImageFetch`) con
+    /// coordenadas enteras `ivec2(x, y)` y `Lod = 0` sobre `Set 0` binding 1 (`sampler2D[8]`).
+    /// A diferencia de `SampleTex2DComp` (UV normalizadas [0,1] con sampler), `FetchTex2DComp`
+    /// evita desescalado o wrapping cuando el shader RDNA2 indexa píxeles exactos.
+    FetchTex2DComp { slot: u8, x: ValueId, y: ValueId, comp: u8 },
+    /// Fase 18: consulta dimensiones de textura (`MimgOp::GetResInfo` -> `OpImageQuerySizeLod`)
+    /// devolviendo ancho (`comp=0`) o alto (`comp=1`) en píxeles (`u32`) del LOD 0.
+    QueryImageSizeComp { slot: u8, comp: u8 },
     /// Fase 16: escritura UAV de texel RGBA8 en Set 0 binding 3 (`storageImage`, `OpImageWrite`).
     StoreImage2D {
         x: ValueId,
@@ -224,6 +232,10 @@ pub struct IrStats {
     pub uses_storage_image: bool,
     /// Fase 17: número de slots `T#` únicos muestreados en `Set 0` binding 1 (`0..=8`).
     pub sampled_tex_slots: u8,
+    /// Fase 18: offset exacto en dwords dentro de la SRT para cada slot `0..7` (`-1` si no
+    /// proviene de una carga SMEM directa o el slot no se usa), permitiendo emparejar cada
+    /// `sampler2D[slot]` con el descriptor `T#` exacto en `pm4.rs`.
+    pub sampled_tex_srt_dwords: [i32; MAX_SAMPLED_TEXTURES],
 }
 
 /// Módulo IR completo listo para ser emitido a SPIR-V 1.6.
@@ -244,6 +256,8 @@ pub struct IrModule {
     pub uses_sampled_image: bool,
     /// Fase 17: cantidad de slots `T#` distintos usados por el shader (`0..=8`).
     pub sampled_tex_slots: u8,
+    /// Fase 18: offset en dwords SRT asociado a cada slot `0..7` (`-1` si no aplica).
+    pub sampled_tex_srt_dwords: [i32; MAX_SAMPLED_TEXTURES],
     /// Fase 16: indica si el Compute Shader escribe en una imagen UAV (`Set 0` binding 3).
     pub uses_storage_image: bool,
     pub uses_ssbo: bool,
@@ -597,7 +611,11 @@ fn collect_sampled_tsharp_slots(decoded: &DecodedProgram) -> Vec<(u8, i32, u8)> 
             DecodedKind::Mimg { op, srsrc, .. } => {
                 if matches!(
                     op,
-                    MimgOp::Sample | MimgOp::SampleLz | MimgOp::SampleExt(_) | MimgOp::Load
+                    MimgOp::Sample
+                        | MimgOp::SampleLz
+                        | MimgOp::SampleExt(_)
+                        | MimgOp::Load
+                        | MimgOp::GetResInfo
                 ) {
                     let key = if let Some((sb, off)) = sgpr_origin.get(*srsrc as usize).and_then(|x| *x) {
                         (sb, off, 0u8)
@@ -1300,19 +1318,59 @@ pub fn lower_decoded_to_ir_with_options(
                 dmask,
                 vdata,
                 vaddr,
+                vaddr_y,
                 srsrc,
                 ..
             } => {
-                // Fase 17: muestreo/carga multi-textura 2D en `Set 0` binding 1 (`sampler2D[8]`),
-                // resolviendo el slot `0..7` según el origen SRT/SGPR de `srsrc`.
-                if matches!(
+                // Fase 18: diferenciar `MimgOp::Load` (`OpImageFetch` con coordenadas enteras
+                // `ivec2` y LOD 0) de `MimgOp::Sample*` (`OpImageSample*` con UV normalizadas
+                // `vec2` y sampler), y soportar `MimgOp::GetResInfo` (`OpImageQuerySizeLod`).
+                // En todos los casos usamos `vaddr_y` para respetar direcciones NSA en GFX10.3.
+                if matches!(op, MimgOp::Load) {
+                    ctx.uses_sampled_image = true;
+                    let slot = ctx.resolve_tex_slot(*srsrc);
+                    let x = ctx.read_vgpr(*vaddr, ValueType::I32);
+                    let y = ctx.read_vgpr(*vaddr_y, ValueType::I32);
+                    let mask = if *dmask == 0 { 0xFu8 } else { *dmask };
+                    let mut dst_reg = *vdata;
+                    for comp in 0..4u8 {
+                        if ((mask >> comp) & 1) != 0 {
+                            let fetched = ctx.emit(
+                                ValueType::F32,
+                                IrOp::FetchTex2DComp { slot, x, y, comp },
+                            );
+                            ctx.write_vgpr(dst_reg, fetched);
+                            dst_reg = dst_reg.saturating_add(1);
+                        }
+                    }
+                } else if matches!(op, MimgOp::GetResInfo) {
+                    ctx.uses_sampled_image = true;
+                    let slot = ctx.resolve_tex_slot(*srsrc);
+                    let mask = if *dmask == 0 { 0xFu8 } else { *dmask };
+                    let mut dst_reg = *vdata;
+                    for comp in 0..4u8 {
+                        if ((mask >> comp) & 1) != 0 {
+                            let dim_val = if comp < 2 {
+                                ctx.emit(
+                                    ValueType::U32,
+                                    IrOp::QueryImageSizeComp { slot, comp },
+                                )
+                            } else {
+                                // Profundidad (`comp=2`) y número de mips (`comp=3`) = 1 en textura 2D.
+                                ctx.emit(ValueType::U32, IrOp::ConstU32(1))
+                            };
+                            ctx.write_vgpr(dst_reg, dim_val);
+                            dst_reg = dst_reg.saturating_add(1);
+                        }
+                    }
+                } else if matches!(
                     op,
-                    MimgOp::Sample | MimgOp::SampleLz | MimgOp::SampleExt(_) | MimgOp::Load
+                    MimgOp::Sample | MimgOp::SampleLz | MimgOp::SampleExt(_)
                 ) {
                     ctx.uses_sampled_image = true;
                     let slot = ctx.resolve_tex_slot(*srsrc);
                     let u = ctx.read_vgpr(*vaddr, ValueType::F32);
-                    let v = ctx.read_vgpr(vaddr.saturating_add(1), ValueType::F32);
+                    let v = ctx.read_vgpr(*vaddr_y, ValueType::F32);
                     let mask = if *dmask == 0 { 0xFu8 } else { *dmask };
                     let mut dst_reg = *vdata;
                     for comp in 0..4u8 {
@@ -1331,7 +1389,7 @@ pub fn lower_decoded_to_ir_with_options(
                     // requerir `fragmentStoresAndAtomics`/`vertexPipelineStoresAndAtomics`.
                     ctx.uses_storage_image = true;
                     let x = ctx.read_vgpr(*vaddr, ValueType::U32);
-                    let y = ctx.read_vgpr(vaddr.saturating_add(1), ValueType::U32);
+                    let y = ctx.read_vgpr(*vaddr_y, ValueType::U32);
                     let mask = if *dmask == 0 { 0xFu8 } else { *dmask };
                     let mut src_reg = *vdata;
                     let mut chans = [ValueId(0); 4];
@@ -1523,6 +1581,16 @@ pub fn lower_decoded_to_ir_with_options(
         }
     }
 
+    // Fase 18: exportar el offset exacto en dwords dentro de la SRT para cada slot `0..7`
+    // descubierto en `tsharp_slot_map`, de modo que `pm4.rs` y `cpp/main.cpp` vinculen el
+    // `T#` exacto sin depender de un escaneo heurístico ni deduplicación por dirección base.
+    let mut sampled_tex_srt_dwords = [-1i32; MAX_SAMPLED_TEXTURES];
+    for (idx, &(sb, off_bytes, _)) in ctx.tsharp_slot_map.iter().take(MAX_SAMPLED_TEXTURES).enumerate() {
+        if sb != 0xFF && off_bytes >= 0 && (off_bytes & 3) == 0 {
+            sampled_tex_srt_dwords[idx] = off_bytes / 4;
+        }
+    }
+
     let stats = IrStats {
         total_instructions: decoded.stats.total_instructions,
         decoded_instructions: decoded
@@ -1535,6 +1603,7 @@ pub fn lower_decoded_to_ir_with_options(
         uses_push_constants: ctx.uses_push_constants,
         uses_storage_image: ctx.uses_storage_image,
         sampled_tex_slots: ctx.sampled_tex_slots,
+        sampled_tex_srt_dwords,
     };
 
     Ok(IrModule {
@@ -1549,6 +1618,7 @@ pub fn lower_decoded_to_ir_with_options(
         workgroup_size: ctx.workgroup_size,
         uses_sampled_image: ctx.uses_sampled_image,
         sampled_tex_slots: ctx.sampled_tex_slots,
+        sampled_tex_srt_dwords,
         uses_storage_image: ctx.uses_storage_image,
         uses_ssbo: ctx.uses_ssbo,
         writes_ssbo: ctx.writes_ssbo,

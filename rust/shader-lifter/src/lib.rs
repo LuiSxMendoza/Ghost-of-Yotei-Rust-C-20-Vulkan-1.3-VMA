@@ -467,7 +467,7 @@ mod tests {
 
     #[test]
     fn fase17_multitex_sampler_array_and_dynamic_localsize_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 6);
+        assert!(LIFTER_ABI_VERSION >= 6);
 
         // 1) PS real `0x80003f9b00`: debe detectar al menos 2 slots T# distintos en `sampler2D[8]`.
         let ps_hex = concat!(
@@ -549,6 +549,76 @@ mod tests {
                         String::from_utf8_lossy(&out.stderr)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
+        assert_eq!(LIFTER_ABI_VERSION, 7);
+
+        // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
+        // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
+        // s_load_dwordx8 s[8:15], s[0:1], 0x40  -> SMEM op=0x03: w0=0xF40C_0200, w1=0x0000_0040
+        // s_load_dwordx8 s[16:23], s[0:1], 0x338 -> SMEM op=0x03: w0=0xF40C_0400, w1=0x0000_0338
+        // image_get_resinfo v[0:3], v0, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D -> MIMG op=0x0E
+        // image_load v[4:7], v[0:1], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_2D -> MIMG op=0x00
+        // exp mrt0 v4, v5, v6, v7 done compr:0
+        // s_endpgm
+        let words: [u32; 11] = [
+            0xF40C_0200,
+            0x0000_0040,
+            0xF40C_0400,
+            0x0000_0338,
+            0xF038_0F00, // MIMG op=0x0E (0x0E<<18 = 0x38_0000), dmask=0xF
+            0x0002_0000, // srsrc = s8 (2*4), vdata=v0, vaddr=v0
+            0xF000_0F00, // MIMG op=0x00 (Load), dmask=0xF
+            0x0004_0400, // srsrc = s16 (4*4), vdata=v4, vaddr=v0
+            0xF800_1C0F, // exp mrt0 done
+            0x0706_0504, // v4, v5, v6, v7
+            0xBF81_0000, // s_endpgm
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let dec = decode_rdna2(&bytes);
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mimg { op: rdna2_decode::MimgOp::GetResInfo, .. }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mimg { op: rdna2_decode::MimgOp::Load, .. }
+        )));
+
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Fragment, &dec).expect("lower Fase 18");
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::QueryImageSizeComp { .. })));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::FetchTex2DComp { .. })));
+        assert_eq!(ir_mod.sampled_tex_slots, 2);
+        assert_eq!(ir_mod.sampled_tex_srt_dwords[0], 16);
+        assert_eq!(ir_mod.sampled_tex_srt_dwords[1], 206);
+
+        let lifted = lift_rdna2_stage(ShaderStage::Fragment, &bytes).expect("lift Fase 18");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        assert_eq!(lifted.stats.sampled_tex_slots, 2);
+        assert_eq!(lifted.stats.sampled_tex_srt_dwords[0], 16);
+        assert_eq!(lifted.stats.sampled_tex_srt_dwords[1], 206);
+
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                let spv_path = std::env::temp_dir().join("yotei_p18_fetch_resinfo.spv");
+                let raw: Vec<u8> = lifted.spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&spv_path, &raw).expect("write temp spv");
+                let out = std::process::Command::new(&val_path)
+                    .args(["--target-env", "vulkan1.3"])
+                    .arg(&spv_path)
+                    .output()
+                    .expect("run spirv-val");
+                let _ = std::fs::remove_file(&spv_path);
+                assert!(
+                    out.status.success(),
+                    "spirv-val fallo para p18_fetch_resinfo: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
             }
         }
     }

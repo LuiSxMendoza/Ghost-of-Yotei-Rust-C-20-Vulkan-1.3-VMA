@@ -1785,7 +1785,14 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 0,
                 sizeof(draw_pc),
                 &draw_pc);
-            const std::uint32_t vcnt = std::clamp(dc.vertex_count, 3u, 65536u);
+            // Fase 18: expansion de topologia PM4 `DI_PT_RECTLIST` (0x11): en RDNA2 cada
+            // rectangulo se define con 3 vertices; en Vulkan (`TRIANGLE_LIST`) se expande a
+            // 6 vertices (2 triangulos) por rectangulo para cubrir todo el quad sin huecos.
+            std::uint32_t raw_vcnt = dc.vertex_count;
+            if (dc.primitive_type == 0x11u && raw_vcnt >= 3u) {
+                raw_vcnt = (raw_vcnt / 3u) * 6u;
+            }
+            const std::uint32_t vcnt = std::clamp(raw_vcnt, 3u, 65536u);
             const std::uint32_t icnt = std::clamp(dc.instance_count, 1u, 64u);
             vkCmdDraw(cmd, vcnt, icnt, 0, 0);
             vkCmdEndRendering(cmd);
