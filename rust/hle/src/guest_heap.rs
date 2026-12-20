@@ -69,6 +69,10 @@ const PAGE_SIZE: usize = 4096;
 struct GuestRangeCache {
     readable: Vec<(u64, u64)>,
     writable: Vec<(u64, u64)>,
+    /// Fase 17: regiones reservadas o comprometidas del espacio virtual invitado
+    /// (incluye DirectMemory > 1 GiB en `MEM_RESERVE`) para validar direcciones GPU `T#`/`V#`/SRT
+    /// en O(log N) sin disparar `VirtualQuery` ni aceptar falsos positivos.
+    reserved: Vec<(u64, u64)>,
 }
 
 impl GuestRangeCache {
@@ -135,6 +139,20 @@ fn range_cache() -> &'static RwLock<GuestRangeCache> {
     GUEST_RANGE_CACHE.get_or_init(|| RwLock::new(GuestRangeCache::default()))
 }
 
+/// Registra un rango reservado del espacio virtual invitado (p. ej. DirectMemory > 1 GiB en
+/// `MEM_RESERVE`), sin marcarlo como comprometido para lectura CPU.
+pub fn register_guest_reserved_range(start: u64, len: usize) {
+    if start < 0x10000 || len == 0 {
+        return;
+    }
+    let Some(end) = start.checked_add(len as u64) else {
+        return;
+    };
+    if let Ok(mut guard) = range_cache().write() {
+        GuestRangeCache::insert_range(&mut guard.reserved, start, end);
+    }
+}
+
 /// Registra un rango comprometido de solo lectura (p. ej. segmentos RO/RX de `eboot.bin`/`libc.prx`).
 pub fn register_guest_readable_range(start: u64, len: usize) {
     if start < 0x10000 || len == 0 {
@@ -145,6 +163,7 @@ pub fn register_guest_readable_range(start: u64, len: usize) {
     };
     if let Ok(mut guard) = range_cache().write() {
         GuestRangeCache::insert_range(&mut guard.readable, start, end);
+        GuestRangeCache::insert_range(&mut guard.reserved, start, end);
     }
 }
 
@@ -159,6 +178,7 @@ pub fn register_guest_rw_range(start: u64, len: usize) {
     if let Ok(mut guard) = range_cache().write() {
         GuestRangeCache::insert_range(&mut guard.readable, start, end);
         GuestRangeCache::insert_range(&mut guard.writable, start, end);
+        GuestRangeCache::insert_range(&mut guard.reserved, start, end);
     }
 }
 
@@ -173,7 +193,49 @@ pub fn unregister_guest_range(start: u64, len: usize) {
     if let Ok(mut guard) = range_cache().write() {
         GuestRangeCache::remove_range(&mut guard.readable, start, end);
         GuestRangeCache::remove_range(&mut guard.writable, start, end);
+        GuestRangeCache::remove_range(&mut guard.reserved, start, end);
     }
+}
+
+/// Fase 17: indica si ya se han registrado rangos del invitado en `GuestRangeCache`.
+#[inline]
+pub fn has_registered_guest_ranges() -> bool {
+    range_cache()
+        .read()
+        .map(|g| !g.reserved.is_empty())
+        .unwrap_or(false)
+}
+
+/// Fase 17: comprueba en O(log N) (sin `VirtualQuery`) si `[addr, addr + len)` cae dentro de
+/// cualquier region reservada o comprometida del invitado (incluye VRAM/DirectMemory).
+#[inline]
+pub fn is_guest_mapped_address(addr: u64, len: usize) -> bool {
+    if len == 0 || addr < 0x10000 || addr >= 0x0000_7FFF_FFFF_0000 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len as u64) else {
+        return false;
+    };
+    range_cache()
+        .read()
+        .map(|g| GuestRangeCache::contains(&g.reserved, addr, end))
+        .unwrap_or(false)
+}
+
+/// Fase 17: comprueba en O(log N) (sin `VirtualQuery`) si `[addr, addr + len)` esta registrado
+/// como comprometido y legible por la CPU.
+#[inline]
+pub fn is_guest_readable_cached(addr: u64, len: usize) -> bool {
+    if len == 0 || addr < 0x10000 || addr >= 0x0000_7FFF_FFFF_0000 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len as u64) else {
+        return false;
+    };
+    range_cache()
+        .read()
+        .map(|g| GuestRangeCache::contains(&g.readable, addr, end))
+        .unwrap_or(false)
 }
 
 /// Devuelve `(hits, misses)` acumulados del cache de rangos de memoria invitada.
@@ -634,6 +696,9 @@ impl GuestAllocator {
                     if reserve_len <= max_eager_commit {
                         register_guest_rw_range(raw as usize as u64, reserve_len);
                     } else {
+                        // Fase 17: registrar todo el bloque reservado en el indice `reserved`
+                        // para validar descriptores GPU en `MEM_RESERVE` sin `VirtualQuery`.
+                        register_guest_reserved_range(raw as usize as u64, reserve_len);
                         let head_commit = (64 * 1024 * 1024).min(reserve_len);
                         register_guest_rw_range(raw as usize as u64, head_commit);
                         let tail_commit = (4 * 1024 * 1024).min(reserve_len.saturating_sub(head_commit));
@@ -1146,5 +1211,18 @@ mod tests {
         let (hits_after, _) = guest_range_cache_stats();
         assert!(hits_after >= hits_before + 2);
         assert!(heap.free(big));
+    }
+
+    #[test]
+    fn fase17_guest_range_cache_reserved_index() {
+        let fake_base: u64 = 0x0000_5555_0000_0000;
+        let fake_len: usize = 2 * 1024 * 1024;
+        register_guest_reserved_range(fake_base, fake_len);
+        assert!(has_registered_guest_ranges());
+        assert!(is_guest_mapped_address(fake_base + 4096, 256));
+        assert!(!is_guest_readable_cached(fake_base + 4096, 256));
+        assert!(!is_guest_mapped_address(fake_base + fake_len as u64 + 65536, 256));
+        unregister_guest_range(fake_base, fake_len);
+        assert!(!is_guest_mapped_address(fake_base + 4096, 256));
     }
 }

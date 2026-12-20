@@ -82,7 +82,17 @@ struct GuestFramePresentData {
     /// Fase 14: promover la superficie CB0 renderizada al swapchain cuando no hay video/FB.
     bool present_cb0_surface = false;
 
-    /// Fase 15/16: comando individual de dispatch drenado de la cola PM4 del frame.
+    /// Fase 17 (ABI v6): descriptor de un slot de textura muestreada en `Set 0` binding 1 (`sampler2D[8]`).
+    static constexpr std::uint32_t kMaxSampledTexSlots = 8;
+    struct TexSlotBind {
+        std::uint64_t addr = 0;
+        const std::uint8_t* rgba = nullptr;
+        std::uint32_t rgba_w = 0;
+        std::uint32_t rgba_h = 0;
+        std::uint64_t hash = 0;
+    };
+
+    /// Fase 15/16/17: comando individual de dispatch drenado de la cola PM4 del frame.
     struct GuestDispatchCmd {
         VkPipeline pipeline = VK_NULL_HANDLE;
         std::uint32_t groups_x = 1;
@@ -99,9 +109,12 @@ struct GuestFramePresentData {
         std::size_t vsharp_bytes_len = 0;
         const std::uint8_t* smem_bytes = nullptr;
         std::size_t smem_bytes_len = 0;
+        /// Fase 17: hasta 8 texturas `T#` ordenadas por SRT para lectura multi-textura en Compute.
+        std::uint32_t tex_slot_count = 0;
+        std::array<TexSlotBind, kMaxSampledTexSlots> tex_slots{};
     };
 
-    /// Fase 15: comando individual de draw drenado de la cola PM4 para acumular sobre CB0.
+    /// Fase 15/17: comando individual de draw drenado de la cola PM4 para acumular sobre CB0.
     struct GuestDrawCmd {
         VkPipeline pipeline = VK_NULL_HANDLE;
         std::uint64_t cb0_addr = 0;
@@ -119,6 +132,9 @@ struct GuestFramePresentData {
         std::uint32_t tsharp_rgba_h = 0;
         std::uint64_t tsharp_addr = 0;
         std::uint64_t tsharp_hash = 0;
+        /// Fase 17: hasta 8 texturas `T#` ordenadas por SRT para `Set 0` binding 1 (`sampler2D[8]`).
+        std::uint32_t tex_slot_count = 0;
+        std::array<TexSlotBind, kMaxSampledTexSlots> tex_slots{};
     };
 
     const GuestDispatchCmd* pm4_dispatches = nullptr;
@@ -245,6 +261,10 @@ private:
         bool is_storage_uav = false;
         /// Fase 16: `true` una vez que un Compute Shader (`OpImageWrite`) o Draw escribio en GPU.
         bool gpu_written = false;
+        /// Fase 17: generacion monotona de escritura GPU para omitir blits GPU->T# redundantes.
+        std::uint64_t write_gen = 0;
+        /// Fase 17: conteo acumulado de draws graficos para elegir el CB0 principal estable.
+        std::uint64_t draw_count = 0;
     };
     struct RetiredCb0Surface {
         Cb0Surface surface{};
@@ -282,11 +302,12 @@ private:
     std::array<VkFence, kMaxFramesInFlight> in_flight_fences_{};
     std::array<UploadSlot, kMaxFramesInFlight> upload_slots_{};
 
-    // Fase 12/15/16: recursos Vulkan 1.3 para enlazar descriptores RDNA2 por slot de draw/dispatch
-    // (Set 0: binding 0 = V# SSBO RW 64 KiB, binding 1 = T#/S# sampler,
+    // Fase 12/15/16/17 (ABI v6): recursos Vulkan 1.3 para enlazar descriptores RDNA2 por slot de draw/dispatch
+    // (Set 0: binding 0 = V# SSBO RW 64 KiB, binding 1 = `sampler2D[8]` T#/S# multi-textura,
     //  binding 2 = SMEM/SRT SSBO 4 KiB, binding 3 = UAV storageImage RGBA8).
     static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 64;
-    static constexpr std::uint32_t kMaxTexUploadsPerFrame = 2;
+    static constexpr std::uint32_t kMaxSampledTexSlots = GuestFramePresentData::kMaxSampledTexSlots;
+    static constexpr std::uint32_t kMaxTexUploadsPerFrame = 8;
     static constexpr std::uint32_t kRdna2TexWidth = 256;
     static constexpr std::uint32_t kRdna2TexHeight = 256;
     static constexpr VkDeviceSize kRdna2SsboBytes = 65536;
@@ -300,9 +321,11 @@ private:
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_smem_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_smem_allocs_{};
     std::array<void*, kMaxFramesInFlight> rdna2_smem_mapped_{};
-    VkImage rdna2_tex_image_ = VK_NULL_HANDLE;
-    VmaAllocation rdna2_tex_alloc_ = nullptr;
-    VkImageView rdna2_tex_view_ = VK_NULL_HANDLE;
+    /// Fase 17: banco residente de 8 texturas `256x256 RGBA8` (`Set 0` binding 1 `[0..7]`) para
+    /// separar multiples texturas `T#` (p. ej. escena/UI vs blue-noise `0x9000020000`) sin colision.
+    std::array<VkImage, kMaxSampledTexSlots> rdna2_tex_images_{};
+    std::array<VmaAllocation, kMaxSampledTexSlots> rdna2_tex_allocs_{};
+    std::array<VkImageView, kMaxSampledTexSlots> rdna2_tex_views_{};
     /// Fase 16: imagen UAV de respaldo (`R8G8B8A8_UNORM`, `STORAGE_BIT`) para Set 0 binding 3.
     VkImage rdna2_uav_image_ = VK_NULL_HANDLE;
     VmaAllocation rdna2_uav_alloc_ = nullptr;
@@ -312,8 +335,9 @@ private:
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_tex_staging_allocs_{};
     std::array<void*, kMaxFramesInFlight> rdna2_tex_staging_mapped_{};
     bool rdna2_tex_layout_ready_ = false;
-    std::uint64_t rdna2_tex_cached_addr_ = 0;
-    std::uint64_t rdna2_tex_cached_hash_ = 0;
+    std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_addrs_{};
+    std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_hashes_{};
+    std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_gens_{};
 
     std::uint32_t current_frame_ = 0;
     std::uint64_t frame_counter_ = 0;
@@ -332,6 +356,7 @@ private:
     std::vector<RetiredCb0Surface> retired_cb0_surfaces_;
     std::uint64_t last_cb0_rendered_va_ = 0;
     std::uint64_t primary_cb0_pixels_ = 0;
+    std::uint64_t primary_cb0_draws_ = 0;
     bool supports_transfer_dst_ = false;
     bool needs_recreate_ = false;
     std::string last_error_;

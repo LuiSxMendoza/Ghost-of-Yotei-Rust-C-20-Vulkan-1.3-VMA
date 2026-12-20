@@ -51,6 +51,9 @@
 | [BLK-041](#blk-041) | 2026-12-20 | `shader-lifter` (`ABI v5`) + RDNA2 Compute UAV | Ausencia de `OpImageWrite`/`StoreSsboU32`, `sgpr` sin `VCC_LO`/`VCC_HI` y mapeo VOP2 `32`/`33` en Compute Shaders reales | (Fase 16) |
 | [BLK-042](#blk-042) | 2026-12-20 | Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline` | Retiro y `LOAD_OP_CLEAR` de `CB0=0x5056b90000` en pases auxiliares y sobrescritura en negro por PS con `export_count == 0` | (Fase 16) |
 | [BLK-043](#blk-043) | 2026-12-20 | PM4 `record_dispatch` + GPU Surface Cache (`cb0_surface_cache_`) | Secuestro de textura RAM poblada (`0x9000020000`) como UAV vacía por Compute Shaders sin `OpImageWrite` | (Fase 16) |
+| [BLK-044](#blk-044) | 2026-12-20 | `shader-lifter` (`ABI v6`) + PM4 SRT + Vulkan 1.3 | Colapso de multi-textura sobre *blue-noise* `0x9000020000` en `Set 0` binding 1 y `LocalSize(1,1,1)` fijo en Compute Shaders | (Fase 17) |
+| [BLK-045](#blk-045) | 2026-12-20 | Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline` | Flashes rojo/amarillo iniciales por secuestro de `last_cb0_rendered_va_` y blits GPU-to-GPU redundantes sin deduplicación `write_gen` | (Fase 17) |
+| [BLK-046](#blk-046) | 2026-12-20 | `GuestRangeCache` (`guest_heap.rs`) + PM4 SRT `256 B` (`pm4.rs`) | Falsos positivos `T#` y `CB0` intermedios vacíos (`0x506fca0000`, `0x506e8f0000`) por `VirtualQuery` sobre `MEM_RESERVE` | (Fase 17) |
 
 ---
 
@@ -571,3 +574,39 @@
 - **Solución:** filtrado `record_dispatch` en `rust/hle/src/pm4.rs` para excluir de `primary_tsharp`/`gpu_written_surfaces` toda textura que ya contenga datos no nulos en RAM CPU, y condicionado el enlace `uav_addr` en `cpp/main.cpp` a `cs_writes_uav == true` reportado por `VkLiftedPipeline::get_or_compile_guest_compute`.
 - **Archivos afectados:** `rust/hle/src/pm4.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp`.
 - **Verificación:** en Release 120 s, `phase16_cb0_capture.png` captura salida no uniforme real (`nonzero_pixels=2.073.528/2.073.600`, `non_dominant=99.0516%`, `unique_rgb=295`, `bbox=[0,0..1919,1079]`) con `uav_writes=12.229`, `chain_hits=3.693`, `tsharp_uploads=2.880`, `WASAPI drops=0` y `validation_msgs=0`.
+
+### [BLK-044] Colapso de multi-textura sobre *blue-noise* `0x9000020000` en `Set 0` binding 1 y `LocalSize(1,1,1)` fijo en Compute Shaders
+
+- **ID:** `BLK-044`
+- **Fecha:** 2026-12-20
+- **Categoría:** `shader-lifter` (`ABI v6`) + PM4 SRT + Vulkan 1.3
+- **Commit:** (Fase 17)
+- **Síntoma:** `CB0=0x5056b90000` mostraba únicamente el patrón de *blue-noise* `64x64` (`0x9000020000`) repetido en toda la pantalla y los Compute Shaders productores cubrían solo un subconjunto mínimo de los UAV al ejecutarse con `LocalSize(1,1,1)`.
+- **Causa raíz:** `ABI v5` exponía un único `sampler2D` en `Set 0` binding 1 (colapsando múltiples `T#` de `PS=0x80003f9b00` y otros PS sobre un solo slot) y no propagaba `compute_num_threads` ni `COMPUTE_PGM_RSRC2` (`0x2E13`) hacia `EXEC_MODE_LOCAL_SIZE` ni `WorkgroupId`/`LocalInvocationId`.
+- **Solución:** migrado `rust/shader-lifter` a `LIFTER_ABI_VERSION=6` con arreglo `sampler2D[8]` en `Set 0` binding 1 indexado por origen `SMEM`/SRT de `srsrc` (`SampleTex2DComp { slot }`) y `LiftOptions` (`workgroup_size`, `compute_pgm_rsrc2`) con `LocalInvocationId`/`WorkgroupId`; ampliado escaneo SRT a `256 B` (`tsharps[8]`) en `pm4.rs`, banco `rdna2_tex_images_[8]` en `VkSwapchain` y `CsKey` en `VkLiftedPipeline`.
+- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,ir,spirv_emit,lib}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- **Verificación:** `fase17_multitex_sampler_array_and_dynamic_localsize_validate` pasa `spirv-val.exe --target-env vulkan1.3`; en Release 120 s desaparece el *blue-noise* repetido, `uav_writes` sube a `52.235` y `chain_hits` a `60.000` con `validation_msgs=0`.
+
+### [BLK-045] Flashes rojo/amarillo iniciales por secuestro de `last_cb0_rendered_va_` y blits GPU-to-GPU redundantes
+
+- **ID:** `BLK-045`
+- **Fecha:** 2026-12-20
+- **Categoría:** Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline`
+- **Commit:** (Fase 17)
+- **Síntoma:** al cruzar el splash aparecían flashes rojo/amarillo en la ventana y el puente de presentación acumulaba miles de copias redundantes de texturas GPU-to-GPU que ralentizaban el bucle en Debug.
+- **Causa raíz:** (1) pases auxiliares de 1 draw/frame (como `0x5067be0000`) sobrescribían `last_cb0_rendered_va_`; (2) `bind_sampled_tex_slots` enlazaba todos los slots `T#` sin filtrar por `sampled_tex_slots` del shader y re-ejecutaba blits GPU-to-GPU aunque `Cb0Surface::write_gen` no hubiera cambiado.
+- **Solución:** añadida propagación de `sampled_tex_slots` en `VkLiftedPipeline`, deduplicación por `write_gen` (`rdna2_tex_cached_gens_`) en `VkSwapchain::bind_sampled_tex_slots` y selección estable del `CB0` presentable por `(resolución, draw_count)`.
+- **Archivos afectados:** `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- **Verificación:** desaparecen los flashes iniciales y Release 120 s alcanza `tsharp_cache_hits=56.420`, `17.928` frames Vulkan y `WASAPI drops=0`.
+
+### [BLK-046] Falsos positivos `T#` y `CB0` intermedios vacíos (`0x506fca0000`, `0x506e8f0000`) por `VirtualQuery` sobre `MEM_RESERVE`
+
+- **ID:** `BLK-046`
+- **Fecha:** 2026-12-20
+- **Categoría:** `GuestRangeCache` (`guest_heap.rs`) + PM4 SRT `256 B` (`pm4.rs`)
+- **Commit:** (Fase 17)
+- **Síntoma:** al ampliar el escaneo SRT a `256 B`, `GuestRangeCache` acumulaba >1.5M misses con direcciones basura (`0x5b3e87ad8200`, `0xbd64378000`) mientras los `CB0` intermedios `0x506fca0000` y `0x506e8f0000` quedaban con `slots=0/0`.
+- **Causa raíz:** `pm4.rs` validaba punteros `T#` con `is_guest_readable_cached` / `VirtualQuery`, que rechazaba superficies GPU residentes en rangos `MEM_RESERVE` (>1 GiB DirectMemory) y fallaba al filtrar enteros no mapeados sin cachear `MEM_COMMIT` (prohibido por `BLK-040`).
+- **Solución:** añadido índice `reserved: Vec<(u64, u64)>` separado en `GuestRangeCache` (`register_guest_reserved_range`, `is_guest_mapped_address`, `has_registered_guest_ranges`) y función `is_valid_guest_resource_addr` en `pm4.rs` con búsqueda binaria O(log N) sin `VirtualQuery` ni cacheo automático de `MEM_COMMIT`.
+- **Archivos afectados:** `rust/hle/src/guest_heap.rs`, `rust/hle/src/pm4.rs`.
+- **Verificación:** test `fase17_guest_range_cache_reserved_index` pasando (`78/78` total); las 57-58 superficies en `cb0_surface_cache_` pertenecen íntegramente a rangos DirectMemory `0x50xxxxxxxx` y `0x506fca0000`/`0x506e8f0000` recuperan `slots=2/3..6/6`.

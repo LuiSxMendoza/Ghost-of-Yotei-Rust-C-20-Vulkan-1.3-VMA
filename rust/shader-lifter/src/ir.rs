@@ -44,6 +44,46 @@ pub enum ValueType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ValueId(pub u32);
 
+/// Número máximo de texturas muestreadas `T#`/`S#` simultáneas en `Set 0` binding 1 (ABI v6).
+pub const MAX_SAMPLED_TEXTURES: usize = 8;
+
+/// Opciones de levantamiento para inyectar estado PM4 real (p. ej. `LocalSize` y `COMPUTE_PGM_RSRC2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LiftOptions {
+    /// Dimensiones del workgroup Compute (`COMPUTE_NUM_THREAD_X/Y/Z`). `(1, 1, 1)` por defecto.
+    pub workgroup_size: [u32; 3],
+    /// Registro `COMPUTE_PGM_RSRC2` (`0x2E13`): `user_sgpr` en `[5:1]`, `tgid_x/y/z_en` en `[7..9]`.
+    pub compute_pgm_rsrc2: u32,
+}
+
+impl Default for LiftOptions {
+    fn default() -> Self {
+        Self {
+            workgroup_size: [1, 1, 1],
+            compute_pgm_rsrc2: 0,
+        }
+    }
+}
+
+impl LiftOptions {
+    /// Acota el `LocalSize` a límites portables de Vulkan 1.3 (`x<=256, y<=256, z<=64, x*y*z<=256`).
+    pub fn clamped_workgroup_size(self) -> [u32; 3] {
+        let mut x = self.workgroup_size[0].clamp(1, 256);
+        let mut y = self.workgroup_size[1].clamp(1, 256);
+        let mut z = self.workgroup_size[2].clamp(1, 64);
+        while (x as u64) * (y as u64) * (z as u64) > 256 {
+            if z > 1 {
+                z = (z / 2).max(1);
+            } else if y > 1 {
+                y = (y / 2).max(1);
+            } else {
+                x = (x / 2).max(1);
+            }
+        }
+        [x, y, z]
+    }
+}
+
 /// Origen semántico de una entrada del shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InputSemantic {
@@ -55,6 +95,10 @@ pub enum InputSemantic {
     PushConstF32 { dword_index: u8 },
     /// `gl_GlobalInvocationID` componente `0..2` (`U32`).
     GlobalInvocationId { component: u8 },
+    /// Fase 17: `gl_LocalInvocationID` componente `0..2` (`U32`) en Compute con `LocalSize` real.
+    LocalInvocationId { component: u8 },
+    /// Fase 17: `gl_WorkGroupID` componente `0..2` (`U32`) en Compute según `COMPUTE_PGM_RSRC2`.
+    WorkgroupId { component: u8 },
 }
 
 /// Destino semántico de exportación del shader.
@@ -104,8 +148,9 @@ pub enum IrOp {
     Exp2F32(ValueId),
     Log2F32(ValueId),
 
-    /// Muestreo de textura 2D en Set 0 binding 1 (`T#`/`S#`), devolviendo el componente `0..3`.
-    SampleTex2DComp { u: ValueId, v: ValueId, comp: u8 },
+    /// Fase 17: muestreo de textura 2D en `Set 0` binding 1 (`sampler2D[8]`, slot `0..7`),
+    /// devolviendo el componente `0..3`.
+    SampleTex2DComp { slot: u8, u: ValueId, v: ValueId, comp: u8 },
     /// Fase 16: escritura UAV de texel RGBA8 en Set 0 binding 3 (`storageImage`, `OpImageWrite`).
     StoreImage2D {
         x: ValueId,
@@ -177,6 +222,8 @@ pub struct IrStats {
     pub uses_push_constants: bool,
     /// Fase 16: verdadero si el Compute Shader emite al menos un `OpImageWrite` (`MimgOp::Store`).
     pub uses_storage_image: bool,
+    /// Fase 17: número de slots `T#` únicos muestreados en `Set 0` binding 1 (`0..=8`).
+    pub sampled_tex_slots: u8,
 }
 
 /// Módulo IR completo listo para ser emitido a SPIR-V 1.6.
@@ -188,7 +235,15 @@ pub struct IrModule {
     pub uses_push_constants: bool,
     pub uses_vertex_index: bool,
     pub uses_global_invocation_id: bool,
+    /// Fase 17: indica si el Compute Shader lee `BuiltIn LocalInvocationId`.
+    pub uses_local_invocation_id: bool,
+    /// Fase 17: indica si el Compute Shader lee `BuiltIn WorkgroupId`.
+    pub uses_workgroup_id: bool,
+    /// Fase 17: tamaño real del workgroup (`OpExecutionMode LocalSize x y z`) para Compute.
+    pub workgroup_size: [u32; 3],
     pub uses_sampled_image: bool,
+    /// Fase 17: cantidad de slots `T#` distintos usados por el shader (`0..=8`).
+    pub sampled_tex_slots: u8,
     /// Fase 16: indica si el Compute Shader escribe en una imagen UAV (`Set 0` binding 3).
     pub uses_storage_image: bool,
     pub uses_ssbo: bool,
@@ -204,6 +259,11 @@ struct LowerCtx {
     insts: Vec<IrInst>,
     exports: Vec<IrExport>,
     sgpr: [Option<ValueId>; 108],
+    /// Fase 17: rastrea el origen SRT `(sbase, offset_bytes)` cargado en cada SGPR vía `SMEM`
+    /// para asignar un índice multi-textura `0..7` coherente con el orden de la SRT.
+    sgpr_tsharp_origin: [Option<(u8, i32)>; 108],
+    /// Mapa ordenado de claves únicas `(sbase, offset_bytes, fallback_srsrc)` -> slot `0..7`.
+    tsharp_slot_map: Vec<(u8, i32, u8)>,
     vgpr: [Option<ValueId>; 256],
     /// Rastrea pares `(lo_f32, hi_f32)` escritos por `v_cvt_pkrtz_f16_f32` para
     /// reconstruir los 4 canales RGBA al encontrar `exp mrt0 compr=true`.
@@ -213,7 +273,11 @@ struct LowerCtx {
     uses_push_constants: bool,
     uses_vertex_index: bool,
     uses_global_invocation_id: bool,
+    uses_local_invocation_id: bool,
+    uses_workgroup_id: bool,
+    workgroup_size: [u32; 3],
     uses_sampled_image: bool,
+    sampled_tex_slots: u8,
     uses_storage_image: bool,
     uses_ssbo: bool,
     writes_ssbo: bool,
@@ -222,11 +286,14 @@ struct LowerCtx {
 }
 
 impl LowerCtx {
-    fn new(stage: ShaderStage) -> Self {
+    fn new(stage: ShaderStage, opts: LiftOptions, tsharp_slot_map: Vec<(u8, i32, u8)>) -> Self {
+        let wg = opts.clamped_workgroup_size();
         let mut ctx = Self {
             insts: Vec::new(),
             exports: Vec::new(),
             sgpr: [None; 108],
+            sgpr_tsharp_origin: [None; 108],
+            tsharp_slot_map,
             vgpr: [None; 256],
             packed_f16: [None; 256],
             scc: None,
@@ -234,7 +301,11 @@ impl LowerCtx {
             uses_push_constants: false,
             uses_vertex_index: false,
             uses_global_invocation_id: false,
+            uses_local_invocation_id: false,
+            uses_workgroup_id: false,
+            workgroup_size: wg,
             uses_sampled_image: false,
+            sampled_tex_slots: 0,
             uses_storage_image: false,
             uses_ssbo: false,
             writes_ssbo: false,
@@ -265,21 +336,73 @@ impl LowerCtx {
                 ctx.used_frag_params.push(0);
             }
             ShaderStage::Compute => {
-                // v0..v2: GlobalInvocationID.xyz.
-                for comp in 0..3u8 {
-                    let v = ctx.emit(
-                        ValueType::U32,
-                        IrOp::LoadInput(InputSemantic::GlobalInvocationId { component: comp }),
-                    );
-                    ctx.vgpr[comp as usize] = Some(v);
+                // Fase 17: cuando `COMPUTE_PGM_RSRC2` especifica `user_sgpr` y `tgid_x/y/z_en`,
+                // mapeamos `v0..v2` a `LocalInvocationId` y los SGPRs de grupo a `WorkgroupId`,
+                // siguiendo la ABI real de GFX10.3/RDNA2. Si `rsrc2 == 0`, usamos `GlobalInvocationId`
+                // en `v0..v2` para que cada hilo del workgroup cubra directamente sus coordenadas.
+                let rsrc2 = opts.compute_pgm_rsrc2;
+                let tgid_x_en = ((rsrc2 >> 7) & 1) != 0;
+                let tgid_y_en = ((rsrc2 >> 8) & 1) != 0;
+                let tgid_z_en = ((rsrc2 >> 9) & 1) != 0;
+                if rsrc2 != 0 && (tgid_x_en || tgid_y_en || tgid_z_en) {
+                    for comp in 0..3u8 {
+                        let v = ctx.emit(
+                            ValueType::U32,
+                            IrOp::LoadInput(InputSemantic::LocalInvocationId { component: comp }),
+                        );
+                        ctx.vgpr[comp as usize] = Some(v);
+                    }
+                    ctx.uses_local_invocation_id = true;
+                    let mut next_sgpr = ((rsrc2 >> 1) & 0x1F) as usize;
+                    for (enabled, comp) in [(tgid_x_en, 0u8), (tgid_y_en, 1u8), (tgid_z_en, 2u8)] {
+                        if enabled && next_sgpr < ctx.sgpr.len() {
+                            let wg_id = ctx.emit(
+                                ValueType::U32,
+                                IrOp::LoadInput(InputSemantic::WorkgroupId { component: comp }),
+                            );
+                            ctx.sgpr[next_sgpr] = Some(wg_id);
+                            ctx.uses_workgroup_id = true;
+                            next_sgpr += 1;
+                        }
+                    }
+                } else {
+                    // v0..v2: GlobalInvocationID.xyz (incluye WorkgroupId * LocalSize + LocalInvocationId).
+                    for comp in 0..3u8 {
+                        let v = ctx.emit(
+                            ValueType::U32,
+                            IrOp::LoadInput(InputSemantic::GlobalInvocationId { component: comp }),
+                        );
+                        ctx.vgpr[comp as usize] = Some(v);
+                    }
+                    ctx.uses_global_invocation_id = true;
                 }
-                ctx.uses_global_invocation_id = true;
             }
         }
 
         // Pre-carga simbólica opcional de PushConstants en s0..s3 bajo demanda:
         // solo marcamos `uses_push_constants` si el shader efectivamente los lee o usa SMEM.
         ctx
+    }
+
+    /// Resuelve el índice de slot multi-textura (`0..MAX_SAMPLED_TEXTURES-1`) para una
+    /// instrucción `MIMG` según el origen SRT del registro `srsrc`.
+    fn resolve_tex_slot(&mut self, srsrc: Sgpr) -> u8 {
+        let key = if let Some((sb, off)) = self.sgpr_tsharp_origin.get(srsrc as usize).and_then(|x| *x) {
+            (sb, off, 0u8)
+        } else {
+            (0xFFu8, i32::from(srsrc), srsrc)
+        };
+        let idx = self
+            .tsharp_slot_map
+            .iter()
+            .position(|k| *k == key)
+            .unwrap_or(0)
+            .min(MAX_SAMPLED_TEXTURES - 1) as u8;
+        let used_count = idx.saturating_add(1);
+        if used_count > self.sampled_tex_slots {
+            self.sampled_tex_slots = used_count;
+        }
+        idx
     }
 
     fn emit(&mut self, ty: ValueType, op: IrOp) -> ValueId {
@@ -450,16 +573,72 @@ impl LowerCtx {
     }
 }
 
+/// Fase 17: pre-pasada determinista que descubre todos los descriptores `T#` muestreados
+/// en el programa y los ordena por `(sbase, offset_bytes)` para que el slot `0..7` en
+/// `Set 0` binding 1 coincida con el orden de extracción de la SRT en `pm4.rs`.
+fn collect_sampled_tsharp_slots(decoded: &DecodedProgram) -> Vec<(u8, i32, u8)> {
+    let mut sgpr_origin: [Option<(u8, i32)>; 108] = [None; 108];
+    let mut keys: Vec<(u8, i32, u8)> = Vec::new();
+    for inst in &decoded.instructions {
+        match &inst.kind {
+            DecodedKind::Sopp { op: SoppOp::EndPgm, .. } => break,
+            DecodedKind::Smem { op, sdata, sbase, offset, .. } => {
+                let count = op.dword_count() as usize;
+                let base_idx = *sdata as usize;
+                if count >= 4 && base_idx < sgpr_origin.len() {
+                    // Registrar el origen SRT para el registro base (y cada bloque de 4 SGPRs).
+                    for step in (0..count).step_by(4) {
+                        if base_idx + step < sgpr_origin.len() {
+                            sgpr_origin[base_idx + step] = Some((*sbase, *offset + (step as i32) * 4));
+                        }
+                    }
+                }
+            }
+            DecodedKind::Mimg { op, srsrc, .. } => {
+                if matches!(
+                    op,
+                    MimgOp::Sample | MimgOp::SampleLz | MimgOp::SampleExt(_) | MimgOp::Load
+                ) {
+                    let key = if let Some((sb, off)) = sgpr_origin.get(*srsrc as usize).and_then(|x| *x) {
+                        (sb, off, 0u8)
+                    } else {
+                        (0xFFu8, i32::from(*srsrc), *srsrc)
+                    };
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Ordenar por `(sbase, offset)` para alinear el slot SPIR-V con el orden creciente en la SRT.
+    keys.sort_unstable();
+    keys.truncate(MAX_SAMPLED_TEXTURES);
+    keys
+}
+
 /// Convierte un [`DecodedProgram`] RDNA2 a un módulo IR SSA tipado para la etapa dada.
 pub fn lower_decoded_to_ir(
     stage: ShaderStage,
     decoded: &DecodedProgram,
 ) -> Result<IrModule, &'static str> {
+    lower_decoded_to_ir_with_options(stage, decoded, LiftOptions::default())
+}
+
+/// Fase 17: convierte un [`DecodedProgram`] RDNA2 a IR SSA inyectando opciones PM4 reales
+/// (`workgroup_size` y `compute_pgm_rsrc2`) para Compute Shaders.
+pub fn lower_decoded_to_ir_with_options(
+    stage: ShaderStage,
+    decoded: &DecodedProgram,
+    opts: LiftOptions,
+) -> Result<IrModule, &'static str> {
     if decoded.instructions.is_empty() {
         return Err("empty decoded RDNA2 program");
     }
 
-    let mut ctx = LowerCtx::new(stage);
+    let tsharp_slot_map = collect_sampled_tsharp_slots(decoded);
+    let mut ctx = LowerCtx::new(stage, opts, tsharp_slot_map);
 
     for inst in &decoded.instructions {
         match &inst.kind {
@@ -658,6 +837,17 @@ pub fn lower_decoded_to_ir(
                 // - Para cualquier carga SRT/constantes real del juego (offset >= 16, count > 4 o sbase != 0),
                 //   se leen todos los dwords desde el SSBO SMEM/SRT en Set 0 binding 2 (4 KiB = 1024 dwords).
                 let count = op.dword_count();
+                // Fase 17: registrar el origen SRT `(sbase, offset)` para bloques de 4/8 SGPRs
+                // de modo que `MIMG` identifique qué textura `T#` de la SRT referencia `srsrc`.
+                if count >= 4 {
+                    let base_idx = *sdata as usize;
+                    for step in (0..(count as usize)).step_by(4) {
+                        if base_idx + step < ctx.sgpr_tsharp_origin.len() {
+                            ctx.sgpr_tsharp_origin[base_idx + step] =
+                                Some((*sbase, *offset + (step as i32) * 4));
+                        }
+                    }
+                }
                 let base_dword = (*offset).max(0) / 4;
                 let use_smem_ssbo = *sbase != 0 || base_dword >= 4 || count > 4;
                 if use_smem_ssbo {
@@ -1110,15 +1300,17 @@ pub fn lower_decoded_to_ir(
                 dmask,
                 vdata,
                 vaddr,
+                srsrc,
                 ..
             } => {
-                // Muestreo/carga de textura 2D en Set 0 binding 1 (`T#` + `S#`), incluyendo
-                // variantes GFX10.3 `SampleExt` (opcodes 33..=63) usadas en shaders post-splash.
+                // Fase 17: muestreo/carga multi-textura 2D en `Set 0` binding 1 (`sampler2D[8]`),
+                // resolviendo el slot `0..7` según el origen SRT/SGPR de `srsrc`.
                 if matches!(
                     op,
                     MimgOp::Sample | MimgOp::SampleLz | MimgOp::SampleExt(_) | MimgOp::Load
                 ) {
                     ctx.uses_sampled_image = true;
+                    let slot = ctx.resolve_tex_slot(*srsrc);
                     let u = ctx.read_vgpr(*vaddr, ValueType::F32);
                     let v = ctx.read_vgpr(vaddr.saturating_add(1), ValueType::F32);
                     let mask = if *dmask == 0 { 0xFu8 } else { *dmask };
@@ -1127,7 +1319,7 @@ pub fn lower_decoded_to_ir(
                         if ((mask >> comp) & 1) != 0 {
                             let sampled = ctx.emit(
                                 ValueType::F32,
-                                IrOp::SampleTex2DComp { u, v, comp },
+                                IrOp::SampleTex2DComp { slot, u, v, comp },
                             );
                             ctx.write_vgpr(dst_reg, sampled);
                             dst_reg = dst_reg.saturating_add(1);
@@ -1342,6 +1534,7 @@ pub fn lower_decoded_to_ir(
         ir_ops: ctx.insts.len() as u32,
         uses_push_constants: ctx.uses_push_constants,
         uses_storage_image: ctx.uses_storage_image,
+        sampled_tex_slots: ctx.sampled_tex_slots,
     };
 
     Ok(IrModule {
@@ -1351,7 +1544,11 @@ pub fn lower_decoded_to_ir(
         uses_push_constants: ctx.uses_push_constants,
         uses_vertex_index: ctx.uses_vertex_index,
         uses_global_invocation_id: ctx.uses_global_invocation_id,
+        uses_local_invocation_id: ctx.uses_local_invocation_id,
+        uses_workgroup_id: ctx.uses_workgroup_id,
+        workgroup_size: ctx.workgroup_size,
         uses_sampled_image: ctx.uses_sampled_image,
+        sampled_tex_slots: ctx.sampled_tex_slots,
         uses_storage_image: ctx.uses_storage_image,
         uses_ssbo: ctx.uses_ssbo,
         writes_ssbo: ctx.writes_ssbo,

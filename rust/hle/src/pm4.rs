@@ -24,7 +24,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::guest_heap::{ensure_guest_range_readable, ensure_guest_range_writable};
+use crate::guest_heap::{
+    ensure_guest_range_readable, ensure_guest_range_writable, has_registered_guest_ranges,
+    is_guest_mapped_address, is_guest_readable_cached,
+};
 
 // --- Opcodes PM4 Type-3 relevantes en RDNA2 / GFX10.3 ---
 pub const IT_NOP: u8 = 0x10;
@@ -160,6 +163,11 @@ pub const REG_COMPUTE_PGM_HI_ALT2: u32 = 0x2E04;
 pub const REG_COMPUTE_NUM_THREAD_X: u32 = 0x2E07;
 pub const REG_COMPUTE_NUM_THREAD_Y: u32 = 0x2E08;
 pub const REG_COMPUTE_NUM_THREAD_Z: u32 = 0x2E09;
+/// Fase 17: registro `COMPUTE_PGM_RSRC2` (`user_sgpr` en `[5:1]`, `tgid_x/y/z_en` en `[7..9]`).
+pub const REG_COMPUTE_PGM_RSRC2: u32 = 0x2E13;
+
+/// Fase 17: numero maximo de slots `T#` muestreados por draw/dispatch (ABI v6).
+pub const MAX_EVENT_TSHARPS: usize = 8;
 
 // Registros SPI_SHADER_USER_DATA_* en espacio SH (RDNA2 / GFX10.3 / PS5 Oberon).
 // Cada etapa expone 16 SGPRs de usuario donde libSceAgc coloca punteros a Shader
@@ -563,24 +571,47 @@ pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> Dec
             seen_ptrs[seen_count] = ptr;
             seen_count += 1;
         }
-        // Leer hasta 32 dwords (128 B) de la SRT con una sola validacion para minimizar
-        // el tiempo bajo `Mutex<HleDispatcher>` (BLK-032/BLK-036); `copy_stage_smem_constants`
-        // lee hasta 4 KiB fuera del lock para constantes `SMEM` > 128 B.
-        const SRT_DWORDS: usize = 32;
-        if ensure_guest_range_readable(ptr, SRT_DWORDS * 4) {
+        // Fase 17: descartar en O(log N) punteros no mapeados antes de tocar VirtualQuery
+        // y leer hasta 64 dwords (256 B) de la SRT (respaldo 32 dwords / 128 B).
+        const SRT_DWORDS_MAX: usize = 64;
+        const SRT_DWORDS_MIN: usize = 32;
+        let srt_dwords = if has_registered_guest_ranges() {
+            if is_guest_readable_cached(ptr, SRT_DWORDS_MAX * 4) {
+                SRT_DWORDS_MAX
+            } else if is_guest_readable_cached(ptr, SRT_DWORDS_MIN * 4) {
+                SRT_DWORDS_MIN
+            } else if is_guest_mapped_address(ptr, SRT_DWORDS_MIN * 4) {
+                if ensure_guest_range_readable(ptr, SRT_DWORDS_MAX * 4) {
+                    SRT_DWORDS_MAX
+                } else if ensure_guest_range_readable(ptr, SRT_DWORDS_MIN * 4) {
+                    SRT_DWORDS_MIN
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else if ensure_guest_range_readable(ptr, SRT_DWORDS_MAX * 4) {
+            SRT_DWORDS_MAX
+        } else if ensure_guest_range_readable(ptr, SRT_DWORDS_MIN * 4) {
+            SRT_DWORDS_MIN
+        } else {
+            0
+        };
+        if srt_dwords > 0 {
             if out.primary_srt_ptr == 0 {
                 out.primary_srt_ptr = ptr;
             }
-            let mut srt_words = [0u32; SRT_DWORDS];
+            let mut srt_words = [0u32; SRT_DWORDS_MAX];
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     ptr as usize as *const u32,
                     srt_words.as_mut_ptr(),
-                    SRT_DWORDS,
+                    srt_dwords,
                 );
             }
             out.srt_ptrs_followed = out.srt_ptrs_followed.saturating_add(1);
-            scan_descriptor_words(&srt_words, &mut out);
+            scan_descriptor_words(&srt_words[..srt_dwords], &mut out);
         }
     }
     out
@@ -636,12 +667,25 @@ fn looks_like_guest_resource_addr(addr: u64) -> bool {
     addr >= 0x0001_0000 && addr < 0x0000_8000_0000_0000 && (addr & 0x3) == 0
 }
 
+/// Fase 17: valida una direccion de recurso GPU (`T#`/`V#`) en O(log N) contra las regiones
+/// mapeadas del invitado (incluye DirectMemory en `MEM_RESERVE`), rechazando falsos positivos
+/// sin disparar `VirtualQuery`. En tests unitarios sin regiones registradas mantiene el respaldo.
+#[inline]
+fn is_valid_guest_resource_addr(addr: u64, min_bytes: usize) -> bool {
+    if !looks_like_guest_resource_addr(addr) {
+        return false;
+    }
+    if has_registered_guest_ranges() {
+        is_guest_mapped_address(addr, min_bytes)
+    } else {
+        ensure_guest_range_readable(addr, min_bytes)
+    }
+}
+
 /// Recorre una secuencia de dwords buscando descriptores RDNA2 `T#` (8 dwords), `V#` (4 dwords)
 /// y `S#` (4 dwords), acotando el numero maximo y evitando syscalls `VirtualQuery` repetitivas.
 fn scan_descriptor_words(words: &[u32], out: &mut DecodedStageResources) {
     let mut i = 0usize;
-    let mut verified_img_addr = false;
-    let mut verified_buf_addr = false;
     while i + 4 <= words.len() {
         if i + 8 <= words.len() && out.images.len() < 8 {
             let dw8 = [
@@ -655,16 +699,7 @@ fn scan_descriptor_words(words: &[u32], out: &mut DecodedStageResources) {
                 words[i + 7],
             ];
             if let Some(img) = Rdna2ImageDesc::decode(dw8) {
-                let ok = if !verified_img_addr {
-                    let r = ensure_guest_range_readable(img.base_addr, 64);
-                    if r {
-                        verified_img_addr = true;
-                    }
-                    r
-                } else {
-                    looks_like_guest_resource_addr(img.base_addr)
-                };
-                if ok {
+                if is_valid_guest_resource_addr(img.base_addr, 64) {
                     out.images.push(img);
                     i += 8;
                     continue;
@@ -674,16 +709,7 @@ fn scan_descriptor_words(words: &[u32], out: &mut DecodedStageResources) {
         let dw4 = [words[i], words[i + 1], words[i + 2], words[i + 3]];
         if out.buffers.len() < 8 {
             if let Some(buf) = Rdna2BufferDesc::decode(dw4) {
-                let ok = if !verified_buf_addr {
-                    let r = ensure_guest_range_readable(buf.base_addr, 16);
-                    if r {
-                        verified_buf_addr = true;
-                    }
-                    r
-                } else {
-                    looks_like_guest_resource_addr(buf.base_addr)
-                };
-                if ok {
+                if is_valid_guest_resource_addr(buf.base_addr, 16) {
                     out.buffers.push(buf);
                     i += 4;
                     continue;
@@ -817,6 +843,9 @@ pub struct Pm4DrawEvent {
     pub srt_ptrs_followed: u32,
     /// Primer descriptor de textura `T#` valido enlazado al draw (si existe).
     pub primary_tsharp: Option<Rdna2ImageDesc>,
+    /// Fase 17: lista ordenada por SRT de hasta 8 descriptores `T#` para `Set 0` binding 1 (`sampler2D[8]`).
+    pub tsharps: [Option<Rdna2ImageDesc>; MAX_EVENT_TSHARPS],
+    pub tsharp_slot_count: u8,
     /// Primer descriptor de buffer `V#` valido enlazado al draw (si existe).
     pub primary_vsharp: Option<Rdna2BufferDesc>,
 }
@@ -836,6 +865,8 @@ pub struct Pm4DispatchEvent {
     pub threads_x: u32,
     pub threads_y: u32,
     pub threads_z: u32,
+    /// Fase 17: registro `COMPUTE_PGM_RSRC2` (`0x2E13`) para mapear `WorkgroupId` y `LocalInvocationId`.
+    pub compute_pgm_rsrc2: u32,
     pub cs_pgm: u64,
     pub matched_cs_shader: bool,
     /// Fase 15: puntero SRT/SMEM 64-bit del Compute Shader.
@@ -846,6 +877,9 @@ pub struct Pm4DispatchEvent {
     pub ssharp_count: u32,
     pub srt_ptrs_followed: u32,
     pub primary_tsharp: Option<Rdna2ImageDesc>,
+    /// Fase 17: lista ordenada por SRT de hasta 8 descriptores `T#` muestreados por Compute.
+    pub tsharps: [Option<Rdna2ImageDesc>; MAX_EVENT_TSHARPS],
+    pub tsharp_slot_count: u8,
     pub primary_vsharp: Option<Rdna2BufferDesc>,
 }
 
@@ -1112,6 +1146,14 @@ impl Pm4QueueState {
             .map(|v| v & 0xFFFF)
             .unwrap_or(0);
         (tx.max(1), ty.max(1), tz.max(1))
+    }
+
+    /// Fase 17: lee `COMPUTE_PGM_RSRC2` (`0x2E13`) para conocer `user_sgpr` y `tgid_x/y/z_en`.
+    pub fn compute_pgm_rsrc2(&self) -> u32 {
+        self.sh_regs
+            .get(&REG_COMPUTE_PGM_RSRC2)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -1835,8 +1877,18 @@ impl Pm4Tracker {
         // 2) Textura con pixeles no nulos en RAM invitada (p. ej. atlas UI / LUTs como `0x9000020000`).
         // 3) Mayor resolucion >= 16x16 como respaldo.
         let gpu_written = &self.gpu_written_surfaces;
+        // Fase 17: comprobar RAM CPU solo si el rango ya esta comprometido en `GuestRangeCache`
+        // (si sigue en `MEM_RESERVE`, la CPU nunca escribio en el y evitamos `VirtualQuery`).
         let tsharp_ram_nonzero = |addr: u64| -> bool {
-            if addr < 0x10000 || !ensure_guest_range_readable(addr, 256) {
+            if addr < 0x10000 {
+                return false;
+            }
+            let readable = if has_registered_guest_ranges() {
+                is_guest_readable_cached(addr, 256)
+            } else {
+                ensure_guest_range_readable(addr, 256)
+            };
+            if !readable {
                 return false;
             }
             let sl = unsafe { std::slice::from_raw_parts(addr as usize as *const u8, 256) };
@@ -1857,6 +1909,28 @@ impl Pm4Tracker {
         let primary_tsharp = pick_best_tsharp(&ps_res.images)
             .or_else(|| pick_best_tsharp(&vs_res.images))
             .or_else(|| pick_best_tsharp(&gs_res.images));
+        // Fase 17: preservar el orden exacto de la SRT (PS primero, luego VS/GS) para que cada
+        // slot `0..7` de `sampler2D[8]` corresponda al descriptor `T#` que el shader indexa.
+        let mut tsharps: [Option<Rdna2ImageDesc>; MAX_EVENT_TSHARPS] = [None; MAX_EVENT_TSHARPS];
+        let mut tsharp_slot_count: usize = 0;
+        for img in ps_res
+            .images
+            .iter()
+            .chain(vs_res.images.iter())
+            .chain(gs_res.images.iter())
+        {
+            if tsharp_slot_count >= MAX_EVENT_TSHARPS {
+                break;
+            }
+            if tsharps[..tsharp_slot_count]
+                .iter()
+                .any(|existing| existing.map(|e| e.base_addr == img.base_addr).unwrap_or(false))
+            {
+                continue;
+            }
+            tsharps[tsharp_slot_count] = Some(*img);
+            tsharp_slot_count += 1;
+        }
         // En draws graficos, priorizar V# del Vertex/NGG shader (vertex buffer) sobre PS.
         let primary_vsharp = vs_res
             .buffers
@@ -1962,6 +2036,8 @@ impl Pm4Tracker {
             ssharp_count,
             srt_ptrs_followed,
             primary_tsharp,
+            tsharps,
+            tsharp_slot_count: tsharp_slot_count as u8,
             primary_vsharp,
         });
     }
@@ -1981,17 +2057,19 @@ impl Pm4Tracker {
         } else {
             (0, 0, 0)
         };
-        let (cs_pgm, cs_ud, (threads_x, threads_y, threads_z)) = if is_async_compute {
+        let (cs_pgm, cs_ud, (threads_x, threads_y, threads_z), compute_pgm_rsrc2) = if is_async_compute {
             (
                 self.acb_state.cs_pgm(),
                 self.acb_state.user_data_cs(),
                 self.acb_state.compute_num_threads(),
+                self.acb_state.compute_pgm_rsrc2(),
             )
         } else {
             (
                 self.dcb_state.cs_pgm(),
                 self.dcb_state.user_data_cs(),
                 self.dcb_state.compute_num_threads(),
+                self.dcb_state.compute_pgm_rsrc2(),
             )
         };
         let cs_res = decode_user_data_resources(&cs_ud);
@@ -2002,24 +2080,45 @@ impl Pm4Tracker {
         // Fase 16: priorizar la textura UAV/T# 2D (>= 16x16) que NO este poblada en RAM CPU,
         // ya que las texturas pobladas en RAM (p. ej. LUTs/atlas como 0x9000020000) son entradas
         // de solo lectura y no deben secuestrarse como destinos UAV vacios en el GPU Surface Cache.
+        let cs_ram_nonzero = |addr: u64| -> bool {
+            if addr < 0x10000 {
+                return false;
+            }
+            let readable = if has_registered_guest_ranges() {
+                is_guest_readable_cached(addr, 256)
+            } else {
+                ensure_guest_range_readable(addr, 256)
+            };
+            if !readable {
+                return false;
+            }
+            let sl = unsafe { std::slice::from_raw_parts(addr as usize as *const u8, 256) };
+            sl.iter().any(|&b| b != 0)
+        };
         let primary_tsharp = cs_res
             .images
             .iter()
             .copied()
-            .filter(|t| {
-                t.width >= 16
-                    && t.height >= 16
-                    && !(t.base_addr >= 0x10000
-                        && ensure_guest_range_readable(t.base_addr, 256)
-                        && unsafe {
-                            std::slice::from_raw_parts(t.base_addr as usize as *const u8, 256)
-                        }
-                        .iter()
-                        .any(|&b| b != 0))
-            })
+            .filter(|t| t.width >= 16 && t.height >= 16 && !cs_ram_nonzero(t.base_addr))
             .max_by_key(|t| u64::from(t.width) * u64::from(t.height));
         let primary_vsharp = cs_res.buffers.first().copied();
         let primary_ssharp = cs_res.samplers.first().copied();
+        // Fase 17: recolectar hasta 8 descriptores `T#` en orden SRT para lectura multi-textura en Compute.
+        let mut tsharps: [Option<Rdna2ImageDesc>; MAX_EVENT_TSHARPS] = [None; MAX_EVENT_TSHARPS];
+        let mut tsharp_slot_count: usize = 0;
+        for img in &cs_res.images {
+            if tsharp_slot_count >= MAX_EVENT_TSHARPS {
+                break;
+            }
+            if tsharps[..tsharp_slot_count]
+                .iter()
+                .any(|existing| existing.map(|e| e.base_addr == img.base_addr).unwrap_or(false))
+            {
+                continue;
+            }
+            tsharps[tsharp_slot_count] = Some(*img);
+            tsharp_slot_count += 1;
+        }
 
         let matched_cs = cs_pgm != 0 && has_shader_fn(cs_pgm);
         if matched_cs {
@@ -2044,11 +2143,7 @@ impl Pm4Tracker {
             // Fase 16: no marcar como superficie UAV escrita por GPU las texturas que ya
             // contienen datos poblados en RAM CPU (p. ej. atlas/LUTs como 0x9000020000),
             // para evitar que un compute de solo lectura secuestre su carga desde RAM.
-            let ram_populated = t.base_addr >= 0x10000
-                && ensure_guest_range_readable(t.base_addr, 256)
-                && unsafe { std::slice::from_raw_parts(t.base_addr as usize as *const u8, 256) }
-                    .iter()
-                    .any(|&b| b != 0);
+            let ram_populated = cs_ram_nonzero(t.base_addr);
             if !ram_populated
                 && t.width >= 16
                 && t.height >= 16
@@ -2088,6 +2183,7 @@ impl Pm4Tracker {
             threads_x,
             threads_y,
             threads_z,
+            compute_pgm_rsrc2,
             cs_pgm,
             matched_cs_shader: matched_cs,
             cs_srt_ptr,
@@ -2096,6 +2192,8 @@ impl Pm4Tracker {
             ssharp_count,
             srt_ptrs_followed,
             primary_tsharp,
+            tsharps,
+            tsharp_slot_count: tsharp_slot_count as u8,
             primary_vsharp,
         });
     }
@@ -2780,5 +2878,62 @@ mod tests {
         assert_eq!(ev.groups_z, 1);
         assert_eq!((ev.threads_x, ev.threads_y, ev.threads_z), (32, 2, 1));
         assert!(ev.matched_cs_shader);
+    }
+
+    #[test]
+    fn fase17_srt_256b_multitex_slots_and_compute_rsrc2() {
+        // Tres backing buffers reales en RAM para que los descriptores T# sean validos.
+        let tex0 = vec![0x11u8; 4096];
+        let tex1 = vec![0x22u8; 4096];
+        let tex2 = vec![0x33u8; 4096];
+        let make_tsharp = |addr: u64, w: u32, h: u32| -> [u32; 8] {
+            let a = addr & !0xFFu64;
+            let dw0 = (a >> 8) as u32;
+            let dw1 = ((a >> 40) as u32 & 0xFF) | (0x32u32 << 20) | (((w - 1) & 0x3) << 30);
+            let dw2 = (((w - 1) >> 2) & 0x0FFF) | (((h - 1) & 0x3FFF) << 14);
+            let dw3 = 9u32 << 28; // IMG_2D
+            [dw0, dw1, dw2, dw3, 0, 0, 0, 0]
+        };
+        let a0 = (tex0.as_ptr() as u64 + 255) & !255;
+        let a1 = (tex1.as_ptr() as u64 + 255) & !255;
+        let a2 = (tex2.as_ptr() as u64 + 255) & !255;
+        // SRT de 64 dwords (256 B): T0 en [0..8], T1 en [16..24], T2 en [40..48] (>128 B).
+        let mut srt = vec![0u32; 64];
+        srt[0..8].copy_from_slice(&make_tsharp(a0, 64, 64));
+        srt[16..24].copy_from_slice(&make_tsharp(a1, 128, 128));
+        srt[40..48].copy_from_slice(&make_tsharp(a2, 256, 256));
+        let srt_ptr = srt.as_ptr() as u64;
+
+        let mut ud = [0u32; USER_DATA_REG_COUNT];
+        ud[0] = srt_ptr as u32;
+        ud[1] = (srt_ptr >> 32) as u32;
+        let res = decode_user_data_resources(&ud);
+        assert_eq!(res.images.len(), 3, "SRT de 256 B debe decodificar los 3 T#");
+        assert_eq!(res.images[0].base_addr, a0);
+        assert_eq!(res.images[1].base_addr, a1);
+        assert_eq!(res.images[2].base_addr, a2);
+
+        // Verificar captura de COMPUTE_PGM_RSRC2 en Pm4DispatchEvent.
+        let mut tracker = Pm4Tracker::default();
+        let cs_addr: u64 = 0x0000_0008_0004_0000;
+        let rsrc2_val: u32 = (4u32 << 1) | (1u32 << 7) | (1u32 << 8);
+        let dcb = vec![
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_COMPUTE_PGM_LO - PM4_SH_REG_BASE,
+            (cs_addr >> 8) as u32,
+            (cs_addr >> 40) as u32,
+            pm4_type3(IT_SET_SH_REG, 2),
+            REG_COMPUTE_PGM_RSRC2 - PM4_SH_REG_BASE,
+            rsrc2_val,
+            pm4_type3(IT_DISPATCH_DIRECT, 4),
+            4,
+            4,
+            1,
+            0,
+        ];
+        tracker.process_words(&dcb, false, 100, &|addr| addr == cs_addr);
+        assert_eq!(tracker.recent_dispatches.len(), 1);
+        assert_eq!(tracker.recent_dispatches[0].compute_pgm_rsrc2, rsrc2_val);
+        let _ = (tex0[0], tex1[0], tex2[0], srt[0]);
     }
 }

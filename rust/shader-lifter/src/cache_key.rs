@@ -5,13 +5,13 @@
 //! `PipelineCacheManager` (`cache/pipelines.vkcache`, cabecera `"YVKC"`)
 //! invalide automáticamente pipelines cacheados de versiones previas.
 
-use crate::ir::ShaderStage;
+use crate::ir::{LiftOptions, ShaderStage};
 
-/// Versión numérica explícita de la ABI del shader lifter.
-pub const LIFTER_ABI_VERSION: u32 = 5;
+/// Versión numérica explícita de la ABI del shader lifter (Fase 17: multi-textura 8 slots + LocalSize real).
+pub const LIFTER_ABI_VERSION: u32 = 6;
 
 const ABI_SIGNATURE: &[u8] =
-    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=5:pushc=16B:smem-ssbo=4KB:vsharp-rw=64KB:uav-img=b3:vs-out4:ps-rt0:mubuf-idx:logical-glsl450";
+    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=6:pushc=16B:smem-ssbo=4KB:vsharp-rw=64KB:multitex=8:uav-img=b3:localsize-dyn:vs-out4:ps-rt0:mubuf-idx:logical-glsl450";
 
 /// Hash determinista FNV-1a de 64 bits de la ABI actual del lifter.
 pub const LIFTER_ABI_HASH: u64 = fnv1a_64_const(ABI_SIGNATURE);
@@ -49,6 +49,24 @@ pub fn hash_shader_key(stage: ShaderStage, isa_bytes: &[u8]) -> u64 {
     for &b in isa_bytes {
         h ^= b as u64;
         h = h.wrapping_mul(PRIME);
+    }
+    h
+}
+
+/// Fase 17: genera una clave de 64 bits mezclando además las opciones PM4 reales
+/// (`workgroup_size` acotado y `compute_pgm_rsrc2`) cuando difieren del valor por defecto.
+pub fn hash_shader_key_with_options(stage: ShaderStage, isa_bytes: &[u8], opts: LiftOptions) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01B3;
+    let mut h = hash_shader_key(stage, isa_bytes);
+    if opts == LiftOptions::default() {
+        return h;
+    }
+    let wg = opts.clamped_workgroup_size();
+    for w in [wg[0], wg[1], wg[2], opts.compute_pgm_rsrc2] {
+        for b in w.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(PRIME);
+        }
     }
     h
 }

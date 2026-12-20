@@ -15,7 +15,7 @@ pub mod rdna2_decode;
 pub mod spirv_emit;
 
 pub use cache_key::{hash_shader_key, LIFTER_ABI_HASH, LIFTER_ABI_VERSION};
-pub use ir::{IrModule, IrStats, ShaderStage};
+pub use ir::{IrModule, IrStats, LiftOptions, ShaderStage, MAX_SAMPLED_TEXTURES};
 pub use rdna2_decode::{decode_rdna2, DecodedProgram};
 
 /// Magic estandar de un modulo SPIR-V (`0x07230203` en little-endian).
@@ -40,14 +40,24 @@ pub struct LiftedShader {
 
 /// Traduce un flujo de bytes de ISA RDNA2 a un módulo SPIR-V 1.6 para la etapa dada.
 pub fn lift_rdna2_stage(stage: ShaderStage, isa_bytes: &[u8]) -> Result<LiftedShader, &'static str> {
+    lift_rdna2_stage_with_options(stage, isa_bytes, LiftOptions::default())
+}
+
+/// Fase 17: traduce ISA RDNA2 a SPIR-V 1.6 inyectando opciones PM4 reales
+/// (`workgroup_size` para `LocalSize` y `compute_pgm_rsrc2` para `WorkgroupId`).
+pub fn lift_rdna2_stage_with_options(
+    stage: ShaderStage,
+    isa_bytes: &[u8],
+    opts: LiftOptions,
+) -> Result<LiftedShader, &'static str> {
     if isa_bytes.is_empty() {
         return Err("empty RDNA2 ISA input");
     }
 
     let decoded = rdna2_decode::decode_rdna2(isa_bytes);
-    let ir_mod = ir::lower_decoded_to_ir(stage, &decoded)?;
+    let ir_mod = ir::lower_decoded_to_ir_with_options(stage, &decoded, opts)?;
     let spirv_words = spirv_emit::emit_spirv_from_ir(&ir_mod)?;
-    let shader_key = cache_key::hash_shader_key(stage, isa_bytes);
+    let shader_key = cache_key::hash_shader_key_with_options(stage, isa_bytes, opts);
 
     Ok(LiftedShader {
         spirv_words,
@@ -436,6 +446,94 @@ mod tests {
             if val_path.exists() {
                 let tmp_dir = std::env::temp_dir();
                 for (tag, words) in [("p16_cs_uav", &cs_spv), ("p16_fs_guard", &fs_spv)] {
+                    let spv_path = tmp_dir.join(format!("yotei_{tag}.spv"));
+                    let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    std::fs::write(&spv_path, &raw).expect("write temp spv");
+                    let out = std::process::Command::new(&val_path)
+                        .args(["--target-env", "vulkan1.3"])
+                        .arg(&spv_path)
+                        .output()
+                        .expect("run spirv-val");
+                    let _ = std::fs::remove_file(&spv_path);
+                    assert!(
+                        out.status.success(),
+                        "spirv-val fallo para {tag}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fase17_multitex_sampler_array_and_dynamic_localsize_validate() {
+        assert_eq!(LIFTER_ABI_VERSION, 6);
+
+        // 1) PS real `0x80003f9b00`: debe detectar al menos 2 slots T# distintos en `sampler2D[8]`.
+        let ps_hex = concat!(
+            "0300a0bf0a03fcbe0204a4be0404a6be000310f4000000fa00070cf4400000fa",
+            "ff03eabe0c92163eff03ebbed4f2bb40060484be080486beff0389be1c2e4d3b",
+            "000200f4600000fa7e0480be7e0afebe00000cc8000110c801000dc8010111c8",
+            "7fc08cbf050041d51c067a00080780f003002301060041d51d087a0008019cf0",
+            "05032500713f8cbf6a000e4202bca4bf6a02104202bca4bf6a040c4202bca4bf",
+            "6b000842c1bc813e6b020a42c1bc813e07010e42e280cb4008031042e280cb40",
+            "06051242e280cb406b040c42c1bc813e040108423c99a03d070041d5000fca03",
+            "080041d50111ca03090041d50213ca0305030a423c99a03d06050c423c99a03d",
+            "07550e7e0855107e0955127e703f8cbf030041d5033f8000000f001001110210",
+            "02130e1000090010010b0410070d0210f94e0a7e00062600f94e0c7e02062600",
+            "f94e087e01062600f9000c7c0982860621000010220a0a10220c0c1022080810",
+            "f9040c7c0984860621040410054b0a7e064b0c7e044b087eff020c7c1c2e4d3b",
+            "21020210050041d505472000060041d506472000040041d504472000000001d5",
+            "05010a00020001d506051200040302020007000602070406010702060005005e",
+            "01002fd501e501000004febe0f1c00f800010000000081bf"
+        );
+        let ps_bytes: Vec<u8> = (0..ps_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&ps_hex[i..i + 2], 16).unwrap())
+            .collect();
+        let ps = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift PS ABI v6");
+        assert_valid_spirv_header(&ps.spirv_words);
+        assert!(
+            ps.stats.sampled_tex_slots >= 2,
+            "PS 0x80003f9b00 debe muestrear >=2 slots T#, obtenido {}",
+            ps.stats.sampled_tex_slots
+        );
+
+        // 2) Compute Shader con LocalSize dinamico (8, 8, 1) y COMPUTE_PGM_RSRC2
+        //    (user_sgpr=2, tgid_x_en=1, tgid_y_en=1) escribiendo a storageImage UAV.
+        let cs_words: [u32; 3] = [
+            0xF020_0F00, // image_store v[4:7], v[0:1], s[4:11] dmask:0xf
+            0x0001_0400,
+            0xBF81_0000, // s_endpgm
+        ];
+        let cs_bytes: Vec<u8> = cs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let opts = LiftOptions {
+            workgroup_size: [8, 8, 1],
+            compute_pgm_rsrc2: (2u32 << 1) | (1u32 << 7) | (1u32 << 8),
+        };
+        let cs_dec = decode_rdna2(&cs_bytes);
+        let cs_ir = ir::lower_decoded_to_ir_with_options(ShaderStage::Compute, &cs_dec, opts)
+            .expect("lower CS Fase 17");
+        assert_eq!(cs_ir.workgroup_size, [8, 8, 1]);
+        assert!(cs_ir.uses_local_invocation_id);
+        assert!(cs_ir.uses_workgroup_id);
+        let cs = lift_rdna2_stage_with_options(ShaderStage::Compute, &cs_bytes, opts)
+            .expect("lift CS ABI v6");
+        assert_valid_spirv_header(&cs.spirv_words);
+        // Las claves de cache deben diferenciar distintos LocalSize / RSRC2.
+        let k_a = cache_key::hash_shader_key_with_options(ShaderStage::Compute, &cs_bytes, opts);
+        let k_b = cache_key::hash_shader_key_with_options(
+            ShaderStage::Compute,
+            &cs_bytes,
+            LiftOptions { workgroup_size: [16, 4, 1], ..opts },
+        );
+        assert_ne!(k_a, k_b);
+
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                let tmp_dir = std::env::temp_dir();
+                for (tag, words) in [("p17_ps_multitex", &ps.spirv_words), ("p17_cs_localsize", &cs.spirv_words)] {
                     let spv_path = tmp_dir.join(format!("yotei_{tag}.spv"));
                     let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                     std::fs::write(&spv_path, &raw).expect("write temp spv");

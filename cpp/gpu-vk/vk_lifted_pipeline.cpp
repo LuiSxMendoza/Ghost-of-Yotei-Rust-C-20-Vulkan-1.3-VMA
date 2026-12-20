@@ -63,9 +63,9 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
         last_error_ = "VkDevice nulo al crear VkDescriptorSetLayout";
         return false;
     }
-    // Fase 12/15/16: Set 0 estandar para recursos RDNA2 decodificados desde SPI_SHADER_USER_DATA_*:
+    // Fase 12/15/16/17 (ABI v6): Set 0 estandar para recursos RDNA2 decodificados desde SPI_SHADER_USER_DATA_*:
     // - binding 0: Storage Buffer RW (V# — hasta 64 KiB de vertices/buffers + MUBUF store UAV)
-    // - binding 1: Combined Image Sampler (T# 8 dwords + S# 4 dwords RDNA2)
+    // - binding 1: Arreglo de 8 Combined Image Samplers (`sampler2D[8]`, slots T# ordenados por SRT)
     // - binding 2: Storage Buffer (SMEM/SRT — hasta 4 KiB de constantes escalares s_load_dword*)
     // - binding 3: Storage Image UAV (MIMG store / OpImageWrite en Compute Shaders)
     std::array<VkDescriptorSetLayoutBinding, 4> bindings{};
@@ -77,7 +77,7 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
 
     bindings[1].binding = 1;
     bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bindings[1].descriptorCount = 1;
+    bindings[1].descriptorCount = 8;
     bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
     bindings[2].binding = 2;
@@ -392,7 +392,11 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     std::uint64_t ps_addr,
     bool blend_enable,
     std::uint8_t cull_mode,
-    std::uint32_t primitive_type) {
+    std::uint32_t primitive_type,
+    std::uint8_t* out_sampled_tex_slots) {
+    if (out_sampled_tex_slots != nullptr) {
+        *out_sampled_tex_slots = 0;
+    }
     if (runtime == nullptr || device_ == VK_NULL_HANDLE || layout_ == VK_NULL_HANDLE ||
         vs_addr < 0x10000ULL || ps_addr < 0x10000ULL) {
         return VK_NULL_HANDLE;
@@ -413,7 +417,10 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     const GfxKey key{vs_addr, ps_addr, blend_enable, cull_mode, topo_key};
     if (const auto it = guest_gfx_cache_.find(key); it != guest_gfx_cache_.end()) {
         ++guest_cache_hits_;
-        return it->second;
+        if (out_sampled_tex_slots != nullptr) {
+            *out_sampled_tex_slots = it->second.sampled_tex_slots;
+        }
+        return it->second.pipeline;
     }
     // Acotar cache en memoria para evitar crecimiento indefinido en sesiones largas.
     if (guest_gfx_cache_.size() >= 256u) {
@@ -551,39 +558,71 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     } else {
         ++guest_gfx_compiled_;
     }
-    guest_gfx_cache_.emplace(key, compiled);
+    const std::uint8_t sampled_slots = (compiled != VK_NULL_HANDLE)
+        ? (fs_st.sampled_tex_slots > vs_st.sampled_tex_slots ? fs_st.sampled_tex_slots : vs_st.sampled_tex_slots)
+        : 0u;
+    guest_gfx_cache_.emplace(key, CachedGfxEntry{compiled, sampled_slots});
+    if (out_sampled_tex_slots != nullptr) {
+        *out_sampled_tex_slots = sampled_slots;
+    }
     return compiled;
 }
 
 VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     YoteiRuntime* runtime,
     std::uint64_t cs_addr,
-    bool* out_writes_uav) {
+    std::uint32_t threads_x,
+    std::uint32_t threads_y,
+    std::uint32_t threads_z,
+    std::uint32_t compute_pgm_rsrc2,
+    bool* out_writes_uav,
+    std::uint8_t* out_sampled_tex_slots) {
     if (out_writes_uav != nullptr) {
         *out_writes_uav = false;
+    }
+    if (out_sampled_tex_slots != nullptr) {
+        *out_sampled_tex_slots = 0;
     }
     if (runtime == nullptr || device_ == VK_NULL_HANDLE || compute_layout_ == VK_NULL_HANDLE ||
         cs_addr < 0x10000ULL) {
         return VK_NULL_HANDLE;
     }
-    if (const auto it = guest_cs_cache_.find(cs_addr); it != guest_cs_cache_.end()) {
+    // Acotar `LocalSize` con la misma regla portable de `LiftOptions::clamped_workgroup_size`
+    // para maximizar los aciertos de cache de pipelines Compute.
+    std::uint32_t wx = (threads_x < 1u) ? 1u : (threads_x > 256u ? 256u : threads_x);
+    std::uint32_t wy = (threads_y < 1u) ? 1u : (threads_y > 256u ? 256u : threads_y);
+    std::uint32_t wz = (threads_z < 1u) ? 1u : (threads_z > 64u ? 64u : threads_z);
+    while (static_cast<std::uint64_t>(wx) * wy * wz > 256ULL) {
+        if (wz > 1u) {
+            wz = (wz / 2u > 1u) ? (wz / 2u) : 1u;
+        } else if (wy > 1u) {
+            wy = (wy / 2u > 1u) ? (wy / 2u) : 1u;
+        } else {
+            wx = (wx / 2u > 1u) ? (wx / 2u) : 1u;
+        }
+    }
+    const CsKey key{cs_addr, wx, wy, wz, compute_pgm_rsrc2};
+    if (const auto it = guest_cs_cache_.find(key); it != guest_cs_cache_.end()) {
         ++guest_cache_hits_;
         if (out_writes_uav != nullptr) {
             *out_writes_uav = it->second.writes_storage_image;
         }
+        if (out_sampled_tex_slots != nullptr) {
+            *out_sampled_tex_slots = it->second.sampled_tex_slots;
+        }
         return it->second.pipeline;
     }
-    if (guest_cs_cache_.size() >= 128u) {
+    if (guest_cs_cache_.size() >= 256u) {
         return VK_NULL_HANDLE;
     }
 
     YoteiSpirvBlob blob{};
     YoteiLiftStats st_info{};
-    const YoteiStatus st = yotei_runtime_lift_guest_shader(
-        runtime, cs_addr, YoteiShaderStage::Compute, &blob, &st_info);
+    const YoteiStatus st = yotei_runtime_lift_guest_compute_shader(
+        runtime, cs_addr, wx, wy, wz, compute_pgm_rsrc2, &blob, &st_info);
     if (st != YoteiStatus::Ok || blob.words == nullptr || blob.word_count <= 5) {
         yotei_free_spirv_blob(&blob);
-        guest_cs_cache_.emplace(cs_addr, CachedCsEntry{VK_NULL_HANDLE, false});
+        guest_cs_cache_.emplace(key, CachedCsEntry{VK_NULL_HANDLE, false, 0});
         return VK_NULL_HANDLE;
     }
 
@@ -595,7 +634,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     const VkResult mr = vkCreateShaderModule(device_, &sm_ci, nullptr, &cs_mod);
     yotei_free_spirv_blob(&blob);
     if (mr != VK_SUCCESS || cs_mod == VK_NULL_HANDLE) {
-        guest_cs_cache_.emplace(cs_addr, CachedCsEntry{VK_NULL_HANDLE, false});
+        guest_cs_cache_.emplace(key, CachedCsEntry{VK_NULL_HANDLE, false, 0});
         return VK_NULL_HANDLE;
     }
 
@@ -616,18 +655,22 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         ++guest_cs_compiled_;
     }
     const bool writes_uav = (compiled != VK_NULL_HANDLE) && st_info.uses_storage_image;
-    guest_cs_cache_.emplace(cs_addr, CachedCsEntry{compiled, writes_uav});
+    const std::uint8_t sampled_slots = (compiled != VK_NULL_HANDLE) ? st_info.sampled_tex_slots : 0u;
+    guest_cs_cache_.emplace(key, CachedCsEntry{compiled, writes_uav, sampled_slots});
     if (out_writes_uav != nullptr) {
         *out_writes_uav = writes_uav;
+    }
+    if (out_sampled_tex_slots != nullptr) {
+        *out_sampled_tex_slots = sampled_slots;
     }
     return compiled;
 }
 
 void VkLiftedPipeline::shutdown() noexcept {
     if (device_ != VK_NULL_HANDLE) {
-        for (auto& [k, pipe] : guest_gfx_cache_) {
-            if (pipe != VK_NULL_HANDLE) {
-                vkDestroyPipeline(device_, pipe, nullptr);
+        for (auto& [k, entry] : guest_gfx_cache_) {
+            if (entry.pipeline != VK_NULL_HANDLE) {
+                vkDestroyPipeline(device_, entry.pipeline, nullptr);
             }
         }
         for (auto& [k, entry] : guest_cs_cache_) {

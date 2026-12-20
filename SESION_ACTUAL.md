@@ -1,14 +1,15 @@
-# SESION_ACTUAL — Inicio de Fase 17 (base `pre-v0.17`, rumbo a `v0.1`)
+# SESION_ACTUAL — Punto de partida Fase 18 (base Fase 17 sobre `pre-v0.17`)
 
-> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 31`.
+> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 32`.
 
-## Punto de partida (`pre-v0.17` publicado)
+## Estado consolidado al cierre de Fase 17
 
-- **Fase 16 cerrada y publicada en `pre-v0.17`:** escritura GPU UAV en Compute (`LIFTER_ABI_VERSION=5`, `MimgOp::Store`/`storageImage` `RGBA8` + `OpImageWrite` y `MubufOp::Store*`/SSBO RW), cobertura `100%` (`guest_pipes=22/22+cs=95/95` validados con `spirv-val.exe`), GPU Surface Cache unificado de 64 entradas (`uav_writes=12.229`, `chain_hits=3.693`), primera salida no uniforme real en `CB0=0x5056b90000` (`unique_rgb=295`, `non_dominant=99.05%`), `75/75` tests Rust, `validation_msgs=0` y audio ATRAC9/WASAPI intacto (`drops=0`, `peak=0.533`, `at9_sf_ok=4.458`).
-- **Diagnóstico de cierre:** `CB0` aún refleja el *blue-noise/dithering* `0x9000020000` por el embudo de una única textura `T#` en `Set 0` binding 1 y el `LocalSize(1,1,1)` fijo en Compute Shaders.
+- **Multi-textura `T#`/`S#` y `LocalSize` real (`LIFTER_ABI_VERSION=6`):** `rust/shader-lifter` emite `sampler2D[8]` en `Set 0` binding 1 indexado por origen `SMEM`/SRT de `srsrc`, `EXEC_MODE_LOCAL_SIZE` dinámico desde `compute_num_threads` y `LocalInvocationId`/`WorkgroupId` según `COMPUTE_PGM_RSRC2` (`0x2E13`).
+- **PM4, `GuestRangeCache` y Vulkan 1.3:** escaneo SRT ampliado a `256 B` (`tsharps[8]`), índice `reserved` O(log N) en `guest_heap.rs` (sin cacheo automático `MEM_COMMIT`), banco residente `rdna2_tex_images_[8]` con deduplicación `write_gen`, filtrado por `sampled_tex_slots` y selección de `CB0` principal por `(resolución, draw_count)`.
+- **Verificación en verde:** `78/78` tests Rust (validados con `spirv-val.exe`), 4 puertas Debug + Release 120 s (`EXIT_CODE=0`, `17.928` frames, `guest_pipes=22/22+cs=95/95`, `uav_writes=52.235`, `chain_hits=60.000`, `tsharp_cache_hits=56.420`, `validation_msgs=0`, `fallbacks=0`, `writes_rejected=0`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.464`, `WASAPI drops=0`).
+- **Sin regresiones y sin sondas temporales:** eliminado el *blue-noise* repetido (`0x9000020000`) y los flashes rojo/amarillo iniciales; recuperados `CB0` intermedios (`0x506fca0000`, `0x506e8f0000`).
 
-## Foco inmediato de Fase 17 (rumbo a `v0.1`)
+## Siguiente foco (Fase 18)
 
-1. **Multi-textura `T#`/`S#` real por índice SRT/SGPR:** sustituir el embudo de 1 textura en `Set 0` para separar el *dithering* `0x9000020000` de la escena/UI.
-2. **`LocalSize` real desde `compute_num_threads`:** inyectar `threads_x/y/z` reales de PM4 como `WorkgroupSize` en SPIR-V de Compute Shaders invitados.
-3. **Auditoría de `CB0` intermedios (`0x5067be0000` / `0x506e8f0000`):** trazar su contenido y encadenado hacia `CB0=0x5056b90000` para pintar el menú/UI real y validar interacción `libScePad`.
+- Investigar el patrón geométrico triangular azul residual en `CB0=0x5056b90000` (`phase17_cb0_capture.png`), revisando `MimgOp::Load` (coordenadas enteras `u32` vs. normalizadas en `sampler2D[8]`), formatos `BCn`/swizzle RDNA2 en `T#` y correspondencia exacta de slots SRT.
+- Verificar navegación interactiva del menú con `libScePad` y depurar superframes residuales `inst=2` en `LibAtrac9`.

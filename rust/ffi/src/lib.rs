@@ -36,7 +36,10 @@ use yotei_shader_lifter::rdna2_asm::{
     sample_compute_rdna2, sample_triangle_fragment_rdna2, sample_triangle_vertex_rdna2,
 };
 use yotei_shader_lifter::rdna2_decode::{decode_rdna2, DecodedKind, InstFamily};
-use yotei_shader_lifter::{lift_rdna2_stage, lift_rdna2_to_spirv, ShaderStage, LIFTER_ABI_HASH};
+use yotei_shader_lifter::{
+    lift_rdna2_stage, lift_rdna2_stage_with_options, lift_rdna2_to_spirv, LiftOptions,
+    ShaderStage, LIFTER_ABI_HASH,
+};
 
 /// Codigo de estado plano devuelto por la API FFI.
 #[repr(C)]
@@ -95,6 +98,8 @@ pub struct YoteiLiftStats {
     pub uses_push_constants: bool,
     /// Fase 16: indica si el shader Compute escribe en `storageImage` (Set 0 binding 3).
     pub uses_storage_image: bool,
+    /// Fase 17: numero de slots `T#` muestreados en `Set 0` binding 1 (`0..=8`).
+    pub sampled_tex_slots: u8,
     pub shader_key: u64,
 }
 
@@ -605,6 +610,12 @@ pub struct YoteiPm4DrawEvent {
     pub primary_tsharp_width: u32,
     pub primary_tsharp_height: u32,
     pub primary_tsharp_format: u16,
+    /// Fase 17: arreglo ordenado por SRT de hasta 8 descriptores `T#` para `sampler2D[8]`.
+    pub tsharp_slot_count: u32,
+    pub tsharp_addrs: [u64; 8],
+    pub tsharp_widths: [u32; 8],
+    pub tsharp_heights: [u32; 8],
+    pub tsharp_formats: [u16; 8],
 }
 
 /// Fase 11/12/15: evento `DISPATCH_*` PM4 RDNA2/Oberon decodificado de DCB/ACB.
@@ -624,6 +635,8 @@ pub struct YoteiPm4DispatchEvent {
     pub threads_x: u32,
     pub threads_y: u32,
     pub threads_z: u32,
+    /// Fase 17: registro `COMPUTE_PGM_RSRC2` (`0x2E13`) para mapear `WorkgroupId`/`LocalInvocationId`.
+    pub compute_pgm_rsrc2: u32,
     pub cs_pgm: u64,
     pub cs_srt_ptr: u64,
     pub vsharp_count: u32,
@@ -635,6 +648,12 @@ pub struct YoteiPm4DispatchEvent {
     pub primary_tsharp_addr: u64,
     pub primary_tsharp_width: u32,
     pub primary_tsharp_height: u32,
+    /// Fase 17: arreglo ordenado por SRT de hasta 8 descriptores `T#` muestreados por Compute.
+    pub tsharp_slot_count: u32,
+    pub tsharp_addrs: [u64; 8],
+    pub tsharp_widths: [u32; 8],
+    pub tsharp_heights: [u32; 8],
+    pub tsharp_formats: [u16; 8],
 }
 
 /// Fase 9: snapshot forense en solo lectura del ultimo framebuffer `libSceVideoOut`.
@@ -2045,7 +2064,27 @@ pub unsafe extern "C" fn yotei_runtime_pm4_opcode_entry(
     YoteiStatus::Ok
 }
 
+fn map_tsharp_arrays(
+    slots: &[Option<yotei_hle::pm4::Rdna2ImageDesc>; 8],
+) -> ([u64; 8], [u32; 8], [u32; 8], [u16; 8]) {
+    let mut addrs = [0u64; 8];
+    let mut widths = [0u32; 8];
+    let mut heights = [0u32; 8];
+    let mut formats = [0u16; 8];
+    for (i, slot) in slots.iter().enumerate() {
+        if let Some(t) = slot {
+            addrs[i] = t.base_addr;
+            widths[i] = t.width;
+            heights[i] = t.height;
+            formats[i] = t.format;
+        }
+    }
+    (addrs, widths, heights, formats)
+}
+
 fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
+    let (tsharp_addrs, tsharp_widths, tsharp_heights, tsharp_formats) =
+        map_tsharp_arrays(&ev.tsharps);
     YoteiPm4DrawEvent {
         draw_seq: ev.draw_seq,
         submit_seq: ev.submit_seq,
@@ -2077,10 +2116,17 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         primary_tsharp_width: ev.primary_tsharp.map(|t| t.width).unwrap_or(0),
         primary_tsharp_height: ev.primary_tsharp.map(|t| t.height).unwrap_or(0),
         primary_tsharp_format: ev.primary_tsharp.map(|t| t.format).unwrap_or(0),
+        tsharp_slot_count: u32::from(ev.tsharp_slot_count),
+        tsharp_addrs,
+        tsharp_widths,
+        tsharp_heights,
+        tsharp_formats,
     }
 }
 
 fn map_pm4_dispatch_event(ev: &yotei_hle::pm4::Pm4DispatchEvent) -> YoteiPm4DispatchEvent {
+    let (tsharp_addrs, tsharp_widths, tsharp_heights, tsharp_formats) =
+        map_tsharp_arrays(&ev.tsharps);
     YoteiPm4DispatchEvent {
         dispatch_seq: ev.dispatch_seq,
         submit_seq: ev.submit_seq,
@@ -2093,6 +2139,7 @@ fn map_pm4_dispatch_event(ev: &yotei_hle::pm4::Pm4DispatchEvent) -> YoteiPm4Disp
         threads_x: ev.threads_x,
         threads_y: ev.threads_y,
         threads_z: ev.threads_z,
+        compute_pgm_rsrc2: ev.compute_pgm_rsrc2,
         cs_pgm: ev.cs_pgm,
         cs_srt_ptr: ev.cs_srt_ptr,
         vsharp_count: ev.vsharp_count,
@@ -2104,6 +2151,11 @@ fn map_pm4_dispatch_event(ev: &yotei_hle::pm4::Pm4DispatchEvent) -> YoteiPm4Disp
         primary_tsharp_addr: ev.primary_tsharp.map(|t| t.base_addr).unwrap_or(0),
         primary_tsharp_width: ev.primary_tsharp.map(|t| t.width).unwrap_or(0),
         primary_tsharp_height: ev.primary_tsharp.map(|t| t.height).unwrap_or(0),
+        tsharp_slot_count: u32::from(ev.tsharp_slot_count),
+        tsharp_addrs,
+        tsharp_widths,
+        tsharp_heights,
+        tsharp_formats,
     }
 }
 
@@ -2834,6 +2886,81 @@ pub unsafe extern "C" fn yotei_runtime_copy_draw_tsharp_rgba8(
     YoteiStatus::Ok
 }
 
+/// Fase 17: decodifica a RGBA8 un descriptor `T#` concreto (slot `0..7` de la SRT) de un draw
+/// (`is_dispatch == false`) o dispatch (`is_dispatch == true`) identificado por su secuencia
+/// monotona, copiando solo el descriptor bajo el lock y decodificando los pixeles fuera del lock.
+///
+/// # Safety
+/// `runtime`, `dst_rgba` y `out_info` deben ser validos; `dst_rgba` debe tener `dst_w * dst_h * 4` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_copy_event_tsharp_slot_rgba8(
+    runtime: *mut YoteiRuntime,
+    event_seq: u64,
+    is_dispatch: bool,
+    slot_index: u32,
+    dst_rgba: *mut u8,
+    dst_w: u32,
+    dst_h: u32,
+    out_info: *mut YoteiTSharpDecodedInfo,
+) -> YoteiStatus {
+    if runtime.is_null()
+        || dst_rgba.is_null()
+        || out_info.is_null()
+        || dst_w == 0
+        || dst_h == 0
+        || slot_index >= 8
+    {
+        return YoteiStatus::InvalidArg;
+    }
+    let Some(byte_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return YoteiStatus::InvalidArg;
+    };
+    let runtime = &*runtime;
+    let t_desc_opt = {
+        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        let pm4 = &disp.state.agc.pm4;
+        let idx = slot_index as usize;
+        if is_dispatch {
+            pm4.recent_dispatches
+                .iter()
+                .rev()
+                .find(|d| d.dispatch_seq == event_seq)
+                .and_then(|d| d.tsharps[idx])
+        } else {
+            pm4.recent_draws
+                .iter()
+                .rev()
+                .find(|d| d.draw_seq == event_seq)
+                .and_then(|d| d.tsharps[idx])
+        }
+    };
+    let Some(t_desc) = t_desc_opt else {
+        *out_info = YoteiTSharpDecodedInfo::default();
+        return YoteiStatus::NotFound;
+    };
+    let dst = std::slice::from_raw_parts_mut(dst_rgba, byte_len);
+    let Some(info) = t_desc.decode_to_rgba8(dst, dst_w, dst_h) else {
+        *out_info = YoteiTSharpDecodedInfo::default();
+        return YoteiStatus::NotFound;
+    };
+    *out_info = YoteiTSharpDecodedInfo {
+        base_addr: info.base_addr,
+        src_width: info.src_width,
+        src_height: info.src_height,
+        dst_width: info.dst_width,
+        dst_height: info.dst_height,
+        format: info.format,
+        sw_mode: info.sw_mode,
+        bytes_per_pixel: info.bytes_per_pixel,
+        has_nonzero_pixels: info.has_nonzero_pixels,
+        fnv64: info.fnv64,
+    };
+    YoteiStatus::Ok
+}
+
 /// Fase 13: consulta aciertos/fallos del cache global de rangos de memoria invitada.
 ///
 /// # Safety
@@ -3516,6 +3643,7 @@ pub unsafe extern "C" fn yotei_lift_shader_stage(
                     ir_ops: lifted.stats.ir_ops,
                     uses_push_constants: lifted.stats.uses_push_constants,
                     uses_storage_image: lifted.stats.uses_storage_image,
+                    sampled_tex_slots: lifted.stats.sampled_tex_slots,
                     shader_key: lifted.shader_key,
                 };
             }
@@ -3594,6 +3722,90 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_shader(
                     ir_ops: lifted.stats.ir_ops,
                     uses_push_constants: lifted.stats.uses_push_constants,
                     uses_storage_image: lifted.stats.uses_storage_image,
+                    sampled_tex_slots: lifted.stats.sampled_tex_slots,
+                    shader_key: lifted.shader_key,
+                };
+            }
+            let mut words = lifted.spirv_words;
+            let word_count = words.len();
+            let word_capacity = words.capacity();
+            let ptr = words.as_mut_ptr();
+            std::mem::forget(words);
+            out.words = ptr;
+            out.word_count = word_count;
+            out.word_capacity = word_capacity;
+            YoteiStatus::Ok
+        }
+        Err(_) => YoteiStatus::LiftFailed,
+    }
+}
+
+/// Fase 17: levanta un Compute Shader RDNA2 invitado inyectando `LocalSize` real
+/// (`threads_x/y/z` de `COMPUTE_NUM_THREAD_*`) y `COMPUTE_PGM_RSRC2`.
+///
+/// Suelta `Mutex<HleDispatcher>` antes de leer la memoria invitada o emitir SPIR-V.
+///
+/// # Safety
+/// `runtime` y `out_blob` deben ser punteros validos; `out_stats` puede ser nulo.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_lift_guest_compute_shader(
+    runtime: *mut YoteiRuntime,
+    guest_addr: u64,
+    threads_x: u32,
+    threads_y: u32,
+    threads_z: u32,
+    compute_pgm_rsrc2: u32,
+    out_blob: *mut YoteiSpirvBlob,
+    out_stats: *mut YoteiLiftStats,
+) -> YoteiStatus {
+    if runtime.is_null() || out_blob.is_null() || guest_addr < 0x10000 {
+        return YoteiStatus::InvalidArg;
+    }
+    let out = &mut *out_blob;
+    out.words = ptr::null_mut();
+    out.word_count = 0;
+    out.word_capacity = 0;
+    if !out_stats.is_null() {
+        *out_stats = YoteiLiftStats::default();
+    }
+
+    let runtime = &*runtime;
+    let catalog_size: usize = {
+        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        disp.state
+            .agc
+            .shader_catalog
+            .iter()
+            .find(|s| s.code_ptr == guest_addr)
+            .map(|s| s.code_size as usize)
+            .unwrap_or(4096)
+    };
+    let max_len = catalog_size.clamp(64, 16384) & !3;
+    let mut readable_len = max_len;
+    while readable_len >= 64 && !ensure_guest_range_readable(guest_addr, readable_len) {
+        readable_len = (readable_len / 2) & !3;
+    }
+    if readable_len < 64 || !ensure_guest_range_readable(guest_addr, readable_len) {
+        return YoteiStatus::NotFound;
+    }
+
+    let opts = LiftOptions {
+        workgroup_size: [threads_x.max(1), threads_y.max(1), threads_z.max(1)],
+        compute_pgm_rsrc2,
+    };
+    let input = std::slice::from_raw_parts(guest_addr as usize as *const u8, readable_len);
+    match lift_rdna2_stage_with_options(ShaderStage::Compute, input, opts) {
+        Ok(lifted) => {
+            if !out_stats.is_null() {
+                *out_stats = YoteiLiftStats {
+                    total_instructions: lifted.stats.total_instructions,
+                    decoded_instructions: lifted.stats.decoded_instructions,
+                    unknown_opcodes: lifted.stats.unknown_opcodes,
+                    export_count: lifted.stats.export_count,
+                    ir_ops: lifted.stats.ir_ops,
+                    uses_push_constants: lifted.stats.uses_push_constants,
+                    uses_storage_image: lifted.stats.uses_storage_image,
+                    sampled_tex_slots: lifted.stats.sampled_tex_slots,
                     shader_key: lifted.shader_key,
                 };
             }

@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use crate::ir::{
     CmpOp, ExportTargetIr, InputSemantic, IrModule, IrOp, ShaderStage, ValueId, ValueType,
+    MAX_SAMPLED_TEXTURES,
 };
 use crate::{SPIRV_MAGIC, SPIRV_VERSION_1_6};
 
@@ -33,6 +34,7 @@ mod spv {
     pub const OP_TYPE_VECTOR: u16 = 23;
     pub const OP_TYPE_IMAGE: u16 = 25;
     pub const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
+    pub const OP_TYPE_ARRAY: u16 = 28;
     pub const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
     pub const OP_TYPE_STRUCT: u16 = 30;
     pub const OP_TYPE_POINTER: u16 = 32;
@@ -129,6 +131,8 @@ mod spv {
     pub const DEC_OFFSET: u32 = 35;
 
     pub const BUILTIN_POSITION: u32 = 0;
+    pub const BUILTIN_WORKGROUP_ID: u32 = 26;
+    pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
     pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
     pub const BUILTIN_VERTEX_INDEX: u32 = 42;
 
@@ -435,6 +439,8 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     // Nota: declaramos primero tipos puntero y constantes índice antes de OpVariable.
     let mut var_vertex_index: Option<u32> = None;
     let mut var_global_id: Option<u32> = None;
+    let mut var_local_id: Option<u32> = None;
+    let mut var_workgroup_id: Option<u32> = None;
     let mut frag_in_vars: HashMap<u8, u32> = HashMap::new();
     let mut var_push: Option<u32> = None;
     let mut ptr_push_f32_id: Option<u32> = None;
@@ -445,6 +451,7 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     let mut ssbo_u32_zero: Option<u32> = None;
     let mut var_sampled_image: Option<u32> = None;
     let mut ty_sampled_image_id: Option<u32> = None;
+    let mut ptr_sampled_image_elem_id: Option<u32> = None;
     let mut ty_vec2f32_id: Option<u32> = None;
     let mut var_storage_image: Option<u32> = None;
     let mut ty_storage_image_id: Option<u32> = None;
@@ -498,6 +505,8 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         }
     }
 
+    // Fase 17 (ABI v6): arreglo fijo de 8 combinedImageSamplers (`sampler2D[8]`) en
+    // `Set 0` binding 1 para separar multiples texturas `T#` de la SRT (p. ej. escena/UI vs blue-noise).
     if ir.uses_sampled_image {
         let vec2_id = e.alloc_id();
         push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2_id, e.ty_f32, 2]);
@@ -513,13 +522,29 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         push_inst(&mut e.types_consts_vars, spv::OP_TYPE_SAMPLED_IMAGE, &[si_ty, img_ty]);
         ty_sampled_image_id = Some(si_ty);
 
-        let ptr_si = e.alloc_id();
+        let arr_len_id = e.get_const_32(ValueType::U32, MAX_SAMPLED_TEXTURES as u32);
+        let arr_si_ty = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_ARRAY,
+            &[arr_si_ty, si_ty, arr_len_id],
+        );
+
+        let ptr_arr_si = e.alloc_id();
         push_inst(
             &mut e.types_consts_vars,
             spv::OP_TYPE_POINTER,
-            &[ptr_si, spv::STORAGE_UNIFORM_CONSTANT, si_ty],
+            &[ptr_arr_si, spv::STORAGE_UNIFORM_CONSTANT, arr_si_ty],
         );
-        let tv = e.declare_global_var(ptr_si, spv::STORAGE_UNIFORM_CONSTANT);
+        let ptr_si_elem = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_si_elem, spv::STORAGE_UNIFORM_CONSTANT, si_ty],
+        );
+        ptr_sampled_image_elem_id = Some(ptr_si_elem);
+
+        let tv = e.declare_global_var(ptr_arr_si, spv::STORAGE_UNIFORM_CONSTANT);
         push_inst(&mut e.annotations, spv::OP_DECORATE, &[tv, spv::DEC_DESCRIPTOR_SET, 0]);
         push_inst(&mut e.annotations, spv::OP_DECORATE, &[tv, spv::DEC_BINDING, 1]);
         var_sampled_image = Some(tv);
@@ -618,16 +643,40 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                 interface_vars.push(v);
             }
         }
-        ShaderStage::Compute if ir.uses_global_invocation_id => {
-            let ptr = e.ptr_in_vec3u32();
-            let v = e.declare_global_var(ptr, spv::STORAGE_INPUT);
-            push_inst(
-                &mut e.annotations,
-                spv::OP_DECORATE,
-                &[v, spv::DEC_BUILT_IN, spv::BUILTIN_GLOBAL_INVOCATION_ID],
-            );
-            var_global_id = Some(v);
-            interface_vars.push(v);
+        ShaderStage::Compute => {
+            if ir.uses_global_invocation_id {
+                let ptr = e.ptr_in_vec3u32();
+                let v = e.declare_global_var(ptr, spv::STORAGE_INPUT);
+                push_inst(
+                    &mut e.annotations,
+                    spv::OP_DECORATE,
+                    &[v, spv::DEC_BUILT_IN, spv::BUILTIN_GLOBAL_INVOCATION_ID],
+                );
+                var_global_id = Some(v);
+                interface_vars.push(v);
+            }
+            if ir.uses_local_invocation_id {
+                let ptr = e.ptr_in_vec3u32();
+                let v = e.declare_global_var(ptr, spv::STORAGE_INPUT);
+                push_inst(
+                    &mut e.annotations,
+                    spv::OP_DECORATE,
+                    &[v, spv::DEC_BUILT_IN, spv::BUILTIN_LOCAL_INVOCATION_ID],
+                );
+                var_local_id = Some(v);
+                interface_vars.push(v);
+            }
+            if ir.uses_workgroup_id {
+                let ptr = e.ptr_in_vec3u32();
+                let v = e.declare_global_var(ptr, spv::STORAGE_INPUT);
+                push_inst(
+                    &mut e.annotations,
+                    spv::OP_DECORATE,
+                    &[v, spv::DEC_BUILT_IN, spv::BUILTIN_WORKGROUP_ID],
+                );
+                var_workgroup_id = Some(v);
+                interface_vars.push(v);
+            }
         }
         _ => {}
     }
@@ -727,10 +776,12 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
             );
         }
         ShaderStage::Compute => {
+            // Fase 17: emitir el tamaño de workgroup real (acotado a limites Vulkan 1.3).
+            let [lx, ly, lz] = ir.workgroup_size;
             push_inst(
                 &mut e.exec_modes,
                 spv::OP_EXECUTION_MODE,
-                &[main_fn_id, spv::EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
+                &[main_fn_id, spv::EXEC_MODE_LOCAL_SIZE, lx.max(1), ly.max(1), lz.max(1)],
             );
         }
         ShaderStage::Vertex => {}
@@ -745,9 +796,11 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     );
     push_inst(&mut e.functions, spv::OP_LABEL, &[label_id]);
 
-    // Cargas únicas de variables compuestas de entrada (por ejemplo param0 o GlobalInvocationID).
+    // Cargas únicas de variables compuestas de entrada (param0, Global/Local/Workgroup IDs).
     let mut loaded_frag_vecs: HashMap<u8, u32> = HashMap::new();
     let mut loaded_gid_vec: Option<u32> = None;
+    let mut loaded_lid_vec: Option<u32> = None;
+    let mut loaded_wgid_vec: Option<u32> = None;
 
     for inst in &ir.insts {
         if spv_ids[inst.id.0 as usize] != 0 {
@@ -873,6 +926,38 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                         &[res_ty, res_id, vec_id, component as u32],
                     );
                 }
+                InputSemantic::LocalInvocationId { component } => {
+                    let vec_id = if let Some(v) = loaded_lid_vec {
+                        v
+                    } else {
+                        let var = var_local_id.ok_or("missing LocalInvocationId variable")?;
+                        let lid = e.alloc_id();
+                        push_inst(&mut e.functions, spv::OP_LOAD, &[e.ty_vec3u32, lid, var]);
+                        loaded_lid_vec = Some(lid);
+                        lid
+                    };
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_COMPOSITE_EXTRACT,
+                        &[res_ty, res_id, vec_id, component as u32],
+                    );
+                }
+                InputSemantic::WorkgroupId { component } => {
+                    let vec_id = if let Some(v) = loaded_wgid_vec {
+                        v
+                    } else {
+                        let var = var_workgroup_id.ok_or("missing WorkgroupId variable")?;
+                        let lid = e.alloc_id();
+                        push_inst(&mut e.functions, spv::OP_LOAD, &[e.ty_vec3u32, lid, var]);
+                        loaded_wgid_vec = Some(lid);
+                        lid
+                    };
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_COMPOSITE_EXTRACT,
+                        &[res_ty, res_id, vec_id, component as u32],
+                    );
+                }
                 InputSemantic::PushConstF32 { dword_index } => {
                     let pv = var_push.ok_or("missing PushConstant variable")?;
                     let ptr_f = ptr_push_f32_id.ok_or("missing PushConstant pointer type")?;
@@ -970,14 +1055,26 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                     &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_LOG2, id_of(a)],
                 );
             }
-            IrOp::SampleTex2DComp { u, v, comp } => {
-                let (Some(tv), Some(si_ty), Some(vec2_ty)) =
-                    (var_sampled_image, ty_sampled_image_id, ty_vec2f32_id)
+            IrOp::SampleTex2DComp { slot, u, v, comp } => {
+                let (Some(tv), Some(si_ty), Some(ptr_si_elem), Some(vec2_ty)) = (
+                    var_sampled_image,
+                    ty_sampled_image_id,
+                    ptr_sampled_image_elem_id,
+                    ty_vec2f32_id,
+                )
                 else {
                     return Err("missing sampled image declaration");
                 };
+                // Fase 17: indexar el slot `0..7` dentro del arreglo `sampler2D[8]` en binding 1.
+                let slot_idx_id = e.get_const_32(ValueType::U32, (slot as usize).min(MAX_SAMPLED_TEXTURES - 1) as u32);
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_si_elem, elem_ptr, tv, slot_idx_id],
+                );
                 let si_val = e.alloc_id();
-                push_inst(&mut e.functions, spv::OP_LOAD, &[si_ty, si_val, tv]);
+                push_inst(&mut e.functions, spv::OP_LOAD, &[si_ty, si_val, elem_ptr]);
                 let uv_id = e.alloc_id();
                 push_inst(
                     &mut e.functions,

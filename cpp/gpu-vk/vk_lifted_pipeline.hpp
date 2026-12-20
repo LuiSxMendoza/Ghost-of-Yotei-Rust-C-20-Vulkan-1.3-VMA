@@ -70,15 +70,21 @@ public:
         std::uint64_t ps_addr,
         bool blend_enable = false,
         std::uint8_t cull_mode = 0,
-        std::uint32_t primitive_type = 4);
+        std::uint32_t primitive_type = 4,
+        std::uint8_t* out_sampled_tex_slots = nullptr);
 
-    /// Fase 14/16: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
-    /// SPIR-V 1.6 via FFI y compila/cachea su `VkPipeline` de computo.
+    /// Fase 14/16/17: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
+    /// SPIR-V 1.6 via FFI inyectando el `LocalSize` real (`threads_x/y/z`) y `COMPUTE_PGM_RSRC2`.
     /// Si `out_writes_uav != nullptr`, informa si el shader emite `OpImageWrite` (`storageImage`).
     VkPipeline get_or_compile_guest_compute(
         YoteiRuntime* runtime,
         std::uint64_t cs_addr,
-        bool* out_writes_uav = nullptr);
+        std::uint32_t threads_x = 1,
+        std::uint32_t threads_y = 1,
+        std::uint32_t threads_z = 1,
+        std::uint32_t compute_pgm_rsrc2 = 0,
+        bool* out_writes_uav = nullptr,
+        std::uint8_t* out_sampled_tex_slots = nullptr);
 
     /// Fase 14: asigna la `VkPipelineCache` persistente principal para la compilacion
     /// bajo demanda de shaders RDNA2 invitados (evita usar handles temporales de workers).
@@ -147,13 +153,38 @@ private:
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
     VkPipeline compute_pipeline_ = VK_NULL_HANDLE;
+    struct CsKey {
+        std::uint64_t cs_addr = 0;
+        std::uint32_t wg_x = 1;
+        std::uint32_t wg_y = 1;
+        std::uint32_t wg_z = 1;
+        std::uint32_t rsrc2 = 0;
+        bool operator==(const CsKey& o) const noexcept {
+            return cs_addr == o.cs_addr && wg_x == o.wg_x && wg_y == o.wg_y &&
+                   wg_z == o.wg_z && rsrc2 == o.rsrc2;
+        }
+    };
+    struct CsKeyHash {
+        std::size_t operator()(const CsKey& k) const noexcept {
+            std::uint64_t h = k.cs_addr;
+            h ^= (static_cast<std::uint64_t>(k.wg_x) * 0x9E3779B97F4A7C15ULL);
+            h ^= (static_cast<std::uint64_t>(k.wg_y) << 17) ^ (static_cast<std::uint64_t>(k.wg_z) << 29);
+            h ^= (static_cast<std::uint64_t>(k.rsrc2) * 0xBF58476D1CE4E5B9ULL);
+            return static_cast<std::size_t>(h);
+        }
+    };
+    struct CachedGfxEntry {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        std::uint8_t sampled_tex_slots = 0;
+    };
     struct CachedCsEntry {
         VkPipeline pipeline = VK_NULL_HANDLE;
         bool writes_storage_image = false;
+        std::uint8_t sampled_tex_slots = 0;
     };
 
-    std::unordered_map<GfxKey, VkPipeline, GfxKeyHash> guest_gfx_cache_;
-    std::unordered_map<std::uint64_t, CachedCsEntry> guest_cs_cache_;
+    std::unordered_map<GfxKey, CachedGfxEntry, GfxKeyHash> guest_gfx_cache_;
+    std::unordered_map<CsKey, CachedCsEntry, CsKeyHash> guest_cs_cache_;
     std::uint64_t guest_gfx_compiled_ = 0;
     std::uint64_t guest_cs_compiled_ = 0;
     std::uint64_t guest_cache_hits_ = 0;
