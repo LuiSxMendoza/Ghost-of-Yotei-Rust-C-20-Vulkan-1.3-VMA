@@ -2,6 +2,25 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.16] - 2026-12-20
+
+Decimosexto corte: **constantes `SMEM`/SRT completas en `Set 0` binding 2 (`4 KiB`) + SSBO `V#` de `64 KiB` (`LIFTER_ABI_VERSION=4`)**, **eliminación de `117` errores SPIR-V y salto de `guest_pipes` de `1/4` a `22/95`**, **acumulación `LOAD_OP_LOAD` en `Cb0Surface` + retiro diferido `RetiredCb0Surface` sin `DEVICE_LOST`**, **colas cronológicas PM4 de `256` draws/dispatches (`12.364` draws y `70.436` dispatches invitados en 120 s Release)**, **audio ATRAC9/WASAPI sin regresiones (`drops=0`, `peak=0.533`, `at9_sf_ok=4.085`)** y **`73/73` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
+
+### Shader Lifter RDNA2 -> SPIR-V 1.6 (`rust/shader-lifter/`, `LIFTER_ABI_VERSION=4`)
+
+- Añadido soporte de `IrOp::LoadSmemU32` sobre `Set 0` binding 2 (SSBO `NonWritable` de `4 KiB` = `1.024` dwords, máscara `0x3FF`) para constantes `SMEM`/SRT mayores a 16 B, ampliado `V#` SSBO (binding 0) a `64 KiB` (`16.384` dwords, cabecera de 64 B), añadidos `MimgOp::SampleExt(33..=63)`, `SmemOp::BufferLoadDwordx2/x8/x16` y reconocimiento de `Vop3p`/`Ds`/`Flat`/`Mtbuf` (`118.804/118.804` instrucciones decodificadas, `unknown=0`).
+- Preservado `VertexIndex` sin escalar en `vaddr` de Vertex Shaders para múltiples `MUBUF` consecutivos, garantizada interfaz `Output Location 0..=3` en VS y salida single-RT `Color(0)` en PS, eliminando `117` errores de validación Vulkan 1.3 (`VUID-RuntimeSpirv-OpEntryPoint-08743` y MRT1+) (`BLK-038`).
+
+### PM4, FFI y GPU Surface Cache `CB0` (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/`, `cpp/main.cpp`)
+
+- Captura acotada de `primary_srt_ptr` (32 dwords bajo lock) con lectura `SMEM`/SRT hasta `4 KiB` fuera de `Mutex<HleDispatcher>` (`copy_stage_smem_constants`), prioridad `pick_best_tsharp` a texturas 2D `>= 16x16` filtrando la textura auxiliar `1x1` (`0x50091c0800`), decodificación de `REG_CB_BLEND0_CONTROL` (`0xA1E0`), `REG_PA_SU_SC_MODE_CNTL` (`0xA205`) y `pending_cb0_clear_addr`, y colas cronológicas de `256` draws y `256` dispatches (`draw_seq`/`dispatch_seq`).
+- Caché de pipelines por estado PM4 en `VkLiftedPipeline`, `48` slots por frame (`16` dispatches + `32` draws), acumulación en `Cb0Surface` con `VK_ATTACHMENT_LOAD_OP_LOAD`/`STORE_OP_STORE`, retiro diferido `RetiredCb0Surface` (resuelto `DEVICE_LOST`), fijación de `last_cb0_rendered_va_` sin parpadeo, encadenamiento GPU-to-GPU `cb0_surface_cache_ -> rdna2_tex_image_` y captura `phase15_cb0_capture.png` (`BLK-039`, `BLK-040`).
+
+### Bloqueos superados, documentación y verificación (`docs/phase15_smem_srt_cb0_accumulation_and_menu_ui_report.md`)
+
+- **Bloqueos superados:** `BLK-038`, `BLK-039` y `BLK-040` en `BLOQUEOS_SUPERADOS.md`.
+- **Verificación:** `73/73` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`13.649` frames Vulkan, `cb0_blits=10.642`, `pm4_draws_vk=12.364 [guest=12.364]`, `pm4_dispatches_vk=70.436 [guest=70.436]`, `guest_pipes=22/95 hits=82.683`, `pm4_desc_binds=82.800`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.085`, `WASAPI drops=0`).
+
 ## [pre-v0.15] - 2026-12-19
 
 Decimoquinto corte: **audio ATRAC9 real, limpio y continuo en WASAPI (`drops=0`, `peak=0.533`, `AudioOut2 nonzero=3.067`)**, **lifting RDNA2 -> SPIR-V 1.6 validado formalmente con `spirv-val.exe` sobre los shaders reales `VS=0x8000416a00` y `PS=0x80003f9b00`**, **caché de pipelines invitados (`VkLiftedPipeline`) y GPU Surface Cache `CB0` (`Cb0Surface`, `cb0_blits=14.109`, `pm4_draws_vk=533 [guest=533]`, `validation_msgs=0`)** y **`70/70` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks).
