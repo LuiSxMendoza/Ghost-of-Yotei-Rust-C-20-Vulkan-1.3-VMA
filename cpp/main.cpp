@@ -561,7 +561,7 @@ int main(int argc, char** argv) {
             enum : std::uint32_t {
                 kTSharpW = 256,
                 kTSharpH = 256,
-                kMaxBatchDispatches = 16,
+                kMaxBatchDispatches = 32,
                 kMaxBatchDraws = 32,
                 kMaxBatchTex = 2,
                 kMaxVSharpPayload = 8192,
@@ -776,8 +776,21 @@ int main(int argc, char** argv) {
                         cmd_item.groups_x = ev.groups_x;
                         cmd_item.groups_y = ev.groups_y;
                         cmd_item.groups_z = ev.groups_z;
+                        cmd_item.threads_x = ev.threads_x;
+                        cmd_item.threads_y = ev.threads_y;
+                        cmd_item.threads_z = ev.threads_z;
+                        bool cs_writes_uav = false;
                         if (st->overlay != nullptr && ev.cs_pgm != 0) {
-                            cmd_item.pipeline = st->overlay->get_or_compile_guest_compute(rt, ev.cs_pgm);
+                            cmd_item.pipeline = st->overlay->get_or_compile_guest_compute(rt, ev.cs_pgm, &cs_writes_uav);
+                        }
+                        // Fase 16: enlazar superficie UAV 2D (>= 16x16) en Set 0 binding 3 (storageImage)
+                        // unicamente cuando el Compute Shader realmente emite `OpImageWrite`, evitando
+                        // secuestrar texturas de solo lectura pobladas en RAM (p. ej. 0x9000020000).
+                        if (cs_writes_uav && ev.primary_tsharp_addr >= 0x10000ULL &&
+                            ev.primary_tsharp_width >= 16u && ev.primary_tsharp_height >= 16u) {
+                            cmd_item.uav_addr = ev.primary_tsharp_addr;
+                            cmd_item.uav_width = ev.primary_tsharp_width;
+                            cmd_item.uav_height = ev.primary_tsharp_height;
                         }
                         std::size_t vlen = 0;
                         if (ev.primary_vsharp_addr >= 0x10000ULL && ev.primary_vsharp_size > 0) {
@@ -1109,14 +1122,18 @@ int main(int argc, char** argv) {
                   << ", pm4_dispatches_vk=" << swapchain.pm4_dispatches_executed()
                   << " [guest=" << swapchain.pm4_guest_dispatches_executed() << "]"
                   << ", guest_pipes=" << lifted_pipeline.guest_gfx_pipelines_compiled()
-                  << "/" << lifted_pipeline.guest_cs_pipelines_compiled()
+                  << "/" << lifted_pipeline.guest_gfx_cache_entries()
+                  << "+cs=" << lifted_pipeline.guest_cs_pipelines_compiled()
+                  << "/" << lifted_pipeline.guest_cs_cache_entries()
                   << " hits=" << lifted_pipeline.guest_pipeline_cache_hits()
                   << ", pm4_desc_binds=" << swapchain.pm4_descriptor_binds()
+                  << ", uav_writes=" << swapchain.pm4_uav_writes()
+                  << ", chain_hits=" << swapchain.pm4_surface_chain_hits()
                   << ", tsharp_uploads=" << swapchain.pm4_tsharp_uploads()
                   << ", tsharp_cache_hits=" << swapchain.pm4_tsharp_cache_hits() << ")"
                   << " | validation_msgs=" << vk.validation_message_count() << "\n";
         if (!boot_window_smoke_mode && swapchain.cb0_surfaces_cached() > 0) {
-            const std::filesystem::path cap_path = cache_dir / "phase15_cb0_capture.png";
+            const std::filesystem::path cap_path = cache_dir / "phase16_cb0_capture.png";
             std::uint64_t nz_px = 0;
             std::uint64_t tot_px = 0;
             yotei::gpu::Cb0CaptureMetrics cm{};

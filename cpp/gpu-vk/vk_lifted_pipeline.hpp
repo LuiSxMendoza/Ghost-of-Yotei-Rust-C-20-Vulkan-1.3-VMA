@@ -72,11 +72,13 @@ public:
         std::uint8_t cull_mode = 0,
         std::uint32_t primitive_type = 4);
 
-    /// Fase 14: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
+    /// Fase 14/16: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
     /// SPIR-V 1.6 via FFI y compila/cachea su `VkPipeline` de computo.
+    /// Si `out_writes_uav != nullptr`, informa si el shader emite `OpImageWrite` (`storageImage`).
     VkPipeline get_or_compile_guest_compute(
         YoteiRuntime* runtime,
-        std::uint64_t cs_addr);
+        std::uint64_t cs_addr,
+        bool* out_writes_uav = nullptr);
 
     /// Fase 14: asigna la `VkPipelineCache` persistente principal para la compilacion
     /// bajo demanda de shaders RDNA2 invitados (evita usar handles temporales de workers).
@@ -95,8 +97,9 @@ public:
     [[nodiscard]] VkPipelineLayout layout() const noexcept { return layout_; }
     [[nodiscard]] VkPipeline compute_handle() const noexcept { return compute_pipeline_; }
     [[nodiscard]] VkPipelineLayout compute_layout() const noexcept { return compute_layout_; }
-    /// Fase 12/15: layout de descriptor set 0 para recursos RDNA2:
-    /// binding 0 = V# SSBO (64 KiB), binding 1 = T#+S# sampler, binding 2 = SMEM/SRT SSBO (4 KiB).
+    /// Fase 12/15/16: layout de descriptor set 0 para recursos RDNA2:
+    /// binding 0 = V# SSBO RW (64 KiB), binding 1 = T#+S# sampler,
+    /// binding 2 = SMEM/SRT SSBO (4 KiB), binding 3 = UAV storageImage RGBA8 (Compute).
     [[nodiscard]] VkDescriptorSetLayout descriptor_set_layout() const noexcept { return descriptor_set_layout_; }
     [[nodiscard]] const YoteiLiftStats& vs_stats() const noexcept { return vs_stats_; }
     [[nodiscard]] const YoteiLiftStats& fs_stats() const noexcept { return fs_stats_; }
@@ -106,6 +109,8 @@ public:
     [[nodiscard]] std::size_t cs_spirv_words() const noexcept { return cs_spirv_words_; }
     [[nodiscard]] std::uint64_t guest_gfx_pipelines_compiled() const noexcept { return guest_gfx_compiled_; }
     [[nodiscard]] std::uint64_t guest_cs_pipelines_compiled() const noexcept { return guest_cs_compiled_; }
+    [[nodiscard]] std::uint64_t guest_gfx_cache_entries() const noexcept { return static_cast<std::uint64_t>(guest_gfx_cache_.size()); }
+    [[nodiscard]] std::uint64_t guest_cs_cache_entries() const noexcept { return static_cast<std::uint64_t>(guest_cs_cache_.size()); }
     [[nodiscard]] std::uint64_t guest_pipeline_cache_hits() const noexcept { return guest_cache_hits_; }
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
@@ -142,8 +147,13 @@ private:
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
     VkPipeline compute_pipeline_ = VK_NULL_HANDLE;
+    struct CachedCsEntry {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        bool writes_storage_image = false;
+    };
+
     std::unordered_map<GfxKey, VkPipeline, GfxKeyHash> guest_gfx_cache_;
-    std::unordered_map<std::uint64_t, VkPipeline> guest_cs_cache_;
+    std::unordered_map<std::uint64_t, CachedCsEntry> guest_cs_cache_;
     std::uint64_t guest_gfx_compiled_ = 0;
     std::uint64_t guest_cs_compiled_ = 0;
     std::uint64_t guest_cache_hits_ = 0;

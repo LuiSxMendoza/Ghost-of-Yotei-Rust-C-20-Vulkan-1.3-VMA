@@ -400,4 +400,58 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn fase16_compute_uav_storage_image_and_rw_ssbo_validate() {
+        assert!(LIFTER_ABI_VERSION >= 5);
+
+        // 1) Compute Shader con MIMG Store (image_store, raw_op=8, dmask=0xF) + MUBUF StoreDwordx4
+        //    (raw_op=30, off=16) para validar Set 0 binding 3 (storageImage) y binding 0 (SSBO RW).
+        let cs_words: [u32; 5] = [
+            0xF020_0F00, // image_store v[4:7], v[0:1], s[4:11] dmask:0xf
+            0x0001_0400,
+            0xE078_0010, // buffer_store_dwordx4 v[4:7], v0, s[4:7], 0 offset:16
+            0x0001_0400,
+            0xBF81_0000, // s_endpgm
+        ];
+        let cs_bytes: Vec<u8> = cs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cs_dec = decode_rdna2(&cs_bytes);
+        assert_eq!(cs_dec.stats.unknown_opcodes, 0);
+        let cs_ir = ir::lower_decoded_to_ir(ShaderStage::Compute, &cs_dec).expect("lower CS UAV");
+        assert!(cs_ir.uses_storage_image, "debe activar storageImage en Set 0 binding 3");
+        assert!(cs_ir.uses_ssbo, "debe activar SSBO en Set 0 binding 0");
+        assert!(cs_ir.writes_ssbo, "debe marcar escritura RW en SSBO");
+        let cs_spv = spirv_emit::emit_spirv_from_ir(&cs_ir).expect("emit CS UAV spv");
+        assert_valid_spirv_header(&cs_spv);
+
+        // 2) En Fragment Shader, MIMG Store y MUBUF Store no deben emitir escrituras UAV.
+        let fs_ir = ir::lower_decoded_to_ir(ShaderStage::Fragment, &cs_dec).expect("lower FS");
+        assert!(!fs_ir.uses_storage_image);
+        assert!(!fs_ir.writes_ssbo);
+        let fs_spv = spirv_emit::emit_spirv_from_ir(&fs_ir).expect("emit FS spv");
+        assert_valid_spirv_header(&fs_spv);
+
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                let tmp_dir = std::env::temp_dir();
+                for (tag, words) in [("p16_cs_uav", &cs_spv), ("p16_fs_guard", &fs_spv)] {
+                    let spv_path = tmp_dir.join(format!("yotei_{tag}.spv"));
+                    let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    std::fs::write(&spv_path, &raw).expect("write temp spv");
+                    let out = std::process::Command::new(&val_path)
+                        .args(["--target-env", "vulkan1.3"])
+                        .arg(&spv_path)
+                        .output()
+                        .expect("run spirv-val");
+                    let _ = std::fs::remove_file(&spv_path);
+                    assert!(
+                        out.status.success(),
+                        "spirv-val fallo para {tag}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+        }
+    }
 }

@@ -832,6 +832,10 @@ pub struct Pm4DispatchEvent {
     pub groups_x: u32,
     pub groups_y: u32,
     pub groups_z: u32,
+    /// Fase 16: dimensiones de workgroup (`COMPUTE_NUM_THREAD_X/Y/Z`, SH `0x2E07..0x2E09`).
+    pub threads_x: u32,
+    pub threads_y: u32,
+    pub threads_z: u32,
     pub cs_pgm: u64,
     pub matched_cs_shader: bool,
     /// Fase 15: puntero SRT/SMEM 64-bit del Compute Shader.
@@ -1085,6 +1089,30 @@ impl Pm4QueueState {
             self.read_user_data(REG_COMPUTE_USER_DATA_ALT_0)
         }
     }
+
+    /// Fase 16: lee el tamano real del workgroup (`COMPUTE_NUM_THREAD_X/Y/Z`, registros SH
+    /// `0x2E07..0x2E09` en RDNA2/GFX10.3; los bits `[15:0]` indican hilos por dimension).
+    pub fn compute_num_threads(&self) -> (u32, u32, u32) {
+        let tx = self
+            .sh_regs
+            .get(&REG_COMPUTE_NUM_THREAD_X)
+            .copied()
+            .map(|v| v & 0xFFFF)
+            .unwrap_or(0);
+        let ty = self
+            .sh_regs
+            .get(&REG_COMPUTE_NUM_THREAD_Y)
+            .copied()
+            .map(|v| v & 0xFFFF)
+            .unwrap_or(0);
+        let tz = self
+            .sh_regs
+            .get(&REG_COMPUTE_NUM_THREAD_Z)
+            .copied()
+            .map(|v| v & 0xFFFF)
+            .unwrap_or(0);
+        (tx.max(1), ty.max(1), tz.max(1))
+    }
 }
 
 /// Resultado resumido de procesar un command buffer individual (`SubmitDcb` / `SubmitAcb`).
@@ -1168,6 +1196,9 @@ pub struct Pm4Tracker {
     pub last_ps_srt_ptr: u64,
     pub last_cs_srt_ptr: u64,
     pub pending_cb0_clear_addr: u64,
+    /// Fase 16: direcciones VRAM de superficies escritas por GPU (CB0 o UAV de Compute)
+    /// para priorizar el encadenamiento GPU-to-GPU sobre texturas vacias en RAM.
+    pub gpu_written_surfaces: HashSet<u64>,
 }
 
 impl Pm4Tracker {
@@ -1799,14 +1830,28 @@ impl Pm4Tracker {
             .srt_ptrs_followed
             .saturating_add(ps_res.srt_ptrs_followed)
             .saturating_add(gs_res.srt_ptrs_followed);
-        // Fase 15: priorizar la textura 2D real de mayor resolucion (>= 16x16) dentro de la SRT
-        // para evitar que texturas auxiliares 1x1 (p. ej. 0x50091c0800) desplacen al render target
-        // o atlas de UI real.
+        // Fase 15/16: priorizar texturas 2D reales (>= 16x16) dentro de la SRT siguiendo este orden:
+        // 1) Superficie ya escrita en GPU (`gpu_written_surfaces`: CB0 o UAV de Compute) para encadenar GPU->GPU.
+        // 2) Textura con pixeles no nulos en RAM invitada (p. ej. atlas UI / LUTs como `0x9000020000`).
+        // 3) Mayor resolucion >= 16x16 como respaldo.
+        let gpu_written = &self.gpu_written_surfaces;
+        let tsharp_ram_nonzero = |addr: u64| -> bool {
+            if addr < 0x10000 || !ensure_guest_range_readable(addr, 256) {
+                return false;
+            }
+            let sl = unsafe { std::slice::from_raw_parts(addr as usize as *const u8, 256) };
+            sl.iter().any(|&b| b != 0)
+        };
         let pick_best_tsharp = |imgs: &[Rdna2ImageDesc]| -> Option<Rdna2ImageDesc> {
             imgs.iter()
                 .copied()
                 .filter(|t| t.width >= 16 && t.height >= 16)
-                .max_by_key(|t| u64::from(t.width) * u64::from(t.height))
+                .max_by_key(|t| {
+                    let in_gpu = u8::from(gpu_written.contains(&t.base_addr));
+                    let in_ram = u8::from(in_gpu == 0 && tsharp_ram_nonzero(t.base_addr));
+                    let area = u64::from(t.width) * u64::from(t.height);
+                    (in_gpu, in_ram, area)
+                })
                 .or_else(|| imgs.first().copied())
         };
         let primary_tsharp = pick_best_tsharp(&ps_res.images)
@@ -1862,6 +1907,9 @@ impl Pm4Tracker {
         }
         if cb0_base != 0 {
             self.last_cb0_base = cb0_base;
+            if self.gpu_written_surfaces.len() < 256 {
+                self.gpu_written_surfaces.insert(cb0_base);
+            }
         }
         if cb0_w > 0 && cb0_h > 0 {
             self.last_cb0_width = cb0_w;
@@ -1933,17 +1981,43 @@ impl Pm4Tracker {
         } else {
             (0, 0, 0)
         };
-        let (cs_pgm, cs_ud) = if is_async_compute {
-            (self.acb_state.cs_pgm(), self.acb_state.user_data_cs())
+        let (cs_pgm, cs_ud, (threads_x, threads_y, threads_z)) = if is_async_compute {
+            (
+                self.acb_state.cs_pgm(),
+                self.acb_state.user_data_cs(),
+                self.acb_state.compute_num_threads(),
+            )
         } else {
-            (self.dcb_state.cs_pgm(), self.dcb_state.user_data_cs())
+            (
+                self.dcb_state.cs_pgm(),
+                self.dcb_state.user_data_cs(),
+                self.dcb_state.compute_num_threads(),
+            )
         };
         let cs_res = decode_user_data_resources(&cs_ud);
         let vsharp_count = cs_res.buffers.len() as u32;
         let tsharp_count = cs_res.images.len() as u32;
         let ssharp_count = cs_res.samplers.len() as u32;
         let srt_ptrs_followed = cs_res.srt_ptrs_followed;
-        let primary_tsharp = cs_res.images.first().copied();
+        // Fase 16: priorizar la textura UAV/T# 2D (>= 16x16) que NO este poblada en RAM CPU,
+        // ya que las texturas pobladas en RAM (p. ej. LUTs/atlas como 0x9000020000) son entradas
+        // de solo lectura y no deben secuestrarse como destinos UAV vacios en el GPU Surface Cache.
+        let primary_tsharp = cs_res
+            .images
+            .iter()
+            .copied()
+            .filter(|t| {
+                t.width >= 16
+                    && t.height >= 16
+                    && !(t.base_addr >= 0x10000
+                        && ensure_guest_range_readable(t.base_addr, 256)
+                        && unsafe {
+                            std::slice::from_raw_parts(t.base_addr as usize as *const u8, 256)
+                        }
+                        .iter()
+                        .any(|&b| b != 0))
+            })
+            .max_by_key(|t| u64::from(t.width) * u64::from(t.height));
         let primary_vsharp = cs_res.buffers.first().copied();
         let primary_ssharp = cs_res.samplers.first().copied();
 
@@ -1967,6 +2041,21 @@ impl Pm4Tracker {
         }
         if let Some(t) = primary_tsharp {
             self.last_tsharp = Some(t);
+            // Fase 16: no marcar como superficie UAV escrita por GPU las texturas que ya
+            // contienen datos poblados en RAM CPU (p. ej. atlas/LUTs como 0x9000020000),
+            // para evitar que un compute de solo lectura secuestre su carga desde RAM.
+            let ram_populated = t.base_addr >= 0x10000
+                && ensure_guest_range_readable(t.base_addr, 256)
+                && unsafe { std::slice::from_raw_parts(t.base_addr as usize as *const u8, 256) }
+                    .iter()
+                    .any(|&b| b != 0);
+            if !ram_populated
+                && t.width >= 16
+                && t.height >= 16
+                && self.gpu_written_surfaces.len() < 256
+            {
+                self.gpu_written_surfaces.insert(t.base_addr);
+            }
         }
         if let Some(v) = primary_vsharp {
             self.last_vsharp = Some(v);
@@ -1996,6 +2085,9 @@ impl Pm4Tracker {
             groups_x: gx,
             groups_y: gy,
             groups_z: gz,
+            threads_x,
+            threads_y,
+            threads_z,
             cs_pgm,
             matched_cs_shader: matched_cs,
             cs_srt_ptr,
@@ -2654,5 +2746,39 @@ mod tests {
         let fb_copied = copy_stage_smem_constants(0, &ud, &mut dst_fb);
         assert_eq!(fb_copied, 64);
         assert_eq!(u32::from_le_bytes(dst_fb[8..12].try_into().unwrap()), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn fase16_dispatch_captures_compute_num_threads() {
+        let mut tracker = Pm4Tracker::default();
+        let cs_addr: u64 = 0x0000_0008_0003_EA400;
+        let dcb = vec![
+            // SET_SH_REG: COMPUTE_PGM_LO/HI
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_COMPUTE_PGM_LO - PM4_SH_REG_BASE,
+            (cs_addr >> 8) as u32,
+            (cs_addr >> 40) as u32,
+            // SET_SH_REG: COMPUTE_NUM_THREAD_X/Y/Z (32, 2, 1)
+            pm4_type3(IT_SET_SH_REG, 4),
+            REG_COMPUTE_NUM_THREAD_X - PM4_SH_REG_BASE,
+            32,
+            2,
+            1,
+            // DISPATCH_DIRECT (15, 1, 1)
+            pm4_type3(IT_DISPATCH_DIRECT, 4),
+            15,
+            1,
+            1,
+            0,
+        ];
+        let summary = tracker.process_words(&dcb, false, 99, &|addr| addr == cs_addr);
+        assert_eq!(summary.dispatches_in_submit, 1);
+        assert_eq!(tracker.recent_dispatches.len(), 1);
+        let ev = tracker.recent_dispatches[0];
+        assert_eq!(ev.groups_x, 15);
+        assert_eq!(ev.groups_y, 1);
+        assert_eq!(ev.groups_z, 1);
+        assert_eq!((ev.threads_x, ev.threads_y, ev.threads_z), (32, 2, 1));
+        assert!(ev.matched_cs_shader);
     }
 }

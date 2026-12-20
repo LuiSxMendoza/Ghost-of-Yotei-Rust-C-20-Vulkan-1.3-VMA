@@ -63,11 +63,12 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
         last_error_ = "VkDevice nulo al crear VkDescriptorSetLayout";
         return false;
     }
-    // Fase 12/15: Set 0 estandar para recursos RDNA2 decodificados desde SPI_SHADER_USER_DATA_*:
-    // - binding 0: Storage Buffer (V# — hasta 64 KiB de vertices/buffers)
+    // Fase 12/15/16: Set 0 estandar para recursos RDNA2 decodificados desde SPI_SHADER_USER_DATA_*:
+    // - binding 0: Storage Buffer RW (V# — hasta 64 KiB de vertices/buffers + MUBUF store UAV)
     // - binding 1: Combined Image Sampler (T# 8 dwords + S# 4 dwords RDNA2)
     // - binding 2: Storage Buffer (SMEM/SRT — hasta 4 KiB de constantes escalares s_load_dword*)
-    std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
+    // - binding 3: Storage Image UAV (MIMG store / OpImageWrite en Compute Shaders)
+    std::array<VkDescriptorSetLayoutBinding, 4> bindings{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[0].descriptorCount = 1;
@@ -84,6 +85,11 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
     bindings[2].descriptorCount = 1;
     bindings[2].stageFlags =
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+
+    bindings[3].binding = 3;
+    bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[3].descriptorCount = 1;
+    bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
     VkDescriptorSetLayoutCreateInfo dsl_ci{};
     dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -414,10 +420,13 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         return VK_NULL_HANDLE;
     }
 
-    auto lift_guest_mod = [&](std::uint64_t addr, YoteiShaderStage stage) -> VkShaderModule {
+    auto lift_guest_mod = [&](std::uint64_t addr, YoteiShaderStage stage, YoteiLiftStats* out_stats) -> VkShaderModule {
         YoteiSpirvBlob blob{};
         YoteiLiftStats st_info{};
         const YoteiStatus st = yotei_runtime_lift_guest_shader(runtime, addr, stage, &blob, &st_info);
+        if (out_stats != nullptr) {
+            *out_stats = st_info;
+        }
         if (st != YoteiStatus::Ok || blob.words == nullptr || blob.word_count <= 5) {
             yotei_free_spirv_blob(&blob);
             return VK_NULL_HANDLE;
@@ -432,8 +441,10 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         return (r == VK_SUCCESS) ? mod : VK_NULL_HANDLE;
     };
 
-    VkShaderModule vs_mod = lift_guest_mod(vs_addr, YoteiShaderStage::Vertex);
-    VkShaderModule fs_mod = (vs_mod != VK_NULL_HANDLE) ? lift_guest_mod(ps_addr, YoteiShaderStage::Fragment) : VK_NULL_HANDLE;
+    YoteiLiftStats vs_st{};
+    YoteiLiftStats fs_st{};
+    VkShaderModule vs_mod = lift_guest_mod(vs_addr, YoteiShaderStage::Vertex, &vs_st);
+    VkShaderModule fs_mod = (vs_mod != VK_NULL_HANDLE) ? lift_guest_mod(ps_addr, YoteiShaderStage::Fragment, &fs_st) : VK_NULL_HANDLE;
     if (vs_mod == VK_NULL_HANDLE || fs_mod == VK_NULL_HANDLE) {
         if (fs_mod != VK_NULL_HANDLE) {
             vkDestroyShaderModule(device_, fs_mod, nullptr);
@@ -489,9 +500,13 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     blend_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     blend_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     blend_att.alphaBlendOp = VK_BLEND_OP_ADD;
-    blend_att.colorWriteMask =
-        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    // Fase 16: si el Pixel Shader invitado no emite ninguna exportacion de color (`exp mrt*`,
+    // p. ej. pases de solo profundidad/HiZ o auxiliares), desactivar la mascara de escritura de
+    // color para evitar sobrescribir CB0 con negro solido (0,0,0,1).
+    blend_att.colorWriteMask = (fs_st.export_count > 0u)
+        ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)
+        : 0u;
 
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -542,14 +557,21 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
 
 VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     YoteiRuntime* runtime,
-    std::uint64_t cs_addr) {
+    std::uint64_t cs_addr,
+    bool* out_writes_uav) {
+    if (out_writes_uav != nullptr) {
+        *out_writes_uav = false;
+    }
     if (runtime == nullptr || device_ == VK_NULL_HANDLE || compute_layout_ == VK_NULL_HANDLE ||
         cs_addr < 0x10000ULL) {
         return VK_NULL_HANDLE;
     }
     if (const auto it = guest_cs_cache_.find(cs_addr); it != guest_cs_cache_.end()) {
         ++guest_cache_hits_;
-        return it->second;
+        if (out_writes_uav != nullptr) {
+            *out_writes_uav = it->second.writes_storage_image;
+        }
+        return it->second.pipeline;
     }
     if (guest_cs_cache_.size() >= 128u) {
         return VK_NULL_HANDLE;
@@ -561,7 +583,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         runtime, cs_addr, YoteiShaderStage::Compute, &blob, &st_info);
     if (st != YoteiStatus::Ok || blob.words == nullptr || blob.word_count <= 5) {
         yotei_free_spirv_blob(&blob);
-        guest_cs_cache_.emplace(cs_addr, VK_NULL_HANDLE);
+        guest_cs_cache_.emplace(cs_addr, CachedCsEntry{VK_NULL_HANDLE, false});
         return VK_NULL_HANDLE;
     }
 
@@ -573,7 +595,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     const VkResult mr = vkCreateShaderModule(device_, &sm_ci, nullptr, &cs_mod);
     yotei_free_spirv_blob(&blob);
     if (mr != VK_SUCCESS || cs_mod == VK_NULL_HANDLE) {
-        guest_cs_cache_.emplace(cs_addr, VK_NULL_HANDLE);
+        guest_cs_cache_.emplace(cs_addr, CachedCsEntry{VK_NULL_HANDLE, false});
         return VK_NULL_HANDLE;
     }
 
@@ -593,7 +615,11 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     } else {
         ++guest_cs_compiled_;
     }
-    guest_cs_cache_.emplace(cs_addr, compiled);
+    const bool writes_uav = (compiled != VK_NULL_HANDLE) && st_info.uses_storage_image;
+    guest_cs_cache_.emplace(cs_addr, CachedCsEntry{compiled, writes_uav});
+    if (out_writes_uav != nullptr) {
+        *out_writes_uav = writes_uav;
+    }
     return compiled;
 }
 
@@ -604,9 +630,9 @@ void VkLiftedPipeline::shutdown() noexcept {
                 vkDestroyPipeline(device_, pipe, nullptr);
             }
         }
-        for (auto& [k, pipe] : guest_cs_cache_) {
-            if (pipe != VK_NULL_HANDLE) {
-                vkDestroyPipeline(device_, pipe, nullptr);
+        for (auto& [k, entry] : guest_cs_cache_) {
+            if (entry.pipeline != VK_NULL_HANDLE) {
+                vkDestroyPipeline(device_, entry.pipeline, nullptr);
             }
         }
         if (compute_pipeline_ != VK_NULL_HANDLE) {

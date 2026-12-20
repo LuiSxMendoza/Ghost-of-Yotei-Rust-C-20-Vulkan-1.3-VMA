@@ -840,12 +840,12 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
         let vdst = ((w0 >> 17) & 0xFF) as u8;
         let vsrc1 = ((w0 >> 9) & 0xFF) as u8;
         let src0_code = (w0 & 0x1FF) as u16;
-        // En GFX10.3: v_fmamk_f32 (33), v_fmaak_f32 (34), v_fmac/fmamk/fmaak (44/45)
-        // y los modificadores SDWA (249) / DPP (250) llevan siempre 1 dword extra.
+        // En GFX10/RDNA2: v_fmamk_f32 (32/44), v_fmaak_f32 (33/45) y v_madak_f32 (34)
+        // asi como los modificadores SDWA (249) / DPP (250) llevan siempre 1 dword extra.
         let has_lit = SrcOperand::uses_literal(src0_code)
             || src0_code == 249
             || src0_code == 250
-            || matches!(raw_op, 33 | 34 | 44 | 45);
+            || matches!(raw_op, 32 | 33 | 34 | 44 | 45);
         let (lit, len) = read_optional_literal(bytes, offset + 4, has_lit);
         if has_lit && lit.is_none() {
             return truncated_inst(InstFamily::Vop2, offset, bytes.len() - offset, w0, None);
@@ -869,8 +869,8 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
             27 => Vop2Op::AndB32,
             28 => Vop2Op::OrB32,
             29 => Vop2Op::XorB32,
-            33 | 44 => Vop2Op::FmamkF32,
-            34 | 45 => Vop2Op::FmaakF32,
+            32 | 44 => Vop2Op::FmamkF32,
+            33 | 34 | 45 => Vop2Op::FmaakF32,
             37 => Vop2Op::AddNcU32,
             38 => Vop2Op::SubNcU32,
             43 => Vop2Op::FmacF32,

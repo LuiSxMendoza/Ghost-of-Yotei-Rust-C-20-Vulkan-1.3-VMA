@@ -56,6 +56,7 @@ mod spv {
     pub const OP_COMPOSITE_EXTRACT: u16 = 81;
     pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
     pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    pub const OP_IMAGE_WRITE: u16 = 99;
 
     pub const OP_CONVERT_F_TO_U: u16 = 109;
     pub const OP_CONVERT_F_TO_S: u16 = 110;
@@ -144,6 +145,7 @@ mod spv {
 
     pub const DIM_2D: u32 = 1;
     pub const IMAGE_FORMAT_UNKNOWN: u32 = 0;
+    pub const IMAGE_FORMAT_RGBA8: u32 = 4;
     pub const IMAGE_OPERAND_LOD: u32 = 0x2;
 }
 
@@ -444,8 +446,11 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     let mut var_sampled_image: Option<u32> = None;
     let mut ty_sampled_image_id: Option<u32> = None;
     let mut ty_vec2f32_id: Option<u32> = None;
+    let mut var_storage_image: Option<u32> = None;
+    let mut ty_storage_image_id: Option<u32> = None;
+    let mut ty_vec2u32_id: Option<u32> = None;
 
-    // Fase 15: declaracion compartida del tipo SSBO u32[] para Set 0 binding 0 (V#, 64 KiB)
+    // Fase 15/16: declaracion compartida del tipo SSBO u32[] para Set 0 binding 0 (V# RW, 64 KiB)
     // y Set 0 binding 2 (constantes SMEM/SRT, 4 KiB) sin duplicar tipos SPIR-V.
     if ir.uses_ssbo || ir.uses_smem_ssbo {
         let arr_u32 = e.alloc_id();
@@ -476,7 +481,10 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
             let sv = e.declare_global_var(ptr_st, spv::STORAGE_STORAGE_BUFFER);
             push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_DESCRIPTOR_SET, 0]);
             push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_BINDING, 0]);
-            push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_NON_WRITABLE]);
+            // Fase 16: omitir NonWritable cuando el Compute Shader emite escrituras MUBUF UAV.
+            if !ir.writes_ssbo {
+                push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_NON_WRITABLE]);
+            }
             var_ssbo = Some(sv);
             interface_vars.push(sv);
         }
@@ -516,6 +524,34 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         push_inst(&mut e.annotations, spv::OP_DECORATE, &[tv, spv::DEC_BINDING, 1]);
         var_sampled_image = Some(tv);
         interface_vars.push(tv);
+    }
+
+    // Fase 16: declaracion de imagen de almacenamiento UAV (Set 0 binding 3, RGBA8, Sampled=2)
+    // para soportar `MimgOp::Store` (`OpImageWrite`) sin requerir `StorageImageWriteWithoutFormat`.
+    if ir.uses_storage_image {
+        let vec2u_id = e.alloc_id();
+        push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2u_id, e.ty_u32, 2]);
+        ty_vec2u32_id = Some(vec2u_id);
+
+        let simg_ty = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_IMAGE,
+            &[simg_ty, e.ty_f32, spv::DIM_2D, 0, 0, 0, 2, spv::IMAGE_FORMAT_RGBA8],
+        );
+        ty_storage_image_id = Some(simg_ty);
+
+        let ptr_simg = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_simg, spv::STORAGE_UNIFORM_CONSTANT, simg_ty],
+        );
+        let uv = e.declare_global_var(ptr_simg, spv::STORAGE_UNIFORM_CONSTANT);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[uv, spv::DEC_DESCRIPTOR_SET, 0]);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[uv, spv::DEC_BINDING, 3]);
+        var_storage_image = Some(uv);
+        interface_vars.push(uv);
     }
 
     if ir.uses_push_constants {
@@ -717,6 +753,73 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         if spv_ids[inst.id.0 as usize] != 0 {
             continue;
         }
+
+        // Fase 16: operaciones UAV con efecto lateral (`OpImageWrite` / `OpStore`) que no
+        // producen valor SSA; se emiten antes de reservar `res_id`.
+        match inst.op {
+            IrOp::StoreImage2D { x, y, r, g, b, a } => {
+                let (Some(uv), Some(simg_ty), Some(vec2u_ty)) =
+                    (var_storage_image, ty_storage_image_id, ty_vec2u32_id)
+                else {
+                    return Err("missing storage image declaration");
+                };
+                let img_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[simg_ty, img_val, uv]);
+                let coord_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[vec2u_ty, coord_id, spv_ids[x.0 as usize], spv_ids[y.0 as usize]],
+                );
+                let texel_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[
+                        e.ty_vec4f32,
+                        texel_id,
+                        spv_ids[r.0 as usize],
+                        spv_ids[g.0 as usize],
+                        spv_ids[b.0 as usize],
+                        spv_ids[a.0 as usize],
+                    ],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_IMAGE_WRITE,
+                    &[img_val, coord_id, texel_id],
+                );
+                continue;
+            }
+            IrOp::StoreSsboU32 { index, value } => {
+                let (Some(sv), Some(ptr_u32), Some(z_u32)) =
+                    (var_ssbo, ptr_ssbo_u32_id, ssbo_u32_zero)
+                else {
+                    return Err("missing RW SSBO declaration");
+                };
+                let mask_id = e.get_const_32(ValueType::U32, 0x3FFF);
+                let safe_idx = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_BITWISE_AND,
+                    &[e.ty_u32, safe_idx, spv_ids[index.0 as usize], mask_id],
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_u32, elem_ptr, sv, z_u32, safe_idx],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_STORE,
+                    &[elem_ptr, spv_ids[value.0 as usize]],
+                );
+                continue;
+            }
+            _ => {}
+        }
+
         let res_ty = e.ty_id(inst.ty);
         let res_id = e.alloc_id();
         spv_ids[inst.id.0 as usize] = res_id;
@@ -724,7 +827,12 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         let id_of = |v: ValueId| -> u32 { spv_ids[v.0 as usize] };
 
         match inst.op {
-            IrOp::ConstF32(_) | IrOp::ConstI32(_) | IrOp::ConstU32(_) | IrOp::ConstBool(_) => {}
+            IrOp::ConstF32(_)
+            | IrOp::ConstI32(_)
+            | IrOp::ConstU32(_)
+            | IrOp::ConstBool(_)
+            | IrOp::StoreImage2D { .. }
+            | IrOp::StoreSsboU32 { .. } => {}
 
             IrOp::LoadInput(sem) => match sem {
                 InputSemantic::VertexIndex => {

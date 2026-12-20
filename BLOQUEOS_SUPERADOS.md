@@ -48,6 +48,9 @@
 | [BLK-038](#blk-038) | 2026-12-20 | `shader-lifter` + Vulkan 1.3 (`VUID-08743` / `SMEM` / `MUBUF`) | `117` errores de validación SPIR-V (`Output Location`/MRT1+), pérdida de `VertexIndex` en multi-`MUBUF` y constantes `SMEM`/SRT truncadas a 16 B | (Fase 15) |
 | [BLK-039](#blk-039) | 2026-12-20 | Vulkan 1.3 `VkSwapchain` (`Cb0Surface` + `LOAD_OP_LOAD`) | `DEVICE_LOST` al redimensionar `Cb0Surface` en vuelo, parpadeo entre `CB0` de distinta resolución y borrado intermedio por `LOAD_OP_CLEAR` | (Fase 15) |
 | [BLK-040](#blk-040) | 2026-12-20 | PM4 `T#`/SRT + `GuestRangeCache` + `WasapiAudioOut` | Textura auxiliar `1x1` (`0x50091c0800`) tiñendo `CB0` en gris `(166,166,166)` y desbordamiento WASAPI por cacheo `MEM_COMMIT` | (Fase 15) |
+| [BLK-041](#blk-041) | 2026-12-20 | `shader-lifter` (`ABI v5`) + RDNA2 Compute UAV | Ausencia de `OpImageWrite`/`StoreSsboU32`, `sgpr` sin `VCC_LO`/`VCC_HI` y mapeo VOP2 `32`/`33` en Compute Shaders reales | (Fase 16) |
+| [BLK-042](#blk-042) | 2026-12-20 | Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline` | Retiro y `LOAD_OP_CLEAR` de `CB0=0x5056b90000` en pases auxiliares y sobrescritura en negro por PS con `export_count == 0` | (Fase 16) |
+| [BLK-043](#blk-043) | 2026-12-20 | PM4 `record_dispatch` + GPU Surface Cache (`cb0_surface_cache_`) | Secuestro de textura RAM poblada (`0x9000020000`) como UAV vacía por Compute Shaders sin `OpImageWrite` | (Fase 16) |
 
 ---
 
@@ -532,3 +535,39 @@
 - **Solución:** (1) priorizadas en `pick_best_tsharp` (`rust/hle/src/pm4.rs`) las texturas 2D `>= 16x16` y filtradas en `cpp/main.cpp` todas las texturas `< 16x16` o con `!has_nonzero_pixels` (incluyendo el respaldo global), más encadenamiento GPU-to-GPU `cb0_surface_cache_ -> rdna2_tex_image_`; (2) revertido el cacheo automático `MEM_COMMIT` en `rust/hle/src/guest_heap.rs` y mantenida la lectura SRT bajo lock acotada a 32 dwords.
 - **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/guest_heap.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`.
 - **Verificación:** en Release 120 s el audio ATRAC9 se mantiene limpio (`AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.085`, `WASAPI drops=0`) y `phase15_cb0_capture.png` deja de quedar contaminada por `0x50091c0800`, aislando la causa pendiente en la escritura GPU (`storageImage` / `MimgOp::Store`) de los render targets intermedios.
+
+### [BLK-041] Ausencia de escritura UAV (`OpImageWrite`/`StoreSsboU32`), `VCC_LO`/`VCC_HI` y mapeo VOP2 `32`/`33` en `shader-lifter`
+
+- **ID:** `BLK-041`
+- **Fecha:** 2026-12-20
+- **Categoría:** `shader-lifter` (`ABI v5`) + RDNA2 Compute UAV
+- **Commit:** (Fase 16)
+- **Síntoma:** los Compute Shaders productores post-splash (`CS=0x8000399500`, `0x8000413c00`, `0x8000255d00`, `0x80003ea400`, `0x2b0c3a08200`) no escribían ningún píxel/dato en GPU; además se truncaban accesos a `s106`/`s107` (`VCC_LO`/`VCC_HI`) y los opcodes VOP2 `32`/`33` (`v_fmamk_f32`/`v_fmaak_f32`) se decodificaban con mapeo erróneo.
+- **Causa raíz:** `shader-lifter` no emitía `OpImageWrite` ni `StoreSsboU32` para `MimgOp::Store`/`MubufOp::Store*`, el banco `sgpr` tenía solo 106 entradas y la tabla VOP2 de `rdna2_decode.rs` desalineaba los opcodes `32`/`33`.
+- **Solución:** añadido `IrOp::StoreImage2D` (`Set 0` binding 3 `storageImage` `RGBA8` + `OpImageWrite`) e `IrOp::StoreSsboU32` (binding 0 SSBO RW) exclusivos de `ShaderStage::Compute`, ampliado `sgpr` a 108 entradas, corregido VOP2 `32 | 44 => FmamkF32` y `33 | 34 | 45 => FmaakF32`, incrementado `LIFTER_ABI_VERSION` a `5` y propagado `uses_storage_image` a `IrStats`/`YoteiLiftStats`.
+- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/ffi/src/lib.rs`.
+- **Verificación:** `fase16_compute_uav_storage_image_and_rw_ssbo_validate` pasa `spirv-val.exe --target-env vulkan1.3` dentro de `cargo test --workspace` (`75/75`) y Release 120 s registra `uav_writes=12.229` con `validation_msgs=0`.
+
+### [BLK-042] Retiro y borrado de `CB0=0x5056b90000` en pases auxiliares y sobrescritura en negro por PS sin exportación de color
+
+- **ID:** `BLK-042`
+- **Fecha:** 2026-12-20
+- **Categoría:** Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline`
+- **Commit:** (Fase 16)
+- **Síntoma:** `CB0=0x5056b90000` perdía el contenido acumulado entre draws del mismo frame y quedaba sobrescrito a negro sólido `(0,0,0,255)`.
+- **Causa raíz:** (1) `ensure_cb0_surface()` retiraba y recreaba la superficie `CB0` con `LOAD_OP_CLEAR` cada vez que un pase auxiliar tenía menor resolución (`256x256`, `960x540`); (2) los Pixel Shaders sin exportación de color (`fs_st.export_count == 0`, como `PS=0x8000413e00`) compilaban con `colorWriteMask = RGBA`, escribiendo negro `(0,0,0,1)` sobre `CB0`.
+- **Solución:** preservada la superficie `CB0` existente en `ensure_cb0_surface()` cuando `!is_storage_uav && width >= req_w && height >= req_h` (acotando `renderArea`/`viewport`/`scissor` a `min(req, cb0)`), y configurado `colorWriteMask = 0` en `VkLiftedPipeline::get_or_compile_guest_graphics` cuando `fs_st.export_count == 0`.
+- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/gpu-vk/vk_lifted_pipeline.cpp`.
+- **Verificación:** `CB0=0x5056b90000` conserva la acumulación `LOAD_OP_LOAD` durante toda la corrida Release 120 s (`cb0_blits=14.890`, `validation_msgs=0`).
+
+### [BLK-043] Secuestro de textura RAM poblada (`0x9000020000`) como UAV vacía por Compute Shaders sin `OpImageWrite`
+
+- **ID:** `BLK-043`
+- **Fecha:** 2026-12-20
+- **Categoría:** PM4 `record_dispatch` + GPU Surface Cache (`cb0_surface_cache_`)
+- **Commit:** (Fase 16)
+- **Síntoma:** `phase16_cb0_capture.png` seguía saliendo en negro uniforme (`nz=0/2.073.600`) pese a que `uav_writes > 12.000` y `CB0` auxiliares (`0x5067be0000`, `0x506e8f0000`) tenían píxeles no nulos.
+- **Causa raíz:** `record_dispatch` (`pm4.rs`) marcaba el `primary_tsharp` de cualquier Compute Shader en `gpu_written_surfaces` y `cpp/main.cpp` lo enlazaba como `uav_addr`; en particular, `CS=0x800040ca00` secuestraba la textura `0x9000020000` (`64x64`, poblada en RAM y muestreada por `PS=0x80003f9b00`) como superficie UAV vacía (`nz=0/4096`) en `cb0_surface_cache_`, impidiendo su carga desde RAM.
+- **Solución:** filtrado `record_dispatch` en `rust/hle/src/pm4.rs` para excluir de `primary_tsharp`/`gpu_written_surfaces` toda textura que ya contenga datos no nulos en RAM CPU, y condicionado el enlace `uav_addr` en `cpp/main.cpp` a `cs_writes_uav == true` reportado por `VkLiftedPipeline::get_or_compile_guest_compute`.
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp`.
+- **Verificación:** en Release 120 s, `phase16_cb0_capture.png` captura salida no uniforme real (`nonzero_pixels=2.073.528/2.073.600`, `non_dominant=99.0516%`, `unique_rgb=295`, `bbox=[0,0..1919,1079]`) con `uav_writes=12.229`, `chain_hits=3.693`, `tsharp_uploads=2.880`, `WASAPI drops=0` y `validation_msgs=0`.

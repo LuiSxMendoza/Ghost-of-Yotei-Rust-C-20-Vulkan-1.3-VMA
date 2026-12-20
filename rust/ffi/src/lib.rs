@@ -93,6 +93,8 @@ pub struct YoteiLiftStats {
     pub export_count: u32,
     pub ir_ops: u32,
     pub uses_push_constants: bool,
+    /// Fase 16: indica si el shader Compute escribe en `storageImage` (Set 0 binding 3).
+    pub uses_storage_image: bool,
     pub shader_key: u64,
 }
 
@@ -618,6 +620,10 @@ pub struct YoteiPm4DispatchEvent {
     pub groups_x: u32,
     pub groups_y: u32,
     pub groups_z: u32,
+    /// Fase 16: dimensiones de workgroup (`COMPUTE_NUM_THREAD_X/Y/Z`).
+    pub threads_x: u32,
+    pub threads_y: u32,
+    pub threads_z: u32,
     pub cs_pgm: u64,
     pub cs_srt_ptr: u64,
     pub vsharp_count: u32,
@@ -2084,6 +2090,9 @@ fn map_pm4_dispatch_event(ev: &yotei_hle::pm4::Pm4DispatchEvent) -> YoteiPm4Disp
         groups_x: ev.groups_x,
         groups_y: ev.groups_y,
         groups_z: ev.groups_z,
+        threads_x: ev.threads_x,
+        threads_y: ev.threads_y,
+        threads_z: ev.threads_z,
         cs_pgm: ev.cs_pgm,
         cs_srt_ptr: ev.cs_srt_ptr,
         vsharp_count: ev.vsharp_count,
@@ -3506,6 +3515,7 @@ pub unsafe extern "C" fn yotei_lift_shader_stage(
                     export_count: lifted.stats.export_count,
                     ir_ops: lifted.stats.ir_ops,
                     uses_push_constants: lifted.stats.uses_push_constants,
+                    uses_storage_image: lifted.stats.uses_storage_image,
                     shader_key: lifted.shader_key,
                 };
             }
@@ -3583,6 +3593,7 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_shader(
                     export_count: lifted.stats.export_count,
                     ir_ops: lifted.stats.ir_ops,
                     uses_push_constants: lifted.stats.uses_push_constants,
+                    uses_storage_image: lifted.stats.uses_storage_image,
                     shader_key: lifted.shader_key,
                 };
             }

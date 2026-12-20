@@ -82,12 +82,19 @@ struct GuestFramePresentData {
     /// Fase 14: promover la superficie CB0 renderizada al swapchain cuando no hay video/FB.
     bool present_cb0_surface = false;
 
-    /// Fase 15: comando individual de dispatch drenado de la cola PM4 del frame.
+    /// Fase 15/16: comando individual de dispatch drenado de la cola PM4 del frame.
     struct GuestDispatchCmd {
         VkPipeline pipeline = VK_NULL_HANDLE;
         std::uint32_t groups_x = 1;
         std::uint32_t groups_y = 1;
         std::uint32_t groups_z = 1;
+        std::uint32_t threads_x = 1;
+        std::uint32_t threads_y = 1;
+        std::uint32_t threads_z = 1;
+        /// Fase 16: superficie UAV destino (T# o V# 2D) para enlazar en Set 0 binding 3 (`storageImage`).
+        std::uint64_t uav_addr = 0;
+        std::uint32_t uav_width = 0;
+        std::uint32_t uav_height = 0;
         const std::uint8_t* vsharp_bytes = nullptr;
         std::size_t vsharp_bytes_len = 0;
         const std::uint8_t* smem_bytes = nullptr;
@@ -183,10 +190,13 @@ public:
     [[nodiscard]] std::uint64_t pm4_tsharp_cache_hits() const noexcept { return pm4_tsharp_cache_hit_counter_; }
     [[nodiscard]] std::uint64_t pm4_guest_draws_executed() const noexcept { return pm4_guest_draw_counter_; }
     [[nodiscard]] std::uint64_t pm4_guest_dispatches_executed() const noexcept { return pm4_guest_dispatch_counter_; }
-    // Fase 15: consulta si una direccion VRAM ya tiene una superficie CB0 renderizada en GPU
-    // para encadenar GPU Surface Cache -> T# sin decodificar ceros desde RAM.
+    [[nodiscard]] std::uint64_t pm4_uav_writes() const noexcept { return pm4_uav_write_counter_; }
+    [[nodiscard]] std::uint64_t pm4_surface_chain_hits() const noexcept { return pm4_surface_chain_hit_counter_; }
+    // Fase 15/16: consulta si una direccion VRAM ya tiene una superficie renderizada o escrita
+    // por GPU (CB0 o UAV) para encadenar GPU Surface Cache -> T# sin decodificar ceros desde RAM.
     [[nodiscard]] bool has_cb0_surface(std::uint64_t guest_va) const noexcept {
-        return guest_va != 0 && cb0_surface_cache_.find(guest_va) != cb0_surface_cache_.end();
+        auto it = cb0_surface_cache_.find(guest_va);
+        return guest_va != 0 && it != cb0_surface_cache_.end() && (it->second.initialized || it->second.gpu_written);
     }
     [[nodiscard]] std::uint64_t cb0_surfaces_cached() const noexcept { return static_cast<std::uint64_t>(cb0_surface_cache_.size()); }
     [[nodiscard]] std::uint64_t cb0_blits_presented() const noexcept { return cb0_blit_counter_; }
@@ -220,7 +230,8 @@ private:
     bool ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout);
     void destroy_rdna2_descriptors() noexcept;
 
-    /// Fase 14/15: GPU Surface Cache (`guest_va -> VkImage/VkImageView`) para render targets CB0.
+    /// Fase 14/15/16: GPU Surface Cache unificado (`guest_va -> VkImage/VkImageView`)
+    /// para render targets CB0 (`format_`) y superficies UAV escritas por Compute (`R8G8B8A8_UNORM`).
     struct Cb0Surface {
         VkImage image = VK_NULL_HANDLE;
         VmaAllocation alloc = nullptr;
@@ -230,12 +241,18 @@ private:
         VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         /// Fase 15: `false` solo antes del primer clear inicial; luego preserva contenido con LOAD_OP_LOAD.
         bool initialized = false;
+        /// Fase 16: `true` cuando la imagen soporta `VK_IMAGE_USAGE_STORAGE_BIT` (`R8G8B8A8_UNORM`).
+        bool is_storage_uav = false;
+        /// Fase 16: `true` una vez que un Compute Shader (`OpImageWrite`) o Draw escribio en GPU.
+        bool gpu_written = false;
     };
     struct RetiredCb0Surface {
         Cb0Surface surface{};
         std::uint64_t retire_after_frame = 0;
     };
     Cb0Surface* ensure_cb0_surface(std::uint64_t guest_va, std::uint32_t width, std::uint32_t height);
+    /// Fase 16: obtiene o crea una superficie UAV (`R8G8B8A8_UNORM`, `STORAGE_BIT`) en el GPU Surface Cache.
+    Cb0Surface* ensure_uav_surface(std::uint64_t guest_va, std::uint32_t width, std::uint32_t height);
     void collect_retired_cb0_surfaces(bool force_all) noexcept;
     void destroy_cb0_surfaces() noexcept;
 
@@ -265,9 +282,10 @@ private:
     std::array<VkFence, kMaxFramesInFlight> in_flight_fences_{};
     std::array<UploadSlot, kMaxFramesInFlight> upload_slots_{};
 
-    // Fase 12/15: recursos Vulkan 1.3 para enlazar descriptores RDNA2 por slot de draw/dispatch
-    // (Set 0: binding 0 = V# SSBO 64 KiB, binding 1 = T#/S# sampler, binding 2 = SMEM/SRT SSBO 4 KiB).
-    static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 48;
+    // Fase 12/15/16: recursos Vulkan 1.3 para enlazar descriptores RDNA2 por slot de draw/dispatch
+    // (Set 0: binding 0 = V# SSBO RW 64 KiB, binding 1 = T#/S# sampler,
+    //  binding 2 = SMEM/SRT SSBO 4 KiB, binding 3 = UAV storageImage RGBA8).
+    static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 64;
     static constexpr std::uint32_t kMaxTexUploadsPerFrame = 2;
     static constexpr std::uint32_t kRdna2TexWidth = 256;
     static constexpr std::uint32_t kRdna2TexHeight = 256;
@@ -285,6 +303,10 @@ private:
     VkImage rdna2_tex_image_ = VK_NULL_HANDLE;
     VmaAllocation rdna2_tex_alloc_ = nullptr;
     VkImageView rdna2_tex_view_ = VK_NULL_HANDLE;
+    /// Fase 16: imagen UAV de respaldo (`R8G8B8A8_UNORM`, `STORAGE_BIT`) para Set 0 binding 3.
+    VkImage rdna2_uav_image_ = VK_NULL_HANDLE;
+    VmaAllocation rdna2_uav_alloc_ = nullptr;
+    VkImageView rdna2_uav_view_ = VK_NULL_HANDLE;
     VkSampler rdna2_sampler_ = VK_NULL_HANDLE;
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_tex_staging_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_tex_staging_allocs_{};
@@ -303,6 +325,8 @@ private:
     std::uint64_t pm4_tsharp_cache_hit_counter_ = 0;
     std::uint64_t pm4_guest_draw_counter_ = 0;
     std::uint64_t pm4_guest_dispatch_counter_ = 0;
+    std::uint64_t pm4_uav_write_counter_ = 0;
+    std::uint64_t pm4_surface_chain_hit_counter_ = 0;
     std::uint64_t cb0_blit_counter_ = 0;
     std::unordered_map<std::uint64_t, Cb0Surface> cb0_surface_cache_;
     std::vector<RetiredCb0Surface> retired_cb0_surfaces_;

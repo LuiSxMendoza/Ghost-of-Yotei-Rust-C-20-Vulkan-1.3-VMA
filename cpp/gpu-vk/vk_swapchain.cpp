@@ -796,14 +796,17 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
     const VkDevice dev = ctx_->device();
     VmaAllocator alloc = ctx_->allocator_handle();
 
-    // 1) Pool de descriptores para los 2 frames en vuelo x 32 slots/frame:
-    //    binding 0 = V# SSBO (64 KiB), binding 1 = T#/S# sampler, binding 2 = SMEM/SRT SSBO (4 KiB).
+    // 1) Pool de descriptores para los 2 frames en vuelo x 64 slots/frame:
+    //    binding 0 = V# SSBO RW (64 KiB), binding 1 = T#/S# sampler,
+    //    binding 2 = SMEM/SRT SSBO (4 KiB), binding 3 = UAV storageImage RGBA8 (Compute).
     constexpr std::uint32_t kTotalSets = kMaxFramesInFlight * kMaxRdna2SlotsPerFrame;
-    std::array<VkDescriptorPoolSize, 2> pool_sizes{};
+    std::array<VkDescriptorPoolSize, 3> pool_sizes{};
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     pool_sizes[0].descriptorCount = kTotalSets * 2u;
     pool_sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     pool_sizes[1].descriptorCount = kTotalSets;
+    pool_sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    pool_sizes[2].descriptorCount = kTotalSets;
 
     VkDescriptorPoolCreateInfo pool_ci{};
     pool_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -880,6 +883,37 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         return false;
     }
 
+    // 2a) Fase 16: imagen UAV de respaldo (256x256 RGBA8, STORAGE_BIT) para Set 0 binding 3.
+    VkImageCreateInfo uav_ci{};
+    uav_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    uav_ci.imageType = VK_IMAGE_TYPE_2D;
+    uav_ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    uav_ci.extent = {kRdna2TexWidth, kRdna2TexHeight, 1};
+    uav_ci.mipLevels = 1;
+    uav_ci.arrayLayers = 1;
+    uav_ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    uav_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    uav_ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    uav_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    uav_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vmaCreateImage(alloc, &uav_ci, &tex_alloc_ci, &rdna2_uav_image_, &rdna2_uav_alloc_, nullptr) != VK_SUCCESS) {
+        last_error_ = "vmaCreateImage (RDNA2 UAV) fallo";
+        destroy_rdna2_descriptors();
+        return false;
+    }
+    VkImageViewCreateInfo uav_iv{};
+    uav_iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    uav_iv.image = rdna2_uav_image_;
+    uav_iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    uav_iv.format = VK_FORMAT_R8G8B8A8_UNORM;
+    uav_iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(dev, &uav_iv, nullptr, &rdna2_uav_view_) != VK_SUCCESS) {
+        last_error_ = "vkCreateImageView (RDNA2 UAV) fallo";
+        destroy_rdna2_descriptors();
+        return false;
+    }
+
     // 2b) Buffers staging VMA por frame en vuelo (hasta kMaxTexUploadsPerFrame x 256x256x4 = 1 MiB)
     //     para permitir multiples subidas de T# en un mismo command buffer sin carreras CPU/GPU.
     const VkDeviceSize kSingleTexBytes = static_cast<VkDeviceSize>(kRdna2TexWidth) * kRdna2TexHeight * 4u;
@@ -950,6 +984,11 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         img_info.imageView = rdna2_tex_view_;
         img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
+        VkDescriptorImageInfo uav_info{};
+        uav_info.sampler = VK_NULL_HANDLE;
+        uav_info.imageView = rdna2_uav_view_;
+        uav_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
         for (std::uint32_t s = 0; s < kMaxRdna2SlotsPerFrame; ++s) {
             VkDescriptorBufferInfo vbuf_info{};
             vbuf_info.buffer = rdna2_ssbo_buffers_[i];
@@ -961,7 +1000,7 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
             smem_info.offset = static_cast<VkDeviceSize>(s) * kRdna2SmemBytes;
             smem_info.range = kRdna2SmemBytes;
 
-            std::array<VkWriteDescriptorSet, 3> writes{};
+            std::array<VkWriteDescriptorSet, 4> writes{};
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].dstSet = rdna2_desc_sets_[i][s];
             writes[0].dstBinding = 0;
@@ -983,6 +1022,13 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
             writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[2].pBufferInfo = &smem_info;
 
+            writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[3].dstSet = rdna2_desc_sets_[i][s];
+            writes[3].dstBinding = 3;
+            writes[3].descriptorCount = 1;
+            writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[3].pImageInfo = &uav_info;
+
             vkUpdateDescriptorSets(dev, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
         }
     }
@@ -1003,6 +1049,10 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
             vkDestroySampler(dev, rdna2_sampler_, nullptr);
             rdna2_sampler_ = VK_NULL_HANDLE;
         }
+        if (rdna2_uav_view_ != VK_NULL_HANDLE) {
+            vkDestroyImageView(dev, rdna2_uav_view_, nullptr);
+            rdna2_uav_view_ = VK_NULL_HANDLE;
+        }
         if (rdna2_tex_view_ != VK_NULL_HANDLE) {
             vkDestroyImageView(dev, rdna2_tex_view_, nullptr);
             rdna2_tex_view_ = VK_NULL_HANDLE;
@@ -1013,6 +1063,11 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
         }
     }
     if (alloc != nullptr) {
+        if (rdna2_uav_image_ != VK_NULL_HANDLE) {
+            vmaDestroyImage(alloc, rdna2_uav_image_, rdna2_uav_alloc_);
+            rdna2_uav_image_ = VK_NULL_HANDLE;
+            rdna2_uav_alloc_ = nullptr;
+        }
         if (rdna2_tex_image_ != VK_NULL_HANDLE) {
             vmaDestroyImage(alloc, rdna2_tex_image_, rdna2_tex_alloc_);
             rdna2_tex_image_ = VK_NULL_HANDLE;
@@ -1128,23 +1183,36 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
     if (overlay_pipeline != nullptr && overlay_pipeline->descriptor_set_layout() != VK_NULL_HANDLE) {
         have_rdna2_set = ensure_rdna2_descriptors(overlay_pipeline->descriptor_set_layout());
         if (have_rdna2_set && !rdna2_tex_layout_ready_) {
-            VkImageMemoryBarrier2 init_tex{};
-            init_tex.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            init_tex.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-            init_tex.srcAccessMask = 0;
-            init_tex.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-            init_tex.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-            init_tex.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            init_tex.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            init_tex.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            init_tex.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            init_tex.image = rdna2_tex_image_;
-            init_tex.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            // Transicion inicial de textura T# (SHADER_READ_ONLY) e imagen UAV de respaldo (GENERAL).
+            std::array<VkImageMemoryBarrier2, 2> init_imgs{};
+            init_imgs[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            init_imgs[0].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            init_imgs[0].srcAccessMask = 0;
+            init_imgs[0].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            init_imgs[0].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            init_imgs[0].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            init_imgs[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            init_imgs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            init_imgs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            init_imgs[0].image = rdna2_tex_image_;
+            init_imgs[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+            init_imgs[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            init_imgs[1].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            init_imgs[1].srcAccessMask = 0;
+            init_imgs[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            init_imgs[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            init_imgs[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            init_imgs[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            init_imgs[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            init_imgs[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            init_imgs[1].image = rdna2_uav_image_;
+            init_imgs[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
             VkDependencyInfo dep_tex{};
             dep_tex.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-            dep_tex.imageMemoryBarrierCount = 1;
-            dep_tex.pImageMemoryBarriers = &init_tex;
+            dep_tex.imageMemoryBarrierCount = static_cast<std::uint32_t>(init_imgs.size());
+            dep_tex.pImageMemoryBarriers = init_imgs.data();
             vkCmdPipelineBarrier2(cmd, &dep_tex);
             rdna2_tex_layout_ready_ = true;
         }
@@ -1309,22 +1377,48 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> disp_slots{};
         std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> draw_slots{};
         const std::size_t n_disp = has_batch_dispatches
-            ? std::min(frame.pm4_dispatches_count, static_cast<std::size_t>(16u))
+            ? std::min(frame.pm4_dispatches_count, static_cast<std::size_t>(32u))
             : 0u;
         const std::size_t n_draw = has_batch_draws
             ? std::min(frame.pm4_draws_count, static_cast<std::size_t>(kMaxRdna2SlotsPerFrame) - n_disp)
             : 0u;
+        std::array<Cb0Surface*, kMaxRdna2SlotsPerFrame> disp_uav_surfs{};
+        disp_uav_surfs.fill(nullptr);
 
         if (has_batch_dispatches || has_batch_draws) {
             for (std::size_t i = 0; i < n_disp; ++i) {
                 const std::uint32_t s = next_slot++;
                 disp_slots[i] = s;
+                const auto& d = frame.pm4_dispatches[i];
                 write_slot_buffers(
                     s,
-                    frame.pm4_dispatches[i].vsharp_bytes,
-                    frame.pm4_dispatches[i].vsharp_bytes_len,
-                    frame.pm4_dispatches[i].smem_bytes,
-                    frame.pm4_dispatches[i].smem_bytes_len);
+                    d.vsharp_bytes,
+                    d.vsharp_bytes_len,
+                    d.smem_bytes,
+                    d.smem_bytes_len);
+                // Fase 16: enlazar en Set 0 binding 3 la superficie UAV del GPU Surface Cache
+                // correspondiente a `d.uav_addr` (o la imagen de respaldo `rdna2_uav_view_`).
+                if (have_rdna2_set) {
+                    Cb0Surface* uav = nullptr;
+                    if (d.uav_addr >= 0x10000ULL) {
+                        const std::uint32_t uw = (d.uav_width >= 16u) ? std::clamp(d.uav_width, 64u, 1920u) : kRdna2TexWidth;
+                        const std::uint32_t uh = (d.uav_height >= 16u) ? std::clamp(d.uav_height, 64u, 1080u) : kRdna2TexHeight;
+                        uav = ensure_uav_surface(d.uav_addr, uw, uh);
+                    }
+                    disp_uav_surfs[i] = uav;
+                    VkDescriptorImageInfo uav_bind{};
+                    uav_bind.sampler = VK_NULL_HANDLE;
+                    uav_bind.imageView = (uav != nullptr && uav->view != VK_NULL_HANDLE) ? uav->view : rdna2_uav_view_;
+                    uav_bind.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    VkWriteDescriptorSet uav_w{};
+                    uav_w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    uav_w.dstSet = rdna2_desc_sets_[current_frame_][s];
+                    uav_w.dstBinding = 3;
+                    uav_w.descriptorCount = 1;
+                    uav_w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                    uav_w.pImageInfo = &uav_bind;
+                    vkUpdateDescriptorSets(dev, 1, &uav_w, 0, nullptr);
+                }
                 wrote_any_slot = true;
             }
             for (std::size_t i = 0; i < n_draw; ++i) {
@@ -1352,13 +1446,46 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             vmaFlushAllocation(ctx_->allocator_handle(), rdna2_smem_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
         }
 
-        // Fase 11/12/14/15: ejecutar en orden todos los DISPATCH_* drenados de la cola PM4.
+        // Fase 11/12/14/15/16: ejecutar en orden todos los DISPATCH_* drenados de la cola PM4,
+        // transicionando sus superficies UAV a GENERAL para habilitar `OpImageWrite` (binding 3).
         if (has_batch_dispatches && overlay_pipeline != nullptr && overlay_pipeline->is_compute_initialized()) {
             for (std::size_t i = 0; i < n_disp; ++i) {
                 const auto& d = frame.pm4_dispatches[i];
-                const std::uint32_t gx = (d.groups_x > 0) ? std::min(d.groups_x, 64u) : 1u;
-                const std::uint32_t gy = (d.groups_y > 0) ? std::min(d.groups_y, 64u) : 1u;
-                const std::uint32_t gz = (d.groups_z > 0) ? std::min(d.groups_z, 8u) : 1u;
+                Cb0Surface* uav = disp_uav_surfs[i];
+                if (uav != nullptr && uav->image != VK_NULL_HANDLE && uav->current_layout != VK_IMAGE_LAYOUT_GENERAL) {
+                    VkImageMemoryBarrier2 to_uav{};
+                    to_uav.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    if (uav->current_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                        to_uav.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                        to_uav.srcAccessMask = 0;
+                    } else if (uav->current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                        to_uav.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+                        to_uav.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                    } else {
+                        to_uav.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        to_uav.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    }
+                    to_uav.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    to_uav.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                    to_uav.oldLayout = uav->current_layout;
+                    to_uav.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    to_uav.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    to_uav.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    to_uav.image = uav->image;
+                    to_uav.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    VkDependencyInfo dep_uav{};
+                    dep_uav.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    dep_uav.imageMemoryBarrierCount = 1;
+                    dep_uav.pImageMemoryBarriers = &to_uav;
+                    vkCmdPipelineBarrier2(cmd, &dep_uav);
+                    uav->current_layout = VK_IMAGE_LAYOUT_GENERAL;
+                }
+                // Escalar dispatch acotado considerando COMPUTE_NUM_THREAD_X/Y sin saturar el frame time.
+                const std::uint32_t tx = std::clamp(d.threads_x, 1u, 8u);
+                const std::uint32_t ty = std::clamp(d.threads_y, 1u, 8u);
+                const std::uint32_t gx = (d.groups_x > 0) ? std::min(d.groups_x * tx, 128u) : 1u;
+                const std::uint32_t gy = (d.groups_y > 0) ? std::min(d.groups_y * ty, 128u) : 1u;
+                const std::uint32_t gz = (d.groups_z > 0) ? std::min(d.groups_z, 4u) : 1u;
                 const bool using_guest_cs = (d.pipeline != VK_NULL_HANDLE);
                 VkPipeline active_cs = using_guest_cs ? d.pipeline : overlay_pipeline->compute_handle();
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, active_cs);
@@ -1375,6 +1502,10 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 ++pm4_dispatch_counter_;
                 if (using_guest_cs) {
                     ++pm4_guest_dispatch_counter_;
+                }
+                if (uav != nullptr) {
+                    uav->gpu_written = true;
+                    ++pm4_uav_write_counter_;
                 }
             }
             // Barrera de memoria CS -> graficos para garantizar visibilidad de escrituras compute.
@@ -1428,12 +1559,17 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             bool bound_from_cb0_cache = false;
             if (have_rdna2_set && dc.tsharp_addr != 0 && dc.tsharp_addr != dc.cb0_addr) {
                 auto src_it = cb0_surface_cache_.find(dc.tsharp_addr);
-                if (src_it != cb0_surface_cache_.end() && src_it->second.initialized &&
+                if (src_it != cb0_surface_cache_.end() &&
+                    (src_it->second.initialized || src_it->second.gpu_written) &&
                     src_it->second.image != VK_NULL_HANDLE) {
                     Cb0Surface& src_cb0 = src_it->second;
                     VkImageMemoryBarrier2 prep_chain[2]{};
                     prep_chain[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                    if (src_cb0.current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                    if (src_cb0.current_layout == VK_IMAGE_LAYOUT_GENERAL) {
+                        // Fase 16: sincronizar escritura UAV de Compute Shader antes del blit GPU->T#.
+                        prep_chain[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        prep_chain[0].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    } else if (src_cb0.current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
                         prep_chain[0].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
                         prep_chain[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
                     } else {
@@ -1510,6 +1646,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     rdna2_tex_cached_addr_ = dc.tsharp_addr;
                     rdna2_tex_cached_hash_ = 0;
                     bound_from_cb0_cache = true;
+                    ++pm4_surface_chain_hit_counter_;
                 }
             }
             if (!bound_from_cb0_cache && dc.tsharp_rgba != nullptr) {
@@ -1562,9 +1699,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             cb0_att.clearValue.color.float32[2] = frame.clear_rgba[2];
             cb0_att.clearValue.color.float32[3] = frame.clear_rgba[3];
 
+            const std::uint32_t draw_w = std::min(req_w, cb0->width);
+            const std::uint32_t draw_h = std::min(req_h, cb0->height);
             VkRenderingInfo cb0_ri{};
             cb0_ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-            cb0_ri.renderArea = {{0, 0}, {cb0->width, cb0->height}};
+            cb0_ri.renderArea = {{0, 0}, {draw_w, draw_h}};
             cb0_ri.layerCount = 1;
             cb0_ri.colorAttachmentCount = 1;
             cb0_ri.pColorAttachments = &cb0_att;
@@ -1577,8 +1716,8 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay_pipeline->layout(), 0, 1, &dset, 0, nullptr);
                 ++pm4_descriptor_bind_counter_;
             }
-            VkViewport vp{0.0f, 0.0f, static_cast<float>(cb0->width), static_cast<float>(cb0->height), 0.0f, 1.0f};
-            VkRect2D sc{{0, 0}, {cb0->width, cb0->height}};
+            VkViewport vp{0.0f, 0.0f, static_cast<float>(draw_w), static_cast<float>(draw_h), 0.0f, 1.0f};
+            VkRect2D sc{{0, 0}, {draw_w, draw_h}};
             vkCmdSetViewport(cmd, 0, 1, &vp);
             vkCmdSetScissor(cmd, 0, 1, &sc);
             LiftedPushConstants draw_pc{1.0f, 1.0f, 0.0f, 1.0f};
@@ -1596,6 +1735,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
 
             cb0->current_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             cb0->initialized = true;
+            cb0->gpu_written = true;
             // Fase 15: fijar estrictamente como CB0 presentable la primera superficie de maxima
             // resolucion (render target principal) para evitar cualquier parpadeo entre pases
             // auxiliares o multiples targets del mismo tamano.
@@ -1976,7 +2116,10 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
         return nullptr;
     }
     if (auto it = cb0_surface_cache_.find(guest_va); it != cb0_surface_cache_.end()) {
-        if (it->second.width == width && it->second.height == height) {
+        // Fase 16: preservar el render target CB0 si ya tiene tamano suficiente para el pase
+        // actual (p. ej. draws auxiliares 256x256 o 960x540 sobre el target principal 1920x1080),
+        // evitando retirarlo y reiniciarlo con LOAD_OP_CLEAR entre pases del mismo frame.
+        if (!it->second.is_storage_uav && it->second.width >= width && it->second.height >= height) {
             return &it->second;
         }
         // Fase 15: nunca destruir VkImage/VkImageView durante la grabacion del VkCommandBuffer;
@@ -1987,7 +2130,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
         });
         cb0_surface_cache_.erase(it);
     }
-    if (cb0_surface_cache_.size() >= 32u) {
+    if (cb0_surface_cache_.size() >= 64u) {
         return nullptr;
     }
 
@@ -2020,6 +2163,77 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     vci.image = surf.image;
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vci.format = format_;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(ctx_->device(), &vci, nullptr, &surf.view) != VK_SUCCESS) {
+        vmaDestroyImage(ctx_->allocator_handle(), surf.image, surf.alloc);
+        return nullptr;
+    }
+
+    auto [inserted_it, ok] = cb0_surface_cache_.emplace(guest_va, surf);
+    return ok ? &inserted_it->second : nullptr;
+}
+
+VkSwapchain::Cb0Surface* VkSwapchain::ensure_uav_surface(
+    std::uint64_t guest_va,
+    std::uint32_t width,
+    std::uint32_t height) {
+    if (ctx_ == nullptr || ctx_->allocator_handle() == nullptr || guest_va == 0 || width == 0 || height == 0) {
+        return nullptr;
+    }
+    if (auto it = cb0_surface_cache_.find(guest_va); it != cb0_surface_cache_.end()) {
+        // Si ya existe como render target CB0 (`B8G8R8A8_SRGB`), preservarlo sin destruirlo;
+        // el Compute Shader usara la imagen UAV de respaldo para evitar desajuste de formato.
+        if (!it->second.is_storage_uav) {
+            return nullptr;
+        }
+        if (it->second.width == width && it->second.height == height) {
+            return &it->second;
+        }
+        retired_cb0_surfaces_.push_back(RetiredCb0Surface{
+            it->second,
+            frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight),
+        });
+        cb0_surface_cache_.erase(it);
+    }
+    if (cb0_surface_cache_.size() >= 64u) {
+        return nullptr;
+    }
+
+    // Superficie UAV en GPU Surface Cache (`R8G8B8A8_UNORM` con `STORAGE_BIT`) para `OpImageWrite`
+    // de Compute Shaders y posterior encadenamiento GPU-to-GPU hacia `rdna2_tex_image_`.
+    Cb0Surface surf{};
+    surf.width = width;
+    surf.height = height;
+    surf.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    surf.initialized = false;
+    surf.is_storage_uav = true;
+    surf.gpu_written = false;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(ctx_->allocator_handle(), &ici, &aci, &surf.image, &surf.alloc, nullptr) != VK_SUCCESS) {
+        return nullptr;
+    }
+
+    VkImageViewCreateInfo vci{};
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = surf.image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = VK_FORMAT_R8G8B8A8_UNORM;
     vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (vkCreateImageView(ctx_->device(), &vci, nullptr, &surf.view) != VK_SUCCESS) {
         vmaDestroyImage(ctx_->allocator_handle(), surf.image, surf.alloc);

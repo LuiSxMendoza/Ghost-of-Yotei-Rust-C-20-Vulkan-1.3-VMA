@@ -1,17 +1,15 @@
-# SESION_ACTUAL — Inicio de Fase 16 (`pre-v0.16`, rumbo a `v0.1`)
+# SESION_ACTUAL — Inicio de Fase 17 (tras cierre de Fase 16)
 
-> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 29`.
+> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 31`.
 
-## Punto de partida limpio (`pre-v0.16`)
+## Punto de partida
 
-- **Base publicada:** `pre-v0.16` en `master` (Fase 15 cerrada con `73/73` tests Rust incl. `spirv-val.exe`, 4 puertas Debug con `validation_msgs=0` y Release 120 s con `EXIT_CODE=0`, `fallbacks=0`, `writes_rejected=0`).
-- **Hitos activos de Fase 15:**
-  - `LIFTER_ABI_VERSION=4`, `Set 0` de 3 bindings (`V#` SSBO `64 KiB` + `T#`/`S#` + `SMEM`/SRT SSBO `4 KiB`), `MimgOp::SampleExt(33..=63)`, `IrOp::LoadSmemU32`, `VertexIndex` preservado en multi-`MUBUF`, interfaz `Output Location 0..=3` + single-RT `Color(0)` (`117` errores SPIR-V eliminados).
-  - `guest_pipes=22/95` (`hits=82.683`), colas cronológicas PM4 de `256` draws/dispatches (`12.364` draws + `70.436` dispatches en 120 s Release), acumulación `LOAD_OP_LOAD` + `RetiredCb0Surface` (sin `DEVICE_LOST` ni parpadeo) y encadenamiento `cb0_surface_cache_ -> rdna2_tex_image_`.
-  - Audio ATRAC9/WASAPI sin regresiones: `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.085`, `WASAPI drops=0`.
+- **Fase 16 cerrada en local** (pendiente de aprobación explícita para corte/tag `pre-v0.17` y `git push` según §5 de `AGENTS.md`).
+- **Hito consolidado:** escritura GPU UAV (`storageImage` `RGBA8` + `OpImageWrite` y SSBO RW en `LIFTER_ABI_VERSION=5`), GPU Surface Cache unificado (`cb0_surface_cache_` 64 entradas + `vkCmdPipelineBarrier2` CS->FS), preservación de `CB0` y filtrado anti-secuestro RAM -> **`phase16_cb0_capture.png` con salida real no uniforme** (`nonzero=2.073.528/2.073.600`, `non_dominant=99.0516%`, `unique_rgb=295`).
+- **Puertas en verde:** `75/75` tests Rust (`spirv-val.exe`), 4 puertas Debug (`validation_msgs=0`) y Release 120 s (`18.198` frames, `uav_writes=12.229`, `chain_hits=3.693`, `WASAPI drops=0`, `peak=0.533`, `at9_sf_ok=4.458`, `EXIT_CODE=0`).
 
-## Foco inmediato de Fase 16 (rumbo a `v0.1`)
+## Siguiente foco (Fase 17)
 
-1. Implementar escritura GPU en `rust/shader-lifter/` y `VkSwapchain`: `OpTypeImage` (`StorageImage`) + `OpImageWrite` para `MimgOp::Store` y SSBO RW para `MubufOp::Store*` en Compute Shaders.
-2. Registrar y encadenar las superficies intermedias (`0x5000860000`, `0x5002870000`, `0x50a70ab000` y draws previos con `cb0=0x0`) en el GPU Surface Cache para alimentar `PS=0x80003f9b00` y renderizar el menú visible no uniforme en `CB0`.
-3. Mantener `WASAPI drops=0`, `validation_msgs=0`, `fallbacks=0`, `writes_rejected=0` y revisar los superframes restantes de `inst=2` (`ch_cfg=7`) en `LibAtrac9`.
+1. Especializar `WorkgroupSize` (`LocalSize`) en Compute Shaders invitados usando `threads_x/y/z` de PM4.
+2. Ampliar muestreo multi-`T#` y decodificación `BCn`/swizzle RDNA2 para nitidez de UI/fuentes en `CB0`.
+3. Verificar respuesta interactiva de `libScePad` en el menú post-splash y pulir `at9_sf_fail` residual de `inst=2`.

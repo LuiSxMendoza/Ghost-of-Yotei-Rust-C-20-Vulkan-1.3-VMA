@@ -106,8 +106,19 @@ pub enum IrOp {
 
     /// Muestreo de textura 2D en Set 0 binding 1 (`T#`/`S#`), devolviendo el componente `0..3`.
     SampleTex2DComp { u: ValueId, v: ValueId, comp: u8 },
+    /// Fase 16: escritura UAV de texel RGBA8 en Set 0 binding 3 (`storageImage`, `OpImageWrite`).
+    StoreImage2D {
+        x: ValueId,
+        y: ValueId,
+        r: ValueId,
+        g: ValueId,
+        b: ValueId,
+        a: ValueId,
+    },
     /// Lectura de un dword `u32` desde el SSBO `V#` en Set 0 binding 0 (hasta 64 KiB).
     LoadSsboU32 { index: ValueId },
+    /// Fase 16: escritura UAV de un dword `u32` en el SSBO RW `V#` en Set 0 binding 0 (hasta 64 KiB).
+    StoreSsboU32 { index: ValueId, value: ValueId },
     /// Fase 15: lectura de un dword `u32` desde el SSBO de constantes SMEM/SRT en Set 0 binding 2 (4 KiB).
     LoadSmemU32 { index: ValueId },
 
@@ -164,6 +175,8 @@ pub struct IrStats {
     pub export_count: u32,
     pub ir_ops: u32,
     pub uses_push_constants: bool,
+    /// Fase 16: verdadero si el Compute Shader emite al menos un `OpImageWrite` (`MimgOp::Store`).
+    pub uses_storage_image: bool,
 }
 
 /// Módulo IR completo listo para ser emitido a SPIR-V 1.6.
@@ -176,7 +189,11 @@ pub struct IrModule {
     pub uses_vertex_index: bool,
     pub uses_global_invocation_id: bool,
     pub uses_sampled_image: bool,
+    /// Fase 16: indica si el Compute Shader escribe en una imagen UAV (`Set 0` binding 3).
+    pub uses_storage_image: bool,
     pub uses_ssbo: bool,
+    /// Fase 16: indica si el Compute Shader escribe en el SSBO RW (`Set 0` binding 0, sin `NonWritable`).
+    pub writes_ssbo: bool,
     /// Fase 15: indica si el shader lee constantes SMEM/SRT desde Set 0 binding 2.
     pub uses_smem_ssbo: bool,
     pub used_frag_params: Vec<u8>,
@@ -186,7 +203,7 @@ pub struct IrModule {
 struct LowerCtx {
     insts: Vec<IrInst>,
     exports: Vec<IrExport>,
-    sgpr: [Option<ValueId>; 106],
+    sgpr: [Option<ValueId>; 108],
     vgpr: [Option<ValueId>; 256],
     /// Rastrea pares `(lo_f32, hi_f32)` escritos por `v_cvt_pkrtz_f16_f32` para
     /// reconstruir los 4 canales RGBA al encontrar `exp mrt0 compr=true`.
@@ -197,7 +214,9 @@ struct LowerCtx {
     uses_vertex_index: bool,
     uses_global_invocation_id: bool,
     uses_sampled_image: bool,
+    uses_storage_image: bool,
     uses_ssbo: bool,
+    writes_ssbo: bool,
     uses_smem_ssbo: bool,
     used_frag_params: Vec<u8>,
 }
@@ -207,7 +226,7 @@ impl LowerCtx {
         let mut ctx = Self {
             insts: Vec::new(),
             exports: Vec::new(),
-            sgpr: [None; 106],
+            sgpr: [None; 108],
             vgpr: [None; 256],
             packed_f16: [None; 256],
             scc: None,
@@ -216,7 +235,9 @@ impl LowerCtx {
             uses_vertex_index: false,
             uses_global_invocation_id: false,
             uses_sampled_image: false,
+            uses_storage_image: false,
             uses_ssbo: false,
+            writes_ssbo: false,
             uses_smem_ssbo: false,
             used_frag_params: Vec::new(),
         };
@@ -385,9 +406,20 @@ impl LowerCtx {
                     self.emit(ValueType::U32, IrOp::ConstU32(bits))
                 }
             },
-            SrcOperand::VccLo => self
-                .vcc
-                .unwrap_or_else(|| self.emit(ValueType::Bool, IrOp::ConstBool(false))),
+            SrcOperand::VccLo => {
+                // En RDNA2, s106 (VCC_LO) puede contener una mascara booleana de VOPC
+                // o una constante escalar escrita via SOP1/SOP2 (p. ej. tonemap en PS=0x80003f9b00).
+                if expected == ValueType::Bool {
+                    self.vcc
+                        .or(self.sgpr[106])
+                        .unwrap_or_else(|| self.emit(ValueType::Bool, IrOp::ConstBool(false)))
+                } else {
+                    self.sgpr[106]
+                        .or(self.vcc)
+                        .unwrap_or_else(|| self.emit_zero(expected))
+                }
+            }
+            SrcOperand::VccHi => self.sgpr[107].unwrap_or_else(|| self.emit_zero(expected)),
             SrcOperand::Scc => self
                 .scc
                 .unwrap_or_else(|| self.emit(ValueType::Bool, IrOp::ConstBool(false))),
@@ -1101,6 +1133,37 @@ pub fn lower_decoded_to_ir(
                             dst_reg = dst_reg.saturating_add(1);
                         }
                     }
+                } else if matches!(op, MimgOp::Store) && stage == ShaderStage::Compute {
+                    // Fase 16: escritura UAV (`image_store`) en Compute Shader hacia Set 0 binding 3
+                    // (`storageImage` RGBA8 mediante `OpImageWrite`). Restringido a Compute para no
+                    // requerir `fragmentStoresAndAtomics`/`vertexPipelineStoresAndAtomics`.
+                    ctx.uses_storage_image = true;
+                    let x = ctx.read_vgpr(*vaddr, ValueType::U32);
+                    let y = ctx.read_vgpr(vaddr.saturating_add(1), ValueType::U32);
+                    let mask = if *dmask == 0 { 0xFu8 } else { *dmask };
+                    let mut src_reg = *vdata;
+                    let mut chans = [ValueId(0); 4];
+                    for comp in 0..4u8 {
+                        if ((mask >> comp) & 1) != 0 {
+                            chans[comp as usize] = ctx.read_vgpr(src_reg, ValueType::F32);
+                            src_reg = src_reg.saturating_add(1);
+                        } else {
+                            let def = if comp == 3 { 1.0f32 } else { 0.0f32 };
+                            chans[comp as usize] =
+                                ctx.emit(ValueType::F32, IrOp::ConstF32(def.to_bits()));
+                        }
+                    }
+                    ctx.emit(
+                        ValueType::U32,
+                        IrOp::StoreImage2D {
+                            x,
+                            y,
+                            r: chans[0],
+                            g: chans[1],
+                            b: chans[2],
+                            a: chans[3],
+                        },
+                    );
                 }
             }
 
@@ -1111,15 +1174,25 @@ pub fn lower_decoded_to_ir(
                 offset,
                 ..
             } => {
-                // Lectura de buffer `V#` desde Set 0 binding 0 (SSBO u32[]).
-                let dword_count: u8 = match op {
+                // Lectura o escritura UAV de buffer `V#` en Set 0 binding 0 (SSBO u32[]).
+                let load_dwords: u8 = match op {
                     MubufOp::LoadDword => 1,
                     MubufOp::LoadDwordx2 => 2,
                     MubufOp::LoadDwordx3 => 3,
                     MubufOp::LoadDwordx4 => 4,
                     _ => 0,
                 };
-                if dword_count > 0 {
+                let store_dwords: u8 = if stage == ShaderStage::Compute {
+                    match op {
+                        MubufOp::StoreDword => 1,
+                        MubufOp::StoreDwordx2 => 2,
+                        MubufOp::StoreDwordx4 => 4,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                if load_dwords > 0 {
                     ctx.uses_ssbo = true;
                     // En shaders NGG/VS de PS5, `vaddr` en MUBUF (`idxen=1`) porta el indice de
                     // vertice/registro (stride=16 B = 4 dwords). Si `vaddr` no fue escrito aun
@@ -1149,12 +1222,28 @@ pub fn lower_decoded_to_ir(
                     };
                     // Saltar la cabecera `Rdna2DescriptorMetadataBlock` (64 B = 16 dwords) del SSBO.
                     let off_dw = 16u32.saturating_add((*offset as u32) / 4);
-                    for i in 0..dword_count {
+                    for i in 0..load_dwords {
                         let add_k = ctx.emit(ValueType::U32, IrOp::ConstU32(off_dw + i as u32));
                         let idx = ctx.emit(ValueType::U32, IrOp::AddU32(base_idx, add_k));
                         let loaded = ctx.emit(ValueType::U32, IrOp::LoadSsboU32 { index: idx });
                         let as_f32 = ctx.coerce(loaded, ValueType::F32);
                         ctx.write_vgpr(vdata.saturating_add(i), as_f32);
+                    }
+                } else if store_dwords > 0 {
+                    // Fase 16: escritura UAV (`buffer_store_dword*`) en Compute Shader sobre el
+                    // SSBO RW de Set 0 binding 0 (omitiendo `NonWritable` en el emisor SPIR-V).
+                    ctx.uses_ssbo = true;
+                    ctx.writes_ssbo = true;
+                    let base_idx = ctx.read_vgpr(*vaddr, ValueType::U32);
+                    let off_dw = 16u32.saturating_add((*offset as u32) / 4);
+                    for i in 0..store_dwords {
+                        let add_k = ctx.emit(ValueType::U32, IrOp::ConstU32(off_dw + i as u32));
+                        let idx = ctx.emit(ValueType::U32, IrOp::AddU32(base_idx, add_k));
+                        let val_u32 = ctx.read_vgpr(vdata.saturating_add(i), ValueType::U32);
+                        ctx.emit(
+                            ValueType::U32,
+                            IrOp::StoreSsboU32 { index: idx, value: val_u32 },
+                        );
                     }
                 }
             }
@@ -1252,6 +1341,7 @@ pub fn lower_decoded_to_ir(
         export_count: ctx.exports.len() as u32,
         ir_ops: ctx.insts.len() as u32,
         uses_push_constants: ctx.uses_push_constants,
+        uses_storage_image: ctx.uses_storage_image,
     };
 
     Ok(IrModule {
@@ -1262,7 +1352,9 @@ pub fn lower_decoded_to_ir(
         uses_vertex_index: ctx.uses_vertex_index,
         uses_global_invocation_id: ctx.uses_global_invocation_id,
         uses_sampled_image: ctx.uses_sampled_image,
+        uses_storage_image: ctx.uses_storage_image,
         uses_ssbo: ctx.uses_ssbo,
+        writes_ssbo: ctx.writes_ssbo,
         uses_smem_ssbo: ctx.uses_smem_ssbo,
         used_frag_params: ctx.used_frag_params,
         stats,
