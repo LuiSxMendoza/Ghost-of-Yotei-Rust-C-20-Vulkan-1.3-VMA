@@ -568,14 +568,19 @@ impl Default for YoteiPm4OpcodeEntry {
     }
 }
 
-/// Fase 11: ultimo evento `DRAW_*` PM4 RDNA2/Oberon decodificado del DCB invitado.
+/// Fase 11/15: evento `DRAW_*` PM4 RDNA2/Oberon decodificado del DCB invitado.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct YoteiPm4DrawEvent {
+    /// Fase 15: numero secuencial global monotono del draw (1..N) para drenaje completo.
+    pub draw_seq: u64,
     pub submit_seq: u64,
     pub opcode: u8,
     pub matched_vs_shader: bool,
     pub matched_ps_shader: bool,
+    pub blend_enable: bool,
+    pub cull_mode: u8,
+    pub cb0_cleared_before: bool,
     pub count: u32,
     pub instance_count: u32,
     pub cb0_base: u64,
@@ -585,6 +590,8 @@ pub struct YoteiPm4DrawEvent {
     pub ps_pgm: u64,
     pub gs_pgm: u64,
     pub hs_pgm: u64,
+    pub vs_srt_ptr: u64,
+    pub ps_srt_ptr: u64,
     pub primitive_type: u32,
     pub vsharp_count: u32,
     pub tsharp_count: u32,
@@ -598,10 +605,12 @@ pub struct YoteiPm4DrawEvent {
     pub primary_tsharp_format: u16,
 }
 
-/// Fase 11/12: ultimo evento `DISPATCH_*` PM4 RDNA2/Oberon decodificado de DCB/ACB.
+/// Fase 11/12/15: evento `DISPATCH_*` PM4 RDNA2/Oberon decodificado de DCB/ACB.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct YoteiPm4DispatchEvent {
+    /// Fase 15: numero secuencial global monotono del dispatch (1..N) para drenaje completo.
+    pub dispatch_seq: u64,
     pub submit_seq: u64,
     pub is_async_compute: bool,
     pub opcode: u8,
@@ -610,6 +619,7 @@ pub struct YoteiPm4DispatchEvent {
     pub groups_y: u32,
     pub groups_z: u32,
     pub cs_pgm: u64,
+    pub cs_srt_ptr: u64,
     pub vsharp_count: u32,
     pub tsharp_count: u32,
     pub ssharp_count: u32,
@@ -2029,7 +2039,66 @@ pub unsafe extern "C" fn yotei_runtime_pm4_opcode_entry(
     YoteiStatus::Ok
 }
 
-/// Fase 11: devuelve el ultimo evento `DRAW_*` PM4 capturado (o `NotFound` si aun no hay draws).
+fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
+    YoteiPm4DrawEvent {
+        draw_seq: ev.draw_seq,
+        submit_seq: ev.submit_seq,
+        opcode: ev.opcode,
+        matched_vs_shader: ev.matched_vs_shader,
+        matched_ps_shader: ev.matched_ps_shader,
+        blend_enable: ev.blend_enable,
+        cull_mode: ev.cull_mode,
+        cb0_cleared_before: ev.cb0_cleared_before,
+        count: ev.count,
+        instance_count: ev.instance_count,
+        cb0_base: ev.cb0_base,
+        cb0_width: ev.cb0_width,
+        cb0_height: ev.cb0_height,
+        vs_pgm: ev.vs_pgm,
+        ps_pgm: ev.ps_pgm,
+        gs_pgm: ev.gs_pgm,
+        hs_pgm: ev.hs_pgm,
+        vs_srt_ptr: ev.vs_srt_ptr,
+        ps_srt_ptr: ev.ps_srt_ptr,
+        primitive_type: ev.primitive_type,
+        vsharp_count: ev.vsharp_count,
+        tsharp_count: ev.tsharp_count,
+        ssharp_count: ev.ssharp_count,
+        srt_ptrs_followed: ev.srt_ptrs_followed,
+        primary_vsharp_addr: ev.primary_vsharp.map(|v| v.base_addr).unwrap_or(0),
+        primary_vsharp_size: ev.primary_vsharp.map(|v| v.byte_size()).unwrap_or(0),
+        primary_tsharp_addr: ev.primary_tsharp.map(|t| t.base_addr).unwrap_or(0),
+        primary_tsharp_width: ev.primary_tsharp.map(|t| t.width).unwrap_or(0),
+        primary_tsharp_height: ev.primary_tsharp.map(|t| t.height).unwrap_or(0),
+        primary_tsharp_format: ev.primary_tsharp.map(|t| t.format).unwrap_or(0),
+    }
+}
+
+fn map_pm4_dispatch_event(ev: &yotei_hle::pm4::Pm4DispatchEvent) -> YoteiPm4DispatchEvent {
+    YoteiPm4DispatchEvent {
+        dispatch_seq: ev.dispatch_seq,
+        submit_seq: ev.submit_seq,
+        is_async_compute: ev.is_async_compute,
+        opcode: ev.opcode,
+        matched_cs_shader: ev.matched_cs_shader,
+        groups_x: ev.groups_x,
+        groups_y: ev.groups_y,
+        groups_z: ev.groups_z,
+        cs_pgm: ev.cs_pgm,
+        cs_srt_ptr: ev.cs_srt_ptr,
+        vsharp_count: ev.vsharp_count,
+        tsharp_count: ev.tsharp_count,
+        ssharp_count: ev.ssharp_count,
+        srt_ptrs_followed: ev.srt_ptrs_followed,
+        primary_vsharp_addr: ev.primary_vsharp.map(|v| v.base_addr).unwrap_or(0),
+        primary_vsharp_size: ev.primary_vsharp.map(|v| v.byte_size()).unwrap_or(0),
+        primary_tsharp_addr: ev.primary_tsharp.map(|t| t.base_addr).unwrap_or(0),
+        primary_tsharp_width: ev.primary_tsharp.map(|t| t.width).unwrap_or(0),
+        primary_tsharp_height: ev.primary_tsharp.map(|t| t.height).unwrap_or(0),
+    }
+}
+
+/// Fase 11/15: devuelve el ultimo evento `DRAW_*` PM4 capturado (o `NotFound` si aun no hay draws).
 ///
 /// # Safety
 /// `runtime` y `out_draw` deben ser punteros validos.
@@ -2047,36 +2116,45 @@ pub unsafe extern "C" fn yotei_runtime_pm4_last_draw(
         *out_draw = YoteiPm4DrawEvent::default();
         return YoteiStatus::NotFound;
     };
-    *out_draw = YoteiPm4DrawEvent {
-        submit_seq: ev.submit_seq,
-        opcode: ev.opcode,
-        matched_vs_shader: ev.matched_vs_shader,
-        matched_ps_shader: ev.matched_ps_shader,
-        count: ev.count,
-        instance_count: ev.instance_count,
-        cb0_base: ev.cb0_base,
-        cb0_width: ev.cb0_width,
-        cb0_height: ev.cb0_height,
-        vs_pgm: ev.vs_pgm,
-        ps_pgm: ev.ps_pgm,
-        gs_pgm: ev.gs_pgm,
-        hs_pgm: ev.hs_pgm,
-        primitive_type: ev.primitive_type,
-        vsharp_count: ev.vsharp_count,
-        tsharp_count: ev.tsharp_count,
-        ssharp_count: ev.ssharp_count,
-        srt_ptrs_followed: ev.srt_ptrs_followed,
-        primary_vsharp_addr: ev.primary_vsharp.map(|v| v.base_addr).unwrap_or(0),
-        primary_vsharp_size: ev.primary_vsharp.map(|v| v.byte_size()).unwrap_or(0),
-        primary_tsharp_addr: ev.primary_tsharp.map(|t| t.base_addr).unwrap_or(0),
-        primary_tsharp_width: ev.primary_tsharp.map(|t| t.width).unwrap_or(0),
-        primary_tsharp_height: ev.primary_tsharp.map(|t| t.height).unwrap_or(0),
-        primary_tsharp_format: ev.primary_tsharp.map(|t| t.format).unwrap_or(0),
-    };
+    *out_draw = map_pm4_draw_event(ev);
     YoteiStatus::Ok
 }
 
-/// Fase 11/12: devuelve el ultimo evento `DISPATCH_*` PM4 capturado (o `NotFound` si aun no hay dispatches).
+/// Fase 15: drena en orden cronologico todos los eventos `DRAW_*` con `draw_seq > after_seq`
+/// (hasta `max_count`) para acumular multiples draws por frame sobre `CB0` sin perder intermedios.
+///
+/// # Safety
+/// `runtime`, `out_draws` y `out_count` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_drain_draws(
+    runtime: *mut YoteiRuntime,
+    after_seq: u64,
+    out_draws: *mut YoteiPm4DrawEvent,
+    max_count: u32,
+    out_count: *mut u32,
+) -> YoteiStatus {
+    if runtime.is_null() || out_draws.is_null() || out_count.is_null() || max_count == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_count = 0;
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let dst = std::slice::from_raw_parts_mut(out_draws, max_count as usize);
+    let mut written = 0usize;
+    for ev in &disp.state.agc.pm4.recent_draws {
+        if ev.draw_seq > after_seq {
+            if written >= dst.len() {
+                break;
+            }
+            dst[written] = map_pm4_draw_event(ev);
+            written += 1;
+        }
+    }
+    *out_count = written as u32;
+    YoteiStatus::Ok
+}
+
+/// Fase 11/12/15: devuelve el ultimo evento `DISPATCH_*` PM4 capturado (o `NotFound` si aun no hay dispatches).
 ///
 /// # Safety
 /// `runtime` y `out_dispatch` deben ser punteros validos.
@@ -2094,25 +2172,41 @@ pub unsafe extern "C" fn yotei_runtime_pm4_last_dispatch(
         *out_dispatch = YoteiPm4DispatchEvent::default();
         return YoteiStatus::NotFound;
     };
-    *out_dispatch = YoteiPm4DispatchEvent {
-        submit_seq: ev.submit_seq,
-        is_async_compute: ev.is_async_compute,
-        opcode: ev.opcode,
-        matched_cs_shader: ev.matched_cs_shader,
-        groups_x: ev.groups_x,
-        groups_y: ev.groups_y,
-        groups_z: ev.groups_z,
-        cs_pgm: ev.cs_pgm,
-        vsharp_count: ev.vsharp_count,
-        tsharp_count: ev.tsharp_count,
-        ssharp_count: ev.ssharp_count,
-        srt_ptrs_followed: ev.srt_ptrs_followed,
-        primary_vsharp_addr: ev.primary_vsharp.map(|v| v.base_addr).unwrap_or(0),
-        primary_vsharp_size: ev.primary_vsharp.map(|v| v.byte_size()).unwrap_or(0),
-        primary_tsharp_addr: ev.primary_tsharp.map(|t| t.base_addr).unwrap_or(0),
-        primary_tsharp_width: ev.primary_tsharp.map(|t| t.width).unwrap_or(0),
-        primary_tsharp_height: ev.primary_tsharp.map(|t| t.height).unwrap_or(0),
-    };
+    *out_dispatch = map_pm4_dispatch_event(ev);
+    YoteiStatus::Ok
+}
+
+/// Fase 15: drena en orden cronologico todos los eventos `DISPATCH_*` con `dispatch_seq > after_seq`
+/// (hasta `max_count`) para encadenar Compute Shaders antes de los draws sobre `CB0`.
+///
+/// # Safety
+/// `runtime`, `out_dispatches` y `out_count` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_drain_dispatches(
+    runtime: *mut YoteiRuntime,
+    after_seq: u64,
+    out_dispatches: *mut YoteiPm4DispatchEvent,
+    max_count: u32,
+    out_count: *mut u32,
+) -> YoteiStatus {
+    if runtime.is_null() || out_dispatches.is_null() || out_count.is_null() || max_count == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_count = 0;
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let dst = std::slice::from_raw_parts_mut(out_dispatches, max_count as usize);
+    let mut written = 0usize;
+    for ev in &disp.state.agc.pm4.recent_dispatches {
+        if ev.dispatch_seq > after_seq {
+            if written >= dst.len() {
+                break;
+            }
+            dst[written] = map_pm4_dispatch_event(ev);
+            written += 1;
+        }
+    }
+    *out_count = written as u32;
     YoteiStatus::Ok
 }
 
@@ -2590,6 +2684,147 @@ pub unsafe extern "C" fn yotei_runtime_copy_last_vsharp_bytes(
     YoteiStatus::Ok
 }
 
+/// Fase 15: copia de forma segura hasta `max_bytes` (p. ej. 4 KiB) de constantes SMEM/SRT
+/// desde la tabla `srt_ptr` capturada por un draw/dispatch (o desde los `USER_DATA` de la etapa
+/// `stage`: `0=VS`, `1=PS`, `2=CS` como respaldo) para poblar Set 0 binding 2 en Vulkan 1.3.
+///
+/// # Safety
+/// `runtime`, `dst_buf` y `out_copied_bytes` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_copy_smem_constants(
+    runtime: *mut YoteiRuntime,
+    srt_ptr: u64,
+    stage: u32,
+    dst_buf: *mut u8,
+    max_bytes: usize,
+    out_copied_bytes: *mut usize,
+) -> YoteiStatus {
+    if runtime.is_null() || dst_buf.is_null() || out_copied_bytes.is_null() || max_bytes == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_copied_bytes = 0;
+    let runtime = &*runtime;
+    let dst = std::slice::from_raw_parts_mut(dst_buf, max_bytes);
+    // Via rapida libre de lock (BLK-028/034/036): si ya tenemos srt_ptr del evento drenado,
+    // copiamos directo desde memoria invitada sin competir por Mutex<HleDispatcher> con WASAPI.
+    if srt_ptr >= 0x0001_0000 && (srt_ptr & 0x3) == 0 {
+        let empty_ud = [0u32; 16];
+        let copied = yotei_hle::pm4::copy_stage_smem_constants(srt_ptr, &empty_ud, dst);
+        if copied > 0 {
+            *out_copied_bytes = copied;
+            return YoteiStatus::Ok;
+        }
+    }
+    let (resolved_ptr, fallback_ud) = {
+        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        let pm4 = &disp.state.agc.pm4;
+        match stage {
+            0 => (
+                if srt_ptr != 0 { srt_ptr } else { pm4.last_vs_srt_ptr },
+                pm4.last_vs_user_data,
+            ),
+            2 => (
+                if srt_ptr != 0 { srt_ptr } else { pm4.last_cs_srt_ptr },
+                pm4.last_cs_user_data,
+            ),
+            _ => (
+                if srt_ptr != 0 { srt_ptr } else { pm4.last_ps_srt_ptr },
+                pm4.last_ps_user_data,
+            ),
+        }
+    };
+    let copied = yotei_hle::pm4::copy_stage_smem_constants(resolved_ptr, &fallback_ud, dst);
+    if copied == 0 {
+        return YoteiStatus::NotFound;
+    }
+    *out_copied_bytes = copied;
+    YoteiStatus::Ok
+}
+
+/// Fase 15: copia de forma segura hasta `max_bytes` desde una direccion de buffer `V#` concreta
+/// de un draw/dispatch (hasta 64 KiB) sin depender del ultimo `last_vsharp` global.
+///
+/// # Safety
+/// `dst_buf` y `out_copied_bytes` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_copy_guest_buffer_bytes(
+    guest_addr: u64,
+    guest_size: u64,
+    dst_buf: *mut u8,
+    max_bytes: usize,
+    out_copied_bytes: *mut usize,
+) -> YoteiStatus {
+    if dst_buf.is_null() || out_copied_bytes.is_null() || max_bytes == 0 || guest_addr < 0x10000 {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_copied_bytes = 0;
+    let copy_len = (guest_size as usize).min(max_bytes);
+    if copy_len == 0 || !ensure_guest_range_readable(guest_addr, copy_len) {
+        return YoteiStatus::NotFound;
+    }
+    std::ptr::copy_nonoverlapping(guest_addr as usize as *const u8, dst_buf, copy_len);
+    *out_copied_bytes = copy_len;
+    YoteiStatus::Ok
+}
+
+/// Fase 15: decodifica a RGBA8 la textura `T#` asociada a un `draw_seq` concreto (o la ultima
+/// `T#` capturada si ese draw no declaro una nueva) para enlazarla a Set 0 binding 1.
+///
+/// # Safety
+/// `runtime`, `dst_rgba` y `out_info` deben ser validos; `dst_rgba` debe tener `dst_w * dst_h * 4` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_copy_draw_tsharp_rgba8(
+    runtime: *mut YoteiRuntime,
+    draw_seq: u64,
+    dst_rgba: *mut u8,
+    dst_w: u32,
+    dst_h: u32,
+    out_info: *mut YoteiTSharpDecodedInfo,
+) -> YoteiStatus {
+    if runtime.is_null() || dst_rgba.is_null() || out_info.is_null() || dst_w == 0 || dst_h == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    let Some(byte_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return YoteiStatus::InvalidArg;
+    };
+    let runtime = &*runtime;
+    let t_desc_opt = {
+        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        let pm4 = &disp.state.agc.pm4;
+        pm4.recent_draws
+            .iter()
+            .rev()
+            .find(|d| d.draw_seq == draw_seq)
+            .and_then(|d| d.primary_tsharp)
+            .or(pm4.last_tsharp)
+    };
+    let Some(t_desc) = t_desc_opt else {
+        *out_info = YoteiTSharpDecodedInfo::default();
+        return YoteiStatus::NotFound;
+    };
+    let dst = std::slice::from_raw_parts_mut(dst_rgba, byte_len);
+    let Some(info) = t_desc.decode_to_rgba8(dst, dst_w, dst_h) else {
+        *out_info = YoteiTSharpDecodedInfo::default();
+        return YoteiStatus::NotFound;
+    };
+    *out_info = YoteiTSharpDecodedInfo {
+        base_addr: info.base_addr,
+        src_width: info.src_width,
+        src_height: info.src_height,
+        dst_width: info.dst_width,
+        dst_height: info.dst_height,
+        format: info.format,
+        sw_mode: info.sw_mode,
+        bytes_per_pixel: info.bytes_per_pixel,
+        has_nonzero_pixels: info.has_nonzero_pixels,
+        fnv64: info.fnv64,
+    };
+    YoteiStatus::Ok
+}
+
 /// Fase 13: consulta aciertos/fallos del cache global de rangos de memoria invitada.
 ///
 /// # Safety
@@ -2676,6 +2911,7 @@ pub unsafe extern "C" fn yotei_runtime_audit_captured_shaders(
                 DecodedKind::Vop1 { .. }
                 | DecodedKind::Vop2 { .. }
                 | DecodedKind::Vop3 { .. }
+                | DecodedKind::Vop3p { .. }
                 | DecodedKind::Vopc { .. } => {
                     rep.vop_count = rep.vop_count.saturating_add(1);
                     rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);
@@ -2692,7 +2928,11 @@ pub unsafe extern "C" fn yotei_runtime_audit_captured_shaders(
                     rep.vintrp_count = rep.vintrp_count.saturating_add(1);
                     rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);
                 }
-                DecodedKind::Mimg { .. } | DecodedKind::Mubuf { .. } => {
+                DecodedKind::Mimg { .. }
+                | DecodedKind::Mubuf { .. }
+                | DecodedKind::Mtbuf { .. }
+                | DecodedKind::Ds { .. }
+                | DecodedKind::Flat { .. } => {
                     rep.mem_vbuf_mimg_ds_flat_count =
                         rep.mem_vbuf_mimg_ds_flat_count.saturating_add(1);
                     rep.decoded_instructions = rep.decoded_instructions.saturating_add(1);

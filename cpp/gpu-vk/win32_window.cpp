@@ -96,8 +96,21 @@ bool Win32Window::create(const Win32WindowConfig& config) {
     resized_ = false;
 
     if (config.visible) {
-        ShowWindow(hwnd_, SW_SHOW);
+        ShowWindow(hwnd_, SW_SHOWNORMAL);
         UpdateWindow(hwnd_);
+        // Traer la ventana al frente de otras ventanas/pestanas activas sin dejarla fija en topmost.
+        const HWND fg_hwnd = GetForegroundWindow();
+        const DWORD cur_tid = GetCurrentThreadId();
+        const DWORD fg_tid = (fg_hwnd != nullptr) ? GetWindowThreadProcessId(fg_hwnd, nullptr) : 0;
+        const bool attached = (fg_tid != 0 && fg_tid != cur_tid) && (AttachThreadInput(fg_tid, cur_tid, TRUE) != 0);
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        BringWindowToTop(hwnd_);
+        SetForegroundWindow(hwnd_);
+        SetActiveWindow(hwnd_);
+        if (attached) {
+            AttachThreadInput(fg_tid, cur_tid, FALSE);
+        }
     }
     return true;
 }

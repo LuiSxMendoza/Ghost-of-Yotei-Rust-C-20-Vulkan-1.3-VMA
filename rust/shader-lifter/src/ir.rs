@@ -106,8 +106,10 @@ pub enum IrOp {
 
     /// Muestreo de textura 2D en Set 0 binding 1 (`T#`/`S#`), devolviendo el componente `0..3`.
     SampleTex2DComp { u: ValueId, v: ValueId, comp: u8 },
-    /// Lectura de un dword `u32` desde el SSBO `V#` en Set 0 binding 0.
+    /// Lectura de un dword `u32` desde el SSBO `V#` en Set 0 binding 0 (hasta 64 KiB).
     LoadSsboU32 { index: ValueId },
+    /// Fase 15: lectura de un dword `u32` desde el SSBO de constantes SMEM/SRT en Set 0 binding 2 (4 KiB).
+    LoadSmemU32 { index: ValueId },
 
     AddI32(ValueId, ValueId),
     SubI32(ValueId, ValueId),
@@ -175,6 +177,8 @@ pub struct IrModule {
     pub uses_global_invocation_id: bool,
     pub uses_sampled_image: bool,
     pub uses_ssbo: bool,
+    /// Fase 15: indica si el shader lee constantes SMEM/SRT desde Set 0 binding 2.
+    pub uses_smem_ssbo: bool,
     pub used_frag_params: Vec<u8>,
     pub stats: IrStats,
 }
@@ -194,6 +198,7 @@ struct LowerCtx {
     uses_global_invocation_id: bool,
     uses_sampled_image: bool,
     uses_ssbo: bool,
+    uses_smem_ssbo: bool,
     used_frag_params: Vec<u8>,
 }
 
@@ -212,6 +217,7 @@ impl LowerCtx {
             uses_global_invocation_id: false,
             uses_sampled_image: false,
             uses_ssbo: false,
+            uses_smem_ssbo: false,
             used_frag_params: Vec::new(),
         };
 
@@ -608,26 +614,45 @@ pub fn lower_decoded_to_ir(
             }
 
             DecodedKind::Smem {
-                op, sdata, offset, ..
+                op,
+                sdata,
+                sbase,
+                offset,
+                ..
             } => {
-                // Mapea s_load_dword* desde la raíz del descriptor/push-constant (offset >= 0)
-                // hacia los 4 dwords (16 bytes) de PushConstants del pipeline Vulkan.
+                // Fase 15: levantamiento completo de SMEM/SRT.
+                // - Para compatibilidad con shaders de muestra sin Set 0 (sbase==0, offset 0..12, <=4 dwords),
+                //   se mantiene la lectura desde PushConstants (16 B).
+                // - Para cualquier carga SRT/constantes real del juego (offset >= 16, count > 4 o sbase != 0),
+                //   se leen todos los dwords desde el SSBO SMEM/SRT en Set 0 binding 2 (4 KiB = 1024 dwords).
                 let count = op.dword_count();
                 let base_dword = (*offset).max(0) / 4;
-                ctx.uses_push_constants = true;
-                for i in 0..count {
-                    let dw = base_dword + (i as i32);
-                    let val = if (0..4).contains(&dw) {
-                        ctx.emit(
-                            ValueType::F32,
-                            IrOp::LoadInput(InputSemantic::PushConstF32 {
-                                dword_index: dw as u8,
-                            }),
-                        )
-                    } else {
-                        ctx.emit(ValueType::F32, IrOp::ConstF32(0))
-                    };
-                    ctx.write_sgpr(sdata.saturating_add(i), val);
+                let use_smem_ssbo = *sbase != 0 || base_dword >= 4 || count > 4;
+                if use_smem_ssbo {
+                    ctx.uses_smem_ssbo = true;
+                    for i in 0..count {
+                        let dw = (base_dword + i as i32).max(0) as u32;
+                        let idx = ctx.emit(ValueType::U32, IrOp::ConstU32(dw));
+                        let raw = ctx.emit(ValueType::U32, IrOp::LoadSmemU32 { index: idx });
+                        let as_f32 = ctx.coerce(raw, ValueType::F32);
+                        ctx.write_sgpr(sdata.saturating_add(i), as_f32);
+                    }
+                } else {
+                    ctx.uses_push_constants = true;
+                    for i in 0..count {
+                        let dw = base_dword + (i as i32);
+                        let val = if (0..4).contains(&dw) {
+                            ctx.emit(
+                                ValueType::F32,
+                                IrOp::LoadInput(InputSemantic::PushConstF32 {
+                                    dword_index: dw as u8,
+                                }),
+                            )
+                        } else {
+                            ctx.emit(ValueType::F32, IrOp::ConstF32(0))
+                        };
+                        ctx.write_sgpr(sdata.saturating_add(i), val);
+                    }
                 }
             }
 
@@ -1024,14 +1049,17 @@ pub fn lower_decoded_to_ir(
                 ..
             } => {
                 // En Pixel Shader, `v_interp_p1/p2/mov_f32` interpola `Location(attr).attr_chan`.
+                // Acotamos a Location 0..=3 para coincidir exactamente con las salidas garantizadas
+                // del Vertex Shader y cumplir VUID-RuntimeSpirv-OpEntryPoint-08743.
                 if stage == ShaderStage::Fragment {
-                    if !ctx.used_frag_params.contains(attr) {
-                        ctx.used_frag_params.push(*attr);
+                    let clamped_attr = (*attr).min(3);
+                    if !ctx.used_frag_params.contains(&clamped_attr) {
+                        ctx.used_frag_params.push(clamped_attr);
                     }
                     let val = ctx.emit(
                         ValueType::F32,
                         IrOp::LoadInput(InputSemantic::FragParam {
-                            index: *attr,
+                            index: clamped_attr,
                             component: (*attr_chan).min(3),
                         }),
                     );
@@ -1052,8 +1080,12 @@ pub fn lower_decoded_to_ir(
                 vaddr,
                 ..
             } => {
-                // Muestreo/carga de textura 2D en Set 0 binding 1 (`T#` + `S#`).
-                if matches!(op, MimgOp::Sample | MimgOp::SampleLz | MimgOp::Load) {
+                // Muestreo/carga de textura 2D en Set 0 binding 1 (`T#` + `S#`), incluyendo
+                // variantes GFX10.3 `SampleExt` (opcodes 33..=63) usadas en shaders post-splash.
+                if matches!(
+                    op,
+                    MimgOp::Sample | MimgOp::SampleLz | MimgOp::SampleExt(_) | MimgOp::Load
+                ) {
                     ctx.uses_sampled_image = true;
                     let u = ctx.read_vgpr(*vaddr, ValueType::F32);
                     let v = ctx.read_vgpr(vaddr.saturating_add(1), ValueType::F32);
@@ -1089,19 +1121,31 @@ pub fn lower_decoded_to_ir(
                 };
                 if dword_count > 0 {
                     ctx.uses_ssbo = true;
-                    // En shaders NGG/VS de PS5, `vaddr` puede llegar pre-poblado por hardware
-                    // (p. ej. `v5` en `0x8000416a00` con stride de 6 dwords: pos.xyz + pad + uv).
-                    // Si ese VGPR no fue escrito en el cuerpo del shader, lo enlazamos a `VertexIndex * 6`.
-                    let base_idx = if stage == ShaderStage::Vertex
-                        && ctx.vgpr[*vaddr as usize].is_none()
-                    {
-                        let vid = ctx.read_vgpr(0, ValueType::U32);
-                        let stride_dw = ctx.emit(ValueType::U32, IrOp::ConstU32(6));
-                        let scaled = ctx.emit(ValueType::U32, IrOp::MulI32(vid, stride_dw));
-                        ctx.write_vgpr(*vaddr, scaled);
-                        scaled
+                    // En shaders NGG/VS de PS5, `vaddr` en MUBUF (`idxen=1`) porta el indice de
+                    // vertice/registro (stride=16 B = 4 dwords). Si `vaddr` no fue escrito aun
+                    // (p. ej. `v5` en `0x8000416a00`), lo inicializamos con `VertexIndex` sin escalar
+                    // para que sumas posteriores como `v_add_nc_u32 v4, 4, v5` sigan en unidades de
+                    // registro, y multiplicamos por 4 dwords al indexar el SSBO.
+                    let elem_idx = if stage == ShaderStage::Vertex {
+                        if ctx.vgpr[*vaddr as usize].is_none() {
+                            let vid = ctx.emit(
+                                ValueType::U32,
+                                IrOp::LoadInput(InputSemantic::VertexIndex),
+                            );
+                            ctx.uses_vertex_index = true;
+                            ctx.write_vgpr(*vaddr, vid);
+                            vid
+                        } else {
+                            ctx.read_vgpr(*vaddr, ValueType::U32)
+                        }
                     } else {
                         ctx.read_vgpr(*vaddr, ValueType::U32)
+                    };
+                    let base_idx = if stage == ShaderStage::Vertex {
+                        let stride_dw = ctx.emit(ValueType::U32, IrOp::ConstU32(4));
+                        ctx.emit(ValueType::U32, IrOp::MulI32(elem_idx, stride_dw))
+                    } else {
+                        elem_idx
                     };
                     // Saltar la cabecera `Rdna2DescriptorMetadataBlock` (64 B = 16 dwords) del SSBO.
                     let off_dw = 16u32.saturating_add((*offset as u32) / 4);
@@ -1167,6 +1211,33 @@ pub fn lower_decoded_to_ir(
                 });
             }
 
+            DecodedKind::Vop3p { vdst, src0, .. } => {
+                // Operacion empaquetada 16-bit: propagamos src0 como respaldo determinista.
+                let v = ctx.read_src(*src0, ValueType::F32);
+                ctx.write_vgpr(*vdst, v);
+            }
+
+            DecodedKind::Ds { .. } | DecodedKind::Flat { .. } => {
+                // Accesos LDS/FLAT decodificados estructuralmente; no-op seguro en modelo logico.
+            }
+
+            DecodedKind::Mtbuf {
+                vdata,
+                vaddr,
+                offset,
+                ..
+            } => {
+                // Lectura tipada de buffer `V#` desde Set 0 binding 0 (respaldo 1 dword).
+                ctx.uses_ssbo = true;
+                let base_idx = ctx.read_vgpr(*vaddr, ValueType::U32);
+                let off_dw = 16u32.saturating_add((*offset as u32) / 4);
+                let add_k = ctx.emit(ValueType::U32, IrOp::ConstU32(off_dw));
+                let idx = ctx.emit(ValueType::U32, IrOp::AddU32(base_idx, add_k));
+                let loaded = ctx.emit(ValueType::U32, IrOp::LoadSsboU32 { index: idx });
+                let as_f32 = ctx.coerce(loaded, ValueType::F32);
+                ctx.write_vgpr(*vdata, as_f32);
+            }
+
             DecodedKind::Unknown { .. } => {}
         }
     }
@@ -1192,6 +1263,7 @@ pub fn lower_decoded_to_ir(
         uses_global_invocation_id: ctx.uses_global_invocation_id,
         uses_sampled_image: ctx.uses_sampled_image,
         uses_ssbo: ctx.uses_ssbo,
+        uses_smem_ssbo: ctx.uses_smem_ssbo,
         used_frag_params: ctx.used_frag_params,
         stats,
     })

@@ -332,4 +332,72 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn fase15_smem_ssbo_sample_ext_and_vertex_mubuf_validate() {
+        assert!(LIFTER_ABI_VERSION >= 4);
+
+        // 1) Verificar que VS real 0x8000416a00 activa SSBO V# y VertexIndex para multi-MUBUF.
+        let vs_bytes: [u8; 112] = [
+            0x01, 0x00, 0xa0, 0xbf, 0x03, 0xff, 0xeb, 0x93, 0x08, 0x00, 0x08, 0x00, 0x03, 0xff,
+            0x00, 0x87, 0xff, 0x00, 0x00, 0x00, 0x6b, 0x8c, 0x6a, 0x8f, 0x00, 0x6a, 0x7c, 0x88,
+            0x00, 0x00, 0x80, 0xbf, 0x09, 0x00, 0x90, 0xbf, 0xc0, 0x6b, 0xea, 0x81, 0xc1, 0x6a,
+            0xfe, 0x90, 0x41, 0x09, 0x00, 0xf8, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0xea, 0x81,
+            0x0f, 0xff, 0x8c, 0xbf, 0xc1, 0x6a, 0xfe, 0x90, 0x00, 0x20, 0x38, 0xe0, 0x05, 0x00,
+            0x02, 0x80, 0x84, 0x0a, 0x08, 0x4a, 0x00, 0x20, 0x34, 0xe0, 0x04, 0x04, 0x02, 0x80,
+            0x71, 0x3f, 0x8c, 0xbf, 0xcf, 0x08, 0x00, 0xf8, 0x00, 0x01, 0x02, 0x03, 0x70, 0x3f,
+            0x8c, 0xbf, 0x03, 0x02, 0x00, 0xf8, 0x04, 0x05, 0x00, 0x00, 0x00, 0x00, 0x81, 0xbf,
+        ];
+        let vs_dec = decode_rdna2(&vs_bytes);
+        let vs_ir = ir::lower_decoded_to_ir(ShaderStage::Vertex, &vs_dec).expect("lower VS");
+        assert!(vs_ir.uses_ssbo);
+        assert!(vs_ir.uses_vertex_index);
+        let vs_spv = spirv_emit::emit_spirv_from_ir(&vs_ir).expect("emit VS spv");
+        assert_valid_spirv_header(&vs_spv);
+
+        // 2) Shader PS sintetico con SMEM offset=64 (Set 0 binding 2) + MIMG SampleExt (op=55) + EXP MRT0.
+        let mut ps_words: Vec<u32> = Vec::new();
+        // s_load_dwordx4 s[4:7], s[0:1], 0x40 (SMEM op=2, sdata=4, sbase=0, offset=64)
+        ps_words.push(0xF408_0100);
+        ps_words.push(0xFA00_0040);
+        // image_sample_ext (MIMG op=55, dmask=0xF, vdata=v0, vaddr=v0, srsrc=s[4:11], ssamp=s[12:15])
+        ps_words.push(0xF0DC_0F00);
+        ps_words.push(0x0061_0000);
+        // exp mrt0 v0, v1, v2, v3 done (en=0xF, target=0, done=1)
+        ps_words.push(0xF800_080F);
+        ps_words.push(0x0302_0100);
+        // s_endpgm
+        ps_words.push(0xBF81_0000);
+        let ps_bytes: Vec<u8> = ps_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ps_dec = decode_rdna2(&ps_bytes);
+        assert_eq!(ps_dec.stats.unknown_opcodes, 0);
+        let ps_ir = ir::lower_decoded_to_ir(ShaderStage::Fragment, &ps_dec).expect("lower PS");
+        assert!(ps_ir.uses_smem_ssbo);
+        assert!(ps_ir.uses_sampled_image);
+        let ps_spv = spirv_emit::emit_spirv_from_ir(&ps_ir).expect("emit PS spv");
+        assert_valid_spirv_header(&ps_spv);
+
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                let tmp_dir = std::env::temp_dir();
+                for (tag, words) in [("p15_vs", &vs_spv), (("p15_ps_smem_ext"), &ps_spv)] {
+                    let spv_path = tmp_dir.join(format!("yotei_{tag}.spv"));
+                    let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    std::fs::write(&spv_path, &raw).expect("write temp spv");
+                    let out = std::process::Command::new(&val_path)
+                        .args(["--target-env", "vulkan1.3"])
+                        .arg(&spv_path)
+                        .output()
+                        .expect("run spirv-val");
+                    let _ = std::fs::remove_file(&spv_path);
+                    assert!(
+                        out.status.success(),
+                        "spirv-val fallo para {tag}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+        }
+    }
 }

@@ -60,13 +60,17 @@ public:
         VkPipelineCache cache,
         YoteiLiftStats* out_cs_stats = nullptr);
 
-    /// Fase 14: levanta bajo demanda un par real `(vs_addr, ps_addr)` de `eboot.bin` a
-    /// SPIR-V 1.6 via FFI y compila/cachea su `VkPipeline` grafico compatible con Dynamic Rendering.
+    /// Fase 14/15: levanta bajo demanda un par real `(vs_addr, ps_addr)` de `eboot.bin` a
+    /// SPIR-V 1.6 via FFI y compila/cachea su `VkPipeline` grafico compatible con Dynamic Rendering
+    /// respetando el estado PM4 real (alpha blending, culling y topologia de primitiva).
     /// Devuelve `VK_NULL_HANDLE` si el shader no es legible o no compila (cacheando fallo negativo).
     VkPipeline get_or_compile_guest_graphics(
         YoteiRuntime* runtime,
         std::uint64_t vs_addr,
-        std::uint64_t ps_addr);
+        std::uint64_t ps_addr,
+        bool blend_enable = false,
+        std::uint8_t cull_mode = 0,
+        std::uint32_t primitive_type = 4);
 
     /// Fase 14: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
     /// SPIR-V 1.6 via FFI y compila/cachea su `VkPipeline` de computo.
@@ -91,7 +95,8 @@ public:
     [[nodiscard]] VkPipelineLayout layout() const noexcept { return layout_; }
     [[nodiscard]] VkPipeline compute_handle() const noexcept { return compute_pipeline_; }
     [[nodiscard]] VkPipelineLayout compute_layout() const noexcept { return compute_layout_; }
-    /// Fase 12: layout de descriptor set 0 para enlazar recursos RDNA2 (binding 0 = V# SSBO, binding 1 = T#+S#).
+    /// Fase 12/15: layout de descriptor set 0 para recursos RDNA2:
+    /// binding 0 = V# SSBO (64 KiB), binding 1 = T#+S# sampler, binding 2 = SMEM/SRT SSBO (4 KiB).
     [[nodiscard]] VkDescriptorSetLayout descriptor_set_layout() const noexcept { return descriptor_set_layout_; }
     [[nodiscard]] const YoteiLiftStats& vs_stats() const noexcept { return vs_stats_; }
     [[nodiscard]] const YoteiLiftStats& fs_stats() const noexcept { return fs_stats_; }
@@ -108,13 +113,22 @@ private:
     struct GfxKey {
         std::uint64_t vs_addr = 0;
         std::uint64_t ps_addr = 0;
+        bool blend_enable = false;
+        std::uint8_t cull_mode = 0;
+        std::uint8_t topology_key = 0;
         bool operator==(const GfxKey& o) const noexcept {
-            return vs_addr == o.vs_addr && ps_addr == o.ps_addr;
+            return vs_addr == o.vs_addr && ps_addr == o.ps_addr &&
+                   blend_enable == o.blend_enable && cull_mode == o.cull_mode &&
+                   topology_key == o.topology_key;
         }
     };
     struct GfxKeyHash {
         std::size_t operator()(const GfxKey& k) const noexcept {
-            return static_cast<std::size_t>(k.vs_addr ^ (k.ps_addr * 0x9E3779B97F4A7C15ULL));
+            std::uint64_t h = k.vs_addr ^ (k.ps_addr * 0x9E3779B97F4A7C15ULL);
+            h ^= (static_cast<std::uint64_t>(k.blend_enable ? 1u : 0u) << 1)
+               | (static_cast<std::uint64_t>(k.cull_mode) << 3)
+               | (static_cast<std::uint64_t>(k.topology_key) << 6);
+            return static_cast<std::size_t>(h);
         }
     };
 

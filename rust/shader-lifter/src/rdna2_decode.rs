@@ -324,6 +324,8 @@ pub enum MimgOp {
     Store,
     Sample,
     SampleLz,
+    /// Variantes de muestreo GFX10.3 (`image_sample_b/c/d/l/o/lz_o`, opcodes 33..=63).
+    SampleExt(u8),
     Other(u8),
 }
 
@@ -349,7 +351,10 @@ pub enum SmemOp {
     LoadDwordx8,
     LoadDwordx16,
     BufferLoadDword,
+    BufferLoadDwordx2,
     BufferLoadDwordx4,
+    BufferLoadDwordx8,
+    BufferLoadDwordx16,
     Other(u8),
 }
 
@@ -358,10 +363,10 @@ impl SmemOp {
     pub const fn dword_count(self) -> u8 {
         match self {
             Self::LoadDword | Self::BufferLoadDword => 1,
-            Self::LoadDwordx2 => 2,
+            Self::LoadDwordx2 | Self::BufferLoadDwordx2 => 2,
             Self::LoadDwordx4 | Self::BufferLoadDwordx4 => 4,
-            Self::LoadDwordx8 => 8,
-            Self::LoadDwordx16 => 16,
+            Self::LoadDwordx8 | Self::BufferLoadDwordx8 => 8,
+            Self::LoadDwordx16 | Self::BufferLoadDwordx16 => 16,
             Self::Other(_) => 1,
         }
     }
@@ -457,6 +462,37 @@ pub enum DecodedKind {
     /// Acceso a buffer `V#` (`buffer_load_*`, `buffer_store_*`).
     Mubuf {
         op: MubufOp,
+        vdata: Vgpr,
+        vaddr: Vgpr,
+        srsrc: Sgpr,
+        offset: u16,
+    },
+    /// Operaciones empaquetadas 16-bit (`VOP3P`, 64 bits en GFX10.3, `0b110011`).
+    Vop3p {
+        raw_op: u8,
+        vdst: Vgpr,
+        src0: SrcOperand,
+        src1: SrcOperand,
+    },
+    /// Acceso a memoria local compartida LDS/GDS (`DS`, 64 bits en GFX10.3, `0b110110`).
+    Ds {
+        raw_op: u8,
+        vdst: Vgpr,
+        addr: Vgpr,
+        data0: Vgpr,
+        offset: u16,
+    },
+    /// Acceso plano a memoria global/scratch (`FLAT`, 64 bits en GFX10.3, `0b110111`).
+    Flat {
+        raw_op: u8,
+        vdst: Vgpr,
+        addr: Vgpr,
+        data: Vgpr,
+        offset: u16,
+    },
+    /// Acceso tipado a buffer (`MTBUF`, 64 bits en GFX10.3, `0b111010`).
+    Mtbuf {
+        raw_op: u8,
         vdata: Vgpr,
         vaddr: Vgpr,
         srsrc: Sgpr,
@@ -930,7 +966,10 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 3 => SmemOp::LoadDwordx8,
                 4 => SmemOp::LoadDwordx16,
                 8 => SmemOp::BufferLoadDword,
+                9 => SmemOp::BufferLoadDwordx2,
                 10 => SmemOp::BufferLoadDwordx4,
+                11 => SmemOp::BufferLoadDwordx8,
+                12 => SmemOp::BufferLoadDwordx16,
                 other => SmemOp::Other(other),
             };
             DecodedInst {
@@ -1029,6 +1068,7 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 8..=15 => MimgOp::Store,
                 32 => MimgOp::Sample,
                 39 => MimgOp::SampleLz,
+                33..=63 => MimgOp::SampleExt(raw_op),
                 other => MimgOp::Other(other),
             };
             let total_len = (8 + nsa * 4).min(bytes.len().saturating_sub(offset));
@@ -1068,6 +1108,104 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 byte_len: 8,
                 kind: DecodedKind::Mubuf {
                     op,
+                    vdata,
+                    vaddr,
+                    srsrc,
+                    offset: off,
+                },
+            }
+        }
+
+        // VOP3P (64 bits + literal opcional en GFX10.3, top6 = 0b110011 -> 0xCC000000).
+        0b1100_11 => {
+            let raw_op = ((w0 >> 16) & 0x7F) as u8;
+            let vdst = (w0 & 0xFF) as u8;
+            let src0_code = (w1 & 0x1FF) as u16;
+            let src1_code = ((w1 >> 9) & 0x1FF) as u16;
+            let src2_code = ((w1 >> 18) & 0x1FF) as u16;
+            let has_lit = SrcOperand::uses_literal(src0_code)
+                || SrcOperand::uses_literal(src1_code)
+                || SrcOperand::uses_literal(src2_code);
+            let (lit, byte_len) = if has_lit {
+                match read_u32_le(bytes, offset + 8) {
+                    Some(v) => (Some(v), 12),
+                    None => {
+                        return truncated_inst(
+                            InstFamily::Vop3,
+                            offset,
+                            bytes.len() - offset,
+                            w0,
+                            Some(w1),
+                        )
+                    }
+                }
+            } else {
+                (None, 8)
+            };
+            DecodedInst {
+                offset,
+                byte_len,
+                kind: DecodedKind::Vop3p {
+                    raw_op,
+                    vdst,
+                    src0: SrcOperand::from_code(src0_code, lit),
+                    src1: SrcOperand::from_code(src1_code, lit),
+                },
+            }
+        }
+
+        // DS / LDS (64 bits en GFX10.3, top6 = 0b110110 -> 0xD8000000).
+        0b1101_10 => {
+            let raw_op = ((w0 >> 18) & 0xFF) as u8;
+            let off = (w0 & 0xFFFF) as u16;
+            let addr = (w1 & 0xFF) as u8;
+            let data0 = ((w1 >> 8) & 0xFF) as u8;
+            let vdst = ((w1 >> 24) & 0xFF) as u8;
+            DecodedInst {
+                offset,
+                byte_len: 8,
+                kind: DecodedKind::Ds {
+                    raw_op,
+                    vdst,
+                    addr,
+                    data0,
+                    offset: off,
+                },
+            }
+        }
+
+        // FLAT / GLOBAL / SCRATCH (64 bits en GFX10.3, top6 = 0b110111 -> 0xDC000000).
+        0b1101_11 => {
+            let raw_op = ((w0 >> 18) & 0x7F) as u8;
+            let off = (w0 & 0x0FFF) as u16;
+            let addr = (w1 & 0xFF) as u8;
+            let data = ((w1 >> 8) & 0xFF) as u8;
+            let vdst = ((w1 >> 24) & 0xFF) as u8;
+            DecodedInst {
+                offset,
+                byte_len: 8,
+                kind: DecodedKind::Flat {
+                    raw_op,
+                    vdst,
+                    addr,
+                    data,
+                    offset: off,
+                },
+            }
+        }
+
+        // MTBUF (64 bits en GFX10.3, top6 = 0b111010 -> 0xE8000000).
+        0b1110_10 => {
+            let raw_op = ((w0 >> 15) & 0x0F) as u8;
+            let off = (w0 & 0x0FFF) as u16;
+            let vaddr = (w1 & 0xFF) as u8;
+            let vdata = ((w1 >> 8) & 0xFF) as u8;
+            let srsrc = (((w1 >> 16) & 0x1F) as u8).saturating_mul(4);
+            DecodedInst {
+                offset,
+                byte_len: 8,
+                kind: DecodedKind::Mtbuf {
+                    raw_op,
                     vdata,
                     vaddr,
                     srsrc,

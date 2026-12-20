@@ -486,6 +486,8 @@ bool VkSwapchain::render_frame(Win32Window& window, const VkLiftedPipeline* lift
         last_error_ = "vkWaitForFences fallo";
         return false;
     }
+    // Liberar superficies CB0 retiradas cuyos command buffers en vuelo ya finalizaron.
+    collect_retired_cb0_surfaces(false);
 
     std::uint32_t image_index = 0;
     const VkResult acq = vkAcquireNextImageKHR(
@@ -794,16 +796,18 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
     const VkDevice dev = ctx_->device();
     VmaAllocator alloc = ctx_->allocator_handle();
 
-    // 1) Pool de descriptores para los 2 frames en vuelo (V# SSBO + T#/S# combined sampler).
+    // 1) Pool de descriptores para los 2 frames en vuelo x 32 slots/frame:
+    //    binding 0 = V# SSBO (64 KiB), binding 1 = T#/S# sampler, binding 2 = SMEM/SRT SSBO (4 KiB).
+    constexpr std::uint32_t kTotalSets = kMaxFramesInFlight * kMaxRdna2SlotsPerFrame;
     std::array<VkDescriptorPoolSize, 2> pool_sizes{};
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_sizes[0].descriptorCount = kMaxFramesInFlight;
+    pool_sizes[0].descriptorCount = kTotalSets * 2u;
     pool_sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    pool_sizes[1].descriptorCount = kMaxFramesInFlight;
+    pool_sizes[1].descriptorCount = kTotalSets;
 
     VkDescriptorPoolCreateInfo pool_ci{};
     pool_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pool_ci.maxSets = kMaxFramesInFlight;
+    pool_ci.maxSets = kTotalSets;
     pool_ci.poolSizeCount = static_cast<std::uint32_t>(pool_sizes.size());
     pool_ci.pPoolSizes = pool_sizes.data();
     if (vkCreateDescriptorPool(dev, &pool_ci, nullptr, &rdna2_desc_pool_) != VK_SUCCESS) {
@@ -812,17 +816,19 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         return false;
     }
 
-    std::array<VkDescriptorSetLayout, kMaxFramesInFlight> layouts{};
-    layouts.fill(set_layout);
-    VkDescriptorSetAllocateInfo alloc_ci{};
-    alloc_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    alloc_ci.descriptorPool = rdna2_desc_pool_;
-    alloc_ci.descriptorSetCount = kMaxFramesInFlight;
-    alloc_ci.pSetLayouts = layouts.data();
-    if (vkAllocateDescriptorSets(dev, &alloc_ci, rdna2_desc_sets_.data()) != VK_SUCCESS) {
-        last_error_ = "vkAllocateDescriptorSets (RDNA2) fallo";
-        destroy_rdna2_descriptors();
-        return false;
+    std::array<VkDescriptorSetLayout, kMaxRdna2SlotsPerFrame> slot_layouts{};
+    slot_layouts.fill(set_layout);
+    for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        VkDescriptorSetAllocateInfo alloc_ci{};
+        alloc_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        alloc_ci.descriptorPool = rdna2_desc_pool_;
+        alloc_ci.descriptorSetCount = kMaxRdna2SlotsPerFrame;
+        alloc_ci.pSetLayouts = slot_layouts.data();
+        if (vkAllocateDescriptorSets(dev, &alloc_ci, rdna2_desc_sets_[i].data()) != VK_SUCCESS) {
+            last_error_ = "vkAllocateDescriptorSets (RDNA2) fallo";
+            destroy_rdna2_descriptors();
+            return false;
+        }
     }
 
     // 2) Textura 2D residente (256x256 RGBA8) y staging por frame para subir T# reales sin stalls (binding 1).
@@ -874,8 +880,10 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         return false;
     }
 
-    // 2b) Buffers staging VMA por frame en vuelo (256x256x4 = 256 KiB) para subir T# decodificada.
-    const VkDeviceSize kTexStagingBytes = static_cast<VkDeviceSize>(kRdna2TexWidth) * kRdna2TexHeight * 4u;
+    // 2b) Buffers staging VMA por frame en vuelo (hasta kMaxTexUploadsPerFrame x 256x256x4 = 1 MiB)
+    //     para permitir multiples subidas de T# en un mismo command buffer sin carreras CPU/GPU.
+    const VkDeviceSize kSingleTexBytes = static_cast<VkDeviceSize>(kRdna2TexWidth) * kRdna2TexHeight * 4u;
+    const VkDeviceSize kTexStagingBytes = kSingleTexBytes * kMaxTexUploadsPerFrame;
     for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         VkBufferCreateInfo sbci{};
         sbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -896,12 +904,14 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         rdna2_tex_staging_mapped_[i] = s_info.pMappedData;
     }
 
-    // 3) SSBO por frame en vuelo (4 KiB: 64 B cabecera + hasta 4032 B carga util V#) en binding 0.
-    constexpr VkDeviceSize kSsboBytes = kRdna2SsboBytes;
+    // 3) SSBOs multi-slot por frame en vuelo (32 slots): binding 0 = V# (64 KiB/slot) y
+    //    binding 2 = constantes SMEM/SRT (4 KiB/slot), ambos alineados a 4 KiB/64 KiB.
+    constexpr VkDeviceSize kSsboTotalBytes = kRdna2SsboBytes * kMaxRdna2SlotsPerFrame;
+    constexpr VkDeviceSize kSmemTotalBytes = kRdna2SmemBytes * kMaxRdna2SlotsPerFrame;
     for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.size = kSsboBytes;
+        bci.size = kSsboTotalBytes;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -916,35 +926,65 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
             return false;
         }
         rdna2_ssbo_mapped_[i] = b_info.pMappedData;
-        std::memset(rdna2_ssbo_mapped_[i], 0, static_cast<std::size_t>(kSsboBytes));
+        std::memset(rdna2_ssbo_mapped_[i], 0, static_cast<std::size_t>(kSsboTotalBytes));
         vmaFlushAllocation(alloc, rdna2_ssbo_allocs_[i], 0, VK_WHOLE_SIZE);
 
-        VkDescriptorBufferInfo buf_info{};
-        buf_info.buffer = rdna2_ssbo_buffers_[i];
-        buf_info.offset = 0;
-        buf_info.range = kSsboBytes;
+        VkBufferCreateInfo smci{};
+        smci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        smci.size = kSmemTotalBytes;
+        smci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        smci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationInfo sm_info{};
+        if (vmaCreateBuffer(alloc, &smci, &b_alloc_ci, &rdna2_smem_buffers_[i], &rdna2_smem_allocs_[i], &sm_info) != VK_SUCCESS) {
+            last_error_ = "vmaCreateBuffer (RDNA2 SMEM SSBO) fallo";
+            destroy_rdna2_descriptors();
+            return false;
+        }
+        rdna2_smem_mapped_[i] = sm_info.pMappedData;
+        std::memset(rdna2_smem_mapped_[i], 0, static_cast<std::size_t>(kSmemTotalBytes));
+        vmaFlushAllocation(alloc, rdna2_smem_allocs_[i], 0, VK_WHOLE_SIZE);
 
         VkDescriptorImageInfo img_info{};
         img_info.sampler = rdna2_sampler_;
         img_info.imageView = rdna2_tex_view_;
         img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-        std::array<VkWriteDescriptorSet, 2> writes{};
-        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[0].dstSet = rdna2_desc_sets_[i];
-        writes[0].dstBinding = 0;
-        writes[0].descriptorCount = 1;
-        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[0].pBufferInfo = &buf_info;
+        for (std::uint32_t s = 0; s < kMaxRdna2SlotsPerFrame; ++s) {
+            VkDescriptorBufferInfo vbuf_info{};
+            vbuf_info.buffer = rdna2_ssbo_buffers_[i];
+            vbuf_info.offset = static_cast<VkDeviceSize>(s) * kRdna2SsboBytes;
+            vbuf_info.range = kRdna2SsboBytes;
 
-        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[1].dstSet = rdna2_desc_sets_[i];
-        writes[1].dstBinding = 1;
-        writes[1].descriptorCount = 1;
-        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[1].pImageInfo = &img_info;
+            VkDescriptorBufferInfo smem_info{};
+            smem_info.buffer = rdna2_smem_buffers_[i];
+            smem_info.offset = static_cast<VkDeviceSize>(s) * kRdna2SmemBytes;
+            smem_info.range = kRdna2SmemBytes;
 
-        vkUpdateDescriptorSets(dev, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+            std::array<VkWriteDescriptorSet, 3> writes{};
+            writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[0].dstSet = rdna2_desc_sets_[i][s];
+            writes[0].dstBinding = 0;
+            writes[0].descriptorCount = 1;
+            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[0].pBufferInfo = &vbuf_info;
+
+            writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[1].dstSet = rdna2_desc_sets_[i][s];
+            writes[1].dstBinding = 1;
+            writes[1].descriptorCount = 1;
+            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[1].pImageInfo = &img_info;
+
+            writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[2].dstSet = rdna2_desc_sets_[i][s];
+            writes[2].dstBinding = 2;
+            writes[2].descriptorCount = 1;
+            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[2].pBufferInfo = &smem_info;
+
+            vkUpdateDescriptorSets(dev, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        }
     }
 
     rdna2_desc_layout_cached_ = set_layout;
@@ -991,9 +1031,17 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
                 rdna2_ssbo_allocs_[i] = nullptr;
                 rdna2_ssbo_mapped_[i] = nullptr;
             }
+            if (rdna2_smem_buffers_[i] != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(alloc, rdna2_smem_buffers_[i], rdna2_smem_allocs_[i]);
+                rdna2_smem_buffers_[i] = VK_NULL_HANDLE;
+                rdna2_smem_allocs_[i] = nullptr;
+                rdna2_smem_mapped_[i] = nullptr;
+            }
         }
     }
-    rdna2_desc_sets_.fill(VK_NULL_HANDLE);
+    for (auto& arr : rdna2_desc_sets_) {
+        arr.fill(VK_NULL_HANDLE);
+    }
     rdna2_desc_layout_cached_ = VK_NULL_HANDLE;
     rdna2_tex_layout_ready_ = false;
     rdna2_tex_cached_addr_ = 0;
@@ -1026,6 +1074,8 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         last_error_ = "vkWaitForFences fallo";
         return false;
     }
+    // Liberar superficies CB0 retiradas cuyos command buffers en vuelo ya finalizaron.
+    collect_retired_cb0_surfaces(false);
 
     std::uint32_t image_index = 0;
     const VkResult acq = vkAcquireNextImageKHR(
@@ -1098,174 +1148,396 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             vkCmdPipelineBarrier2(cmd, &dep_tex);
             rdna2_tex_layout_ready_ = true;
         }
-        // Fase 13: subir textura T# real via staging VMA con cache por direccion+hash FNV-64.
-        if (have_rdna2_set && frame.pm4_tsharp_rgba != nullptr &&
-            frame.pm4_tsharp_rgba_w == kRdna2TexWidth && frame.pm4_tsharp_rgba_h == kRdna2TexHeight &&
-            rdna2_tex_staging_mapped_[current_frame_] != nullptr) {
-            if (frame.pm4_tsharp_addr == rdna2_tex_cached_addr_ &&
-                frame.pm4_tsharp_hash == rdna2_tex_cached_hash_ && rdna2_tex_cached_addr_ != 0) {
+        // Helper local (Fase 15): escribe un slot `s` del SSBO V# (64 B cabecera + carga util
+        // hasta 64 KiB) y del SSBO SMEM/SRT (hasta 4 KiB) para un draw o dispatch concreto.
+        auto write_slot_buffers = [&](std::uint32_t slot_idx,
+                                      const std::uint8_t* vsharp_bytes,
+                                      std::size_t vsharp_len,
+                                      const std::uint8_t* smem_bytes,
+                                      std::size_t smem_len) {
+            if (!have_rdna2_set || slot_idx >= kMaxRdna2SlotsPerFrame) {
+                return;
+            }
+            if (rdna2_ssbo_mapped_[current_frame_] != nullptr) {
+                struct Rdna2DescriptorMetadataBlock {
+                    std::uint64_t vsharp_addr;
+                    std::uint64_t vsharp_size;
+                    std::uint64_t tsharp_addr;
+                    std::uint32_t tsharp_width;
+                    std::uint32_t tsharp_height;
+                    std::uint32_t vsharp_count;
+                    std::uint32_t tsharp_count;
+                    std::uint32_t ssharp_count;
+                    std::uint32_t vsharp_payload_bytes;
+                    std::uint64_t tsharp_hash;
+                    std::uint64_t reserved;
+                };
+                static_assert(sizeof(Rdna2DescriptorMetadataBlock) == 64);
+                Rdna2DescriptorMetadataBlock meta{};
+                meta.vsharp_addr = frame.pm4_vsharp_addr;
+                meta.vsharp_size = frame.pm4_vsharp_size;
+                meta.tsharp_addr = frame.pm4_tsharp_addr;
+                meta.tsharp_width = frame.pm4_tsharp_width;
+                meta.tsharp_height = frame.pm4_tsharp_height;
+                meta.vsharp_count = frame.pm4_vsharp_count;
+                meta.tsharp_count = frame.pm4_tsharp_count;
+                meta.ssharp_count = frame.pm4_ssharp_count;
+                const std::size_t max_payload = static_cast<std::size_t>(kRdna2SsboBytes) - sizeof(meta);
+                const std::size_t copy_len = (vsharp_bytes != nullptr) ? std::min(vsharp_len, max_payload) : 0u;
+                meta.vsharp_payload_bytes = static_cast<std::uint32_t>(copy_len);
+                meta.tsharp_hash = frame.pm4_tsharp_hash;
+                auto* dst = static_cast<std::uint8_t*>(rdna2_ssbo_mapped_[current_frame_])
+                          + static_cast<std::size_t>(slot_idx) * static_cast<std::size_t>(kRdna2SsboBytes);
+                std::memcpy(dst, &meta, sizeof(meta));
+                if (copy_len > 0) {
+                    std::memcpy(dst + sizeof(meta), vsharp_bytes, copy_len);
+                }
+                if (copy_len < 256u) {
+                    std::memset(dst + sizeof(meta) + copy_len, 0, 256u - copy_len);
+                }
+            }
+            if (rdna2_smem_mapped_[current_frame_] != nullptr) {
+                auto* sdst = static_cast<std::uint8_t*>(rdna2_smem_mapped_[current_frame_])
+                           + static_cast<std::size_t>(slot_idx) * static_cast<std::size_t>(kRdna2SmemBytes);
+                const std::size_t slen = (smem_bytes != nullptr)
+                    ? std::min(smem_len, static_cast<std::size_t>(kRdna2SmemBytes))
+                    : 0u;
+                if (slen > 0) {
+                    std::memcpy(sdst, smem_bytes, slen);
+                }
+                if (slen < static_cast<std::size_t>(kRdna2SmemBytes)) {
+                    std::memset(sdst + slen, 0, static_cast<std::size_t>(kRdna2SmemBytes) - slen);
+                }
+            }
+        };
+
+        // Helper local (Fase 13/15): sube una textura T# decodificada a `rdna2_tex_image_`
+        // usando regiones disjuntas del buffer staging para evitar carreras dentro del mismo frame.
+        std::uint32_t tex_uploads_this_frame = 0;
+        auto upload_tsharp_if_needed = [&](const std::uint8_t* rgba,
+                                           std::uint32_t tw,
+                                           std::uint32_t th,
+                                           std::uint64_t taddr,
+                                           std::uint64_t thash) {
+            if (!have_rdna2_set || rgba == nullptr || tw != kRdna2TexWidth || th != kRdna2TexHeight ||
+                rdna2_tex_staging_mapped_[current_frame_] == nullptr) {
+                return;
+            }
+            if (taddr == rdna2_tex_cached_addr_ && thash == rdna2_tex_cached_hash_ && rdna2_tex_cached_addr_ != 0) {
                 ++pm4_tsharp_cache_hit_counter_;
-            } else {
-                const std::size_t bytes = static_cast<std::size_t>(kRdna2TexWidth) * kRdna2TexHeight * 4u;
-                std::memcpy(rdna2_tex_staging_mapped_[current_frame_], frame.pm4_tsharp_rgba, bytes);
-                vmaFlushAllocation(ctx_->allocator_handle(), rdna2_tex_staging_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
-
-                VkImageMemoryBarrier2 to_dst{};
-                to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                to_dst.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-                to_dst.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-                to_dst.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-                to_dst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                to_dst.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                to_dst.image = rdna2_tex_image_;
-                to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-                VkDependencyInfo dep_dst{};
-                dep_dst.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                dep_dst.imageMemoryBarrierCount = 1;
-                dep_dst.pImageMemoryBarriers = &to_dst;
-                vkCmdPipelineBarrier2(cmd, &dep_dst);
-
-                VkBufferImageCopy region{};
-                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                region.imageExtent = {kRdna2TexWidth, kRdna2TexHeight, 1};
-                vkCmdCopyBufferToImage(
-                    cmd,
-                    rdna2_tex_staging_buffers_[current_frame_],
-                    rdna2_tex_image_,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    1,
-                    &region);
-
-                VkImageMemoryBarrier2 to_read{};
-                to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                to_read.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-                to_read.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                to_read.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-                to_read.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-                to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                to_read.image = rdna2_tex_image_;
-                to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-                VkDependencyInfo dep_read{};
-                dep_read.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                dep_read.imageMemoryBarrierCount = 1;
-                dep_read.pImageMemoryBarriers = &to_read;
-                vkCmdPipelineBarrier2(cmd, &dep_read);
-
-                rdna2_tex_cached_addr_ = frame.pm4_tsharp_addr;
-                rdna2_tex_cached_hash_ = frame.pm4_tsharp_hash;
-                ++pm4_tsharp_upload_counter_;
+                return;
             }
-        }
-        if (have_rdna2_set && frame.has_rdna2_descriptors && rdna2_ssbo_mapped_[current_frame_] != nullptr) {
-            struct Rdna2DescriptorMetadataBlock {
-                std::uint64_t vsharp_addr;
-                std::uint64_t vsharp_size;
-                std::uint64_t tsharp_addr;
-                std::uint32_t tsharp_width;
-                std::uint32_t tsharp_height;
-                std::uint32_t vsharp_count;
-                std::uint32_t tsharp_count;
-                std::uint32_t ssharp_count;
-                std::uint32_t vsharp_payload_bytes;
-                std::uint64_t tsharp_hash;
-                std::uint64_t reserved;
-            };
-            static_assert(sizeof(Rdna2DescriptorMetadataBlock) == 64);
-            Rdna2DescriptorMetadataBlock meta{};
-            meta.vsharp_addr = frame.pm4_vsharp_addr;
-            meta.vsharp_size = frame.pm4_vsharp_size;
-            meta.tsharp_addr = frame.pm4_tsharp_addr;
-            meta.tsharp_width = frame.pm4_tsharp_width;
-            meta.tsharp_height = frame.pm4_tsharp_height;
-            meta.vsharp_count = frame.pm4_vsharp_count;
-            meta.tsharp_count = frame.pm4_tsharp_count;
-            meta.ssharp_count = frame.pm4_ssharp_count;
-            const std::size_t max_payload = static_cast<std::size_t>(kRdna2SsboBytes) - sizeof(meta);
-            const std::size_t copy_len = (frame.pm4_vsharp_bytes != nullptr)
-                ? std::min(frame.pm4_vsharp_bytes_len, max_payload)
-                : 0u;
-            meta.vsharp_payload_bytes = static_cast<std::uint32_t>(copy_len);
-            meta.tsharp_hash = frame.pm4_tsharp_hash;
-            auto* dst = static_cast<std::uint8_t*>(rdna2_ssbo_mapped_[current_frame_]);
-            std::memcpy(dst, &meta, sizeof(meta));
-            if (copy_len > 0) {
-                std::memcpy(dst + sizeof(meta), frame.pm4_vsharp_bytes, copy_len);
+            if (tex_uploads_this_frame >= kMaxTexUploadsPerFrame) {
+                return;
             }
-            vmaFlushAllocation(ctx_->allocator_handle(), rdna2_ssbo_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
-        }
-    }
+            const std::size_t single_bytes = static_cast<std::size_t>(kRdna2TexWidth) * kRdna2TexHeight * 4u;
+            const VkDeviceSize staging_off = static_cast<VkDeviceSize>(tex_uploads_this_frame) * single_bytes;
+            auto* dst_ptr = static_cast<std::uint8_t*>(rdna2_tex_staging_mapped_[current_frame_]) + staging_off;
+            std::memcpy(dst_ptr, rgba, single_bytes);
+            ++tex_uploads_this_frame;
+            vmaFlushAllocation(ctx_->allocator_handle(), rdna2_tex_staging_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
 
-    // Fase 11/12/14: despachar en Vulkan 1.3 los paquetes PM4 `DISPATCH_*` reales capturados
-    // prefiriendo el Compute Pipeline invitado levantado desde `cs_pgm` cuando este disponible.
-    if (frame.execute_pm4_compute && overlay_pipeline != nullptr && overlay_pipeline->is_compute_initialized()) {
-        const std::uint32_t gx = (frame.pm4_dispatch_groups_x > 0)
-            ? (frame.pm4_dispatch_groups_x < 64u ? frame.pm4_dispatch_groups_x : 64u)
-            : 1u;
-        const std::uint32_t gy = (frame.pm4_dispatch_groups_y > 0)
-            ? (frame.pm4_dispatch_groups_y < 64u ? frame.pm4_dispatch_groups_y : 64u)
-            : 1u;
-        const std::uint32_t gz = (frame.pm4_dispatch_groups_z > 0)
-            ? (frame.pm4_dispatch_groups_z < 8u ? frame.pm4_dispatch_groups_z : 8u)
-            : 1u;
-        const bool using_guest_cs = (frame.pm4_guest_cs_pipeline != VK_NULL_HANDLE);
-        VkPipeline active_cs = using_guest_cs ? frame.pm4_guest_cs_pipeline : overlay_pipeline->compute_handle();
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, active_cs);
-        if (have_rdna2_set && rdna2_desc_sets_[current_frame_] != VK_NULL_HANDLE) {
-            vkCmdBindDescriptorSets(
+            VkImageMemoryBarrier2 to_dst{};
+            to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            to_dst.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            to_dst.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            to_dst.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            to_dst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            to_dst.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_dst.image = rdna2_tex_image_;
+            to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+            VkDependencyInfo dep_dst{};
+            dep_dst.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_dst.imageMemoryBarrierCount = 1;
+            dep_dst.pImageMemoryBarriers = &to_dst;
+            vkCmdPipelineBarrier2(cmd, &dep_dst);
+
+            VkBufferImageCopy region{};
+            region.bufferOffset = staging_off;
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {kRdna2TexWidth, kRdna2TexHeight, 1};
+            vkCmdCopyBufferToImage(
                 cmd,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                overlay_pipeline->compute_layout(),
-                0,
+                rdna2_tex_staging_buffers_[current_frame_],
+                rdna2_tex_image_,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 1,
-                &rdna2_desc_sets_[current_frame_],
-                0,
-                nullptr);
-            ++pm4_descriptor_bind_counter_;
-        }
-        LiftedPushConstants cs_pc{};
-        cs_pc.pulse = 1.0f;
-        cs_pc.scale_x = static_cast<float>(gx);
-        cs_pc.offset_x = static_cast<float>(gy);
-        cs_pc.scale_y = static_cast<float>(gz);
-        vkCmdPushConstants(
-            cmd,
-            overlay_pipeline->compute_layout(),
-            VK_SHADER_STAGE_COMPUTE_BIT,
-            0,
-            sizeof(LiftedPushConstants),
-            &cs_pc);
-        vkCmdDispatch(cmd, gx, gy, gz);
-        ++pm4_dispatch_counter_;
-        if (using_guest_cs) {
-            ++pm4_guest_dispatch_counter_;
-        }
-    }
+                &region);
 
-    // Fase 14: ejecutar el par grafico RDNA2 invitado (`vs_pgm`, `ps_pgm`) sobre el render
-    // target `CB0` en el GPU Surface Cache (`guest_va -> VkImage/VkImageView`).
-    if (frame.execute_pm4_draw && frame.pm4_guest_gfx_pipeline != VK_NULL_HANDLE &&
-        frame.pm4_cb0_addr != 0 && overlay_pipeline != nullptr && overlay_pipeline->layout() != VK_NULL_HANDLE) {
-        const std::uint32_t req_w = (frame.pm4_cb0_width >= 16u) ? std::min(frame.pm4_cb0_width, 1920u) : extent_.width;
-        const std::uint32_t req_h = (frame.pm4_cb0_height >= 16u) ? std::min(frame.pm4_cb0_height, 1080u) : extent_.height;
-        if (Cb0Surface* cb0 = ensure_cb0_surface(frame.pm4_cb0_addr, req_w, req_h)) {
+            VkImageMemoryBarrier2 to_read{};
+            to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            to_read.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            to_read.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            to_read.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            to_read.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_read.image = rdna2_tex_image_;
+            to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+            VkDependencyInfo dep_read{};
+            dep_read.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_read.imageMemoryBarrierCount = 1;
+            dep_read.pImageMemoryBarriers = &to_read;
+            vkCmdPipelineBarrier2(cmd, &dep_read);
+
+            rdna2_tex_cached_addr_ = taddr;
+            rdna2_tex_cached_hash_ = thash;
+            ++pm4_tsharp_upload_counter_;
+        };
+
+        // Subida inicial de T# por frame (compatibilidad con compute y draws sin T# propio).
+        upload_tsharp_if_needed(
+            frame.pm4_tsharp_rgba,
+            frame.pm4_tsharp_rgba_w,
+            frame.pm4_tsharp_rgba_h,
+            frame.pm4_tsharp_addr,
+            frame.pm4_tsharp_hash);
+
+        std::uint32_t next_slot = 0;
+        bool wrote_any_slot = false;
+
+        // Pre-escritura de slots para dispatches y draws del lote antes de emitirlos.
+        const bool has_batch_dispatches = (frame.pm4_dispatches != nullptr && frame.pm4_dispatches_count > 0);
+        const bool has_batch_draws = (frame.pm4_draws != nullptr && frame.pm4_draws_count > 0);
+        std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> disp_slots{};
+        std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> draw_slots{};
+        const std::size_t n_disp = has_batch_dispatches
+            ? std::min(frame.pm4_dispatches_count, static_cast<std::size_t>(16u))
+            : 0u;
+        const std::size_t n_draw = has_batch_draws
+            ? std::min(frame.pm4_draws_count, static_cast<std::size_t>(kMaxRdna2SlotsPerFrame) - n_disp)
+            : 0u;
+
+        if (has_batch_dispatches || has_batch_draws) {
+            for (std::size_t i = 0; i < n_disp; ++i) {
+                const std::uint32_t s = next_slot++;
+                disp_slots[i] = s;
+                write_slot_buffers(
+                    s,
+                    frame.pm4_dispatches[i].vsharp_bytes,
+                    frame.pm4_dispatches[i].vsharp_bytes_len,
+                    frame.pm4_dispatches[i].smem_bytes,
+                    frame.pm4_dispatches[i].smem_bytes_len);
+                wrote_any_slot = true;
+            }
+            for (std::size_t i = 0; i < n_draw; ++i) {
+                const std::uint32_t s = next_slot++;
+                draw_slots[i] = s;
+                write_slot_buffers(
+                    s,
+                    frame.pm4_draws[i].vsharp_bytes,
+                    frame.pm4_draws[i].vsharp_bytes_len,
+                    frame.pm4_draws[i].smem_bytes,
+                    frame.pm4_draws[i].smem_bytes_len);
+                wrote_any_slot = true;
+            }
+        } else if (frame.has_rdna2_descriptors) {
+            write_slot_buffers(
+                0u,
+                frame.pm4_vsharp_bytes,
+                frame.pm4_vsharp_bytes_len,
+                frame.pm4_smem_bytes,
+                frame.pm4_smem_bytes_len);
+            wrote_any_slot = true;
+        }
+        if (wrote_any_slot) {
+            vmaFlushAllocation(ctx_->allocator_handle(), rdna2_ssbo_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
+            vmaFlushAllocation(ctx_->allocator_handle(), rdna2_smem_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
+        }
+
+        // Fase 11/12/14/15: ejecutar en orden todos los DISPATCH_* drenados de la cola PM4.
+        if (has_batch_dispatches && overlay_pipeline != nullptr && overlay_pipeline->is_compute_initialized()) {
+            for (std::size_t i = 0; i < n_disp; ++i) {
+                const auto& d = frame.pm4_dispatches[i];
+                const std::uint32_t gx = (d.groups_x > 0) ? std::min(d.groups_x, 64u) : 1u;
+                const std::uint32_t gy = (d.groups_y > 0) ? std::min(d.groups_y, 64u) : 1u;
+                const std::uint32_t gz = (d.groups_z > 0) ? std::min(d.groups_z, 8u) : 1u;
+                const bool using_guest_cs = (d.pipeline != VK_NULL_HANDLE);
+                VkPipeline active_cs = using_guest_cs ? d.pipeline : overlay_pipeline->compute_handle();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, active_cs);
+                const VkDescriptorSet dset = rdna2_desc_sets_[current_frame_][disp_slots[i]];
+                if (dset != VK_NULL_HANDLE) {
+                    vkCmdBindDescriptorSets(
+                        cmd, VK_PIPELINE_BIND_POINT_COMPUTE, overlay_pipeline->compute_layout(), 0, 1, &dset, 0, nullptr);
+                    ++pm4_descriptor_bind_counter_;
+                }
+                LiftedPushConstants cs_pc{1.0f, static_cast<float>(gx), static_cast<float>(gy), static_cast<float>(gz)};
+                vkCmdPushConstants(
+                    cmd, overlay_pipeline->compute_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cs_pc), &cs_pc);
+                vkCmdDispatch(cmd, gx, gy, gz);
+                ++pm4_dispatch_counter_;
+                if (using_guest_cs) {
+                    ++pm4_guest_dispatch_counter_;
+                }
+            }
+            // Barrera de memoria CS -> graficos para garantizar visibilidad de escrituras compute.
+            VkMemoryBarrier2 cs_to_gfx{};
+            cs_to_gfx.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            cs_to_gfx.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            cs_to_gfx.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            cs_to_gfx.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            cs_to_gfx.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            VkDependencyInfo dep_cs{};
+            dep_cs.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_cs.memoryBarrierCount = 1;
+            dep_cs.pMemoryBarriers = &cs_to_gfx;
+            vkCmdPipelineBarrier2(cmd, &dep_cs);
+        } else if (frame.execute_pm4_compute && overlay_pipeline != nullptr && overlay_pipeline->is_compute_initialized()) {
+            const std::uint32_t gx = (frame.pm4_dispatch_groups_x > 0) ? std::min(frame.pm4_dispatch_groups_x, 64u) : 1u;
+            const std::uint32_t gy = (frame.pm4_dispatch_groups_y > 0) ? std::min(frame.pm4_dispatch_groups_y, 64u) : 1u;
+            const std::uint32_t gz = (frame.pm4_dispatch_groups_z > 0) ? std::min(frame.pm4_dispatch_groups_z, 8u) : 1u;
+            const bool using_guest_cs = (frame.pm4_guest_cs_pipeline != VK_NULL_HANDLE);
+            VkPipeline active_cs = using_guest_cs ? frame.pm4_guest_cs_pipeline : overlay_pipeline->compute_handle();
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, active_cs);
+            const VkDescriptorSet dset = rdna2_desc_sets_[current_frame_][0];
+            if (dset != VK_NULL_HANDLE) {
+                vkCmdBindDescriptorSets(
+                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, overlay_pipeline->compute_layout(), 0, 1, &dset, 0, nullptr);
+                ++pm4_descriptor_bind_counter_;
+            }
+            LiftedPushConstants cs_pc{1.0f, static_cast<float>(gx), static_cast<float>(gy), static_cast<float>(gz)};
+            vkCmdPushConstants(
+                cmd, overlay_pipeline->compute_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cs_pc), &cs_pc);
+            vkCmdDispatch(cmd, gx, gy, gz);
+            ++pm4_dispatch_counter_;
+            if (using_guest_cs) {
+                ++pm4_guest_dispatch_counter_;
+            }
+        }
+
+        // Helper local (Fase 15): ejecuta un draw RDNA2 invitado sobre su superficie CB0,
+        // acumulando sobre contenido previo con `VK_ATTACHMENT_LOAD_OP_LOAD` salvo en el primer
+        // uso de la superficie o cuando el juego emitio un clear explicito (`DMA_DATA` fill).
+        auto execute_guest_draw_on_cb0 = [&](const GuestFramePresentData::GuestDrawCmd& dc,
+                                             std::uint32_t slot_idx) {
+            if (dc.pipeline == VK_NULL_HANDLE || dc.cb0_addr == 0 ||
+                overlay_pipeline == nullptr || overlay_pipeline->layout() == VK_NULL_HANDLE) {
+                return;
+            }
+            // Fase 15: encadenamiento GPU Surface Cache -> T# -> VS/PS -> CB0.
+            // Si la textura T# muestreada por este draw coincide con una superficie CB0 ya
+            // renderizada en GPU (distinta del destino actual), hacemos blit GPU-to-GPU hacia
+            // `rdna2_tex_image_` evitando leer ceros desde RAM CPU.
+            bool bound_from_cb0_cache = false;
+            if (have_rdna2_set && dc.tsharp_addr != 0 && dc.tsharp_addr != dc.cb0_addr) {
+                auto src_it = cb0_surface_cache_.find(dc.tsharp_addr);
+                if (src_it != cb0_surface_cache_.end() && src_it->second.initialized &&
+                    src_it->second.image != VK_NULL_HANDLE) {
+                    Cb0Surface& src_cb0 = src_it->second;
+                    VkImageMemoryBarrier2 prep_chain[2]{};
+                    prep_chain[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    if (src_cb0.current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                        prep_chain[0].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+                        prep_chain[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                    } else {
+                        prep_chain[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                        prep_chain[0].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                    }
+                    prep_chain[0].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+                    prep_chain[0].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                    prep_chain[0].oldLayout = src_cb0.current_layout;
+                    prep_chain[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    prep_chain[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    prep_chain[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    prep_chain[0].image = src_cb0.image;
+                    prep_chain[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+                    prep_chain[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    prep_chain[1].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                    prep_chain[1].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    prep_chain[1].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+                    prep_chain[1].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    prep_chain[1].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    prep_chain[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    prep_chain[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    prep_chain[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    prep_chain[1].image = rdna2_tex_image_;
+                    prep_chain[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+                    VkDependencyInfo dep_chain{};
+                    dep_chain.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    dep_chain.imageMemoryBarrierCount = 2;
+                    dep_chain.pImageMemoryBarriers = prep_chain;
+                    vkCmdPipelineBarrier2(cmd, &dep_chain);
+
+                    VkImageBlit2 blit_r{};
+                    blit_r.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2;
+                    blit_r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    blit_r.srcOffsets[0] = {0, 0, 0};
+                    blit_r.srcOffsets[1] = {static_cast<std::int32_t>(src_cb0.width), static_cast<std::int32_t>(src_cb0.height), 1};
+                    blit_r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    blit_r.dstOffsets[0] = {0, 0, 0};
+                    blit_r.dstOffsets[1] = {static_cast<std::int32_t>(kRdna2TexWidth), static_cast<std::int32_t>(kRdna2TexHeight), 1};
+
+                    VkBlitImageInfo2 blit_i{};
+                    blit_i.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2;
+                    blit_i.srcImage = src_cb0.image;
+                    blit_i.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    blit_i.dstImage = rdna2_tex_image_;
+                    blit_i.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    blit_i.regionCount = 1;
+                    blit_i.pRegions = &blit_r;
+                    blit_i.filter = VK_FILTER_LINEAR;
+                    vkCmdBlitImage2(cmd, &blit_i);
+                    src_cb0.current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+                    VkImageMemoryBarrier2 tex_to_read{};
+                    tex_to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    tex_to_read.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+                    tex_to_read.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    tex_to_read.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                    tex_to_read.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    tex_to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    tex_to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    tex_to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    tex_to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    tex_to_read.image = rdna2_tex_image_;
+                    tex_to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+                    VkDependencyInfo dep_read{};
+                    dep_read.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    dep_read.imageMemoryBarrierCount = 1;
+                    dep_read.pImageMemoryBarriers = &tex_to_read;
+                    vkCmdPipelineBarrier2(cmd, &dep_read);
+
+                    rdna2_tex_cached_addr_ = dc.tsharp_addr;
+                    rdna2_tex_cached_hash_ = 0;
+                    bound_from_cb0_cache = true;
+                }
+            }
+            if (!bound_from_cb0_cache && dc.tsharp_rgba != nullptr) {
+                upload_tsharp_if_needed(
+                    dc.tsharp_rgba, dc.tsharp_rgba_w, dc.tsharp_rgba_h, dc.tsharp_addr, dc.tsharp_hash);
+            }
+            const std::uint32_t req_w = (dc.cb0_width >= 16u) ? std::min(dc.cb0_width, 1920u) : extent_.width;
+            const std::uint32_t req_h = (dc.cb0_height >= 16u) ? std::min(dc.cb0_height, 1080u) : extent_.height;
+            Cb0Surface* cb0 = ensure_cb0_surface(dc.cb0_addr, req_w, req_h);
+            if (cb0 == nullptr) {
+                return;
+            }
+
+            const bool need_clear = (!cb0->initialized || dc.clear_before);
             VkImageMemoryBarrier2 to_att{};
             to_att.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            to_att.srcStageMask = (cb0->current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
-                ? VK_PIPELINE_STAGE_2_BLIT_BIT
-                : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-            to_att.srcAccessMask = (cb0->current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
-                ? VK_ACCESS_2_TRANSFER_READ_BIT
-                : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            if (cb0->current_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                to_att.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                to_att.srcAccessMask = 0;
+            } else if (cb0->current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                to_att.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+                to_att.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            } else {
+                to_att.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                to_att.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            }
             to_att.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-            to_att.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            to_att.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
             to_att.oldLayout = cb0->current_layout;
             to_att.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             to_att.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1283,7 +1555,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             cb0_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
             cb0_att.imageView = cb0->view;
             cb0_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            cb0_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            cb0_att.loadOp = need_clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             cb0_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             cb0_att.clearValue.color.float32[0] = frame.clear_rgba[0];
             cb0_att.clearValue.color.float32[1] = frame.clear_rgba[1];
@@ -1298,44 +1570,58 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             cb0_ri.pColorAttachments = &cb0_att;
 
             vkCmdBeginRendering(cmd, &cb0_ri);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, frame.pm4_guest_gfx_pipeline);
-            if (have_rdna2_set && rdna2_desc_sets_[current_frame_] != VK_NULL_HANDLE) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dc.pipeline);
+            const VkDescriptorSet dset = rdna2_desc_sets_[current_frame_][slot_idx];
+            if (dset != VK_NULL_HANDLE) {
                 vkCmdBindDescriptorSets(
-                    cmd,
-                    VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    overlay_pipeline->layout(),
-                    0,
-                    1,
-                    &rdna2_desc_sets_[current_frame_],
-                    0,
-                    nullptr);
+                    cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay_pipeline->layout(), 0, 1, &dset, 0, nullptr);
                 ++pm4_descriptor_bind_counter_;
             }
             VkViewport vp{0.0f, 0.0f, static_cast<float>(cb0->width), static_cast<float>(cb0->height), 0.0f, 1.0f};
             VkRect2D sc{{0, 0}, {cb0->width, cb0->height}};
             vkCmdSetViewport(cmd, 0, 1, &vp);
             vkCmdSetScissor(cmd, 0, 1, &sc);
-            LiftedPushConstants draw_pc{};
-            draw_pc.pulse = 1.0f;
-            draw_pc.scale_x = 1.0f;
-            draw_pc.offset_x = 0.0f;
-            draw_pc.scale_y = 1.0f;
+            LiftedPushConstants draw_pc{1.0f, 1.0f, 0.0f, 1.0f};
             vkCmdPushConstants(
                 cmd,
                 overlay_pipeline->layout(),
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                 0,
-                sizeof(LiftedPushConstants),
+                sizeof(draw_pc),
                 &draw_pc);
-            const std::uint32_t vcnt = std::clamp(frame.pm4_draw_vertex_count, 3u, 65536u);
-            const std::uint32_t icnt = std::clamp(frame.pm4_draw_instance_count, 1u, 64u);
+            const std::uint32_t vcnt = std::clamp(dc.vertex_count, 3u, 65536u);
+            const std::uint32_t icnt = std::clamp(dc.instance_count, 1u, 64u);
             vkCmdDraw(cmd, vcnt, icnt, 0, 0);
             vkCmdEndRendering(cmd);
 
             cb0->current_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            last_cb0_rendered_va_ = frame.pm4_cb0_addr;
+            cb0->initialized = true;
+            // Fase 15: fijar estrictamente como CB0 presentable la primera superficie de maxima
+            // resolucion (render target principal) para evitar cualquier parpadeo entre pases
+            // auxiliares o multiples targets del mismo tamano.
+            const std::uint64_t cb0_pixels = static_cast<std::uint64_t>(cb0->width) * static_cast<std::uint64_t>(cb0->height);
+            if (last_cb0_rendered_va_ == 0 || cb0_pixels > primary_cb0_pixels_) {
+                last_cb0_rendered_va_ = dc.cb0_addr;
+                primary_cb0_pixels_ = cb0_pixels;
+            }
             ++pm4_guest_draw_counter_;
             ++pm4_draw_counter_;
+        };
+
+        if (has_batch_draws) {
+            for (std::size_t i = 0; i < n_draw; ++i) {
+                execute_guest_draw_on_cb0(frame.pm4_draws[i], draw_slots[i]);
+            }
+        } else if (frame.execute_pm4_draw && frame.pm4_guest_gfx_pipeline != VK_NULL_HANDLE && frame.pm4_cb0_addr != 0) {
+            GuestFramePresentData::GuestDrawCmd single{};
+            single.pipeline = frame.pm4_guest_gfx_pipeline;
+            single.cb0_addr = frame.pm4_cb0_addr;
+            single.cb0_width = frame.pm4_cb0_width;
+            single.cb0_height = frame.pm4_cb0_height;
+            single.vertex_count = frame.pm4_draw_vertex_count;
+            single.instance_count = frame.pm4_draw_instance_count;
+            single.clear_before = false;
+            execute_guest_draw_on_cb0(single, 0u);
         }
     }
 
@@ -1566,14 +1852,14 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         vkCmdBeginRendering(cmd, &rendering_info);
         if (frame.draw_lifted_overlay && overlay_pipeline != nullptr && overlay_pipeline->is_initialized()) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay_pipeline->handle());
-            if (have_rdna2_set && rdna2_desc_sets_[current_frame_] != VK_NULL_HANDLE) {
+            if (have_rdna2_set && rdna2_desc_sets_[current_frame_][0] != VK_NULL_HANDLE) {
                 vkCmdBindDescriptorSets(
                     cmd,
                     VK_PIPELINE_BIND_POINT_GRAPHICS,
                     overlay_pipeline->layout(),
                     0,
                     1,
-                    &rdna2_desc_sets_[current_frame_],
+                    &rdna2_desc_sets_[current_frame_][0],
                     0,
                     nullptr);
                 if (frame.execute_pm4_draw) {
@@ -1693,17 +1979,15 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
         if (it->second.width == width && it->second.height == height) {
             return &it->second;
         }
-        // Reemplazar superficie si cambio su resolucion.
-        ctx_->wait_idle();
-        if (it->second.view != VK_NULL_HANDLE) {
-            vkDestroyImageView(ctx_->device(), it->second.view, nullptr);
-        }
-        if (it->second.image != VK_NULL_HANDLE) {
-            vmaDestroyImage(ctx_->allocator_handle(), it->second.image, it->second.alloc);
-        }
+        // Fase 15: nunca destruir VkImage/VkImageView durante la grabacion del VkCommandBuffer;
+        // retirar la superficie anterior para liberarla tras kMaxFramesInFlight frames completados.
+        retired_cb0_surfaces_.push_back(RetiredCb0Surface{
+            it->second,
+            frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight),
+        });
         cb0_surface_cache_.erase(it);
     }
-    if (cb0_surface_cache_.size() >= 8u) {
+    if (cb0_surface_cache_.size() >= 32u) {
         return nullptr;
     }
 
@@ -1721,7 +2005,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -1746,10 +2030,38 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     return ok ? &inserted_it->second : nullptr;
 }
 
+void VkSwapchain::collect_retired_cb0_surfaces(bool force_all) noexcept {
+    if (retired_cb0_surfaces_.empty()) {
+        return;
+    }
+    if (ctx_ == nullptr) {
+        retired_cb0_surfaces_.clear();
+        return;
+    }
+    const VkDevice dev = ctx_->device();
+    VmaAllocator alloc = ctx_->allocator_handle();
+    auto it = retired_cb0_surfaces_.begin();
+    while (it != retired_cb0_surfaces_.end()) {
+        if (force_all || frame_counter_ >= it->retire_after_frame) {
+            if (dev != VK_NULL_HANDLE && it->surface.view != VK_NULL_HANDLE) {
+                vkDestroyImageView(dev, it->surface.view, nullptr);
+            }
+            if (alloc != nullptr && it->surface.image != VK_NULL_HANDLE) {
+                vmaDestroyImage(alloc, it->surface.image, it->surface.alloc);
+            }
+            it = retired_cb0_surfaces_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void VkSwapchain::destroy_cb0_surfaces() noexcept {
+    collect_retired_cb0_surfaces(true);
     if (ctx_ == nullptr) {
         cb0_surface_cache_.clear();
         last_cb0_rendered_va_ = 0;
+        primary_cb0_pixels_ = 0;
         return;
     }
     const VkDevice dev = ctx_->device();
@@ -1764,16 +2076,21 @@ void VkSwapchain::destroy_cb0_surfaces() noexcept {
     }
     cb0_surface_cache_.clear();
     last_cb0_rendered_va_ = 0;
+    primary_cb0_pixels_ = 0;
 }
 
 bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
                                           std::uint64_t* out_nonzero_pixels,
-                                          std::uint64_t* out_total_pixels) {
+                                          std::uint64_t* out_total_pixels,
+                                          Cb0CaptureMetrics* out_metrics) {
     if (out_nonzero_pixels != nullptr) {
         *out_nonzero_pixels = 0;
     }
     if (out_total_pixels != nullptr) {
         *out_total_pixels = 0;
+    }
+    if (out_metrics != nullptr) {
+        *out_metrics = Cb0CaptureMetrics{};
     }
     if (ctx_ == nullptr || ctx_->allocator_handle() == nullptr || last_cb0_rendered_va_ == 0) {
         return false;
@@ -1854,6 +2171,10 @@ bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
     const bool is_bgra = (format_ == VK_FORMAT_B8G8R8A8_SRGB || format_ == VK_FORMAT_B8G8R8A8_UNORM);
     std::vector<std::uint8_t> rgba(total_px * 4u);
     std::uint64_t nonzero = 0;
+    Cb0CaptureMetrics metrics{};
+    metrics.total_pixels = static_cast<std::uint64_t>(total_px);
+    std::unordered_map<std::uint32_t, std::uint64_t> rgb_hist;
+    rgb_hist.reserve(1024);
     for (std::size_t i = 0; i < total_px; ++i) {
         const std::uint8_t c0 = src_bytes[i * 4u + 0u];
         const std::uint8_t c1 = src_bytes[i * 4u + 1u];
@@ -1862,21 +2183,78 @@ bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
         const std::uint8_t r = is_bgra ? c2 : c0;
         const std::uint8_t g = c1;
         const std::uint8_t b = is_bgra ? c0 : c2;
+        const std::uint8_t a = (c3 == 0u) ? 255u : c3;
         rgba[i * 4u + 0u] = r;
         rgba[i * 4u + 1u] = g;
         rgba[i * 4u + 2u] = b;
-        rgba[i * 4u + 3u] = (c3 == 0u) ? 255u : c3;
+        rgba[i * 4u + 3u] = a;
         if (r != 0u || g != 0u || b != 0u) {
             ++nonzero;
         }
+        metrics.min_rgba[0] = std::min(metrics.min_rgba[0], r);
+        metrics.min_rgba[1] = std::min(metrics.min_rgba[1], g);
+        metrics.min_rgba[2] = std::min(metrics.min_rgba[2], b);
+        metrics.min_rgba[3] = std::min(metrics.min_rgba[3], a);
+        metrics.max_rgba[0] = std::max(metrics.max_rgba[0], r);
+        metrics.max_rgba[1] = std::max(metrics.max_rgba[1], g);
+        metrics.max_rgba[2] = std::max(metrics.max_rgba[2], b);
+        metrics.max_rgba[3] = std::max(metrics.max_rgba[3], a);
+        const std::uint32_t key = (static_cast<std::uint32_t>(r) << 16)
+                                | (static_cast<std::uint32_t>(g) << 8)
+                                | static_cast<std::uint32_t>(b);
+        ++rgb_hist[key];
     }
     vmaDestroyBuffer(ctx_->allocator_handle(), staging, staging_alloc);
 
+    std::uint32_t dom_key = 0;
+    std::uint64_t dom_count = 0;
+    for (const auto& [k, cnt] : rgb_hist) {
+        if (cnt > dom_count) {
+            dom_count = cnt;
+            dom_key = k;
+        }
+    }
+    metrics.nonzero_pixels = nonzero;
+    metrics.unique_rgb_count = static_cast<std::uint64_t>(rgb_hist.size());
+    metrics.dominant_rgb[0] = static_cast<std::uint8_t>((dom_key >> 16) & 0xFFu);
+    metrics.dominant_rgb[1] = static_cast<std::uint8_t>((dom_key >> 8) & 0xFFu);
+    metrics.dominant_rgb[2] = static_cast<std::uint8_t>(dom_key & 0xFFu);
+
+    std::uint32_t min_x = cb0.width;
+    std::uint32_t min_y = cb0.height;
+    std::uint32_t max_x = 0;
+    std::uint32_t max_y = 0;
+    std::uint64_t non_dom = 0;
+    for (std::uint32_t y = 0; y < cb0.height; ++y) {
+        for (std::uint32_t x = 0; x < cb0.width; ++x) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * cb0.width + x) * 4u;
+            const std::uint32_t key = (static_cast<std::uint32_t>(rgba[idx]) << 16)
+                                    | (static_cast<std::uint32_t>(rgba[idx + 1u]) << 8)
+                                    | static_cast<std::uint32_t>(rgba[idx + 2u]);
+            if (key != dom_key) {
+                ++non_dom;
+                min_x = std::min(min_x, x);
+                min_y = std::min(min_y, y);
+                max_x = std::max(max_x, x);
+                max_y = std::max(max_y, y);
+            }
+        }
+    }
+    metrics.non_clear_pixels = non_dom;
+    if (non_dom > 0) {
+        metrics.bbox_min_x = min_x;
+        metrics.bbox_min_y = min_y;
+        metrics.bbox_max_x = max_x;
+        metrics.bbox_max_y = max_y;
+    }
     if (out_nonzero_pixels != nullptr) {
         *out_nonzero_pixels = nonzero;
     }
     if (out_total_pixels != nullptr) {
         *out_total_pixels = static_cast<std::uint64_t>(total_px);
+    }
+    if (out_metrics != nullptr) {
+        *out_metrics = metrics;
     }
     return write_rgba8_png(png_path, cb0.width, cb0.height, rgba);
 }

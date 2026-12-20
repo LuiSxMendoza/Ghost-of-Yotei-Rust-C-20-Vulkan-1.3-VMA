@@ -127,6 +127,9 @@ pub const REG_DB_Z_READ_BASE: u32 = 0xA010;
 pub const REG_DB_Z_WRITE_BASE: u32 = 0xA012;
 pub const REG_DB_Z_READ_BASE_EXT: u32 = 0xA01A;
 pub const REG_DB_Z_WRITE_BASE_EXT: u32 = 0xA01C;
+// Fase 15: registros de estado de blending y rasterizacion GFX10.3 / RDNA2.
+pub const REG_CB_BLEND0_CONTROL: u32 = 0xA1E0;
+pub const REG_PA_SU_SC_MODE_CNTL: u32 = 0xA205;
 pub const REG_VGT_PRIMITIVE_TYPE: u32 = 0xC242;
 
 // Programas de shader en espacio SH (offsets reales AMD RDNA2 / GFX10.3 / PS5 Oberon
@@ -523,6 +526,8 @@ impl Rdna2SamplerDesc {
 #[derive(Debug, Clone, Default)]
 pub struct DecodedStageResources {
     pub srt_ptrs_followed: u32,
+    /// Fase 15: puntero 64-bit a la primera tabla SRT/SMEM valida (tipicamente `s[0:1]`).
+    pub primary_srt_ptr: u64,
     pub buffers: Vec<Rdna2BufferDesc>,
     pub images: Vec<Rdna2ImageDesc>,
     pub samplers: Vec<Rdna2SamplerDesc>,
@@ -558,9 +563,14 @@ pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> Dec
             seen_ptrs[seen_count] = ptr;
             seen_count += 1;
         }
-        // Leer hasta 32 dwords (128 B) de la SRT validando una sola vez con `ensure_guest_range_readable`.
+        // Leer hasta 32 dwords (128 B) de la SRT con una sola validacion para minimizar
+        // el tiempo bajo `Mutex<HleDispatcher>` (BLK-032/BLK-036); `copy_stage_smem_constants`
+        // lee hasta 4 KiB fuera del lock para constantes `SMEM` > 128 B.
         const SRT_DWORDS: usize = 32;
         if ensure_guest_range_readable(ptr, SRT_DWORDS * 4) {
+            if out.primary_srt_ptr == 0 {
+                out.primary_srt_ptr = ptr;
+            }
             let mut srt_words = [0u32; SRT_DWORDS];
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -574,6 +584,46 @@ pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> Dec
         }
     }
     out
+}
+
+/// Fase 15: copia de forma segura hasta `dst.len()` bytes de constantes SMEM/SRT desde la
+/// memoria invitada (priorizando `srt_ptr` para cubrir `s_load_dword*` hasta `offset=1024+ B`,
+/// y usando `fallback_user_data` de 64 B cuando la etapa no usa SRT indirecta).
+pub fn copy_stage_smem_constants(
+    srt_ptr: u64,
+    fallback_user_data: &[u32; USER_DATA_REG_COUNT],
+    dst: &mut [u8],
+) -> usize {
+    if dst.is_empty() {
+        return 0;
+    }
+    if srt_ptr >= 0x0001_0000 && (srt_ptr & 0x3) == 0 {
+        // Probamos bloques decrecientes para copiar lo maximo legible sin cruzar fin de pagina.
+        let max_len = dst.len().min(4096) & !3;
+        for &cand in &[max_len, 2048, 1024, 512, 256, 128, 64] {
+            let len = cand.min(max_len);
+            if len >= 16 && ensure_guest_range_readable(srt_ptr, len) {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        srt_ptr as usize as *const u8,
+                        dst.as_mut_ptr(),
+                        len,
+                    );
+                }
+                return len;
+            }
+        }
+    }
+    // Respaldo: copiar los 16 SGPRs de USER_DATA inline (64 B).
+    if fallback_user_data.iter().any(|&w| w != 0) {
+        let bytes = (USER_DATA_REG_COUNT * 4).min(dst.len());
+        let dwords = bytes / 4;
+        for (i, &w) in fallback_user_data.iter().take(dwords).enumerate() {
+            dst[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        return dwords * 4;
+    }
+    0
 }
 
 /// Valida de forma barata si una direccion GPU/VRAM o heap invitada pertenece al espacio
@@ -735,6 +785,8 @@ pub fn combine_shifted_addr_256(lo: u32, hi: u32) -> u64 {
 /// Evento de dibujo capturado al decodificar un paquete `DRAW_*` en el DCB.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pm4DrawEvent {
+    /// Fase 15: numero secuencial global monotono del draw (1..N) para drenaje sin perdidas.
+    pub draw_seq: u64,
     pub submit_seq: u64,
     pub opcode: u8,
     pub count: u32,
@@ -750,6 +802,14 @@ pub struct Pm4DrawEvent {
     pub matched_ps_shader: bool,
     /// Topologia capturada de `VGT_PRIMITIVE_TYPE` (`0xC242`).
     pub primitive_type: u32,
+    /// Fase 15: estado PM4 de blending (`CB_BLEND0_CONTROL`), culling (`PA_SU_SC_MODE_CNTL`)
+    /// y bandera de clear previo por `DMA_DATA` fill sobre `cb0_base`.
+    pub blend_enable: bool,
+    pub cull_mode: u8,
+    pub cb0_cleared_before: bool,
+    /// Fase 15: punteros SRT/SMEM 64-bit del VS y PS para enlazar constantes > 16 B.
+    pub vs_srt_ptr: u64,
+    pub ps_srt_ptr: u64,
     /// Conteo de descriptores RDNA2 decodificados en este draw (`VS` + `PS` + `GS`).
     pub vsharp_count: u32,
     pub tsharp_count: u32,
@@ -764,6 +824,8 @@ pub struct Pm4DrawEvent {
 /// Evento de computo capturado al decodificar `DISPATCH_DIRECT` / `DISPATCH_INDIRECT`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pm4DispatchEvent {
+    /// Fase 15: numero secuencial global monotono del dispatch (1..N) para drenaje sin perdidas.
+    pub dispatch_seq: u64,
     pub submit_seq: u64,
     pub is_async_compute: bool,
     pub opcode: u8,
@@ -772,6 +834,8 @@ pub struct Pm4DispatchEvent {
     pub groups_z: u32,
     pub cs_pgm: u64,
     pub matched_cs_shader: bool,
+    /// Fase 15: puntero SRT/SMEM 64-bit del Compute Shader.
+    pub cs_srt_ptr: u64,
     /// Conteo de descriptores RDNA2 decodificados desde `COMPUTE_USER_DATA_*`.
     pub vsharp_count: u32,
     pub tsharp_count: u32,
@@ -951,6 +1015,30 @@ impl Pm4QueueState {
         Some([r, g, b, a])
     }
 
+    /// Fase 15: indica si `CB_BLEND0_CONTROL` (`0xA1E0`, bit 30 `ENABLE`) habilita alpha blending.
+    pub fn cb0_blend_enabled(&self) -> bool {
+        self.context_regs
+            .get(&REG_CB_BLEND0_CONTROL)
+            .map(|&v| (v & (1 << 30)) != 0)
+            .unwrap_or(false)
+    }
+
+    /// Fase 15: decodifica `PA_SU_SC_MODE_CNTL` (`0xA205`): `0=none`, `1=front`, `2=back`.
+    pub fn pa_cull_mode(&self) -> u8 {
+        let v = self
+            .context_regs
+            .get(&REG_PA_SU_SC_MODE_CNTL)
+            .copied()
+            .unwrap_or(0);
+        let cull_front = (v & 1) != 0;
+        let cull_back = (v & 2) != 0;
+        match (cull_front, cull_back) {
+            (true, false) => 1,
+            (false, true) => 2,
+            _ => 0,
+        }
+    }
+
     /// Devuelve la topologia de primitivas configurada en `VGT_PRIMITIVE_TYPE` (`0xC242`).
     pub fn primitive_type(&self) -> u32 {
         self.uconfig_regs
@@ -1075,6 +1163,11 @@ pub struct Pm4Tracker {
     pub last_vs_user_data: [u32; USER_DATA_REG_COUNT],
     pub last_ps_user_data: [u32; USER_DATA_REG_COUNT],
     pub last_cs_user_data: [u32; USER_DATA_REG_COUNT],
+    /// Fase 15: ultimos punteros SRT/SMEM 64-bit capturados por etapa y marca de DMA clear.
+    pub last_vs_srt_ptr: u64,
+    pub last_ps_srt_ptr: u64,
+    pub last_cs_srt_ptr: u64,
+    pub pending_cb0_clear_addr: u64,
 }
 
 impl Pm4Tracker {
@@ -1659,22 +1752,46 @@ impl Pm4Tracker {
         } else {
             &self.dcb_state
         };
-        let cb0_base = q.cb0_base_addr();
-        let (cb0_w, cb0_h) = q.cb0_dimensions();
+        // Fase 15: preservar `cb0_base` y dimensiones activas cuando un draw consecutivo
+        // del mismo render pass no reescribe `CB_COLOR0_BASE` en el command buffer.
+        let raw_cb0_base = q.cb0_base_addr();
+        let cb0_base = if raw_cb0_base != 0 {
+            raw_cb0_base
+        } else {
+            self.last_cb0_base
+        };
+        let (raw_w, raw_h) = q.cb0_dimensions();
+        let (cb0_w, cb0_h) = if raw_w > 0 && raw_h > 0 {
+            (raw_w, raw_h)
+        } else {
+            (self.last_cb0_width, self.last_cb0_height)
+        };
         let vs_pgm = q.vs_pgm();
         let ps_pgm = q.ps_pgm();
         let gs_pgm = q.gs_pgm();
         let hs_pgm = q.hs_pgm();
         let instance_count = q.num_instances.max(1);
         let primitive_type = q.primitive_type();
+        let blend_enable = q.cb0_blend_enabled();
+        let cull_mode = q.pa_cull_mode();
         let vs_ud = q.user_data_vs();
         let ps_ud = q.user_data_ps();
         let gs_ud = q.user_data_gs();
 
-        // Fase 12: decodificar descriptores RDNA2 (V#/T#/S#) desde SPI_SHADER_USER_DATA_*.
+        // Fase 12/15: decodificar descriptores RDNA2 (V#/T#/S#) y punteros SRT desde USER_DATA.
         let vs_res = decode_user_data_resources(&vs_ud);
         let ps_res = decode_user_data_resources(&ps_ud);
         let gs_res = decode_user_data_resources(&gs_ud);
+        let vs_srt_ptr = if vs_res.primary_srt_ptr != 0 {
+            vs_res.primary_srt_ptr
+        } else {
+            self.last_vs_srt_ptr
+        };
+        let ps_srt_ptr = if ps_res.primary_srt_ptr != 0 {
+            ps_res.primary_srt_ptr
+        } else {
+            self.last_ps_srt_ptr
+        };
         let vsharp_count = (vs_res.buffers.len() + ps_res.buffers.len() + gs_res.buffers.len()) as u32;
         let tsharp_count = (vs_res.images.len() + ps_res.images.len() + gs_res.images.len()) as u32;
         let ssharp_count = (vs_res.samplers.len() + ps_res.samplers.len() + gs_res.samplers.len()) as u32;
@@ -1682,12 +1799,19 @@ impl Pm4Tracker {
             .srt_ptrs_followed
             .saturating_add(ps_res.srt_ptrs_followed)
             .saturating_add(gs_res.srt_ptrs_followed);
-        let primary_tsharp = ps_res
-            .images
-            .first()
-            .copied()
-            .or_else(|| vs_res.images.first().copied())
-            .or_else(|| gs_res.images.first().copied());
+        // Fase 15: priorizar la textura 2D real de mayor resolucion (>= 16x16) dentro de la SRT
+        // para evitar que texturas auxiliares 1x1 (p. ej. 0x50091c0800) desplacen al render target
+        // o atlas de UI real.
+        let pick_best_tsharp = |imgs: &[Rdna2ImageDesc]| -> Option<Rdna2ImageDesc> {
+            imgs.iter()
+                .copied()
+                .filter(|t| t.width >= 16 && t.height >= 16)
+                .max_by_key(|t| u64::from(t.width) * u64::from(t.height))
+                .or_else(|| imgs.first().copied())
+        };
+        let primary_tsharp = pick_best_tsharp(&ps_res.images)
+            .or_else(|| pick_best_tsharp(&vs_res.images))
+            .or_else(|| pick_best_tsharp(&gs_res.images));
         // En draws graficos, priorizar V# del Vertex/NGG shader (vertex buffer) sobre PS.
         let primary_vsharp = vs_res
             .buffers
@@ -1749,10 +1873,23 @@ impl Pm4Tracker {
         if ps_pgm != 0 {
             self.last_ps_pgm = ps_pgm;
         }
-        if self.recent_draws.len() >= 64 {
+        if vs_srt_ptr != 0 {
+            self.last_vs_srt_ptr = vs_srt_ptr;
+        }
+        if ps_srt_ptr != 0 {
+            self.last_ps_srt_ptr = ps_srt_ptr;
+        }
+        // Consumir la marca de clear por DMA_DATA si coincide con la superficie CB0 actual.
+        let cb0_cleared_before = self.pending_cb0_clear_addr != 0
+            && (cb0_base == 0 || self.pending_cb0_clear_addr == cb0_base);
+        if cb0_cleared_before {
+            self.pending_cb0_clear_addr = 0;
+        }
+        if self.recent_draws.len() >= 256 {
             self.recent_draws.remove(0);
         }
         self.recent_draws.push(Pm4DrawEvent {
+            draw_seq: self.draw_count,
             submit_seq: self.submit_seq,
             opcode,
             count,
@@ -1767,6 +1904,11 @@ impl Pm4Tracker {
             matched_vs_shader: matched_vs,
             matched_ps_shader: matched_ps,
             primitive_type,
+            blend_enable,
+            cull_mode,
+            cb0_cleared_before,
+            vs_srt_ptr,
+            ps_srt_ptr,
             vsharp_count,
             tsharp_count,
             ssharp_count,
@@ -1832,13 +1974,22 @@ impl Pm4Tracker {
         if let Some(s) = primary_ssharp {
             self.last_ssharp = Some(s);
         }
+        let cs_srt_ptr = if cs_res.primary_srt_ptr != 0 {
+            cs_res.primary_srt_ptr
+        } else {
+            self.last_cs_srt_ptr
+        };
+        if cs_srt_ptr != 0 {
+            self.last_cs_srt_ptr = cs_srt_ptr;
+        }
         if cs_pgm != 0 {
             self.last_cs_pgm = cs_pgm;
         }
-        if self.recent_dispatches.len() >= 64 {
+        if self.recent_dispatches.len() >= 256 {
             self.recent_dispatches.remove(0);
         }
         self.recent_dispatches.push(Pm4DispatchEvent {
+            dispatch_seq: self.dispatch_count,
             submit_seq: self.submit_seq,
             is_async_compute,
             opcode,
@@ -1847,6 +1998,7 @@ impl Pm4Tracker {
             groups_z: gz,
             cs_pgm,
             matched_cs_shader: matched_cs,
+            cs_srt_ptr,
             vsharp_count,
             tsharp_count,
             ssharp_count,
@@ -2067,8 +2219,9 @@ impl Pm4Tracker {
                         }
                     }
                     applied = true;
-                    // Guardamos pista de color si el relleno parece un clear de superficie (>= 64 KiB).
+                    // Guardamos pista de color y direccion si el relleno parece un clear de superficie (>= 64 KiB).
                     if count_usize >= 65536 {
+                        self.pending_cb0_clear_addr = dst_addr;
                         self.last_clear_rgba = Some([
                             (pattern & 0xFF) as f32 / 255.0,
                             ((pattern >> 8) & 0xFF) as f32 / 255.0,
@@ -2422,5 +2575,84 @@ mod tests {
         assert_eq!(tracker.recent_draws.len(), 1);
         assert_eq!(tracker.recent_draws[0].ps_pgm, ps_addr);
         assert_eq!(tracker.recent_draws[0].vs_pgm, vs_addr);
+    }
+
+    #[test]
+    fn fase15_pm4_blend_cull_clear_and_chronological_draw_seq() {
+        let mut tracker = Pm4Tracker::default();
+        // Buffer real de 64 KiB alineado a 256 B para que DMA_DATA fill (>= 65536 B) sea escribible.
+        let mut backing = vec![0u8; 65536 + 256];
+        let raw_ptr = backing.as_mut_ptr() as usize;
+        let cb0_addr = ((raw_ptr + 255) & !255) as u64;
+        let mut dcb = Vec::new();
+        // SET_CONTEXT_REG: CB_COLOR0_BASE (0xA318) + CB_COLOR0_BASE_EXT (0xA394)
+        dcb.push(pm4_type3(IT_SET_CONTEXT_REG, 2));
+        dcb.push(REG_CB_COLOR0_BASE - PM4_CONTEXT_REG_BASE);
+        dcb.push((cb0_addr >> 8) as u32);
+        dcb.push(pm4_type3(IT_SET_CONTEXT_REG, 2));
+        dcb.push(REG_CB_COLOR0_BASE_EXT - PM4_CONTEXT_REG_BASE);
+        dcb.push((cb0_addr >> 40) as u32);
+        // SET_CONTEXT_REG: CB_BLEND0_CONTROL (0xA1E0 -> off 0x1E0), bit 30 ENABLE=1
+        dcb.push(pm4_type3(IT_SET_CONTEXT_REG, 2));
+        dcb.push(REG_CB_BLEND0_CONTROL - PM4_CONTEXT_REG_BASE);
+        dcb.push(1u32 << 30);
+        // SET_CONTEXT_REG: PA_SU_SC_MODE_CNTL (0xA205 -> off 0x205), cull_back (bit 1)
+        dcb.push(pm4_type3(IT_SET_CONTEXT_REG, 2));
+        dcb.push(REG_PA_SU_SC_MODE_CNTL - PM4_CONTEXT_REG_BASE);
+        dcb.push(0x0000_0002);
+        // DMA_DATA fill de 64 KiB sobre cb0_addr (src_sel=2 en bits [30:29] -> 0x4000_0000)
+        dcb.push(pm4_type3(IT_DMA_DATA, 6));
+        dcb.push(0x4000_0000);
+        dcb.push(0xFF00_8040);
+        dcb.push(0);
+        dcb.push((cb0_addr & 0xFFFF_FFFF) as u32);
+        dcb.push((cb0_addr >> 32) as u32);
+        dcb.push(65536);
+        // Primer draw: debe ver cb0_cleared_before=true
+        dcb.push(pm4_type3(IT_DRAW_INDEX_AUTO, 2));
+        dcb.push(3);
+        dcb.push(0);
+        // Segundo draw consecutivo: debe acumular con cb0_cleared_before=false
+        dcb.push(pm4_type3(IT_DRAW_INDEX_AUTO, 2));
+        dcb.push(6);
+        dcb.push(0);
+
+        tracker.process_words(&dcb, false, 1000, &|_| false);
+        assert_eq!(tracker.recent_draws.len(), 2);
+        let d0 = &tracker.recent_draws[0];
+        let d1 = &tracker.recent_draws[1];
+        assert_eq!(d0.draw_seq, 1);
+        assert_eq!(d1.draw_seq, 2);
+        assert_eq!(d0.cb0_base, cb0_addr);
+        assert_eq!(d1.cb0_base, cb0_addr);
+        assert!(d0.blend_enable);
+        assert_eq!(d0.cull_mode, 2);
+        assert!(d0.cb0_cleared_before);
+        assert!(!d1.cb0_cleared_before);
+        let _ = backing[0];
+    }
+
+    #[test]
+    fn fase15_copy_stage_smem_constants_reads_srt_and_fallback() {
+        let mut srt_buf = vec![0u32; 64];
+        srt_buf[0] = 0x1122_3344;
+        srt_buf[16] = 0x3F80_0000; // 1.0f32
+        srt_buf[31] = 0x4270_0000; // 60.0f32
+        let srt_ptr = srt_buf.as_ptr() as u64;
+        let empty_ud = [0u32; USER_DATA_REG_COUNT];
+        let mut dst = vec![0u8; 256];
+        let copied = copy_stage_smem_constants(srt_ptr, &empty_ud, &mut dst);
+        assert!(copied >= 128);
+        assert_eq!(u32::from_le_bytes(dst[0..4].try_into().unwrap()), 0x1122_3344);
+        assert_eq!(u32::from_le_bytes(dst[64..68].try_into().unwrap()), 0x3F80_0000);
+        assert_eq!(u32::from_le_bytes(dst[124..128].try_into().unwrap()), 0x4270_0000);
+
+        // Respaldo inline cuando srt_ptr == 0.
+        let mut ud = [0u32; USER_DATA_REG_COUNT];
+        ud[2] = 0xDEAD_BEEF;
+        let mut dst_fb = vec![0u8; 128];
+        let fb_copied = copy_stage_smem_constants(0, &ud, &mut dst_fb);
+        assert_eq!(fb_copied, 64);
+        assert_eq!(u32::from_le_bytes(dst_fb[8..12].try_into().unwrap()), 0xDEAD_BEEF);
     }
 }

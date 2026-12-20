@@ -438,13 +438,16 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     let mut ptr_push_f32_id: Option<u32> = None;
     let mut push_u32_zero: Option<u32> = None;
     let mut var_ssbo: Option<u32> = None;
+    let mut var_smem_ssbo: Option<u32> = None;
     let mut ptr_ssbo_u32_id: Option<u32> = None;
     let mut ssbo_u32_zero: Option<u32> = None;
     let mut var_sampled_image: Option<u32> = None;
     let mut ty_sampled_image_id: Option<u32> = None;
     let mut ty_vec2f32_id: Option<u32> = None;
 
-    if ir.uses_ssbo {
+    // Fase 15: declaracion compartida del tipo SSBO u32[] para Set 0 binding 0 (V#, 64 KiB)
+    // y Set 0 binding 2 (constantes SMEM/SRT, 4 KiB) sin duplicar tipos SPIR-V.
+    if ir.uses_ssbo || ir.uses_smem_ssbo {
         let arr_u32 = e.alloc_id();
         push_inst(&mut e.types_consts_vars, spv::OP_TYPE_RUNTIME_ARRAY, &[arr_u32, e.ty_u32]);
         push_inst(&mut e.annotations, spv::OP_DECORATE, &[arr_u32, spv::DEC_ARRAY_STRIDE, 4]);
@@ -469,12 +472,22 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         ptr_ssbo_u32_id = Some(ptr_u32);
         ssbo_u32_zero = Some(e.get_const_32(ValueType::U32, 0));
 
-        let sv = e.declare_global_var(ptr_st, spv::STORAGE_STORAGE_BUFFER);
-        push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_DESCRIPTOR_SET, 0]);
-        push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_BINDING, 0]);
-        push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_NON_WRITABLE]);
-        var_ssbo = Some(sv);
-        interface_vars.push(sv);
+        if ir.uses_ssbo {
+            let sv = e.declare_global_var(ptr_st, spv::STORAGE_STORAGE_BUFFER);
+            push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_DESCRIPTOR_SET, 0]);
+            push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_BINDING, 0]);
+            push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_NON_WRITABLE]);
+            var_ssbo = Some(sv);
+            interface_vars.push(sv);
+        }
+        if ir.uses_smem_ssbo {
+            let smem_v = e.declare_global_var(ptr_st, spv::STORAGE_STORAGE_BUFFER);
+            push_inst(&mut e.annotations, spv::OP_DECORATE, &[smem_v, spv::DEC_DESCRIPTOR_SET, 0]);
+            push_inst(&mut e.annotations, spv::OP_DECORATE, &[smem_v, spv::DEC_BINDING, 2]);
+            push_inst(&mut e.annotations, spv::OP_DECORATE, &[smem_v, spv::DEC_NON_WRITABLE]);
+            var_smem_ssbo = Some(smem_v);
+            interface_vars.push(smem_v);
+        }
     }
 
     if ir.uses_sampled_image {
@@ -599,6 +612,18 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         var_out_pos = Some(v);
         interface_vars.push(v);
 
+        // Garantizar siempre Output Location 0..=3 en Vertex para evitar desajustes de interfaz
+        // SPIR-V (VUID-RuntimeSpirv-OpEntryPoint-08743) con cualquier Fragment Shader emparejado.
+        for idx in 0u8..4u8 {
+            let pv = e.declare_global_var(ptr, spv::STORAGE_OUTPUT);
+            push_inst(
+                &mut e.annotations,
+                spv::OP_DECORATE,
+                &[pv, spv::DEC_LOCATION, idx as u32],
+            );
+            out_param_vars.insert(idx, pv);
+            interface_vars.push(pv);
+        }
         for exp in &ir.exports {
             if let ExportTargetIr::Param(idx) = exp.target {
                 if !out_param_vars.contains_key(&idx) {
@@ -614,35 +639,17 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
             }
         }
     } else if ir.stage == ShaderStage::Fragment {
+        // El pase Dynamic Rendering sobre CB0 es single-RT (colorAttachmentCount=1); declarar
+        // unicamente Location 0 evita warnings de validacion por escrituras MRT1+ sin attachment.
         let ptr = e.ptr_out_vec4f32();
-        let mut has_color0 = false;
-        for exp in &ir.exports {
-            if let ExportTargetIr::Color(idx) = exp.target {
-                if !out_color_vars.contains_key(&idx) {
-                    let cv = e.declare_global_var(ptr, spv::STORAGE_OUTPUT);
-                    push_inst(
-                        &mut e.annotations,
-                        spv::OP_DECORATE,
-                        &[cv, spv::DEC_LOCATION, idx as u32],
-                    );
-                    out_color_vars.insert(idx, cv);
-                    interface_vars.push(cv);
-                    if idx == 0 {
-                        has_color0 = true;
-                    }
-                }
-            }
-        }
-        if !has_color0 {
-            let cv = e.declare_global_var(ptr, spv::STORAGE_OUTPUT);
-            push_inst(
-                &mut e.annotations,
-                spv::OP_DECORATE,
-                &[cv, spv::DEC_LOCATION, 0],
-            );
-            out_color_vars.insert(0, cv);
-            interface_vars.push(cv);
-        }
+        let cv = e.declare_global_var(ptr, spv::STORAGE_OUTPUT);
+        push_inst(
+            &mut e.annotations,
+            spv::OP_DECORATE,
+            &[cv, spv::DEC_LOCATION, 0],
+        );
+        out_color_vars.insert(0, cv);
+        interface_vars.push(cv);
     }
 
     // Constantes por defecto por si algún export enmascara componentes.
@@ -895,8 +902,30 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                 else {
                     return Err("missing SSBO declaration");
                 };
-                // Acotamos el indice al tamano del SSBO (1024 dwords = 4096 B) con mascara 0x3FF
-                // para evitar accesos fuera de rango en GPU.
+                // Fase 15: acotamos el indice al SSBO V# de 64 KiB (16384 dwords, mascara 0x3FFF)
+                // para soportar buffers de vertices/constantes completos sin accesos fuera de rango.
+                let mask_id = e.get_const_32(ValueType::U32, 0x3FFF);
+                let safe_idx = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_BITWISE_AND,
+                    &[e.ty_u32, safe_idx, id_of(index), mask_id],
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_u32, elem_ptr, sv, z_u32, safe_idx],
+                );
+                push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, res_id, elem_ptr]);
+            }
+            IrOp::LoadSmemU32 { index } => {
+                let (Some(sv), Some(ptr_u32), Some(z_u32)) =
+                    (var_smem_ssbo, ptr_ssbo_u32_id, ssbo_u32_zero)
+                else {
+                    return Err("missing SMEM SSBO declaration");
+                };
+                // Fase 15: SSBO de constantes SMEM/SRT en Set 0 binding 2 (4096 B = 1024 dwords).
                 let mask_id = e.get_const_32(ValueType::U32, 0x3FF);
                 let safe_idx = e.alloc_id();
                 push_inst(
@@ -1025,6 +1054,7 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     // 4) Emisión de exports hacia las variables Output.
     let mut wrote_pos = false;
     let mut wrote_color0 = false;
+    let mut wrote_params: [bool; 4] = [false; 4];
 
     for exp in &ir.exports {
         let target_var = match exp.target {
@@ -1032,7 +1062,12 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                 wrote_pos = true;
                 var_out_pos
             }
-            ExportTargetIr::Param(idx) => out_param_vars.get(&idx).copied(),
+            ExportTargetIr::Param(idx) => {
+                if (idx as usize) < wrote_params.len() {
+                    wrote_params[idx as usize] = true;
+                }
+                out_param_vars.get(&idx).copied()
+            }
             ExportTargetIr::Color(idx) => {
                 if idx == 0 {
                     wrote_color0 = true;
@@ -1059,15 +1094,30 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     }
 
     // Valores por defecto seguros si el flujo RDNA2 no exportó explícitamente.
-    if ir.stage == ShaderStage::Vertex && !wrote_pos {
-        if let Some(pos_var) = var_out_pos {
-            let vec_id = e.alloc_id();
-            push_inst(
-                &mut e.functions,
-                spv::OP_COMPOSITE_CONSTRUCT,
-                &[e.ty_vec4f32, vec_id, c_f32_zero, c_f32_zero, c_f32_zero, c_f32_one],
-            );
-            push_inst(&mut e.functions, spv::OP_STORE, &[pos_var, vec_id]);
+    if ir.stage == ShaderStage::Vertex {
+        if !wrote_pos {
+            if let Some(pos_var) = var_out_pos {
+                let vec_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[e.ty_vec4f32, vec_id, c_f32_zero, c_f32_zero, c_f32_zero, c_f32_one],
+                );
+                push_inst(&mut e.functions, spv::OP_STORE, &[pos_var, vec_id]);
+            }
+        }
+        for (idx, &was_written) in wrote_params.iter().enumerate() {
+            if !was_written {
+                if let Some(&pv) = out_param_vars.get(&(idx as u8)) {
+                    let vec_id = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_COMPOSITE_CONSTRUCT,
+                        &[e.ty_vec4f32, vec_id, c_f32_zero, c_f32_zero, c_f32_zero, c_f32_one],
+                    );
+                    push_inst(&mut e.functions, spv::OP_STORE, &[pv, vec_id]);
+                }
+            }
         }
     } else if ir.stage == ShaderStage::Fragment && !wrote_color0 {
         if let Some(&col0_var) = out_color_vars.get(&0) {

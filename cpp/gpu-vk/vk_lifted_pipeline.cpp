@@ -63,10 +63,11 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
         last_error_ = "VkDevice nulo al crear VkDescriptorSetLayout";
         return false;
     }
-    // Fase 12: Set 0 estandar para recursos RDNA2 decodificados desde SPI_SHADER_USER_DATA_*:
-    // - binding 0: Storage Buffer (V# — 4 dwords RDNA2)
+    // Fase 12/15: Set 0 estandar para recursos RDNA2 decodificados desde SPI_SHADER_USER_DATA_*:
+    // - binding 0: Storage Buffer (V# — hasta 64 KiB de vertices/buffers)
     // - binding 1: Combined Image Sampler (T# 8 dwords + S# 4 dwords RDNA2)
-    std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+    // - binding 2: Storage Buffer (SMEM/SRT — hasta 4 KiB de constantes escalares s_load_dword*)
+    std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[0].descriptorCount = 1;
@@ -77,6 +78,12 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
     bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     bindings[1].descriptorCount = 1;
     bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+
+    bindings[2].binding = 2;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[2].descriptorCount = 1;
+    bindings[2].stageFlags =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
     VkDescriptorSetLayoutCreateInfo dsl_ci{};
     dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -376,18 +383,34 @@ bool VkLiftedPipeline::initialize_compute_from_rdna2(
 VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     YoteiRuntime* runtime,
     std::uint64_t vs_addr,
-    std::uint64_t ps_addr) {
+    std::uint64_t ps_addr,
+    bool blend_enable,
+    std::uint8_t cull_mode,
+    std::uint32_t primitive_type) {
     if (runtime == nullptr || device_ == VK_NULL_HANDLE || layout_ == VK_NULL_HANDLE ||
         vs_addr < 0x10000ULL || ps_addr < 0x10000ULL) {
         return VK_NULL_HANDLE;
     }
-    const GfxKey key{vs_addr, ps_addr};
+    // Mapeo PM4 VGT_PRIMITIVE_TYPE (0xC242) -> topologia Vulkan 1.3.
+    VkPrimitiveTopology vk_topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    std::uint8_t topo_key = 0;
+    if (primitive_type == 6u) {
+        vk_topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        topo_key = 1;
+    } else if (primitive_type == 2u) {
+        vk_topo = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        topo_key = 2;
+    } else if (primitive_type == 1u) {
+        vk_topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        topo_key = 3;
+    }
+    const GfxKey key{vs_addr, ps_addr, blend_enable, cull_mode, topo_key};
     if (const auto it = guest_gfx_cache_.find(key); it != guest_gfx_cache_.end()) {
         ++guest_cache_hits_;
         return it->second;
     }
     // Acotar cache en memoria para evitar crecimiento indefinido en sesiones largas.
-    if (guest_gfx_cache_.size() >= 128u) {
+    if (guest_gfx_cache_.size() >= 256u) {
         return VK_NULL_HANDLE;
     }
 
@@ -437,7 +460,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
 
     VkPipelineInputAssemblyStateCreateInfo input_assembly{};
     input_assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    input_assembly.topology = vk_topo;
     input_assembly.primitiveRestartEnable = VK_FALSE;
 
     VkPipelineViewportStateCreateInfo viewport_state{};
@@ -448,7 +471,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     VkPipelineRasterizationStateCreateInfo raster{};
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.cullMode = (cull_mode == 1u)
+        ? VK_CULL_MODE_FRONT_BIT
+        : ((cull_mode == 2u) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
 
@@ -457,7 +482,13 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     msaa.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
     VkPipelineColorBlendAttachmentState blend_att{};
-    blend_att.blendEnable = VK_FALSE;
+    blend_att.blendEnable = blend_enable ? VK_TRUE : VK_FALSE;
+    blend_att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blend_att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend_att.colorBlendOp = VK_BLEND_OP_ADD;
+    blend_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    blend_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend_att.alphaBlendOp = VK_BLEND_OP_ADD;
     blend_att.colorWriteMask =
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;

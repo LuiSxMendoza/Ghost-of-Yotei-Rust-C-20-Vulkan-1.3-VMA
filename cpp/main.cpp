@@ -556,20 +556,36 @@ int main(int argc, char** argv) {
             std::uint64_t last_copied_video_seq = 0;
             std::uint64_t last_video_frame_tick_ms = 0;
             bool has_valid_video_rgba = false;
-            // Fase 13: buffer 256x256 RGBA8 de la ultima textura T# decodificada y carga util V# (4032 B).
-            enum : std::uint32_t { kTSharpW = 256, kTSharpH = 256 };
+            // Fase 13/15: buffers de trabajo para textura T# (256x256 RGBA8), carga util V# (hasta 8 KiB en CPU
+            // sobre SSBO de 64 KiB en GPU) y lotes drenados de dispatches/draws PM4 con SMEM/SRT (4 KiB).
+            enum : std::uint32_t {
+                kTSharpW = 256,
+                kTSharpH = 256,
+                kMaxBatchDispatches = 16,
+                kMaxBatchDraws = 32,
+                kMaxBatchTex = 2,
+                kMaxVSharpPayload = 8192,
+                kMaxSmemBytes = 4096
+            };
             std::vector<std::uint8_t> tsharp_rgba_buf;
             YoteiTSharpDecodedInfo last_tsharp_info{};
             bool has_valid_tsharp = false;
             std::vector<std::uint8_t> vsharp_payload_buf;
             std::size_t last_vsharp_payload_len = 0;
+            std::array<std::vector<std::uint8_t>, kMaxBatchDispatches> batch_disp_vsharp;
+            std::array<std::vector<std::uint8_t>, kMaxBatchDispatches> batch_disp_smem;
+            std::array<std::vector<std::uint8_t>, kMaxBatchDraws> batch_draw_vsharp;
+            std::array<std::vector<std::uint8_t>, kMaxBatchDraws> batch_draw_smem;
+            std::array<std::vector<std::uint8_t>, kMaxBatchTex> batch_draw_tsharp;
+            std::vector<yotei::gpu::GuestFramePresentData::GuestDispatchCmd> batch_disp_cmds;
+            std::vector<yotei::gpu::GuestFramePresentData::GuestDrawCmd> batch_draw_cmds;
             float last_clear_rgba[4] = {0.02f, 0.05f, 0.10f, 1.0f};
             std::string last_title = "yotei-vk | Ghost of Yotei";
             std::uint64_t last_title_tick_ms = 0;
             std::uint64_t last_title_flip = (std::numeric_limits<std::uint64_t>::max)();
             std::uint64_t last_title_video_seq = (std::numeric_limits<std::uint64_t>::max)();
-            std::uint64_t last_pm4_draw_count = 0;
-            std::uint64_t last_pm4_dispatch_count = 0;
+            std::uint64_t last_pm4_draw_seq = 0;
+            std::uint64_t last_pm4_dispatch_seq = 0;
             std::uint64_t max_flips_limit = 0;
             bool render_error = false;
         };
@@ -583,7 +599,16 @@ int main(int argc, char** argv) {
         live.interactive_pad = !boot_window_smoke_mode;
         live.rgba_buf.resize(static_cast<std::size_t>(live.upload_w) * live.upload_h * 4u, 0u);
         live.tsharp_rgba_buf.resize(static_cast<std::size_t>(LiveBridgeState::kTSharpW) * LiveBridgeState::kTSharpH * 4u, 0u);
-        live.vsharp_payload_buf.resize(4032u, 0u);
+        live.vsharp_payload_buf.resize(LiveBridgeState::kMaxVSharpPayload, 0u);
+        for (auto& b : live.batch_disp_vsharp) b.resize(LiveBridgeState::kMaxVSharpPayload, 0u);
+        for (auto& b : live.batch_disp_smem) b.resize(LiveBridgeState::kMaxSmemBytes, 0u);
+        for (auto& b : live.batch_draw_vsharp) b.resize(LiveBridgeState::kMaxVSharpPayload, 0u);
+        for (auto& b : live.batch_draw_smem) b.resize(LiveBridgeState::kMaxSmemBytes, 0u);
+        for (auto& b : live.batch_draw_tsharp) {
+            b.resize(static_cast<std::size_t>(LiveBridgeState::kTSharpW) * LiveBridgeState::kTSharpH * 4u, 0u);
+        }
+        live.batch_disp_cmds.reserve(LiveBridgeState::kMaxBatchDispatches);
+        live.batch_draw_cmds.reserve(LiveBridgeState::kMaxBatchDraws);
         live.max_flips_limit = live_target_flips;
 
         // Construye el payload visual respetando la prioridad estricta de Fase 10:
@@ -726,72 +751,197 @@ int main(int argc, char** argv) {
                 frame.draw_lifted_overlay = true;
             }
 
-            // Fase 11/12/14: enlazar eventos reales `DRAW_*` y `DISPATCH_*`, shaders RDNA2 invitados
-            // compilados en vivo (`vs_pgm`/`ps_pgm`/`cs_pgm`) y descriptores (`V#`/`T#`/`S#`)
-            // al pase Vulkan 1.3 preservando la prioridad [LIVE] > [VIDEO] > [CLEAR].
-            if (have_pm4 && pm4.dispatch_count > st->last_pm4_dispatch_count) {
-                st->last_pm4_dispatch_count = pm4.dispatch_count;
-                YoteiPm4DispatchEvent last_disp{};
-                if (yotei_runtime_pm4_last_dispatch(rt, &last_disp) == YoteiStatus::Ok) {
+            // Fase 11/12/14/15: drenar en orden cronologico los lotes completos de `DISPATCH_*` y
+            // `DRAW_*` pendientes desde PM4, enlazando sus constantes SMEM/SRT (Set 0 binding 2),
+            // buffers V# (binding 0, hasta 64 KiB) y texturas T# (binding 1) para encadenar
+            // CS -> GPU Surface Cache -> VS/PS -> acumulacion en CB0 con LOAD_OP_LOAD.
+            st->batch_disp_cmds.clear();
+            st->batch_draw_cmds.clear();
+            if (have_pm4 && pm4.dispatch_count > st->last_pm4_dispatch_seq) {
+                std::array<YoteiPm4DispatchEvent, LiveBridgeState::kMaxBatchDispatches> drained_disps{};
+                std::uint32_t d_count = 0;
+                if (yotei_runtime_pm4_drain_dispatches(
+                        rt,
+                        st->last_pm4_dispatch_seq,
+                        drained_disps.data(),
+                        static_cast<std::uint32_t>(drained_disps.size()),
+                        &d_count) == YoteiStatus::Ok &&
+                    d_count > 0) {
+                    for (std::uint32_t i = 0; i < d_count; ++i) {
+                        const auto& ev = drained_disps[i];
+                        if (ev.dispatch_seq > st->last_pm4_dispatch_seq) {
+                            st->last_pm4_dispatch_seq = ev.dispatch_seq;
+                        }
+                        yotei::gpu::GuestFramePresentData::GuestDispatchCmd cmd_item{};
+                        cmd_item.groups_x = ev.groups_x;
+                        cmd_item.groups_y = ev.groups_y;
+                        cmd_item.groups_z = ev.groups_z;
+                        if (st->overlay != nullptr && ev.cs_pgm != 0) {
+                            cmd_item.pipeline = st->overlay->get_or_compile_guest_compute(rt, ev.cs_pgm);
+                        }
+                        std::size_t vlen = 0;
+                        if (ev.primary_vsharp_addr >= 0x10000ULL && ev.primary_vsharp_size > 0) {
+                            if (yotei_runtime_copy_guest_buffer_bytes(
+                                    ev.primary_vsharp_addr,
+                                    ev.primary_vsharp_size,
+                                    st->batch_disp_vsharp[i].data(),
+                                    st->batch_disp_vsharp[i].size(),
+                                    &vlen) == YoteiStatus::Ok &&
+                                vlen > 0) {
+                                cmd_item.vsharp_bytes = st->batch_disp_vsharp[i].data();
+                                cmd_item.vsharp_bytes_len = vlen;
+                            }
+                        }
+                        std::size_t slen = 0;
+                        if (yotei_runtime_copy_smem_constants(
+                                rt,
+                                ev.cs_srt_ptr,
+                                2u,
+                                st->batch_disp_smem[i].data(),
+                                st->batch_disp_smem[i].size(),
+                                &slen) == YoteiStatus::Ok &&
+                            slen > 0) {
+                            cmd_item.smem_bytes = st->batch_disp_smem[i].data();
+                            cmd_item.smem_bytes_len = slen;
+                        }
+                        st->batch_disp_cmds.push_back(cmd_item);
+                        if (ev.vsharp_count > 0 || ev.tsharp_count > 0 || ev.ssharp_count > 0) {
+                            frame.has_rdna2_descriptors = true;
+                            frame.pm4_vsharp_count = ev.vsharp_count;
+                            frame.pm4_tsharp_count = ev.tsharp_count;
+                            frame.pm4_ssharp_count = ev.ssharp_count;
+                            frame.pm4_vsharp_addr = ev.primary_vsharp_addr;
+                            frame.pm4_vsharp_size = ev.primary_vsharp_size;
+                            frame.pm4_tsharp_addr = ev.primary_tsharp_addr;
+                            frame.pm4_tsharp_width = ev.primary_tsharp_width;
+                            frame.pm4_tsharp_height = ev.primary_tsharp_height;
+                        }
+                    }
                     frame.execute_pm4_compute = true;
-                    frame.pm4_dispatch_groups_x = last_disp.groups_x;
-                    frame.pm4_dispatch_groups_y = last_disp.groups_y;
-                    frame.pm4_dispatch_groups_z = last_disp.groups_z;
-                    if (st->overlay != nullptr && last_disp.cs_pgm != 0) {
-                        frame.pm4_guest_cs_pipeline =
-                            st->overlay->get_or_compile_guest_compute(rt, last_disp.cs_pgm);
-                    }
-                    if (last_disp.vsharp_count > 0 || last_disp.tsharp_count > 0 || last_disp.ssharp_count > 0) {
-                        frame.has_rdna2_descriptors = true;
-                        frame.pm4_vsharp_count = last_disp.vsharp_count;
-                        frame.pm4_tsharp_count = last_disp.tsharp_count;
-                        frame.pm4_ssharp_count = last_disp.ssharp_count;
-                        frame.pm4_vsharp_addr = last_disp.primary_vsharp_addr;
-                        frame.pm4_vsharp_size = last_disp.primary_vsharp_size;
-                        frame.pm4_tsharp_addr = last_disp.primary_tsharp_addr;
-                        frame.pm4_tsharp_width = last_disp.primary_tsharp_width;
-                        frame.pm4_tsharp_height = last_disp.primary_tsharp_height;
-                    }
-                }
-            }
-            if (have_pm4 && pm4.draw_count > st->last_pm4_draw_count) {
-                st->last_pm4_draw_count = pm4.draw_count;
-                YoteiPm4DrawEvent last_draw{};
-                if (yotei_runtime_pm4_last_draw(rt, &last_draw) == YoteiStatus::Ok) {
-                    frame.execute_pm4_draw = true;
-                    frame.pm4_draw_vertex_count = last_draw.count;
-                    frame.pm4_draw_instance_count = last_draw.instance_count;
-                    frame.pm4_cb0_addr = (last_draw.cb0_base != 0) ? last_draw.cb0_base : pm4.last_cb0_base;
-                    frame.pm4_cb0_width = (last_draw.cb0_width >= 16u) ? last_draw.cb0_width : pm4.last_cb0_width;
-                    frame.pm4_cb0_height = (last_draw.cb0_height >= 16u) ? last_draw.cb0_height : pm4.last_cb0_height;
-                    if (st->overlay != nullptr && last_draw.vs_pgm != 0 && last_draw.ps_pgm != 0) {
-                        frame.pm4_guest_gfx_pipeline =
-                            st->overlay->get_or_compile_guest_graphics(rt, last_draw.vs_pgm, last_draw.ps_pgm);
-                    }
-                    if (last_draw.vsharp_count > 0 || last_draw.tsharp_count > 0 || last_draw.ssharp_count > 0) {
-                        frame.has_rdna2_descriptors = true;
-                        frame.pm4_vsharp_count = last_draw.vsharp_count;
-                        frame.pm4_tsharp_count = last_draw.tsharp_count;
-                        frame.pm4_ssharp_count = last_draw.ssharp_count;
-                        frame.pm4_vsharp_addr = last_draw.primary_vsharp_addr;
-                        frame.pm4_vsharp_size = last_draw.primary_vsharp_size;
-                        frame.pm4_tsharp_addr = last_draw.primary_tsharp_addr;
-                        frame.pm4_tsharp_width = last_draw.primary_tsharp_width;
-                        frame.pm4_tsharp_height = last_draw.primary_tsharp_height;
-                    }
+                    frame.pm4_dispatches = st->batch_disp_cmds.data();
+                    frame.pm4_dispatches_count = st->batch_disp_cmds.size();
                 }
             }
 
-            // Fase 13: decodificar la ultima textura T# RDNA2 (detiling + hash FNV-64) y la carga
-            // util del buffer V# para subirlas via staging VMA al Set 0 de Vulkan 1.3.
-            if (frame.has_rdna2_descriptors) {
+            if (have_pm4 && pm4.draw_count > st->last_pm4_draw_seq) {
+                std::array<YoteiPm4DrawEvent, LiveBridgeState::kMaxBatchDraws> drained_draws{};
+                std::uint32_t dr_count = 0;
+                if (yotei_runtime_pm4_drain_draws(
+                        rt,
+                        st->last_pm4_draw_seq,
+                        drained_draws.data(),
+                        static_cast<std::uint32_t>(drained_draws.size()),
+                        &dr_count) == YoteiStatus::Ok &&
+                    dr_count > 0) {
+                    std::uint32_t tex_used = 0;
+                    std::uint64_t prev_tsharp_addr = 0;
+                    for (std::uint32_t i = 0; i < dr_count; ++i) {
+                        const auto& ev = drained_draws[i];
+                        if (ev.draw_seq > st->last_pm4_draw_seq) {
+                            st->last_pm4_draw_seq = ev.draw_seq;
+                        }
+                        yotei::gpu::GuestFramePresentData::GuestDrawCmd cmd_item{};
+                        cmd_item.vertex_count = ev.count;
+                        cmd_item.instance_count = ev.instance_count;
+                        cmd_item.cb0_addr = (ev.cb0_base != 0) ? ev.cb0_base : pm4.last_cb0_base;
+                        cmd_item.cb0_width = (ev.cb0_width >= 16u) ? ev.cb0_width : pm4.last_cb0_width;
+                        cmd_item.cb0_height = (ev.cb0_height >= 16u) ? ev.cb0_height : pm4.last_cb0_height;
+                        cmd_item.clear_before = ev.cb0_cleared_before;
+                        if (st->overlay != nullptr && ev.vs_pgm != 0 && ev.ps_pgm != 0) {
+                            cmd_item.pipeline = st->overlay->get_or_compile_guest_graphics(
+                                rt, ev.vs_pgm, ev.ps_pgm, ev.blend_enable, ev.cull_mode, ev.primitive_type);
+                        }
+                        std::size_t vlen = 0;
+                        if (ev.primary_vsharp_addr >= 0x10000ULL && ev.primary_vsharp_size > 0) {
+                            if (yotei_runtime_copy_guest_buffer_bytes(
+                                    ev.primary_vsharp_addr,
+                                    ev.primary_vsharp_size,
+                                    st->batch_draw_vsharp[i].data(),
+                                    st->batch_draw_vsharp[i].size(),
+                                    &vlen) == YoteiStatus::Ok &&
+                                vlen > 0) {
+                                cmd_item.vsharp_bytes = st->batch_draw_vsharp[i].data();
+                                cmd_item.vsharp_bytes_len = vlen;
+                            }
+                        }
+                        // Priorizar la SRT del PS (constantes s_load_dword* de pixel shader) y caer a VS si es 0.
+                        const std::uint64_t srt_ptr = (ev.ps_srt_ptr != 0) ? ev.ps_srt_ptr : ev.vs_srt_ptr;
+                        const std::uint32_t srt_stage = (ev.ps_srt_ptr != 0) ? 1u : 0u;
+                        std::size_t slen = 0;
+                        if (yotei_runtime_copy_smem_constants(
+                                rt,
+                                srt_ptr,
+                                srt_stage,
+                                st->batch_draw_smem[i].data(),
+                                st->batch_draw_smem[i].size(),
+                                &slen) == YoteiStatus::Ok &&
+                            slen > 0) {
+                            cmd_item.smem_bytes = st->batch_draw_smem[i].data();
+                            cmd_item.smem_bytes_len = slen;
+                        }
+                        cmd_item.tsharp_addr = ev.primary_tsharp_addr;
+                        // Solo decodificar T# 2D reales (>= 16x16) en CPU si no existen ya en GPU Surface Cache (CB0),
+                        // descartando texturas 1x1 o en ceros para no sobrescribir contenido valido en GPU.
+                        const bool tsharp_in_gpu_cache =
+                            (st->swapchain != nullptr && st->swapchain->has_cb0_surface(ev.primary_tsharp_addr));
+                        const bool tsharp_is_2d =
+                            (ev.primary_tsharp_width >= 16u && ev.primary_tsharp_height >= 16u);
+                        if (!tsharp_in_gpu_cache && tsharp_is_2d && ev.primary_tsharp_addr >= 0x10000ULL &&
+                            ev.primary_tsharp_addr != prev_tsharp_addr &&
+                            tex_used < LiveBridgeState::kMaxBatchTex) {
+                            YoteiTSharpDecodedInfo dinfo{};
+                            if (yotei_runtime_copy_draw_tsharp_rgba8(
+                                    rt,
+                                    ev.draw_seq,
+                                    st->batch_draw_tsharp[tex_used].data(),
+                                    LiveBridgeState::kTSharpW,
+                                    LiveBridgeState::kTSharpH,
+                                    &dinfo) == YoteiStatus::Ok) {
+                                prev_tsharp_addr = ev.primary_tsharp_addr;
+                                if (dinfo.has_nonzero_pixels) {
+                                    cmd_item.tsharp_rgba = st->batch_draw_tsharp[tex_used].data();
+                                    cmd_item.tsharp_rgba_w = LiveBridgeState::kTSharpW;
+                                    cmd_item.tsharp_rgba_h = LiveBridgeState::kTSharpH;
+                                    cmd_item.tsharp_addr = dinfo.base_addr;
+                                    cmd_item.tsharp_hash = dinfo.fnv64;
+                                    st->last_tsharp_info = dinfo;
+                                    st->has_valid_tsharp = true;
+                                    ++tex_used;
+                                }
+                            }
+                        }
+                        st->batch_draw_cmds.push_back(cmd_item);
+                        if (ev.vsharp_count > 0 || ev.tsharp_count > 0 || ev.ssharp_count > 0) {
+                            frame.has_rdna2_descriptors = true;
+                            frame.pm4_vsharp_count = ev.vsharp_count;
+                            frame.pm4_tsharp_count = ev.tsharp_count;
+                            frame.pm4_ssharp_count = ev.ssharp_count;
+                            frame.pm4_vsharp_addr = ev.primary_vsharp_addr;
+                            frame.pm4_vsharp_size = ev.primary_vsharp_size;
+                            frame.pm4_tsharp_addr = ev.primary_tsharp_addr;
+                            frame.pm4_tsharp_width = ev.primary_tsharp_width;
+                            frame.pm4_tsharp_height = ev.primary_tsharp_height;
+                        }
+                    }
+                    frame.execute_pm4_draw = true;
+                    frame.pm4_draws = st->batch_draw_cmds.data();
+                    frame.pm4_draws_count = st->batch_draw_cmds.size();
+                }
+            }
+
+            // Fase 13/15: mantener sincronizada la ultima textura T# global como respaldo para
+            // compute shaders y preview cuando aun no hay superficie CB0 renderizada, evitando
+            // pisar `rdna2_tex_image_` con texturas 1x1 o buffers en ceros.
+            if (frame.has_rdna2_descriptors && st->batch_draw_cmds.empty()) {
                 YoteiTSharpDecodedInfo tinfo{};
                 if (yotei_runtime_copy_last_tsharp_rgba8(
                         rt,
                         st->tsharp_rgba_buf.data(),
                         LiveBridgeState::kTSharpW,
                         LiveBridgeState::kTSharpH,
-                        &tinfo) == YoteiStatus::Ok) {
+                        &tinfo) == YoteiStatus::Ok &&
+                    tinfo.has_nonzero_pixels &&
+                    tinfo.src_width >= 16u && tinfo.src_height >= 16u) {
                     st->last_tsharp_info = tinfo;
                     st->has_valid_tsharp = true;
                 }
@@ -803,21 +953,11 @@ int main(int argc, char** argv) {
                         &vcopied) == YoteiStatus::Ok) {
                     st->last_vsharp_payload_len = vcopied;
                 }
-                if (st->has_valid_tsharp) {
+                if (st->has_valid_tsharp && st->last_tsharp_info.has_nonzero_pixels) {
                     frame.pm4_tsharp_rgba = st->tsharp_rgba_buf.data();
                     frame.pm4_tsharp_rgba_w = LiveBridgeState::kTSharpW;
                     frame.pm4_tsharp_rgba_h = LiveBridgeState::kTSharpH;
                     frame.pm4_tsharp_hash = st->last_tsharp_info.fnv64;
-                    // Si no hay framebuffer VideoOut ni video activo pero la textura T# contiene
-                    // pixeles no nulos reales, promoverla como superficie [LIVE] respetando [LIVE] > [VIDEO] > [CLEAR].
-                    if (!st->has_valid_guest_rgba && !st->has_valid_video_rgba &&
-                        st->last_tsharp_info.has_nonzero_pixels &&
-                        st->last_tsharp_info.src_width >= 16 && st->last_tsharp_info.src_height >= 16) {
-                        frame.rgba_pixels = st->tsharp_rgba_buf.data();
-                        frame.width = LiveBridgeState::kTSharpW;
-                        frame.height = LiveBridgeState::kTSharpH;
-                        frame.draw_lifted_overlay = false;
-                    }
                 }
                 if (st->last_vsharp_payload_len > 0) {
                     frame.pm4_vsharp_bytes = st->vsharp_payload_buf.data();
@@ -825,12 +965,20 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Fase 14: si no hay framebuffer VideoOut ni video activo ni T# promovido,
-            // presentar la superficie CB0 renderizada por shaders RDNA2 invitados ([LIVE-CB0]).
-            if (!st->has_valid_guest_rgba && !st->has_valid_video_rgba && frame.rgba_pixels == nullptr &&
-                (st->swapchain->cb0_surfaces_cached() > 0 || frame.pm4_guest_gfx_pipeline != VK_NULL_HANDLE)) {
-                frame.present_cb0_surface = true;
-                frame.draw_lifted_overlay = false;
+            // Fase 14/15: prioridad post-splash [LIVE] > [VIDEO] > [LIVE-CB0] > [LIVE-T#] > [CLEAR].
+            const bool has_cb0_draw_or_surface =
+                (st->swapchain->cb0_surfaces_cached() > 0 || !st->batch_draw_cmds.empty());
+            if (!st->has_valid_guest_rgba && !st->has_valid_video_rgba && frame.rgba_pixels == nullptr) {
+                if (has_cb0_draw_or_surface) {
+                    frame.present_cb0_surface = true;
+                    frame.draw_lifted_overlay = false;
+                } else if (st->has_valid_tsharp && st->last_tsharp_info.has_nonzero_pixels &&
+                           st->last_tsharp_info.src_width >= 16 && st->last_tsharp_info.src_height >= 16) {
+                    frame.rgba_pixels = st->tsharp_rgba_buf.data();
+                    frame.width = LiveBridgeState::kTSharpW;
+                    frame.height = LiveBridgeState::kTSharpH;
+                    frame.draw_lifted_overlay = false;
+                }
             }
 
             if (!st->swapchain->render_guest_frame(*st->window, frame, st->overlay)) {
@@ -852,10 +1000,10 @@ int main(int argc, char** argv) {
                     ? " [LIVE]"
                     : (st->has_valid_video_rgba
                            ? " [VIDEO]"
-                           : ((st->has_valid_tsharp && st->last_tsharp_info.has_nonzero_pixels)
-                                  ? " [LIVE-T#]"
-                                  : (st->swapchain->cb0_surfaces_cached() > 0
-                                         ? " [LIVE-CB0]"
+                           : (st->swapchain->cb0_surfaces_cached() > 0
+                                  ? " [LIVE-CB0]"
+                                  : ((st->has_valid_tsharp && st->last_tsharp_info.has_nonzero_pixels)
+                                         ? " [LIVE-T#]"
                                          : " [CLEAR]")));
                 std::string title = "yotei-vk | Ghost of Yotei | Flips: " + std::to_string(flips);
                 if (have_pm4) {
@@ -968,12 +1116,31 @@ int main(int argc, char** argv) {
                   << ", tsharp_cache_hits=" << swapchain.pm4_tsharp_cache_hits() << ")"
                   << " | validation_msgs=" << vk.validation_message_count() << "\n";
         if (!boot_window_smoke_mode && swapchain.cb0_surfaces_cached() > 0) {
-            const std::filesystem::path cap_path = cache_dir / "phase14_cb0_capture.png";
+            const std::filesystem::path cap_path = cache_dir / "phase15_cb0_capture.png";
             std::uint64_t nz_px = 0;
             std::uint64_t tot_px = 0;
-            if (swapchain.capture_last_cb0_to_png(cap_path.string(), &nz_px, &tot_px)) {
+            yotei::gpu::Cb0CaptureMetrics cm{};
+            if (swapchain.capture_last_cb0_to_png(cap_path.string(), &nz_px, &tot_px, &cm)) {
+                const double non_dom_pct = (cm.total_pixels > 0)
+                    ? (100.0 * static_cast<double>(cm.non_clear_pixels) / static_cast<double>(cm.total_pixels))
+                    : 0.0;
                 std::cout << "[BootWindow] Captura CB0 guardada: " << cap_path.string()
-                          << " (nonzero_pixels=" << nz_px << "/" << tot_px << ")\n";
+                          << " (nonzero_pixels=" << nz_px << "/" << tot_px
+                          << ", non_dominant=" << cm.non_clear_pixels << " [" << non_dom_pct << "%]"
+                          << ", unique_rgb=" << cm.unique_rgb_count
+                          << ", dom_rgb=(" << static_cast<int>(cm.dominant_rgb[0]) << ","
+                          << static_cast<int>(cm.dominant_rgb[1]) << ","
+                          << static_cast<int>(cm.dominant_rgb[2]) << ")"
+                          << ", min_rgba=(" << static_cast<int>(cm.min_rgba[0]) << ","
+                          << static_cast<int>(cm.min_rgba[1]) << ","
+                          << static_cast<int>(cm.min_rgba[2]) << ","
+                          << static_cast<int>(cm.min_rgba[3]) << ")"
+                          << ", max_rgba=(" << static_cast<int>(cm.max_rgba[0]) << ","
+                          << static_cast<int>(cm.max_rgba[1]) << ","
+                          << static_cast<int>(cm.max_rgba[2]) << ","
+                          << static_cast<int>(cm.max_rgba[3]) << ")"
+                          << ", bbox=[" << cm.bbox_min_x << "," << cm.bbox_min_y
+                          << ".." << cm.bbox_max_x << "," << cm.bbox_max_y << "])\n";
             }
         }
         if (have_pad_rep) {

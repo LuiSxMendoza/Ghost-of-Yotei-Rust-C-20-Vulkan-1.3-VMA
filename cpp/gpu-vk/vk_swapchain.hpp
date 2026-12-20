@@ -67,9 +67,12 @@ struct GuestFramePresentData {
     std::uint32_t pm4_tsharp_rgba_w = 0;
     std::uint32_t pm4_tsharp_rgba_h = 0;
     std::uint64_t pm4_tsharp_hash = 0;
-    /// Fase 13: carga util real del buffer V# (hasta 4032 B) para el SSBO Set 0 binding 0.
+    /// Fase 13/15: carga util real del buffer V# (hasta 64 KiB) para el SSBO Set 0 binding 0.
     const std::uint8_t* pm4_vsharp_bytes = nullptr;
     std::size_t pm4_vsharp_bytes_len = 0;
+    /// Fase 15: constantes SMEM/SRT (hasta 4 KiB) para el SSBO Set 0 binding 2.
+    const std::uint8_t* pm4_smem_bytes = nullptr;
+    std::size_t pm4_smem_bytes_len = 0;
     /// Fase 14: pipelines RDNA2 invitados compilados desde `eboot.bin` y superficie CB0.
     VkPipeline pm4_guest_gfx_pipeline = VK_NULL_HANDLE;
     VkPipeline pm4_guest_cs_pipeline = VK_NULL_HANDLE;
@@ -78,6 +81,58 @@ struct GuestFramePresentData {
     std::uint32_t pm4_cb0_height = 0;
     /// Fase 14: promover la superficie CB0 renderizada al swapchain cuando no hay video/FB.
     bool present_cb0_surface = false;
+
+    /// Fase 15: comando individual de dispatch drenado de la cola PM4 del frame.
+    struct GuestDispatchCmd {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        std::uint32_t groups_x = 1;
+        std::uint32_t groups_y = 1;
+        std::uint32_t groups_z = 1;
+        const std::uint8_t* vsharp_bytes = nullptr;
+        std::size_t vsharp_bytes_len = 0;
+        const std::uint8_t* smem_bytes = nullptr;
+        std::size_t smem_bytes_len = 0;
+    };
+
+    /// Fase 15: comando individual de draw drenado de la cola PM4 para acumular sobre CB0.
+    struct GuestDrawCmd {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        std::uint64_t cb0_addr = 0;
+        std::uint32_t cb0_width = 0;
+        std::uint32_t cb0_height = 0;
+        std::uint32_t vertex_count = 3;
+        std::uint32_t instance_count = 1;
+        bool clear_before = false;
+        const std::uint8_t* vsharp_bytes = nullptr;
+        std::size_t vsharp_bytes_len = 0;
+        const std::uint8_t* smem_bytes = nullptr;
+        std::size_t smem_bytes_len = 0;
+        const std::uint8_t* tsharp_rgba = nullptr;
+        std::uint32_t tsharp_rgba_w = 0;
+        std::uint32_t tsharp_rgba_h = 0;
+        std::uint64_t tsharp_addr = 0;
+        std::uint64_t tsharp_hash = 0;
+    };
+
+    const GuestDispatchCmd* pm4_dispatches = nullptr;
+    std::size_t pm4_dispatches_count = 0;
+    const GuestDrawCmd* pm4_draws = nullptr;
+    std::size_t pm4_draws_count = 0;
+};
+
+/// Fase 15: metricas objetivas de la captura PNG de la superficie CB0.
+struct Cb0CaptureMetrics {
+    std::uint64_t total_pixels = 0;
+    std::uint64_t nonzero_pixels = 0;
+    std::uint64_t non_clear_pixels = 0;
+    std::uint64_t unique_rgb_count = 0;
+    std::uint32_t bbox_min_x = 0;
+    std::uint32_t bbox_min_y = 0;
+    std::uint32_t bbox_max_x = 0;
+    std::uint32_t bbox_max_y = 0;
+    std::uint8_t min_rgba[4] = {255, 255, 255, 255};
+    std::uint8_t max_rgba[4] = {0, 0, 0, 0};
+    std::uint8_t dominant_rgb[3] = {0, 0, 0};
 };
 
 class VkSwapchain {
@@ -128,13 +183,19 @@ public:
     [[nodiscard]] std::uint64_t pm4_tsharp_cache_hits() const noexcept { return pm4_tsharp_cache_hit_counter_; }
     [[nodiscard]] std::uint64_t pm4_guest_draws_executed() const noexcept { return pm4_guest_draw_counter_; }
     [[nodiscard]] std::uint64_t pm4_guest_dispatches_executed() const noexcept { return pm4_guest_dispatch_counter_; }
+    // Fase 15: consulta si una direccion VRAM ya tiene una superficie CB0 renderizada en GPU
+    // para encadenar GPU Surface Cache -> T# sin decodificar ceros desde RAM.
+    [[nodiscard]] bool has_cb0_surface(std::uint64_t guest_va) const noexcept {
+        return guest_va != 0 && cb0_surface_cache_.find(guest_va) != cb0_surface_cache_.end();
+    }
     [[nodiscard]] std::uint64_t cb0_surfaces_cached() const noexcept { return static_cast<std::uint64_t>(cb0_surface_cache_.size()); }
     [[nodiscard]] std::uint64_t cb0_blits_presented() const noexcept { return cb0_blit_counter_; }
-    /// Fase 14: captura la ultima superficie CB0 renderizada en un PNG RGBA8 y reporta
-    /// estadisticas de pixeles no nulos (`out_nonzero_pixels`, `out_total_pixels`).
+    /// Fase 14/15: captura la ultima superficie CB0 renderizada en un PNG RGBA8 y reporta
+    /// estadisticas de pixeles no nulos y metricas detalladas de variacion/bounding box.
     bool capture_last_cb0_to_png(const std::string& png_path,
                                  std::uint64_t* out_nonzero_pixels = nullptr,
-                                 std::uint64_t* out_total_pixels = nullptr);
+                                 std::uint64_t* out_total_pixels = nullptr,
+                                 Cb0CaptureMetrics* out_metrics = nullptr);
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
 private:
@@ -159,7 +220,7 @@ private:
     bool ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout);
     void destroy_rdna2_descriptors() noexcept;
 
-    /// Fase 14: GPU Surface Cache (`guest_va -> VkImage/VkImageView`) para render targets CB0.
+    /// Fase 14/15: GPU Surface Cache (`guest_va -> VkImage/VkImageView`) para render targets CB0.
     struct Cb0Surface {
         VkImage image = VK_NULL_HANDLE;
         VmaAllocation alloc = nullptr;
@@ -167,8 +228,15 @@ private:
         std::uint32_t width = 0;
         std::uint32_t height = 0;
         VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        /// Fase 15: `false` solo antes del primer clear inicial; luego preserva contenido con LOAD_OP_LOAD.
+        bool initialized = false;
+    };
+    struct RetiredCb0Surface {
+        Cb0Surface surface{};
+        std::uint64_t retire_after_frame = 0;
     };
     Cb0Surface* ensure_cb0_surface(std::uint64_t guest_va, std::uint32_t width, std::uint32_t height);
+    void collect_retired_cb0_surfaces(bool force_all) noexcept;
     void destroy_cb0_surfaces() noexcept;
 
     const VkContext* ctx_ = nullptr;
@@ -197,16 +265,23 @@ private:
     std::array<VkFence, kMaxFramesInFlight> in_flight_fences_{};
     std::array<UploadSlot, kMaxFramesInFlight> upload_slots_{};
 
-    // Fase 12: recursos Vulkan 1.3 para enlazar descriptores RDNA2 (Set 0: V# SSBO + T#/S# sampler).
+    // Fase 12/15: recursos Vulkan 1.3 para enlazar descriptores RDNA2 por slot de draw/dispatch
+    // (Set 0: binding 0 = V# SSBO 64 KiB, binding 1 = T#/S# sampler, binding 2 = SMEM/SRT SSBO 4 KiB).
+    static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 48;
+    static constexpr std::uint32_t kMaxTexUploadsPerFrame = 2;
+    static constexpr std::uint32_t kRdna2TexWidth = 256;
+    static constexpr std::uint32_t kRdna2TexHeight = 256;
+    static constexpr VkDeviceSize kRdna2SsboBytes = 65536;
+    static constexpr VkDeviceSize kRdna2SmemBytes = 4096;
     VkDescriptorPool rdna2_desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout rdna2_desc_layout_cached_ = VK_NULL_HANDLE;
-    std::array<VkDescriptorSet, kMaxFramesInFlight> rdna2_desc_sets_{};
+    std::array<std::array<VkDescriptorSet, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_desc_sets_{};
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_ssbo_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_ssbo_allocs_{};
     std::array<void*, kMaxFramesInFlight> rdna2_ssbo_mapped_{};
-    static constexpr std::uint32_t kRdna2TexWidth = 256;
-    static constexpr std::uint32_t kRdna2TexHeight = 256;
-    static constexpr VkDeviceSize kRdna2SsboBytes = 4096;
+    std::array<VkBuffer, kMaxFramesInFlight> rdna2_smem_buffers_{};
+    std::array<VmaAllocation, kMaxFramesInFlight> rdna2_smem_allocs_{};
+    std::array<void*, kMaxFramesInFlight> rdna2_smem_mapped_{};
     VkImage rdna2_tex_image_ = VK_NULL_HANDLE;
     VmaAllocation rdna2_tex_alloc_ = nullptr;
     VkImageView rdna2_tex_view_ = VK_NULL_HANDLE;
@@ -230,7 +305,9 @@ private:
     std::uint64_t pm4_guest_dispatch_counter_ = 0;
     std::uint64_t cb0_blit_counter_ = 0;
     std::unordered_map<std::uint64_t, Cb0Surface> cb0_surface_cache_;
+    std::vector<RetiredCb0Surface> retired_cb0_surfaces_;
     std::uint64_t last_cb0_rendered_va_ = 0;
+    std::uint64_t primary_cb0_pixels_ = 0;
     bool supports_transfer_dst_ = false;
     bool needs_recreate_ = false;
     std::string last_error_;

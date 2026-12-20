@@ -1,25 +1,25 @@
-# SIGUIENTE_PASO — Fase 15: Constantes `SMEM`/SRT Completas para Geometría UI Visible en `CB0`
+# SIGUIENTE_PASO — Fase 16: Escritura GPU en Compute (`storageImage` / `MUBUF` RW) y Encadenado de Render Targets Intermedios hacia `CB0`
 
-## Punto de partida exacto (cierre de Fase 14)
+## Punto de partida exacto (cierre de Fase 15)
 
-Al cierre de la Fase 14, `yotei-vk` cuenta con:
+Al cierre de la Fase 15, `yotei-vk` cuenta con:
 
-- **Audio ATRAC9 real, limpio y continuo en WASAPI:** soporte completo de cabecera extendida PS5 `0x30` (12 ch con `mono_handles` y salto de relleno `0x01`), remapeo seguro `ch_cfg=7 -> 1`, acumulador `RunSplit` (`pending_in` 64 KiB), decodificación real de `SceAudioOut2DataFormat` (`0x880`/`0x800` = 8 ch Float32, `0x100` = 1 ch Float32), colchón de 12 granos en `AudioOut2Context::consumed_grains` y ring WASAPI de 600 ms (`kPrebufferFrames=3072`, `kRebufferFrames=1024`, `THREAD_PRIORITY_HIGHEST`). En Release 120 s: `AudioOut2 nonzero=3.067`, `peak=0.533`, `drops=0`, `at9_sf_ok=4.333`.
-- **Shaders RDNA2 invitados compilados y ejecutados en Vulkan 1.3 sobre `CB0`:** registros SH `PS` (`0x2C08`) y `VS/NGG` (`0x2CC8`) corregidos, `rust/shader-lifter` ampliado (`MUBUF`/`MIMG`/`VINTRP`/`EXP compr`/`NonWritable` SSBO) y validado con `spirv-val.exe`, `VkLiftedPipeline` con caché de pipelines invitados (`guest_pipes=1/4`) y `Cb0Surface` con blit `[LIVE-CB0]` (`cb0_blits=14.109`, `pm4_draws_vk=533 [guest=533]`, `pm4_dispatches_vk=1.298 [guest=1.298]`, `validation_msgs=0`).
-- **Pruebas y validación:** `70/70` tests Rust, 4 puertas Debug en verde con `validation_msgs=0` y Release 120 s limpio con `libScePad reads=534` tras `load_menu_catalog.log`.
+- **Constantes `SMEM`/SRT completas y `22/95` pipelines invitados RDNA2 estables en Vulkan 1.3:** `Set 0` ampliado a 3 bindings (`V#` SSBO 64 KiB + `T#`/`S#` sampler + `SMEM`/SRT SSBO 4 KiB), `LIFTER_ABI_VERSION=4`, `MimgOp::SampleExt(33..=63)`, preservación de `VertexIndex` en multi-`MUBUF`, interfaz `Output Location 0..=3` + single-RT `Color(0)`, colas cronológicas PM4 de 256 eventos con `blend_enable`/`cull_mode`/`cb0_cleared_before`, retiro diferido de `Cb0Surface`, acumulación `LOAD_OP_LOAD` y encadenamiento GPU-to-GPU `cb0_surface_cache_ -> rdna2_tex_image_`.
+- **Validación y audio sin regresiones:** `73/73` tests Rust (validados con `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug en verde con `validation_msgs=0`, y Release 120 s con `13.649` frames (`pm4_draws_vk=12.364`, `pm4_dispatches_vk=70.436`, `guest_pipes=22/95`, `pm4_desc_binds=82.800`), `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.085` y `WASAPI drops=0`.
+- **Diagnóstico aislado en `phase15_cb0_capture.png`:** al filtrar las texturas auxiliares `1x1` (`0x50091c0800`), `PS=0x80003f9b00` dejó de emitir gris plano `(166,166,166)` y pasó a negro `(0,0,0)` porque las texturas 2D que muestrea (`0x5000860000`, `0x5002870000`, `0x50a70ab000`) son render targets escritos en GPU por Compute Shaders (`MimgOp::Store`) o pases previos con `cb0=0x0`.
 
-## Pasos concretos de Fase 15
+## Pasos concretos de Fase 16
 
-1. **Pasar constantes `SMEM` (>16 B) y SRT reales de PS/VS al SSBO de Vulkan 1.3:**
-   - Leer en `pm4.rs` el bloque de constantes de la SRT apuntada por `s0..s1` del PS (`0x80003f9b00` carga `s12..s35` mediante `s_load_dwordx16`/`x8` a offsets `0`/`64`/`96`) y subirlo a un binding dedicado o región conocida del SSBO.
-   - Actualizar `DecodedKind::Smem` en `rust/shader-lifter/src/ir.rs` para leer offsets `>= 16 B` desde ese buffer de constantes en lugar de emitir `0.0`, preservando las constantes sRGB y de transformación del PS.
-2. **Completar el enlazado del vertex buffer `V#` y topología de draws NGG/UI:**
-   - Inspeccionar los `V#` de `vs_res`/`gs_res` y `count` en los draws post-splash (`0x8000416a00` y `0x8000410c00`) para garantizar coordenadas de vértice en NDC válidas y geometría visible no uniforme en `phase14_cb0_capture.png` (pasando a `phase15_cb0_capture.png`).
-   - Reproducir el secuencia completa de draws por frame en `CB0` (sin limpiar `CB0` con `LOAD_OP_CLEAR` en cada draw individual cuando un mismo frame acumula múltiples draws).
-3. **Pulido residual de audio (`inst=2`) e interacción `libScePad`:**
-   - Revisar los superframes no silenciosos de `inst=2` (`fe 7e 03 f0`) que aún devuelven `ERR_UNPACK_*` en `LibAtrac9` y verificar respuesta visual del menú al pulsar `Cross`/`Enter` vía `libScePad`.
+1. **Habilitar escritura GPU en `rust/shader-lifter/` para Compute Shaders:**
+   - Emitir `OpTypeImage` (`StorageImage` / `RGBA16F` o `RGBA8`) + `OpImageWrite` para `MimgOp::Store` y SSBO de lectura/escritura para `MubufOp::StoreDword*` en Compute Shaders (incrementando `LIFTER_ABI_VERSION`).
+   - Validar con `spirv-val.exe --target-env vulkan1.3` sobre los Compute Shaders reales capturados (`(480,270,1)`, `(240,135,1)`, `(120,68,1)`).
+2. **Registrar y poblar superficies intermedias en el GPU Surface Cache (`pm4.rs` + `vk_swapchain.cpp`):**
+   - Decodificar todos los destinos `T#` de escritura de Compute Shaders y los registros de render target Oberon en draws con `cb0=0x0`.
+   - Crear/enlazar dichas superficies (`0x5000860000`, `0x5002870000`, `0x50a70ab000`) como `VK_IMAGE_USAGE_STORAGE_BIT | SAMPLED_BIT | COLOR_ATTACHMENT_BIT` en `VkSwapchain` con barreras `synchronization2` CS -> FS para que `PS=0x80003f9b00` muestree contenido real no uniforme.
+3. **Verificar UI/menú no uniforme y pulido residual de audio (`inst=2`):**
+   - Confirmar en `phase16_cb0_capture.png` variación espacial real (`unique_rgb > 1`, `non_dominant > 0`) e interacción vía `libScePad` (`Cross`/`Enter`), manteniendo `WASAPI drops=0` y revisando los superframes restantes de `inst=2` (`ch_cfg=7`).
 
-## Criterios de salida de Fase 15
+## Criterios de salida de Fase 16
 
-- Captura PNG de `CB0` post-splash con geometría/UI no uniforme real (`extrema` distintos por canal y contenido visible de menú/composición).
-- Mantenimiento estricto de audio ATRAC9 limpio sin regresiones, `validation_msgs=0`, `fallos=0`, `fallbacks=0` y `cargo test --workspace` + 4 puertas Debug + Release 120 s en verde.
+- Captura PNG de `CB0` post-splash con geometría/UI no uniforme real (`unique_rgb > 1`, `non_dominant > 0`).
+- Cero regresiones en audio ATRAC9/WASAPI (`drops=0`, `peak ~0.53`), `validation_msgs=0`, `fallbacks=0`, `writes_rejected=0`, `cargo test --workspace` + 4 puertas Debug + Release 120 s en verde.

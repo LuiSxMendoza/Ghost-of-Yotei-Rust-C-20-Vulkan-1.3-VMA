@@ -8,10 +8,10 @@
 use crate::ir::ShaderStage;
 
 /// Versión numérica explícita de la ABI del shader lifter.
-pub const LIFTER_ABI_VERSION: u32 = 1;
+pub const LIFTER_ABI_VERSION: u32 = 4;
 
 const ABI_SIGNATURE: &[u8] =
-    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=1:pushc=16B:logical-glsl450";
+    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=4:pushc=16B:smem-ssbo=4KB:vsharp=64KB:vs-out4:ps-rt0:mubuf-idx:logical-glsl450";
 
 /// Hash determinista FNV-1a de 64 bits de la ABI actual del lifter.
 pub const LIFTER_ABI_HASH: u64 = fnv1a_64_const(ABI_SIGNATURE);

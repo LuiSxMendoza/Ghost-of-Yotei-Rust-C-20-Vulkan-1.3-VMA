@@ -45,6 +45,9 @@
 | [BLK-035](#blk-035) | 2026-12-19 | `libSceAjm` (`LibAtrac9`) + `libSceAudioOut2` | Audio ATRAC9 silencioso o con aliasing 4x por cabecera PS5 `0x30` (12 ch), relleno `0x01`, `ch_cfg=7`, `RunSplit` partido y `SceAudioOut2DataFormat` (`0x880`/`0x800`) | (Fase 14) |
 | [BLK-036](#blk-036) | 2026-12-19 | `WasapiAudioOut` + `libSceAudioOut2` | Micro-cortes audibles en WASAPI por re-prebuffering largo (80 ms) y falta de colchón en `AudioOut2Context::consumed_grains` | (Fase 14) |
 | [BLK-037](#blk-037) | 2026-12-19 | PM4 RDNA2 + `shader-lifter` + Vulkan 1.3 `CB0` | Intercambio de registros SH `PS` (`0x2C08`) vs `VS/NGG` (`0x2CC8`), opcodes RDNA2 reales (`MUBUF`/`MIMG`/`VINTRP`/`EXP compr`) y ejecución de pipelines invitados sobre `CB0` | (Fase 14) |
+| [BLK-038](#blk-038) | 2026-12-20 | `shader-lifter` + Vulkan 1.3 (`VUID-08743` / `SMEM` / `MUBUF`) | `117` errores de validación SPIR-V (`Output Location`/MRT1+), pérdida de `VertexIndex` en multi-`MUBUF` y constantes `SMEM`/SRT truncadas a 16 B | (Fase 15) |
+| [BLK-039](#blk-039) | 2026-12-20 | Vulkan 1.3 `VkSwapchain` (`Cb0Surface` + `LOAD_OP_LOAD`) | `DEVICE_LOST` al redimensionar `Cb0Surface` en vuelo, parpadeo entre `CB0` de distinta resolución y borrado intermedio por `LOAD_OP_CLEAR` | (Fase 15) |
+| [BLK-040](#blk-040) | 2026-12-20 | PM4 `T#`/SRT + `GuestRangeCache` + `WasapiAudioOut` | Textura auxiliar `1x1` (`0x50091c0800`) tiñendo `CB0` en gris `(166,166,166)` y desbordamiento WASAPI por cacheo `MEM_COMMIT` | (Fase 15) |
 
 ---
 
@@ -493,3 +496,39 @@
 - **Solución:** corregidos los registros SH `PS` (`0x2C08`/`0x2C0C`) y `VS/NGG` (`0x2CC8`/`0x2CCC`) más prioridad `vs_res` para `primary_vsharp` en `rust/hle/src/pm4.rs` y `rust/hle/src/agc.rs`; ampliado `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit}.rs` con validación `spirv-val.exe`; añadidos `yotei_runtime_lift_guest_shader`, `VkLiftedPipeline::get_or_compile_guest_{graphics,compute}` y `Cb0Surface` + `capture_last_cb0_to_png` en `cpp/gpu-vk/` y `cpp/main.cpp`.
 - **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/agc.rs`, `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
 - **Verificación:** `spirv-val.exe --target-env vulkan1.3` valida `0x8000416a00` (VS) y `0x80003f9b00` (PS) en `cargo test --workspace` (`70/70`); Release 120 s ejecuta `pm4_draws_vk=533 [guest=533]`, `pm4_dispatches_vk=1.298 [guest=1.298]`, `guest_pipes=1/4`, `cb0_blits=14.109` con `validation_msgs=0`.
+
+### [BLK-038] `117` errores de validación SPIR-V (`VUID-08743`/MRT1+), pérdida de `VertexIndex` en multi-`MUBUF` y constantes `SMEM`/SRT truncadas a 16 B
+
+- **ID:** `BLK-038`
+- **Fecha:** 2026-12-20
+- **Categoría:** `shader-lifter` + Vulkan 1.3 (`VUID-RuntimeSpirv-OpEntryPoint-08743` / `SMEM` / `MUBUF`)
+- **Commit:** (Fase 15)
+- **Síntoma:** al compilar y enlazar los `22` pipelines gráficos y `95` compute post-splash, `VK_LAYER_KHRONOS_validation` reportaba `117` errores por desajuste de `Location` entre VS y PS (`VUID-RuntimeSpirv-OpEntryPoint-08743`) y salidas MRT1+ sin attachment; además `PS=0x80003f9b00` y `PS=0x80003b0a00` recibían `0.0` en `s_load_dword*` con `offset >= 16 B` y los VS multi-`MUBUF` sobreescribían `vaddr` tras el primer load.
+- **Causa raíz:** PushConstants limitados a 16 B sin SSBO `SMEM`, falta de opcodes `MimgOp::SampleExt(33..=63)` y `SmemOp::BufferLoadDwordx2/x8/x16`, escalado destructivo de `VertexIndex` en `vaddr`, y emisión condicional de `Output Location` en VS/PS.
+- **Solución:** añadido `Set 0` binding 2 (`SMEM`/SRT SSBO de 4 KiB, `IrOp::LoadSmemU32`), ampliado `V#` SSBO a 64 KiB, preservado `VertexIndex` sin escalar en `vaddr` multiplicando por stride `4` al indexar el SSBO, garantizada interfaz `Output Location 0..=3` en VS + single-RT `Color(0)` en PS, e incrementado `LIFTER_ABI_VERSION` a `4`.
+- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`.
+- **Verificación:** `73/73` tests Rust aprobados con `spirv-val.exe --target-env vulkan1.3`, 4 puertas Debug con `validation_msgs=0` y Release 120 s con `guest_pipes=22/95`, `pm4_desc_binds=82.800` y `validation_msgs=0`.
+
+### [BLK-039] `DEVICE_LOST` al redimensionar `Cb0Surface` en vuelo, parpadeo entre `CB0` y borrado intermedio por `LOAD_OP_CLEAR`
+
+- **ID:** `BLK-039`
+- **Fecha:** 2026-12-20
+- **Categoría:** Vulkan 1.3 `VkSwapchain` (`Cb0Surface` + `LOAD_OP_LOAD`)
+- **Commit:** (Fase 15)
+- **Síntoma:** al drenar múltiples draws por frame sobre distintas superficies `CB0` (`3840x2160` y `960x540`), la destrucción inmediata de una `Cb0Surface` redimensionada disparaba `VK_ERROR_DEVICE_LOST`, la pantalla parpadeaba al alternar `last_cb0_rendered_va_` entre resoluciones y cada draw borraba el anterior con `LOAD_OP_CLEAR`.
+- **Causa raíz:** destrucción síncrona de recursos Vulkan aún en uso por frames en vuelo, ausencia de persistencia `LOAD_OP_LOAD` en los render passes de `CB0`, y cambio de superficie principal en cada draw auxiliar.
+- **Solución:** introducido retiro diferido (`RetiredCb0Surface`), acumulación sobre `Cb0Surface` con `VK_ATTACHMENT_LOAD_OP_LOAD`/`STORE_OP_STORE` (`LOAD_OP_CLEAR` solo si `!initialized || draw.clear_before`), fijación de `last_cb0_rendered_va_` en la superficie de máxima resolución y drenaje cronológico con `48` slots por frame (`16` dispatches + `32` draws).
+- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`.
+- **Verificación:** `--boot-window-smoke` y Release 120 s completan `13.649` frames (`cb0_blits=10.642`, `pm4_draws_vk=12.364`, `pm4_dispatches_vk=70.436`) sin `DEVICE_LOST`, sin parpadeo y con `validation_msgs=0`.
+
+### [BLK-040] Textura auxiliar `1x1` (`0x50091c0800`) tiñendo `CB0` en gris `(166,166,166)` y desbordamiento WASAPI por cacheo `MEM_COMMIT`
+
+- **ID:** `BLK-040`
+- **Fecha:** 2026-12-20
+- **Categoría:** PM4 `T#`/SRT + `GuestRangeCache` + `WasapiAudioOut`
+- **Commit:** (Fase 15)
+- **Síntoma:** (1) `phase15_cb0_capture.png` mostraba un gris uniforme `(166,166,166,255)` en lugar de negro/contenido real; (2) un experimento de cacheo automático de regiones `MEM_COMMIT` privadas en `guest_heap.rs` aceleró ~4x el ritmo del juego y disparó `WASAPI drops=762.720`.
+- **Causa raíz:** (1) la textura auxiliar `1x1` (`0x50091c0800`) ganaba la selección de `primary_tsharp` y pisaba `rdna2_tex_image_` en el respaldo global, haciendo que `PS=0x80003f9b00` aplicara su curva sRGB de `SMEM`/SRT a un único texel; (2) el cacheo `MEM_COMMIT` rompió el pacing de `AudioOut2` y saturó el ring WASAPI.
+- **Solución:** (1) priorizadas en `pick_best_tsharp` (`rust/hle/src/pm4.rs`) las texturas 2D `>= 16x16` y filtradas en `cpp/main.cpp` todas las texturas `< 16x16` o con `!has_nonzero_pixels` (incluyendo el respaldo global), más encadenamiento GPU-to-GPU `cb0_surface_cache_ -> rdna2_tex_image_`; (2) revertido el cacheo automático `MEM_COMMIT` en `rust/hle/src/guest_heap.rs` y mantenida la lectura SRT bajo lock acotada a 32 dwords.
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/guest_heap.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`.
+- **Verificación:** en Release 120 s el audio ATRAC9 se mantiene limpio (`AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.085`, `WASAPI drops=0`) y `phase15_cb0_capture.png` deja de quedar contaminada por `0x50091c0800`, aislando la causa pendiente en la escritura GPU (`storageImage` / `MimgOp::Store`) de los render targets intermedios.
