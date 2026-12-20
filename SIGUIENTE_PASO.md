@@ -10,11 +10,12 @@ Al cierre de la Fase 16, `yotei-vk` dispone de:
 
 ## Pasos concretos de Fase 17
 
-1. **Cobertura completa de Compute Shaders (`LocalSize` dinámico/real):**
-   - Pasar `threads_x/y/z` reales de `COMPUTE_NUM_THREAD_*` (o especialización SPIR-V `WorkgroupSize`) al compilar pipelines Compute invitados en lugar de `LocalSize(1,1,1)` fijo, evitando que las escrituras UAV cubran solo una fracción del render target.
-2. **Fidelidad visual del menú/UI en `CB0` (multi-`T#`, `BCn`/swizzle RDNA2 y vertex attributes):**
-   - Soportar múltiples descriptores `T#` simultáneos en `PS` (`Set 0` array de samplers) y decodificación de texturas comprimidas `BC1`/`BC3`/`BC7` en `decode_to_rgba8` para nitidez de fuentes/iconos del menú.
-   - Auditar la geometría de los draws principales sobre `CB0=0x5056b90000` para confirmar el trazado de elementos de UI legibles.
+1. **Multi-textura `T#`/`S#` real por índice SRT/SGPR (separar el *dithering* `0x9000020000` de la escena/UI):**
+   - Sustituir el embudo de una sola textura `T#` en `Set 0` binding 1 por un arreglo de descriptores `T#`/`S#` indexados por SRT/SGPR, evitando que `PS=0x80003f9b00` colapse sobre el *blue-noise* `0x9000020000`.
+2. **Inyección de `compute_num_threads` reales como `LocalSize` en SPIR-V:**
+   - Pasar `threads_x/y/z` reales de `COMPUTE_NUM_THREAD_*` al compilar/especializar los Compute Shaders invitados en lugar de `LocalSize(1,1,1)` fijo, cubriendo toda la superficie UAV.
+3. **Auditoría de `CB0` intermedios (`0x5067be0000` / `0x506e8f0000`) y composición UI:**
+   - Auditar los render targets intermedios `0x5067be0000` y `0x506e8f0000`, su decodificación (`BCn`/swizzle RDNA2 si aplica) y su encadenamiento hacia `CB0=0x5056b90000` para renderizar el menú/UI legible.
 3. **Interacción `libScePad` y pulido residual de audio (`inst=2`):**
    - Probar respuesta visual y sonora del menú ante entradas `libScePad` (`Cross`/`Enter`, D-Pad) y depurar los `at9_sf_fail` residuales de `inst=2` sin afectar `WASAPI drops=0`.
 

@@ -2,6 +2,25 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.17] - 2026-12-20
+
+Decimoséptimo corte: **escritura GPU UAV en Compute Shaders (`LIFTER_ABI_VERSION=5`, `MimgOp::Store` vía `storageImage` `RGBA8` + `OpImageWrite` y `MubufOp::Store*` vía SSBO RW)**, **cobertura del 100% en pipelines invitados (`guest_pipes=22/22+cs=95/95` validados con `spirv-val.exe`)**, **GPU Surface Cache unificado de 64 entradas (`uav_writes=12.229`, `chain_hits=3.693`)**, **primera salida real no uniforme en `CB0=0x5056b90000` (`phase16_cb0_capture.png`: `unique_rgb=295`, `non_dominant=99.0516%`)**, **audio ATRAC9/WASAPI intacto (`drops=0`, `peak=0.533`, `at9_sf_ok=4.458`)** y **`75/75` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
+
+### Shader Lifter RDNA2 -> SPIR-V 1.6 (`rust/shader-lifter/`, `LIFTER_ABI_VERSION=5`)
+
+- Añadidos `IrOp::StoreImage2D` (`Set 0` binding 3 `storageImage` `RGBA8` + `OpImageWrite`) e `IrOp::StoreSsboU32` (binding 0 SSBO RW) exclusivos de `ShaderStage::Compute`, ampliado `sgpr` a 108 entradas (`VCC_LO`/`VCC_HI`), corregido el mapeo VOP2 `32`/`33` (`FmamkF32`/`FmaakF32`) y propagado `uses_storage_image` a `IrStats`/`YoteiLiftStats` (`BLK-041`).
+- Añadido test `fase16_compute_uav_storage_image_and_rw_ssbo_validate` validado con `spirv-val.exe --target-env vulkan1.3`.
+
+### PM4, FFI y GPU Surface Cache Unificado (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/`, `cpp/main.cpp`)
+
+- Captura de `compute_num_threads` (`threads_x/y/z`) en `Pm4DispatchEvent`, priorización de `pick_best_tsharp` por `(in_gpu_written_surfaces, in_ram_nonzero, area)` y filtrado anti-secuestro en `record_dispatch` y `cpp/main.cpp` para evitar que Compute Shaders de solo lectura secuestren texturas pobladas en RAM (p. ej. `0x9000020000`) como UAV vacíos (`BLK-043`).
+- Ampliado `Set 0` a 4 bindings (`VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` en binding 3), configurado `colorWriteMask = 0` en Pixel Shaders sin exportación de color (`export_count == 0`, p. ej. `PS=0x8000413e00`), unificado `cb0_surface_cache_` (64 entradas, `ensure_uav_surface()` + barreras `vkCmdPipelineBarrier2` CS->FS), preservada `CB0=0x5056b90000` frente a pases auxiliares de menor resolución (`BLK-042`) y ampliado `kMaxRdna2SlotsPerFrame` a 64.
+
+### Bloqueos superados, documentación y verificación (`docs/phase16_compute_storage_image_and_menu_composition_report.md`)
+
+- **Bloqueos superados:** `BLK-041`, `BLK-042` y `BLK-043` en `BLOQUEOS_SUPERADOS.md`.
+- **Verificación:** `75/75` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`18.198` frames Vulkan, `cb0_blits=14.890`, `cb0_surfaces=18`, `pm4_draws_vk=14.370 [guest=14.370]`, `pm4_dispatches_vk=82.520 [guest=82.520]`, `guest_pipes=22/22+cs=95/95`, `uav_writes=12.229`, `chain_hits=3.693`, `tsharp_uploads=2.880`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.458`, `WASAPI drops=0`, `phase16_cb0_capture.png`: `nonzero=2.073.528/2.073.600`, `non_dominant=99.0516%`, `unique_rgb=295`).
+
 ## [pre-v0.16] - 2026-12-20
 
 Decimosexto corte: **constantes `SMEM`/SRT completas en `Set 0` binding 2 (`4 KiB`) + SSBO `V#` de `64 KiB` (`LIFTER_ABI_VERSION=4`)**, **eliminación de `117` errores SPIR-V y salto de `guest_pipes` de `1/4` a `22/95`**, **acumulación `LOAD_OP_LOAD` en `Cb0Surface` + retiro diferido `RetiredCb0Surface` sin `DEVICE_LOST`**, **colas cronológicas PM4 de `256` draws/dispatches (`12.364` draws y `70.436` dispatches invitados en 120 s Release)**, **audio ATRAC9/WASAPI sin regresiones (`drops=0`, `peak=0.533`, `at9_sf_ok=4.085`)** y **`73/73` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).

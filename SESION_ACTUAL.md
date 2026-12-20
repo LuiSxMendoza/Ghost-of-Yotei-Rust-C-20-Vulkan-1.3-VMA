@@ -1,15 +1,14 @@
-# SESION_ACTUAL — Inicio de Fase 17 (tras cierre de Fase 16)
+# SESION_ACTUAL — Inicio de Fase 17 (base `pre-v0.17`, rumbo a `v0.1`)
 
 > Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 31`.
 
-## Punto de partida
+## Punto de partida (`pre-v0.17` publicado)
 
-- **Fase 16 cerrada en local** (pendiente de aprobación explícita para corte/tag `pre-v0.17` y `git push` según §5 de `AGENTS.md`).
-- **Hito consolidado:** escritura GPU UAV (`storageImage` `RGBA8` + `OpImageWrite` y SSBO RW en `LIFTER_ABI_VERSION=5`), GPU Surface Cache unificado (`cb0_surface_cache_` 64 entradas + `vkCmdPipelineBarrier2` CS->FS), preservación de `CB0` y filtrado anti-secuestro RAM -> **`phase16_cb0_capture.png` con salida real no uniforme** (`nonzero=2.073.528/2.073.600`, `non_dominant=99.0516%`, `unique_rgb=295`).
-- **Puertas en verde:** `75/75` tests Rust (`spirv-val.exe`), 4 puertas Debug (`validation_msgs=0`) y Release 120 s (`18.198` frames, `uav_writes=12.229`, `chain_hits=3.693`, `WASAPI drops=0`, `peak=0.533`, `at9_sf_ok=4.458`, `EXIT_CODE=0`).
+- **Fase 16 cerrada y publicada en `pre-v0.17`:** escritura GPU UAV en Compute (`LIFTER_ABI_VERSION=5`, `MimgOp::Store`/`storageImage` `RGBA8` + `OpImageWrite` y `MubufOp::Store*`/SSBO RW), cobertura `100%` (`guest_pipes=22/22+cs=95/95` validados con `spirv-val.exe`), GPU Surface Cache unificado de 64 entradas (`uav_writes=12.229`, `chain_hits=3.693`), primera salida no uniforme real en `CB0=0x5056b90000` (`unique_rgb=295`, `non_dominant=99.05%`), `75/75` tests Rust, `validation_msgs=0` y audio ATRAC9/WASAPI intacto (`drops=0`, `peak=0.533`, `at9_sf_ok=4.458`).
+- **Diagnóstico de cierre:** `CB0` aún refleja el *blue-noise/dithering* `0x9000020000` por el embudo de una única textura `T#` en `Set 0` binding 1 y el `LocalSize(1,1,1)` fijo en Compute Shaders.
 
-## Siguiente foco (Fase 17)
+## Foco inmediato de Fase 17 (rumbo a `v0.1`)
 
-1. Especializar `WorkgroupSize` (`LocalSize`) en Compute Shaders invitados usando `threads_x/y/z` de PM4.
-2. Ampliar muestreo multi-`T#` y decodificación `BCn`/swizzle RDNA2 para nitidez de UI/fuentes en `CB0`.
-3. Verificar respuesta interactiva de `libScePad` en el menú post-splash y pulir `at9_sf_fail` residual de `inst=2`.
+1. **Multi-textura `T#`/`S#` real por índice SRT/SGPR:** sustituir el embudo de 1 textura en `Set 0` para separar el *dithering* `0x9000020000` de la escena/UI.
+2. **`LocalSize` real desde `compute_num_threads`:** inyectar `threads_x/y/z` reales de PM4 como `WorkgroupSize` en SPIR-V de Compute Shaders invitados.
+3. **Auditoría de `CB0` intermedios (`0x5067be0000` / `0x506e8f0000`):** trazar su contenido y encadenado hacia `CB0=0x5056b90000` para pintar el menú/UI real y validar interacción `libScePad`.
