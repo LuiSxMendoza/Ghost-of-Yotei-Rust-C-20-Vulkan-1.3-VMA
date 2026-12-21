@@ -1,6 +1,6 @@
 # SESION_ACTUAL — Cierre limpio Fase 19 -> arranque Fase 20 (base `pre-v0.19`)
 
-> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 85` (cierre limpio de Fase 19; `Ciclo: 85` conservado según §1.4).
+> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 1/4 | Ciclo: 85` (cierre limpio de Fase 19; `Ciclo: 85` conservado según §1.4).
 
 ## Estado al cierre de Fase 19
 
