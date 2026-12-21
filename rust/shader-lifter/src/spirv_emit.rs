@@ -59,6 +59,7 @@ mod spv {
     pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
     pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
     pub const OP_IMAGE_FETCH: u16 = 95;
+    pub const OP_IMAGE_GATHER: u16 = 96;
     pub const OP_IMAGE_WRITE: u16 = 99;
     pub const OP_IMAGE: u16 = 100;
     pub const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
@@ -98,13 +99,23 @@ mod spv {
     pub const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
 
     pub const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+    pub const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
     pub const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
     pub const OP_BITWISE_OR: u16 = 197;
     pub const OP_BITWISE_XOR: u16 = 198;
     pub const OP_BITWISE_AND: u16 = 199;
     pub const OP_NOT: u16 = 200;
+    pub const OP_BIT_COUNT: u16 = 205;
 
+    pub const OP_ATOMIC_I_ADD: u16 = 234;
+    pub const OP_CONTROL_BARRIER: u16 = 224;
+    pub const OP_PHI: u16 = 245;
+    pub const OP_LOOP_MERGE: u16 = 246;
+    pub const OP_SELECTION_MERGE: u16 = 247;
     pub const OP_LABEL: u16 = 248;
+    pub const OP_BRANCH: u16 = 249;
+    pub const OP_BRANCH_CONDITIONAL: u16 = 250;
+    pub const OP_SWITCH: u16 = 251;
     pub const OP_RETURN: u16 = 253;
 
     pub const CAPABILITY_SHADER: u32 = 1;
@@ -119,9 +130,17 @@ mod spv {
     pub const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
     pub const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
+    pub const SCOPE_DEVICE: u32 = 1;
+    pub const SCOPE_WORKGROUP: u32 = 2;
+    pub const SEMANTICS_RELAXED: u32 = 0;
+    pub const SEMANTICS_ACQUIRE_RELEASE: u32 = 0x8;
+    pub const SEMANTICS_WORKGROUP_MEMORY: u32 = 0x100;
+
     pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
     pub const STORAGE_INPUT: u32 = 1;
     pub const STORAGE_OUTPUT: u32 = 3;
+    pub const STORAGE_WORKGROUP: u32 = 4;
+    pub const STORAGE_FUNCTION: u32 = 7;
     pub const STORAGE_PUSH_CONSTANT: u32 = 9;
     pub const STORAGE_STORAGE_BUFFER: u32 = 12;
 
@@ -141,18 +160,29 @@ mod spv {
     pub const BUILTIN_VERTEX_INDEX: u32 = 42;
 
     // GLSL.std.450 extended instruction IDs
+    pub const GLSL_TRUNC: u32 = 3;
     pub const GLSL_FABS: u32 = 4;
+    pub const GLSL_FLOOR: u32 = 8;
+    pub const GLSL_CEIL: u32 = 9;
+    pub const GLSL_FRACT: u32 = 10;
     pub const GLSL_SIN: u32 = 13;
     pub const GLSL_COS: u32 = 14;
     pub const GLSL_EXP2: u32 = 29;
     pub const GLSL_LOG2: u32 = 30;
     pub const GLSL_SQRT: u32 = 31;
+    pub const GLSL_INVERSE_SQRT: u32 = 32;
     pub const GLSL_FMIN: u32 = 37;
+    pub const GLSL_SMIN: u32 = 39;
     pub const GLSL_FMAX: u32 = 40;
+    pub const GLSL_SMAX: u32 = 42;
     pub const GLSL_FMA: u32 = 50;
+    // GLSLstd450UnpackHalf2x16 = 62: (u32) -> vec2<f32> con .x = mitad baja (f16) y .y = alta.
+    pub const GLSL_UNPACK_HALF2X16: u32 = 62;
 
     pub const DIM_2D: u32 = 1;
+    pub const DIM_3D: u32 = 2;
     pub const IMAGE_FORMAT_UNKNOWN: u32 = 0;
+    pub const IMAGE_FORMAT_RGBA16F: u32 = 2;
     pub const IMAGE_FORMAT_RGBA8: u32 = 4;
     pub const IMAGE_OPERAND_LOD: u32 = 0x2;
 }
@@ -451,8 +481,11 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     let mut push_u32_zero: Option<u32> = None;
     let mut var_ssbo: Option<u32> = None;
     let mut var_smem_ssbo: Option<u32> = None;
+    let mut var_gds_ssbo: Option<u32> = None;
     let mut ptr_ssbo_u32_id: Option<u32> = None;
     let mut ssbo_u32_zero: Option<u32> = None;
+    let mut var_lds: Option<u32> = None;
+    let mut ptr_lds_u32_id: Option<u32> = None;
     let mut var_sampled_image: Option<u32> = None;
     let mut ty_image_2d_id: Option<u32> = None;
     let mut ty_sampled_image_id: Option<u32> = None;
@@ -461,23 +494,54 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     let mut ty_vec2i32_id: Option<u32> = None;
     let mut var_storage_image: Option<u32> = None;
     let mut ty_storage_image_id: Option<u32> = None;
+    let mut ptr_storage_image_elem_id: Option<u32> = None;
     let mut ty_vec2u32_id: Option<u32> = None;
+    // Fase 19 (ABI v18): recursos 3D (`binding 5: sampler3D[4]`, `binding 6: image3D[4]` RGBA16F).
+    let mut var_sampled_image_3d: Option<u32> = None;
+    let mut ty_image_3d_id: Option<u32> = None;
+    let mut ty_sampled_image_3d_id: Option<u32> = None;
+    let mut ptr_sampled_image_3d_elem_id: Option<u32> = None;
+    let mut var_storage_image_3d: Option<u32> = None;
+    let mut ty_storage_image_3d_id: Option<u32> = None;
+    let mut ptr_storage_image_3d_elem_id: Option<u32> = None;
+    let mut ty_vec3f32_id: Option<u32> = None;
+    let mut ty_vec3i32_id: Option<u32> = None;
 
     let uses_image_fetch = ir
         .insts
         .iter()
         .any(|i| matches!(i.op, IrOp::FetchTex2DComp { .. }));
+    let uses_image_fetch_3d = ir
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, IrOp::FetchTex3DComp { .. }));
     let uses_image_query = ir
         .insts
         .iter()
         .any(|i| matches!(i.op, IrOp::QueryImageSizeComp { .. }));
-    if uses_image_query {
+    let uses_image_query_3d = ir
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, IrOp::QueryImage3DSizeComp { .. }));
+    if uses_image_query || uses_image_query_3d {
         push_inst(&mut e.capabilities, spv::OP_CAPABILITY, &[spv::CAPABILITY_IMAGE_QUERY]);
     }
+    // Fase 19: `UnpackHalf2x16` devuelve un `vec2<f32>` aunque el shader no use texturas
+    // (p. ej. PS `0x8000418200` con `exp compr` sin MIMG); declaramos `vec2f32` de forma
+    // perezosa para no depender de `ir.uses_sampled_image`.
+    let uses_unpack_half2x16 = ir
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, IrOp::UnpackHalf2x16 { .. }));
+    if uses_unpack_half2x16 && ty_vec2f32_id.is_none() {
+        let vec2_id = e.alloc_id();
+        push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2_id, e.ty_f32, 2]);
+        ty_vec2f32_id = Some(vec2_id);
+    }
 
-    // Fase 15/16: declaracion compartida del tipo SSBO u32[] para Set 0 binding 0 (V# RW, 64 KiB)
-    // y Set 0 binding 2 (constantes SMEM/SRT, 4 KiB) sin duplicar tipos SPIR-V.
-    if ir.uses_ssbo || ir.uses_smem_ssbo {
+    // Fase 15/16/19: declaracion compartida del tipo SSBO u32[] para Set 0 binding 0 (V# RW, 64 KiB),
+    // Set 0 binding 2 (constantes SMEM/SRT, 4 KiB) y Set 0 binding 4 (GDS atomico RW, 64 KiB).
+    if ir.uses_ssbo || ir.uses_smem_ssbo || ir.uses_gds_ssbo {
         let arr_u32 = e.alloc_id();
         push_inst(&mut e.types_consts_vars, spv::OP_TYPE_RUNTIME_ARRAY, &[arr_u32, e.ty_u32]);
         push_inst(&mut e.annotations, spv::OP_DECORATE, &[arr_u32, spv::DEC_ARRAY_STRIDE, 4]);
@@ -521,14 +585,46 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
             var_smem_ssbo = Some(smem_v);
             interface_vars.push(smem_v);
         }
+        if ir.uses_gds_ssbo {
+            let gds_v = e.declare_global_var(ptr_st, spv::STORAGE_STORAGE_BUFFER);
+            push_inst(&mut e.annotations, spv::OP_DECORATE, &[gds_v, spv::DEC_DESCRIPTOR_SET, 0]);
+            push_inst(&mut e.annotations, spv::OP_DECORATE, &[gds_v, spv::DEC_BINDING, 4]);
+            var_gds_ssbo = Some(gds_v);
+            interface_vars.push(gds_v);
+        }
+    }
+
+    // Fase 19: memoria LDS en `StorageClass::Workgroup` (16 KiB = 4096 dwords `u32`, mínimo garantizado Vulkan).
+    if ir.stage == ShaderStage::Compute && ir.uses_lds {
+        let len_id = e.get_const_32(ValueType::U32, 4096);
+        let arr_lds_ty = e.alloc_id();
+        push_inst(&mut e.types_consts_vars, spv::OP_TYPE_ARRAY, &[arr_lds_ty, e.ty_u32, len_id]);
+        let ptr_lds_arr = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_lds_arr, spv::STORAGE_WORKGROUP, arr_lds_ty],
+        );
+        let ptr_lds_u32 = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_lds_u32, spv::STORAGE_WORKGROUP, e.ty_u32],
+        );
+        let lds_v = e.declare_global_var(ptr_lds_arr, spv::STORAGE_WORKGROUP);
+        var_lds = Some(lds_v);
+        ptr_lds_u32_id = Some(ptr_lds_u32);
+        interface_vars.push(lds_v);
     }
 
     // Fase 17 (ABI v6): arreglo fijo de 8 combinedImageSamplers (`sampler2D[8]`) en
     // `Set 0` binding 1 para separar multiples texturas `T#` de la SRT (p. ej. escena/UI vs blue-noise).
     if ir.uses_sampled_image {
-        let vec2_id = e.alloc_id();
-        push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2_id, e.ty_f32, 2]);
-        ty_vec2f32_id = Some(vec2_id);
+        if ty_vec2f32_id.is_none() {
+            let vec2_id = e.alloc_id();
+            push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2_id, e.ty_f32, 2]);
+            ty_vec2f32_id = Some(vec2_id);
+        }
 
         if uses_image_fetch {
             let vec2i_id = e.alloc_id();
@@ -581,8 +677,61 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         interface_vars.push(tv);
     }
 
-    // Fase 16: declaracion de imagen de almacenamiento UAV (Set 0 binding 3, RGBA8, Sampled=2)
-    // para soportar `MimgOp::Store` (`OpImageWrite`) sin requerir `StorageImageWriteWithoutFormat`.
+    // Fase 19 (ABI v18): arreglo fijo de 4 combinedImageSamplers 3D (`sampler3D[4]`) en `Set 0` binding 5.
+    if ir.uses_sampled_image_3d {
+        if ty_vec3f32_id.is_none() {
+            let v3f = e.alloc_id();
+            push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[v3f, e.ty_f32, 3]);
+            ty_vec3f32_id = Some(v3f);
+        }
+        if uses_image_fetch_3d && ty_vec3i32_id.is_none() {
+            let v3i = e.alloc_id();
+            push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[v3i, e.ty_i32, 3]);
+            ty_vec3i32_id = Some(v3i);
+        }
+
+        let img3d_ty = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_IMAGE,
+            &[img3d_ty, e.ty_f32, spv::DIM_3D, 0, 0, 0, 1, spv::IMAGE_FORMAT_UNKNOWN],
+        );
+        ty_image_3d_id = Some(img3d_ty);
+        let si3d_ty = e.alloc_id();
+        push_inst(&mut e.types_consts_vars, spv::OP_TYPE_SAMPLED_IMAGE, &[si3d_ty, img3d_ty]);
+        ty_sampled_image_3d_id = Some(si3d_ty);
+
+        let arr_len_id = e.get_const_32(ValueType::U32, crate::ir::MAX_SAMPLED_TEX3D as u32);
+        let arr_si3d_ty = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_ARRAY,
+            &[arr_si3d_ty, si3d_ty, arr_len_id],
+        );
+        let ptr_arr_si3d = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_arr_si3d, spv::STORAGE_UNIFORM_CONSTANT, arr_si3d_ty],
+        );
+        let ptr_si3d_elem = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_si3d_elem, spv::STORAGE_UNIFORM_CONSTANT, si3d_ty],
+        );
+        ptr_sampled_image_3d_elem_id = Some(ptr_si3d_elem);
+
+        let tv3 = e.declare_global_var(ptr_arr_si3d, spv::STORAGE_UNIFORM_CONSTANT);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[tv3, spv::DEC_DESCRIPTOR_SET, 0]);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[tv3, spv::DEC_BINDING, 5]);
+        var_sampled_image_3d = Some(tv3);
+        interface_vars.push(tv3);
+    }
+
+    // Fase 16/19 (ABI v10): declaracion de arreglo de 8 imagenes UAV (Set 0 binding 3, RGBA8, Sampled=2)
+    // para soportar `MimgOp::Store` multi-UAV (`OpImageWrite`) con indice constante sin requerir
+    // `StorageImageWriteWithoutFormat` ni `StorageImageArrayDynamicIndexing`.
     if ir.uses_storage_image {
         if ty_vec2u32_id.is_none() {
             let vec2u_id = e.alloc_id();
@@ -598,17 +747,71 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         );
         ty_storage_image_id = Some(simg_ty);
 
-        let ptr_simg = e.alloc_id();
+        let arr_len_id = e.get_const_32(ValueType::U32, crate::ir::MAX_UAV_IMAGES as u32);
+        let arr_simg_ty = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_ARRAY,
+            &[arr_simg_ty, simg_ty, arr_len_id],
+        );
+
+        let ptr_arr_simg = e.alloc_id();
         push_inst(
             &mut e.types_consts_vars,
             spv::OP_TYPE_POINTER,
-            &[ptr_simg, spv::STORAGE_UNIFORM_CONSTANT, simg_ty],
+            &[ptr_arr_simg, spv::STORAGE_UNIFORM_CONSTANT, arr_simg_ty],
         );
-        let uv = e.declare_global_var(ptr_simg, spv::STORAGE_UNIFORM_CONSTANT);
+        let ptr_simg_elem = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_simg_elem, spv::STORAGE_UNIFORM_CONSTANT, simg_ty],
+        );
+        ptr_storage_image_elem_id = Some(ptr_simg_elem);
+
+        let uv = e.declare_global_var(ptr_arr_simg, spv::STORAGE_UNIFORM_CONSTANT);
         push_inst(&mut e.annotations, spv::OP_DECORATE, &[uv, spv::DEC_DESCRIPTOR_SET, 0]);
         push_inst(&mut e.annotations, spv::OP_DECORATE, &[uv, spv::DEC_BINDING, 3]);
         var_storage_image = Some(uv);
         interface_vars.push(uv);
+    }
+
+    // Fase 19 (ABI v18): arreglo fijo de 4 imagenes UAV 3D (Set 0 binding 6, RGBA16F, Sampled=2).
+    if ir.uses_storage_image_3d {
+        let simg3d_ty = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_IMAGE,
+            &[simg3d_ty, e.ty_f32, spv::DIM_3D, 0, 0, 0, 2, spv::IMAGE_FORMAT_RGBA16F],
+        );
+        ty_storage_image_3d_id = Some(simg3d_ty);
+
+        let arr_len_id = e.get_const_32(ValueType::U32, crate::ir::MAX_UAV_3D_IMAGES as u32);
+        let arr_simg3d_ty = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_ARRAY,
+            &[arr_simg3d_ty, simg3d_ty, arr_len_id],
+        );
+        let ptr_arr_simg3d = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_arr_simg3d, spv::STORAGE_UNIFORM_CONSTANT, arr_simg3d_ty],
+        );
+        let ptr_simg3d_elem = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[ptr_simg3d_elem, spv::STORAGE_UNIFORM_CONSTANT, simg3d_ty],
+        );
+        ptr_storage_image_3d_elem_id = Some(ptr_simg3d_elem);
+
+        let uv3 = e.declare_global_var(ptr_arr_simg3d, spv::STORAGE_UNIFORM_CONSTANT);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[uv3, spv::DEC_DESCRIPTOR_SET, 0]);
+        push_inst(&mut e.annotations, spv::OP_DECORATE, &[uv3, spv::DEC_BINDING, 6]);
+        var_storage_image_3d = Some(uv3);
+        interface_vars.push(uv3);
     }
 
     if ir.uses_push_constants {
@@ -820,6 +1023,60 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     }
 
     // 3) Cuerpo de `main()`.
+    let is_cfg = !ir.blocks.is_empty();
+    let ptr_fn_u32_id = if is_cfg {
+        let pid = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[pid, spv::STORAGE_FUNCTION, e.ty_u32],
+        );
+        Some(pid)
+    } else {
+        None
+    };
+    let ptr_fn_bool_id = if is_cfg {
+        let pid = e.alloc_id();
+        push_inst(
+            &mut e.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[pid, spv::STORAGE_FUNCTION, e.ty_bool],
+        );
+        Some(pid)
+    } else {
+        None
+    };
+    let c_u32_zero = if is_cfg {
+        Some(e.get_const_32(ValueType::U32, 0))
+    } else {
+        None
+    };
+    let c_u32_one = if is_cfg {
+        Some(e.get_const_32(ValueType::U32, 1))
+    } else {
+        None
+    };
+    let c_u32_done = if is_cfg {
+        Some(e.get_const_32(ValueType::U32, u32::MAX))
+    } else {
+        None
+    };
+    let c_u32_max_steps = if is_cfg {
+        Some(e.get_const_32(ValueType::U32, 1024))
+    } else {
+        None
+    };
+    let c_bool_false = if is_cfg {
+        Some(e.get_const_bool(false))
+    } else {
+        None
+    };
+    let c_bool_true = if is_cfg {
+        Some(e.get_const_bool(true))
+    } else {
+        None
+    };
+
     let label_id = e.alloc_id();
     push_inst(
         &mut e.functions,
@@ -827,6 +1084,151 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         &[e.ty_void, main_fn_id, 0, e.ty_fn_void],
     );
     push_inst(&mut e.functions, spv::OP_LABEL, &[label_id]);
+    let mut current_lbl = label_id;
+
+    let mut cfg_state_var = 0u32;
+    let mut cfg_step_var = 0u32;
+    let mut cfg_reg_vars: Vec<u32> = Vec::new();
+    let mut cfg_loop_hdr = 0u32;
+    let mut cfg_loop_cont = 0u32;
+    let mut cfg_loop_merge = 0u32;
+    let mut cfg_switch_merge = 0u32;
+    let mut cfg_case_labels: Vec<u32> = Vec::new();
+    let mut cfg_default_lbl = 0u32;
+
+    if is_cfg {
+        let p_u32 = ptr_fn_u32_id.unwrap();
+        let p_bool = ptr_fn_bool_id.unwrap();
+        let z_u32 = c_u32_zero.unwrap();
+        let b_false = c_bool_false.unwrap();
+        let b_true = c_bool_true.unwrap();
+
+        cfg_state_var = e.alloc_id();
+        push_inst(
+            &mut e.functions,
+            spv::OP_VARIABLE,
+            &[p_u32, cfg_state_var, spv::STORAGE_FUNCTION],
+        );
+        cfg_step_var = e.alloc_id();
+        push_inst(
+            &mut e.functions,
+            spv::OP_VARIABLE,
+            &[p_u32, cfg_step_var, spv::STORAGE_FUNCTION],
+        );
+        cfg_reg_vars.reserve(ir.used_regs.len());
+        for slot in &ir.used_regs {
+            let vid = e.alloc_id();
+            let p_ty = if slot.ty == ValueType::Bool { p_bool } else { p_u32 };
+            push_inst(
+                &mut e.functions,
+                spv::OP_VARIABLE,
+                &[p_ty, vid, spv::STORAGE_FUNCTION],
+            );
+            cfg_reg_vars.push(vid);
+        }
+
+        // Inicialización determinista de variables Function (sin reads indefinidos).
+        push_inst(&mut e.functions, spv::OP_STORE, &[cfg_state_var, z_u32]);
+        push_inst(&mut e.functions, spv::OP_STORE, &[cfg_step_var, z_u32]);
+        for (idx, slot) in ir.used_regs.iter().enumerate() {
+            let init = if slot.ty == ValueType::Bool {
+                if slot.kind == crate::ir::RegKind::Exec {
+                    b_true
+                } else {
+                    b_false
+                }
+            } else {
+                z_u32
+            };
+            push_inst(&mut e.functions, spv::OP_STORE, &[cfg_reg_vars[idx], init]);
+        }
+
+        // En modo CFG inicializar outputs a (0,0,0,1) para que cualquier rama temprana tenga valor válido.
+        if ir.stage == ShaderStage::Vertex {
+            if let Some(pos_var) = var_out_pos {
+                let vec_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[e.ty_vec4f32, vec_id, c_f32_zero, c_f32_zero, c_f32_zero, c_f32_one],
+                );
+                push_inst(&mut e.functions, spv::OP_STORE, &[pos_var, vec_id]);
+            }
+            for &pv in out_param_vars.values() {
+                let vec_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[e.ty_vec4f32, vec_id, c_f32_zero, c_f32_zero, c_f32_zero, c_f32_one],
+                );
+                push_inst(&mut e.functions, spv::OP_STORE, &[pv, vec_id]);
+            }
+        } else if ir.stage == ShaderStage::Fragment {
+            if let Some(&col0_var) = out_color_vars.get(&0) {
+                let vec_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[e.ty_vec4f32, vec_id, c_f32_zero, c_f32_zero, c_f32_zero, c_f32_one],
+                );
+                push_inst(&mut e.functions, spv::OP_STORE, &[col0_var, vec_id]);
+            }
+        }
+
+        cfg_loop_hdr = e.alloc_id();
+        let cfg_loop_body = e.alloc_id();
+        cfg_loop_cont = e.alloc_id();
+        cfg_loop_merge = e.alloc_id();
+        cfg_switch_merge = e.alloc_id();
+        cfg_default_lbl = e.alloc_id();
+        cfg_case_labels = (0..ir.blocks.len()).map(|_| e.alloc_id()).collect();
+
+        push_inst(&mut e.functions, spv::OP_BRANCH, &[cfg_loop_hdr]);
+        push_inst(&mut e.functions, spv::OP_LABEL, &[cfg_loop_hdr]);
+        let cur_step = e.alloc_id();
+        push_inst(
+            &mut e.functions,
+            spv::OP_LOAD,
+            &[e.ty_u32, cur_step, cfg_step_var],
+        );
+        let done_step = e.alloc_id();
+        push_inst(
+            &mut e.functions,
+            spv::OP_U_GREATER_THAN_EQUAL,
+            &[e.ty_bool, done_step, cur_step, c_u32_max_steps.unwrap()],
+        );
+        push_inst(
+            &mut e.functions,
+            spv::OP_LOOP_MERGE,
+            &[cfg_loop_merge, cfg_loop_cont, 0],
+        );
+        push_inst(
+            &mut e.functions,
+            spv::OP_BRANCH_CONDITIONAL,
+            &[done_step, cfg_loop_merge, cfg_loop_body],
+        );
+
+        push_inst(&mut e.functions, spv::OP_LABEL, &[cfg_loop_body]);
+        let cur_state = e.alloc_id();
+        push_inst(
+            &mut e.functions,
+            spv::OP_LOAD,
+            &[e.ty_u32, cur_state, cfg_state_var],
+        );
+        push_inst(
+            &mut e.functions,
+            spv::OP_SELECTION_MERGE,
+            &[cfg_switch_merge, 0],
+        );
+        let mut sw_ops = Vec::with_capacity(2 + ir.blocks.len() * 2);
+        sw_ops.push(cur_state);
+        sw_ops.push(cfg_default_lbl);
+        for (b_idx, &clbl) in cfg_case_labels.iter().enumerate() {
+            sw_ops.push(b_idx as u32);
+            sw_ops.push(clbl);
+        }
+        push_inst(&mut e.functions, spv::OP_SWITCH, &sw_ops);
+    }
 
     // Cargas únicas de variables compuestas de entrada (param0, Global/Local/Workgroup IDs).
     let mut loaded_frag_vecs: HashMap<u8, u32> = HashMap::new();
@@ -834,7 +1236,22 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
     let mut loaded_lid_vec: Option<u32> = None;
     let mut loaded_wgid_vec: Option<u32> = None;
 
-    for inst in &ir.insts {
+    let num_passes = if is_cfg { ir.blocks.len() } else { 1 };
+    for pass_idx in 0..num_passes {
+        let inst_slice = if is_cfg {
+            loaded_frag_vecs.clear();
+            loaded_gid_vec = None;
+            loaded_lid_vec = None;
+            loaded_wgid_vec = None;
+            let blk = ir.blocks[pass_idx];
+            current_lbl = cfg_case_labels[pass_idx];
+            push_inst(&mut e.functions, spv::OP_LABEL, &[current_lbl]);
+            &ir.insts[blk.start..blk.end]
+        } else {
+            &ir.insts[..]
+        };
+
+    for inst in inst_slice {
         if spv_ids[inst.id.0 as usize] != 0 {
             continue;
         }
@@ -842,14 +1259,41 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
         // Fase 16: operaciones UAV con efecto lateral (`OpImageWrite` / `OpStore`) que no
         // producen valor SSA; se emiten antes de reservar `res_id`.
         match inst.op {
-            IrOp::StoreImage2D { x, y, r, g, b, a } => {
-                let (Some(uv), Some(simg_ty), Some(vec2u_ty)) =
-                    (var_storage_image, ty_storage_image_id, ty_vec2u32_id)
-                else {
+            IrOp::StoreImage2D { slot, x, y, r, g, b, a, pred } => {
+                let (Some(uv), Some(simg_ty), Some(ptr_simg_elem), Some(vec2u_ty)) = (
+                    var_storage_image,
+                    ty_storage_image_id,
+                    ptr_storage_image_elem_id,
+                    ty_vec2u32_id,
+                ) else {
                     return Err("missing storage image declaration");
                 };
+                let merge_lbl = if let Some(pred_val) = pred {
+                    let then_lbl = e.alloc_id();
+                    let merge_lbl = e.alloc_id();
+                    push_inst(&mut e.functions, spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_BRANCH_CONDITIONAL,
+                        &[spv_ids[pred_val.0 as usize], then_lbl, merge_lbl],
+                    );
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[then_lbl]);
+                    Some(merge_lbl)
+                } else {
+                    None
+                };
+                let slot_idx_id = e.get_const_32(
+                    ValueType::U32,
+                    (slot as usize).min(crate::ir::MAX_UAV_IMAGES - 1) as u32,
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_simg_elem, elem_ptr, uv, slot_idx_id],
+                );
                 let img_val = e.alloc_id();
-                push_inst(&mut e.functions, spv::OP_LOAD, &[simg_ty, img_val, uv]);
+                push_inst(&mut e.functions, spv::OP_LOAD, &[simg_ty, img_val, elem_ptr]);
                 let coord_id = e.alloc_id();
                 push_inst(
                     &mut e.functions,
@@ -874,13 +1318,104 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                     spv::OP_IMAGE_WRITE,
                     &[img_val, coord_id, texel_id],
                 );
+                if let Some(merge_lbl) = merge_lbl {
+                    push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
+                    current_lbl = merge_lbl;
+                }
                 continue;
             }
-            IrOp::StoreSsboU32 { index, value } => {
+            IrOp::StoreImage3D { slot, x, y, z, r, g, b, a, pred } => {
+                let (Some(uv3), Some(simg3d_ty), Some(ptr_simg3d_elem)) = (
+                    var_storage_image_3d,
+                    ty_storage_image_3d_id,
+                    ptr_storage_image_3d_elem_id,
+                ) else {
+                    return Err("missing storage image 3D declaration");
+                };
+                let vec3u_ty = e.ty_vec3u32;
+                let merge_lbl = if let Some(pred_val) = pred {
+                    let then_lbl = e.alloc_id();
+                    let merge_lbl = e.alloc_id();
+                    push_inst(&mut e.functions, spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_BRANCH_CONDITIONAL,
+                        &[spv_ids[pred_val.0 as usize], then_lbl, merge_lbl],
+                    );
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[then_lbl]);
+                    Some(merge_lbl)
+                } else {
+                    None
+                };
+                let slot_idx_id = e.get_const_32(
+                    ValueType::U32,
+                    (slot as usize).min(crate::ir::MAX_UAV_3D_IMAGES - 1) as u32,
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_simg3d_elem, elem_ptr, uv3, slot_idx_id],
+                );
+                let img_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[simg3d_ty, img_val, elem_ptr]);
+                let coord_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[
+                        vec3u_ty,
+                        coord_id,
+                        spv_ids[x.0 as usize],
+                        spv_ids[y.0 as usize],
+                        spv_ids[z.0 as usize],
+                    ],
+                );
+                let texel_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[
+                        e.ty_vec4f32,
+                        texel_id,
+                        spv_ids[r.0 as usize],
+                        spv_ids[g.0 as usize],
+                        spv_ids[b.0 as usize],
+                        spv_ids[a.0 as usize],
+                    ],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_IMAGE_WRITE,
+                    &[img_val, coord_id, texel_id],
+                );
+                if let Some(merge_lbl) = merge_lbl {
+                    push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
+                    current_lbl = merge_lbl;
+                }
+                continue;
+            }
+            IrOp::StoreSsboU32 { index, value, pred } => {
                 let (Some(sv), Some(ptr_u32), Some(z_u32)) =
                     (var_ssbo, ptr_ssbo_u32_id, ssbo_u32_zero)
                 else {
                     return Err("missing RW SSBO declaration");
+                };
+                let merge_lbl = if let Some(pred_val) = pred {
+                    let then_lbl = e.alloc_id();
+                    let merge_lbl = e.alloc_id();
+                    push_inst(&mut e.functions, spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_BRANCH_CONDITIONAL,
+                        &[spv_ids[pred_val.0 as usize], then_lbl, merge_lbl],
+                    );
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[then_lbl]);
+                    Some(merge_lbl)
+                } else {
+                    None
                 };
                 let mask_id = e.get_const_32(ValueType::U32, 0x3FFF);
                 let safe_idx = e.alloc_id();
@@ -900,6 +1435,235 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                     spv::OP_STORE,
                     &[elem_ptr, spv_ids[value.0 as usize]],
                 );
+                if let Some(merge_lbl) = merge_lbl {
+                    push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
+                    current_lbl = merge_lbl;
+                }
+                continue;
+            }
+            IrOp::GdsAtomicAddU32 { offset_bytes, value, pred } => {
+                let (Some(gv), Some(ptr_u32), Some(z_u32)) =
+                    (var_gds_ssbo, ptr_ssbo_u32_id, ssbo_u32_zero)
+                else {
+                    return Err("missing GDS SSBO declaration");
+                };
+                let res_id = e.alloc_id();
+                spv_ids[inst.id.0 as usize] = res_id;
+                let shift2 = e.get_const_32(ValueType::U32, 2);
+                let mask_id = e.get_const_32(ValueType::U32, 0x3FFF);
+                let scope_id = e.get_const_32(ValueType::U32, spv::SCOPE_DEVICE);
+                let sem_id = e.get_const_32(ValueType::U32, spv::SEMANTICS_RELAXED);
+                let emit_atomic = |e: &mut SpirvEmitter, out_id: u32| {
+                    let dw_idx = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_SHIFT_RIGHT_LOGICAL,
+                        &[e.ty_u32, dw_idx, spv_ids[offset_bytes.0 as usize], shift2],
+                    );
+                    let safe_idx = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_BITWISE_AND,
+                        &[e.ty_u32, safe_idx, dw_idx, mask_id],
+                    );
+                    let elem_ptr = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_ACCESS_CHAIN,
+                        &[ptr_u32, elem_ptr, gv, z_u32, safe_idx],
+                    );
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_I_ADD,
+                        &[e.ty_u32, out_id, elem_ptr, scope_id, sem_id, spv_ids[value.0 as usize]],
+                    );
+                };
+                if let Some(pred_val) = pred {
+                    let pre_lbl = current_lbl;
+                    let then_lbl = e.alloc_id();
+                    let merge_lbl = e.alloc_id();
+                    push_inst(&mut e.functions, spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_BRANCH_CONDITIONAL,
+                        &[spv_ids[pred_val.0 as usize], then_lbl, merge_lbl],
+                    );
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[then_lbl]);
+                    let old_id = e.alloc_id();
+                    emit_atomic(&mut e, old_id);
+                    push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_PHI,
+                        &[e.ty_u32, res_id, old_id, then_lbl, z_u32, pre_lbl],
+                    );
+                    current_lbl = merge_lbl;
+                } else {
+                    emit_atomic(&mut e, res_id);
+                }
+                continue;
+            }
+            IrOp::LdsWriteU32 { offset_bytes, value, pred } => {
+                let (Some(lv), Some(ptr_u32)) = (var_lds, ptr_lds_u32_id) else {
+                    return Err("missing LDS Workgroup declaration");
+                };
+                let merge_lbl = if let Some(pred_val) = pred {
+                    let then_lbl = e.alloc_id();
+                    let merge_lbl = e.alloc_id();
+                    push_inst(&mut e.functions, spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_BRANCH_CONDITIONAL,
+                        &[spv_ids[pred_val.0 as usize], then_lbl, merge_lbl],
+                    );
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[then_lbl]);
+                    Some(merge_lbl)
+                } else {
+                    None
+                };
+                let shift2 = e.get_const_32(ValueType::U32, 2);
+                let mask_id = e.get_const_32(ValueType::U32, 0xFFF);
+                let dw_idx = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_SHIFT_RIGHT_LOGICAL,
+                    &[e.ty_u32, dw_idx, spv_ids[offset_bytes.0 as usize], shift2],
+                );
+                let safe_idx = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_BITWISE_AND,
+                    &[e.ty_u32, safe_idx, dw_idx, mask_id],
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_u32, elem_ptr, lv, safe_idx],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_STORE,
+                    &[elem_ptr, spv_ids[value.0 as usize]],
+                );
+                if let Some(merge_lbl) = merge_lbl {
+                    push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
+                    current_lbl = merge_lbl;
+                }
+                continue;
+            }
+            IrOp::LdsAtomicAddU32 { offset_bytes, value, pred } => {
+                let (Some(lv), Some(ptr_u32)) = (var_lds, ptr_lds_u32_id) else {
+                    return Err("missing LDS Workgroup declaration");
+                };
+                let res_id = e.alloc_id();
+                spv_ids[inst.id.0 as usize] = res_id;
+                let shift2 = e.get_const_32(ValueType::U32, 2);
+                let mask_id = e.get_const_32(ValueType::U32, 0xFFF);
+                let z_u32 = e.get_const_32(ValueType::U32, 0);
+                let scope_id = e.get_const_32(ValueType::U32, spv::SCOPE_WORKGROUP);
+                let sem_id = e.get_const_32(ValueType::U32, spv::SEMANTICS_RELAXED);
+                let emit_atomic = |e: &mut SpirvEmitter, out_id: u32| {
+                    let dw_idx = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_SHIFT_RIGHT_LOGICAL,
+                        &[e.ty_u32, dw_idx, spv_ids[offset_bytes.0 as usize], shift2],
+                    );
+                    let safe_idx = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_BITWISE_AND,
+                        &[e.ty_u32, safe_idx, dw_idx, mask_id],
+                    );
+                    let elem_ptr = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_ACCESS_CHAIN,
+                        &[ptr_u32, elem_ptr, lv, safe_idx],
+                    );
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_I_ADD,
+                        &[e.ty_u32, out_id, elem_ptr, scope_id, sem_id, spv_ids[value.0 as usize]],
+                    );
+                };
+                if let Some(pred_val) = pred {
+                    let pre_lbl = current_lbl;
+                    let then_lbl = e.alloc_id();
+                    let merge_lbl = e.alloc_id();
+                    push_inst(&mut e.functions, spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_BRANCH_CONDITIONAL,
+                        &[spv_ids[pred_val.0 as usize], then_lbl, merge_lbl],
+                    );
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[then_lbl]);
+                    let old_id = e.alloc_id();
+                    emit_atomic(&mut e, old_id);
+                    push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_PHI,
+                        &[e.ty_u32, res_id, old_id, then_lbl, z_u32, pre_lbl],
+                    );
+                    current_lbl = merge_lbl;
+                } else {
+                    emit_atomic(&mut e, res_id);
+                }
+                continue;
+            }
+            IrOp::WorkgroupBarrier => {
+                if ir.stage == ShaderStage::Compute {
+                    let scope_id = e.get_const_32(ValueType::U32, spv::SCOPE_WORKGROUP);
+                    let sem_id = e.get_const_32(
+                        ValueType::U32,
+                        spv::SEMANTICS_ACQUIRE_RELEASE | spv::SEMANTICS_WORKGROUP_MEMORY,
+                    );
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_CONTROL_BARRIER,
+                        &[scope_id, scope_id, sem_id],
+                    );
+                }
+                continue;
+            }
+            IrOp::StoreReg { slot, value } => {
+                if let Some(&var_id) = cfg_reg_vars.get(slot as usize) {
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_STORE,
+                        &[var_id, spv_ids[value.0 as usize]],
+                    );
+                }
+                continue;
+            }
+            IrOp::StoreOutput { target, c0, c1, c2, c3 } => {
+                let target_var = match target {
+                    ExportTargetIr::Position => var_out_pos,
+                    ExportTargetIr::Param(idx) => out_param_vars.get(&idx).copied(),
+                    ExportTargetIr::Color(idx) => out_color_vars.get(&idx).copied(),
+                };
+                if let Some(out_var) = target_var {
+                    let vec_id = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_COMPOSITE_CONSTRUCT,
+                        &[
+                            e.ty_vec4f32,
+                            vec_id,
+                            spv_ids[c0.0 as usize],
+                            spv_ids[c1.0 as usize],
+                            spv_ids[c2.0 as usize],
+                            spv_ids[c3.0 as usize],
+                        ],
+                    );
+                    push_inst(&mut e.functions, spv::OP_STORE, &[out_var, vec_id]);
+                }
                 continue;
             }
             _ => {}
@@ -917,7 +1681,14 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
             | IrOp::ConstU32(_)
             | IrOp::ConstBool(_)
             | IrOp::StoreImage2D { .. }
-            | IrOp::StoreSsboU32 { .. } => {}
+            | IrOp::StoreImage3D { .. }
+            | IrOp::StoreSsboU32 { .. }
+            | IrOp::GdsAtomicAddU32 { .. }
+            | IrOp::LdsWriteU32 { .. }
+            | IrOp::LdsAtomicAddU32 { .. }
+            | IrOp::WorkgroupBarrier
+            | IrOp::StoreReg { .. }
+            | IrOp::StoreOutput { .. } => {}
 
             IrOp::LoadInput(sem) => match sem {
                 InputSemantic::VertexIndex => {
@@ -1039,6 +1810,20 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                     &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_FMAX, id_of(a), id_of(b)],
                 );
             }
+            IrOp::MinI32(a, b) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_SMIN, id_of(a), id_of(b)],
+                );
+            }
+            IrOp::MaxI32(a, b) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_SMAX, id_of(a), id_of(b)],
+                );
+            }
             IrOp::NegF32(a) => {
                 push_inst(&mut e.functions, spv::OP_F_NEGATE, &[res_ty, res_id, id_of(a)]);
             }
@@ -1052,11 +1837,46 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
             IrOp::RcpF32(a) => {
                 push_inst(&mut e.functions, spv::OP_F_DIV, &[res_ty, res_id, c_f32_one, id_of(a)]);
             }
+            IrOp::RsqF32(a) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_INVERSE_SQRT, id_of(a)],
+                );
+            }
             IrOp::SqrtF32(a) => {
                 push_inst(
                     &mut e.functions,
                     spv::OP_EXT_INST,
                     &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_SQRT, id_of(a)],
+                );
+            }
+            IrOp::FractF32(a) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_FRACT, id_of(a)],
+                );
+            }
+            IrOp::TruncF32(a) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_TRUNC, id_of(a)],
+                );
+            }
+            IrOp::CeilF32(a) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_CEIL, id_of(a)],
+                );
+            }
+            IrOp::FloorF32(a) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_FLOOR, id_of(a)],
                 );
             }
             IrOp::SinF32(a) => {
@@ -1085,6 +1905,69 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                     &mut e.functions,
                     spv::OP_EXT_INST,
                     &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_LOG2, id_of(a)],
+                );
+            }
+            IrOp::UnpackHalf2x16 { src, hi } => {
+                // Fase 19: `OpExtInst UnpackHalf2x16` sobre `vec2f32` + extraccion `.x`/`.y`.
+                // `spirv_val` exige que el operando sea entero de 32 bits sin signo (u32).
+                let Some(vec2_ty) = ty_vec2f32_id else {
+                    return Err("missing vec2f32 declaration for UnpackHalf2x16");
+                };
+                let pair_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[vec2_ty, pair_id, e.glsl_ext_id, spv::GLSL_UNPACK_HALF2X16, id_of(src)],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_EXTRACT,
+                    &[res_ty, res_id, pair_id, if hi { 1 } else { 0 }],
+                );
+            }
+            IrOp::GatherTex2DComp { slot, u, v, channel, texel } => {
+                // Fase 19: `MimgOp::Gather4Lz` -> `OpImageGather` (LOD 0) sobre `sampler2D[slot]`,
+                // con `component = channel` y extraccion del texel `0..3` del `vec4` resultado.
+                let (Some(tv), Some(si_ty), Some(ptr_si_elem), Some(vec2_ty)) = (
+                    var_sampled_image,
+                    ty_sampled_image_id,
+                    ptr_sampled_image_elem_id,
+                    ty_vec2f32_id,
+                ) else {
+                    return Err("missing sampled image declaration for OpImageGather");
+                };
+                let slot_idx_id = e.get_const_32(
+                    ValueType::U32,
+                    (slot as usize).min(MAX_SAMPLED_TEXTURES - 1) as u32,
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_si_elem, elem_ptr, tv, slot_idx_id],
+                );
+                let si_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[si_ty, si_val, elem_ptr]);
+                let uv_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[vec2_ty, uv_id, id_of(u), id_of(v)],
+                );
+                let comp_id = e.get_const_32(ValueType::U32, u32::from(channel.min(3)));
+                let texel_id = e.alloc_id();
+                // Fase 19: `OpImageGather` NO admite el operando `Lod` (spirv-val: solo
+                // ExplicitLod/OpImageFetch); el comportamiento `_LZ` (nivel 0) lo da el
+                // muestreo implicito sin bias sobre el sampler (min/mag linear, LOD 0).
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_IMAGE_GATHER,
+                    &[e.ty_vec4f32, texel_id, si_val, uv_id, comp_id],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_EXTRACT,
+                    &[res_ty, res_id, texel_id, u32::from(texel.min(3))],
                 );
             }
             IrOp::SampleTex2DComp { slot, u, v, comp } => {
@@ -1225,6 +2108,140 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                     &[res_ty, res_id, size_id, (comp.min(1)) as u32],
                 );
             }
+            IrOp::SampleTex3DComp { slot, u, v, w, comp } => {
+                let (Some(tv3), Some(si3d_ty), Some(ptr_si3d_elem), Some(vec3f_ty)) = (
+                    var_sampled_image_3d,
+                    ty_sampled_image_3d_id,
+                    ptr_sampled_image_3d_elem_id,
+                    ty_vec3f32_id,
+                ) else {
+                    return Err("missing sampled image 3D declaration");
+                };
+                let slot_idx_id = e.get_const_32(
+                    ValueType::U32,
+                    (slot as usize).min(crate::ir::MAX_SAMPLED_TEX3D - 1) as u32,
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_si3d_elem, elem_ptr, tv3, slot_idx_id],
+                );
+                let si_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[si3d_ty, si_val, elem_ptr]);
+                let uvw_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[vec3f_ty, uvw_id, id_of(u), id_of(v), id_of(w)],
+                );
+                let texel_id = e.alloc_id();
+                if ir.stage == ShaderStage::Fragment {
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                        &[e.ty_vec4f32, texel_id, si_val, uvw_id],
+                    );
+                } else {
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                        &[e.ty_vec4f32, texel_id, si_val, uvw_id, spv::IMAGE_OPERAND_LOD, c_f32_zero],
+                    );
+                }
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_EXTRACT,
+                    &[res_ty, res_id, texel_id, (comp.min(3)) as u32],
+                );
+            }
+            IrOp::FetchTex3DComp { slot, x, y, z, comp } => {
+                let (Some(tv3), Some(si3d_ty), Some(img3d_ty), Some(ptr_si3d_elem), Some(vec3i_ty)) = (
+                    var_sampled_image_3d,
+                    ty_sampled_image_3d_id,
+                    ty_image_3d_id,
+                    ptr_sampled_image_3d_elem_id,
+                    ty_vec3i32_id,
+                ) else {
+                    return Err("missing sampled image 3D declaration for OpImageFetch");
+                };
+                let slot_idx_id = e.get_const_32(
+                    ValueType::U32,
+                    (slot as usize).min(crate::ir::MAX_SAMPLED_TEX3D - 1) as u32,
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_si3d_elem, elem_ptr, tv3, slot_idx_id],
+                );
+                let si_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[si3d_ty, si_val, elem_ptr]);
+                let img_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_IMAGE, &[img3d_ty, img_val, si_val]);
+                let coord_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[vec3i_ty, coord_id, id_of(x), id_of(y), id_of(z)],
+                );
+                let c_i32_zero = e.get_const_32(ValueType::I32, 0);
+                let texel_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_IMAGE_FETCH,
+                    &[
+                        e.ty_vec4f32,
+                        texel_id,
+                        img_val,
+                        coord_id,
+                        spv::IMAGE_OPERAND_LOD,
+                        c_i32_zero,
+                    ],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_EXTRACT,
+                    &[res_ty, res_id, texel_id, (comp.min(3)) as u32],
+                );
+            }
+            IrOp::QueryImage3DSizeComp { slot, comp } => {
+                let (Some(tv3), Some(si3d_ty), Some(img3d_ty), Some(ptr_si3d_elem)) = (
+                    var_sampled_image_3d,
+                    ty_sampled_image_3d_id,
+                    ty_image_3d_id,
+                    ptr_sampled_image_3d_elem_id,
+                ) else {
+                    return Err("missing sampled image 3D declaration for OpImageQuerySizeLod");
+                };
+                let vec3u_ty = e.ty_vec3u32;
+                let slot_idx_id = e.get_const_32(
+                    ValueType::U32,
+                    (slot as usize).min(crate::ir::MAX_SAMPLED_TEX3D - 1) as u32,
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_si3d_elem, elem_ptr, tv3, slot_idx_id],
+                );
+                let si_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[si3d_ty, si_val, elem_ptr]);
+                let img_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_IMAGE, &[img3d_ty, img_val, si_val]);
+                let c_i32_zero = e.get_const_32(ValueType::I32, 0);
+                let size_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_IMAGE_QUERY_SIZE_LOD,
+                    &[vec3u_ty, size_id, img_val, c_i32_zero],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_EXTRACT,
+                    &[res_ty, res_id, size_id, (comp.min(2)) as u32],
+                );
+            }
             IrOp::LoadSsboU32 { index } => {
                 let (Some(sv), Some(ptr_u32), Some(z_u32)) =
                     (var_ssbo, ptr_ssbo_u32_id, ssbo_u32_zero)
@@ -1248,19 +2265,54 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                 );
                 push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, res_id, elem_ptr]);
             }
+            IrOp::LdsReadU32 { offset_bytes } => {
+                let (Some(lv), Some(ptr_u32)) = (var_lds, ptr_lds_u32_id) else {
+                    return Err("missing LDS Workgroup declaration");
+                };
+                let shift2 = e.get_const_32(ValueType::U32, 2);
+                let mask_id = e.get_const_32(ValueType::U32, 0xFFF);
+                let dw_idx = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_SHIFT_RIGHT_LOGICAL,
+                    &[e.ty_u32, dw_idx, id_of(offset_bytes), shift2],
+                );
+                let safe_idx = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_BITWISE_AND,
+                    &[e.ty_u32, safe_idx, dw_idx, mask_id],
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_u32, elem_ptr, lv, safe_idx],
+                );
+                push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, res_id, elem_ptr]);
+            }
             IrOp::LoadSmemU32 { index } => {
                 let (Some(sv), Some(ptr_u32), Some(z_u32)) =
                     (var_smem_ssbo, ptr_ssbo_u32_id, ssbo_u32_zero)
                 else {
                     return Err("missing SMEM SSBO declaration");
                 };
-                // Fase 15: SSBO de constantes SMEM/SRT en Set 0 binding 2 (4096 B = 1024 dwords).
-                let mask_id = e.get_const_32(ValueType::U32, 0x3FF);
+                // Fase 15/19: SSBO de constantes SMEM/SRT en Set 0 binding 2 (4096 B = 1024 dwords).
+                // Fuera de rango devuelve 0 en lugar de envolver con `& 0x3FF`, evitando leer
+                // handles/floats ajenos de la SRT como límites de bucle (p. ej. `cs_8000375600`
+                // leyendo offset `0x17d8` = dword `1526`).
+                let limit_id = e.get_const_32(ValueType::U32, 1024);
+                let in_bounds = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_U_LESS_THAN,
+                    &[e.ty_bool, in_bounds, id_of(index), limit_id],
+                );
                 let safe_idx = e.alloc_id();
                 push_inst(
                     &mut e.functions,
-                    spv::OP_BITWISE_AND,
-                    &[e.ty_u32, safe_idx, id_of(index), mask_id],
+                    spv::OP_SELECT,
+                    &[e.ty_u32, safe_idx, in_bounds, id_of(index), z_u32],
                 );
                 let elem_ptr = e.alloc_id();
                 push_inst(
@@ -1268,7 +2320,13 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                     spv::OP_ACCESS_CHAIN,
                     &[ptr_u32, elem_ptr, sv, z_u32, safe_idx],
                 );
-                push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, res_id, elem_ptr]);
+                let raw_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, raw_val, elem_ptr]);
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_SELECT,
+                    &[res_ty, res_id, in_bounds, raw_val, z_u32],
+                );
             }
 
             IrOp::AddI32(a, b) | IrOp::AddU32(a, b) => {
@@ -1305,6 +2363,9 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
             IrOp::BitNot(a) => {
                 push_inst(&mut e.functions, spv::OP_NOT, &[res_ty, res_id, id_of(a)]);
             }
+            IrOp::BitCount(a) => {
+                push_inst(&mut e.functions, spv::OP_BIT_COUNT, &[res_ty, res_id, id_of(a)]);
+            }
             IrOp::Shl(a, b) => {
                 push_inst(
                     &mut e.functions,
@@ -1316,6 +2377,13 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                 push_inst(
                     &mut e.functions,
                     spv::OP_SHIFT_RIGHT_LOGICAL,
+                    &[res_ty, res_id, id_of(a), id_of(b)],
+                );
+            }
+            IrOp::Ashr(a, b) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_SHIFT_RIGHT_ARITHMETIC,
                     &[res_ty, res_id, id_of(a), id_of(b)],
                 );
             }
@@ -1377,7 +2445,85 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                     &[res_ty, res_id, id_of(cond), id_of(on_true), id_of(on_false)],
                 );
             }
+            IrOp::LoadReg { slot } => {
+                let Some(&var_id) = cfg_reg_vars.get(slot as usize) else {
+                    return Err("invalid CFG register slot");
+                };
+                push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, res_id, var_id]);
+            }
         }
+    }
+
+        if is_cfg {
+            let term = ir.blocks[pass_idx].term;
+            let next_id = match term {
+                crate::ir::IrTerminator::Fallthrough(dst)
+                | crate::ir::IrTerminator::Branch(dst) => e.get_const_32(ValueType::U32, dst),
+                crate::ir::IrTerminator::CondBranch {
+                    cond,
+                    target,
+                    fallthrough,
+                } => {
+                    let t_c = e.get_const_32(ValueType::U32, target);
+                    let f_c = e.get_const_32(ValueType::U32, fallthrough);
+                    let sel = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_SELECT,
+                        &[e.ty_u32, sel, spv_ids[cond.0 as usize], t_c, f_c],
+                    );
+                    sel
+                }
+                crate::ir::IrTerminator::Return => c_u32_done.unwrap(),
+            };
+            push_inst(&mut e.functions, spv::OP_STORE, &[cfg_state_var, next_id]);
+            push_inst(&mut e.functions, spv::OP_BRANCH, &[cfg_switch_merge]);
+        }
+    }
+
+    if is_cfg {
+        let done_c = c_u32_done.unwrap();
+        let one_c = c_u32_one.unwrap();
+
+        push_inst(&mut e.functions, spv::OP_LABEL, &[cfg_default_lbl]);
+        push_inst(&mut e.functions, spv::OP_STORE, &[cfg_state_var, done_c]);
+        push_inst(&mut e.functions, spv::OP_BRANCH, &[cfg_switch_merge]);
+
+        push_inst(&mut e.functions, spv::OP_LABEL, &[cfg_switch_merge]);
+        push_inst(&mut e.functions, spv::OP_BRANCH, &[cfg_loop_cont]);
+
+        push_inst(&mut e.functions, spv::OP_LABEL, &[cfg_loop_cont]);
+        let next_step = e.alloc_id();
+        let prev_step = e.alloc_id();
+        push_inst(
+            &mut e.functions,
+            spv::OP_LOAD,
+            &[e.ty_u32, prev_step, cfg_step_var],
+        );
+        push_inst(
+            &mut e.functions,
+            spv::OP_I_ADD,
+            &[e.ty_u32, next_step, prev_step, one_c],
+        );
+        push_inst(&mut e.functions, spv::OP_STORE, &[cfg_step_var, next_step]);
+        let st2 = e.alloc_id();
+        push_inst(&mut e.functions, spv::OP_LOAD, &[e.ty_u32, st2, cfg_state_var]);
+        let is_done = e.alloc_id();
+        push_inst(
+            &mut e.functions,
+            spv::OP_I_EQUAL,
+            &[e.ty_bool, is_done, st2, done_c],
+        );
+        push_inst(
+            &mut e.functions,
+            spv::OP_BRANCH_CONDITIONAL,
+            &[is_done, cfg_loop_merge, cfg_loop_hdr],
+        );
+
+        push_inst(&mut e.functions, spv::OP_LABEL, &[cfg_loop_merge]);
+        push_inst(&mut e.functions, spv::OP_RETURN, &[]);
+        push_inst(&mut e.functions, spv::OP_FUNCTION_END, &[]);
+        return Ok(e.finish());
     }
 
     // 4) Emisión de exports hacia las variables Output.

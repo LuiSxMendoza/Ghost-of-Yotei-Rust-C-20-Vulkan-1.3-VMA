@@ -73,7 +73,16 @@ public:
         std::uint8_t cull_mode = 0,
         std::uint32_t primitive_type = 4,
         std::uint8_t* out_sampled_tex_slots = nullptr,
-        std::int32_t* out_sampled_tex_srt_dwords = nullptr);
+        std::int32_t* out_sampled_tex_srt_dwords = nullptr,
+        bool front_face_cw = false,
+        std::uint32_t blend_control = 0,
+        std::uint8_t color_write_mask = 0xFu,
+        std::int8_t* out_vs_mubuf_srsrc = nullptr,
+        std::int8_t* out_vs_smem_sbase = nullptr,
+        std::int32_t* out_ind_smem_srt_dwords = nullptr,
+        std::int32_t* out_ind_smem_byte_offsets = nullptr,
+        std::uint8_t* out_sampled_tex3d_slots = nullptr,
+        std::int32_t* out_sampled_tex3d_srt_dwords = nullptr);
 
     /// Fase 14/16/17/18: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
     /// SPIR-V 1.6 via FFI inyectando el `LocalSize` real (`threads_x/y/z`) y `COMPUTE_PGM_RSRC2`.
@@ -87,7 +96,14 @@ public:
         std::uint32_t compute_pgm_rsrc2 = 0,
         bool* out_writes_uav = nullptr,
         std::uint8_t* out_sampled_tex_slots = nullptr,
-        std::int32_t* out_sampled_tex_srt_dwords = nullptr);
+        std::int32_t* out_sampled_tex_srt_dwords = nullptr,
+        std::uint8_t* out_uav_image_slots = nullptr,
+        std::int32_t* out_uav_srt_dwords = nullptr,
+        std::uint8_t* out_sampled_tex3d_slots = nullptr,
+        std::int32_t* out_sampled_tex3d_srt_dwords = nullptr,
+        bool* out_writes_uav3d = nullptr,
+        std::uint8_t* out_uav3d_image_slots = nullptr,
+        std::int32_t* out_uav3d_srt_dwords = nullptr);
 
     /// Fase 14: asigna la `VkPipelineCache` persistente principal para la compilacion
     /// bajo demanda de shaders RDNA2 invitados (evita usar handles temporales de workers).
@@ -128,12 +144,16 @@ private:
         std::uint64_t vs_addr = 0;
         std::uint64_t ps_addr = 0;
         bool blend_enable = false;
+        std::uint32_t blend_control = 0;
+        std::uint8_t color_write_mask = 0xFu;
         std::uint8_t cull_mode = 0;
         std::uint8_t topology_key = 0;
+        bool front_face_cw = false;
         bool operator==(const GfxKey& o) const noexcept {
             return vs_addr == o.vs_addr && ps_addr == o.ps_addr &&
-                   blend_enable == o.blend_enable && cull_mode == o.cull_mode &&
-                   topology_key == o.topology_key;
+                   blend_enable == o.blend_enable && blend_control == o.blend_control &&
+                   color_write_mask == o.color_write_mask && cull_mode == o.cull_mode &&
+                   topology_key == o.topology_key && front_face_cw == o.front_face_cw;
         }
     };
     struct GfxKeyHash {
@@ -141,7 +161,10 @@ private:
             std::uint64_t h = k.vs_addr ^ (k.ps_addr * 0x9E3779B97F4A7C15ULL);
             h ^= (static_cast<std::uint64_t>(k.blend_enable ? 1u : 0u) << 1)
                | (static_cast<std::uint64_t>(k.cull_mode) << 3)
-               | (static_cast<std::uint64_t>(k.topology_key) << 6);
+               | (static_cast<std::uint64_t>(k.topology_key) << 6)
+               | (static_cast<std::uint64_t>(k.front_face_cw ? 1u : 0u) << 9)
+               | (static_cast<std::uint64_t>(k.color_write_mask) << 10)
+               ^ (static_cast<std::uint64_t>(k.blend_control) * 0xD6E8FEB86659FD93ULL);
             return static_cast<std::size_t>(h);
         }
     };
@@ -179,15 +202,35 @@ private:
     struct CachedGfxEntry {
         VkPipeline pipeline = VK_NULL_HANDLE;
         std::uint8_t sampled_tex_slots = 0;
-        /// Fase 18: offset exacto de dword SRT por cada slot `sampler2D[0..7]` (`-1` si no aplica).
-        std::array<std::int32_t, 8> sampled_tex_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
+        /// Fase 19 (ABI v17): offset exacto de dword SRT por cada slot `sampler2D[0..15]` (`-1` si no aplica).
+        std::array<std::int32_t, 16> sampled_tex_srt_dwords{
+            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        /// Fase 19 (ABI v14): `srsrc`/`sbase` SGPR reales del Vertex Shader (`-1` si no aplica).
+        std::int8_t vs_mubuf_srsrc = -1;
+        std::int8_t vs_smem_sbase = -1;
+        /// Fase 19 (ABI v16): slots `s_buffer_load*` indirectos de Fragment desde la SRT.
+        std::array<std::int32_t, 8> ind_smem_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
+        std::array<std::int32_t, 8> ind_smem_byte_offsets{0, 0, 0, 0, 0, 0, 0, 0};
+        /// Fase 19 (ABI v18): texturas 3D muestreadas (`Set 0` binding 5, `sampler3D[4]`).
+        std::uint8_t sampled_tex3d_slots = 0;
+        std::array<std::int32_t, 4> sampled_tex3d_srt_dwords{-1, -1, -1, -1};
     };
     struct CachedCsEntry {
         VkPipeline pipeline = VK_NULL_HANDLE;
         bool writes_storage_image = false;
         std::uint8_t sampled_tex_slots = 0;
-        /// Fase 18: offset exacto de dword SRT por cada slot `sampler2D[0..7]` (`-1` si no aplica).
-        std::array<std::int32_t, 8> sampled_tex_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
+        /// Fase 19 (ABI v17): offset exacto de dword SRT por cada slot `sampler2D[0..15]` (`-1` si no aplica).
+        std::array<std::int32_t, 16> sampled_tex_srt_dwords{
+            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        /// Fase 19 (ABI v10): slots UAV y offsets SRT para `image2D[8]` en binding 3.
+        std::uint8_t uav_image_slots = 0;
+        std::array<std::int32_t, 8> uav_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
+        /// Fase 19 (ABI v18): texturas 3D (`binding 5`) y UAVs 3D (`binding 6`).
+        std::uint8_t sampled_tex3d_slots = 0;
+        std::array<std::int32_t, 4> sampled_tex3d_srt_dwords{-1, -1, -1, -1};
+        bool writes_storage_image_3d = false;
+        std::uint8_t uav3d_image_slots = 0;
+        std::array<std::int32_t, 4> uav3d_srt_dwords{-1, -1, -1, -1};
     };
 
     std::unordered_map<GfxKey, CachedGfxEntry, GfxKeyHash> guest_gfx_cache_;

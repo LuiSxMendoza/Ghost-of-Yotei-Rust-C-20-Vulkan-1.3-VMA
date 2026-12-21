@@ -1,16 +1,22 @@
-# SESION_ACTUAL — Punto de partida Fase 19 (base `pre-v0.19`, rumbo a `v0.1`)
+# SESION_ACTUAL — Cierre limpio Fase 19 -> arranque Fase 20 (base `pre-v0.19`)
 
-> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 33`.
+> Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 85` (cierre limpio de Fase 19; `Ciclo: 85` conservado según §1.4).
 
-## Base consolidada (`pre-v0.19`, Fase 18 publicada)
+## Estado al cierre de Fase 19
 
-- **Shader Lifter (`LIFTER_ABI_VERSION=7`):** `MimgOp::Load -> OpImageFetch` (`ivec2`, `Lod=0`), `MimgOp::GetResInfo` (`0x0E`) `-> OpImageQuerySizeLod` (`Capability ImageQuery`), `vaddr_y` con `nsa > 0` y exportación `sampled_tex_srt_dwords: [i32; 8]` en `YoteiLiftStats`/`VkLiftedPipeline`.
-- **Decodificación `T#`, SRT `1024 B` y `DI_PT_RECTLIST`:** `BC1`/`BC3`/`BC4`/`BC5`/`BC7`, swizzle `apply_rdna2_dst_sel`, formatos HDR GFX10.3 (`RGBA16F`, `RG16F`, `R11G11B10F`, `R10G10B10A2`, `R32F`, `R16F`), alineación exacta 1:1 vía `yotei_runtime_peek_srt_tsharp`/`copy_srt_tsharp_rgba8` y expansión `DI_PT_RECTLIST` (`3 -> 6` vértices, `VK_CULL_MODE_NONE`).
-- **Métricas verificadas (`pre-v0.19`):** `848` NIDs / `771` handlers (`fallbacks=0`, `writes_rejected=0`), `80/80` tests Rust con `spirv-val.exe`, 4 puertas Debug en verde (`validation_msgs=0`), Release 120 s con `17.650` frames, `guest_pipes=22/22+cs=95/95`, `uav_writes=55.265`, `chain_hits=65.873`, `CB0` `unique_rgb=985` (+339.7%) y `non_dominant=16.14%` (+59.8%) en los 4 cuadrantes (`mean_rgb=(17.13, 0.00, 1.00)`), `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.631`, `WASAPI drops=0`, `libScePad reads=566`.
-- **Bloqueos resueltos en Fase 18:** `BLK-047` (`OpImageFetch`/`GetResInfo`/NSA), `BLK-048` (`BCn`/HDR/`DST_SEL`/SRT `1024 B`), `BLK-049` (`DI_PT_RECTLIST` + `VGT_PRIMITIVE_TYPE`).
+- **Consolidado (`BLK-050`..`BLK-058` en `BLOQUEOS_SUPERADOS.md`):** `LIFTER_ABI_VERSION=18` (`abi=0x344f16fefe998b89`), `GATHER4_LZ`/`EXP compr` f16x2, detiling PS5 GFX10 no-RB+ (`PS_SWIZZLE_EQUATIONS` 80 entradas + `kFormatLookup` + `LOAD_*_REG`), 7 opcodes VOP3 GFX10.3, multi-UAV `b3[8]` + predicación `EXEC` + cadena GPU `GDS b4 -> DMA_DATA -> vkCmdDispatchIndirect`, `VS` `V#`/`SMEM`, `agcPublicRegDefaultsV11`/viewport Y-flip/blending real, CFG estructurado (`c_u32_max_steps=1024`), `SyncEngine` lock-free, 3D `b5[4]`/`b6[4]` `RGBA16F` + 10 opcodes GFX10.3 + emulación LDS `Workgroup` (16 KiB)/`s_barrier`, `neg_tex_cache`, snapshots inmutables PM4 (`PM4_IN_SMEM=0`, `PM4_IN_VSH=0`) y separación `cb0_clear_rgba`/`preferred_cb0_va`.
+- **Sondas retiradas (`RESIDUAL_HITS=0`):** eliminados `sonda_inspect.rs`, `// [SONDA TEMPORAL P19]`, `g_p19_prof`, `VO_FLIP`, `DRW_B5`, `UAV3D_*`, `CB0_CAP`/`CB0_ALT`, `CHECK_50a94af000`, `IMG3D_DUMP`, `CB2D_DUMP` y `gds_val_u32`. Conservados `YOTEI_TRACE_FRAME=1` y guardado de `phase19_cb0_capture.png`.
+- **Verificación final:** `cargo test --workspace` **`96/96`** (`8`+`50`+`16`+`22`, `spirv-val` `vulkan1.3`); 4 puertas Debug `EXIT_CODE=0` (`validation_msgs=0`, `fallbacks=0`, `writes_rejected=0`); Release 120 s sin sondas **`15.656` frames**, `guest_pipes=24/24+cs=95/95`, `uav_writes=56.250`, `chain_hits=118.378`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.131`, `WASAPI drops=0`, `phase19_cb0_capture.png` real (`min=(0,0,0,255)`, `max=(2,2,2,255)`, `unique_rgb=3`), `EXIT_CODE=0`, cero `DEVICE_LOST`.
+- **Informe:** `docs/phase19_pm4_snapshots_3d_luts_and_green_channel_report.md` · **HLE:** `848` NIDs / `771` handlers.
 
-## Objetivo inmediato (Fase 19 rumbo a `v0.1`)
+## Arranque de Fase 20 (ver `SIGUIENTE_PASO.md`)
 
-1. Recuperar el canal verde (`G=0.00 -> >0`) implementando `MIMG Other(71)` y micro-tiling RDNA2 (`SW_64KB_S_X` / `SW_64KB_R_X`) en `T#`.
-2. Implementar la lectura real de `VGT_PRIMITIVE_TYPE` en PM4 Oberon donde hoy llega `prim=0x0` y validar la geometría de vértices de `VS=0x800040b500` / `0x8000416a00` para renderizar el menú legible.
-3. Validar interacción en vivo con `libScePad` y resolver los superframes residuales `h=2` (`at9_sf_fail=769`) en `LibAtrac9` sin afectar `WASAPI drops=0`.
+1. Diagnosticar cadena de ceros que alimenta `0x5000860000` -> `0x5005160000`/`0x5007190000` (`C#19..#25`, `D#17`/`D#18`/`D#44`, escrituras GDS `0xd18`/`0xd28` de `cs_80003f7b00`/`cs_80003a8a00`; referencia positiva `D#25/53/64` `0x5059b60000`).
+2. Reducir contención `HLE_LOCK` en APR (`rust/hle/src/kernel.rs:1766-1767`: `qvMUCyyaCSI`, `ASoW5WE-UPo`).
+3. Decidir manejo de `h=2` de `LibAtrac9` (`769` superframes residuales) preservando `WASAPI drops=0` y `peak ~0.533`.
+
+## Reglas vigentes
+
+- Solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg`.
+- Logs temporales en `C:\Users\juanl\AppData\Local\Temp\opencode\`. No sostener `Mutex<HleDispatcher>` en shaders/detiling/E/S.
+- Sin `git push` ni tags sin aprobación explícita. `AGENTS.md` tiene cambios previos locales: no modificar.

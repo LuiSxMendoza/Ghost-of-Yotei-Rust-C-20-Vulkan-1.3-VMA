@@ -157,6 +157,9 @@ pub enum SoppOp {
     CBranchScc1,
     CBranchVccz,
     CBranchVccnz,
+    CBranchExecz,
+    CBranchExecnz,
+    Barrier,
     WaitCnt,
     Other(u8),
 }
@@ -167,7 +170,17 @@ pub enum Sop1Op {
     MovB32,
     MovB64,
     NotB32,
+    NotB64,
     WqmB64,
+    AndSaveexecB64,
+    OrSaveexecB64,
+    XorSaveexecB64,
+    Andn2SaveexecB64,
+    AndSaveexecB32,
+    OrSaveexecB32,
+    XorSaveexecB32,
+    Andn2SaveexecB32,
+    Orn2SaveexecB64,
     Other(u8),
 }
 
@@ -178,13 +191,44 @@ pub enum Sop2Op {
     SubU32,
     AddI32,
     SubI32,
+    SubbU32,
+    MinI32,
+    MinU32,
+    MaxI32,
+    MaxU32,
     AndB32,
+    AndB64,
     OrB32,
+    OrB64,
     XorB32,
+    XorB64,
+    Andn2B32,
+    Andn2B64,
+    Orn2B32,
+    Orn2B64,
+    NandB32,
+    NandB64,
+    NorB32,
+    NorB64,
+    XnorB32,
+    XnorB64,
     LshlB32,
     LshrB32,
+    AshrI32,
+    BfmB32,
     MulI32,
+    BfeU32,
+    BfeI32,
+    AbsdiffI32,
+    Lshl1AddU32,
+    Lshl2AddU32,
+    Lshl3AddU32,
+    Lshl4AddU32,
+    PackLlB32B16,
+    PackLhB32B16,
+    PackHhB32B16,
     CselectB32,
+    CselectB64,
     Other(u8),
 }
 
@@ -213,6 +257,8 @@ pub enum SopcOp {
     CmpGeU32,
     CmpLtU32,
     CmpLeU32,
+    Bitcmp1B32,
+    CmpLgU64,
     Other(u8),
 }
 
@@ -221,13 +267,22 @@ pub enum SopcOp {
 pub enum Vop1Op {
     Nop,
     MovB32,
+    ReadfirstlaneB32,
+    MovrelsB32,
     CvtF32I32,
     CvtF32U32,
     CvtU32F32,
     CvtI32F32,
+    CvtF32F16,
+    CvtFlrI32F32,
+    FractF32,
+    TruncF32,
+    CeilF32,
+    FloorF32,
     ExpF32,
     LogF32,
     RcpF32,
+    RsqF32,
     SqrtF32,
     SinF32,
     CosF32,
@@ -242,15 +297,24 @@ pub enum Vop2Op {
     SubF32,
     SubrevF32,
     MulF32,
+    MulU32U24,
     MinF32,
     MaxF32,
+    MinI32,
+    MaxI32,
+    MinU32,
+    MaxU32,
     LshrrevB32,
+    AshrrevI32,
     LshlrevB32,
     AndB32,
     OrB32,
     XorB32,
+    MacF32,
     AddNcU32,
     SubNcU32,
+    SubrevNcU32,
+    AddCoCiU32,
     FmacF32,
     /// `v_fmamk_f32 vdst, src0, K, vsrc1` (op 33 en GFX10.3): `vdst = src0 * K + vsrc1`.
     FmamkF32,
@@ -261,15 +325,26 @@ pub enum Vop2Op {
     Other(u8),
 }
 
-/// Comparaciones vectoriales VOPC (escriben la mascara de resultado en VCC).
+/// Comparaciones vectoriales VOPC (escriben la mascara de resultado en VCC o SDST/EXEC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VopcOp {
+    CmpFF32,
     CmpLtF32,
     CmpEqF32,
     CmpLeF32,
     CmpGtF32,
     CmpNeqF32,
     CmpGeF32,
+    CmpOF32,
+    CmpUF32,
+    CmpNgeF32,
+    CmpNlgF32,
+    CmpNgtF32,
+    CmpNleF32,
+    CmpNeqUnordF32,
+    CmpNltF32,
+    CmpTF32,
+    CmpClassF32,
     CmpLtI32,
     CmpEqI32,
     CmpLeI32,
@@ -296,15 +371,34 @@ pub enum Vop3Op {
     MaxF32,
     Min3F32,
     Max3F32,
+    Med3F32,
+    Med3I32,
+    Med3U32,
+    CmpGtU64,
+    AddCoU32,
+    AddCoCiU32,
+    MacF32,
     CndmaskB32,
     MovB32,
     CvtPkrtzF16F32,
-    MadU32,
+    MadU32U24,
+    BfeU32,
+    BfeI32,
+    BfiB32,
+    MulLoU32,
+    XadU32,
     LshlAddU32,
     AddLshlU32,
+    ReadlaneB32,
+    BcntU32B32,
+    MbcntLoU32B32,
+    MbcntHiU32B32,
+    Add3U32,
     LshlOrB32,
     AndOrB32,
     Or3B32,
+    Xor3B32,
+    Permlanex16B32,
     Other(u16),
 }
 
@@ -328,6 +422,9 @@ pub enum MimgOp {
     GetResInfo,
     Sample,
     SampleLz,
+    /// Fase 19: `image_gather4_lz` (0x47) y su variante con offset `image_gather4_lz_o` (0x57):
+    /// recolecta 4 texels alrededor de `(u, v)` con LOD 0 (`OpImageGather`).
+    Gather4Lz,
     /// Variantes de muestreo GFX10.3 (`image_sample_b/c/d/l/o/lz_o`, opcodes 33..=63).
     SampleExt(u8),
     Other(u8),
@@ -408,28 +505,43 @@ pub enum DecodedKind {
         op: Vop1Op,
         vdst: Vgpr,
         src0: SrcOperand,
+        neg: bool,
+        abs: bool,
+        clamp: bool,
     },
     Vop2 {
         op: Vop2Op,
         vdst: Vgpr,
         src0: SrcOperand,
-        vsrc1: Vgpr,
+        src1: SrcOperand,
+        neg: u8,
+        abs: u8,
+        clamp: bool,
         /// Literal inline de 32 bits usado por `v_fmamk_f32` (op 33) y `v_fmaak_f32` (op 34).
         literal: Option<u32>,
+        /// SDWA `src1_sel == WORD_0 (4)` con `src1_sext == 1` (usado p. ej. por `v_add_co_ci_u32_sdwa`).
+        sdwa_src1_word0_sext: bool,
     },
     Vopc {
         op: VopcOp,
         src0: SrcOperand,
-        vsrc1: Vgpr,
+        src1: SrcOperand,
+        neg: u8,
+        abs: u8,
+        sdst: Option<Sgpr>,
+        exec_write: bool,
     },
     Vop3 {
         op: Vop3Op,
         vdst: Vgpr,
+        /// Destino escalar de carry en instrucciones VOP3b (`v_add_co_u32`, `v_add_co_ci_u32_e64`).
+        sdst: Sgpr,
         src0: SrcOperand,
         src1: SrcOperand,
         src2: SrcOperand,
         neg: u8,
         abs: u8,
+        clamp: bool,
     },
     Smem {
         op: SmemOp,
@@ -457,12 +569,17 @@ pub enum DecodedKind {
     /// Acceso a textura `T#`/`S#` (`image_sample*`, `image_load`, `image_store`, `image_get_resinfo`).
     Mimg {
         op: MimgOp,
+        /// Dimensión RDNA2/GFX10.3 (`(w0 >> 3) & 7`): 0=1D, 1=2D, 2=3D (`SQ_RSRC_IMG_3D`).
+        dim: u8,
         dmask: u8,
         vdata: Vgpr,
         vaddr: Vgpr,
         /// Fase 18: segundo registro de coordenada (Y/V). En modo NSA (`nsa > 0`) proviene del
         /// byte 0 del tercer dword; en modo contiguo (`nsa == 0`) equivale a `vaddr + 1`.
         vaddr_y: Vgpr,
+        /// Fase 19 (ABI v18): tercer registro de coordenada (Z/W) para `SQ_RSRC_IMG_3D` (`dim=2`).
+        /// En modo NSA (`nsa > 0`) proviene del byte 1 de `w2`; en modo contiguo equivale a `vaddr + 2`.
+        vaddr_z: Vgpr,
         srsrc: Sgpr,
         ssamp: Sgpr,
     },
@@ -484,6 +601,7 @@ pub enum DecodedKind {
     /// Acceso a memoria local compartida LDS/GDS (`DS`, 64 bits en GFX10.3, `0b110110`).
     Ds {
         raw_op: u8,
+        gds: bool,
         vdst: Vgpr,
         addr: Vgpr,
         data0: Vgpr,
@@ -612,7 +730,12 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 5 => SoppOp::CBranchScc1,
                 6 => SoppOp::CBranchVccz,
                 7 => SoppOp::CBranchVccnz,
+                8 => SoppOp::CBranchExecz,
+                9 => SoppOp::CBranchExecnz,
+                10 => SoppOp::Barrier,
                 12 => SoppOp::WaitCnt,
+                // GFX10.3 `s_inst_prefetch` (0x20): hint no-op.
+                32 => SoppOp::Nop,
                 other => SoppOp::Other(other),
             };
             return DecodedInst {
@@ -645,6 +768,8 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 9 => SopcOp::CmpGeU32,
                 10 => SopcOp::CmpLtU32,
                 11 => SopcOp::CmpLeU32,
+                13 => SopcOp::Bitcmp1B32,
+                19 => SopcOp::CmpLgU64,
                 other => SopcOp::Other(other),
             };
             return DecodedInst {
@@ -672,7 +797,18 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 3 => Sop1Op::MovB32,
                 4 => Sop1Op::MovB64,
                 7 => Sop1Op::NotB32,
+                8 => Sop1Op::NotB64,
                 10 => Sop1Op::WqmB64,
+                // Opcodes GFX10.3 verificados en vivo sobre binarios PS5 (p. ej. 0x24 en cs_800036ed00).
+                36 => Sop1Op::AndSaveexecB64,
+                37 => Sop1Op::OrSaveexecB64,
+                38 => Sop1Op::XorSaveexecB64,
+                39 => Sop1Op::Andn2SaveexecB64,
+                40 => Sop1Op::Orn2SaveexecB64,
+                60 => Sop1Op::AndSaveexecB32,
+                61 => Sop1Op::OrSaveexecB32,
+                62 => Sop1Op::XorSaveexecB32,
+                63 => Sop1Op::Andn2SaveexecB32,
                 other => Sop1Op::Other(other),
             };
             return DecodedInst {
@@ -721,18 +857,50 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
         if has_lit && lit.is_none() {
             return truncated_inst(InstFamily::Sop2, offset, bytes.len() - offset, w0, None);
         }
+        // Opcodes verificados contra LLVM AMDGPU `SOP2_Real_*gfx10*` (SOPInstructions.td).
         let op = match raw_op {
-            0 => Sop2Op::AddU32,
-            1 => Sop2Op::SubU32,
-            2 => Sop2Op::AddI32,
-            3 => Sop2Op::SubI32,
-            10 => Sop2Op::CselectB32,
-            14 => Sop2Op::AndB32,
-            16 => Sop2Op::OrB32,
-            18 => Sop2Op::XorB32,
-            26 => Sop2Op::LshlB32,
-            28 => Sop2Op::LshrB32,
-            36 => Sop2Op::MulI32,
+            0x00 => Sop2Op::AddU32,
+            0x01 => Sop2Op::SubU32,
+            0x02 => Sop2Op::AddI32,
+            0x03 => Sop2Op::SubI32,
+            0x05 => Sop2Op::SubbU32,
+            0x06 => Sop2Op::MinI32,
+            0x07 => Sop2Op::MinU32,
+            0x08 => Sop2Op::MaxI32,
+            0x09 => Sop2Op::MaxU32,
+            0x0A => Sop2Op::CselectB32,
+            0x0B => Sop2Op::CselectB64,
+            0x0E => Sop2Op::AndB32,
+            0x0F => Sop2Op::AndB64,
+            0x10 => Sop2Op::OrB32,
+            0x11 => Sop2Op::OrB64,
+            0x12 => Sop2Op::XorB32,
+            0x13 => Sop2Op::XorB64,
+            0x14 => Sop2Op::Andn2B32,
+            0x15 => Sop2Op::Andn2B64,
+            0x16 => Sop2Op::Orn2B32,
+            0x17 => Sop2Op::Orn2B64,
+            0x18 => Sop2Op::NandB32,
+            0x19 => Sop2Op::NandB64,
+            0x1A => Sop2Op::NorB32,
+            0x1B => Sop2Op::NorB64,
+            0x1C => Sop2Op::XnorB32,
+            0x1D => Sop2Op::XnorB64,
+            0x1E => Sop2Op::LshlB32,
+            0x20 => Sop2Op::LshrB32,
+            0x22 => Sop2Op::AshrI32,
+            0x24 => Sop2Op::BfmB32,
+            0x26 => Sop2Op::MulI32,
+            0x27 => Sop2Op::BfeU32,
+            0x28 => Sop2Op::BfeI32,
+            0x2C => Sop2Op::AbsdiffI32,
+            0x2E => Sop2Op::Lshl1AddU32,
+            0x2F => Sop2Op::Lshl2AddU32,
+            0x30 => Sop2Op::Lshl3AddU32,
+            0x31 => Sop2Op::Lshl4AddU32,
+            0x32 => Sop2Op::PackLlB32B16,
+            0x33 => Sop2Op::PackLhB32B16,
+            0x34 => Sop2Op::PackHhB32B16,
             other => Sop2Op::Other(other),
         };
         return DecodedInst {
@@ -748,6 +916,13 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
     }
 
     // 2) Familias vectoriales de 32 bits: VOP1, VOPC, VOP2 (bit 31 == 0).
+    let parse_sdwa_src = |code: u8, is_scalar: bool| -> SrcOperand {
+        if is_scalar {
+            SrcOperand::from_code(code as u16, None)
+        } else {
+            SrcOperand::Vgpr(code)
+        }
+    };
     if (w0 >> 31) == 0 {
         let top7 = w0 >> 25;
         if top7 == 0b0111_111 {
@@ -761,26 +936,44 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
             if has_extra && lit.is_none() {
                 return truncated_inst(InstFamily::Vop1, offset, bytes.len() - offset, w0, None);
             }
-            // Si es SDWA (src0 == 249), el verdadero operando fuente esta en bits[7:0] del dword extra.
-            let resolved_src0 = if src0_code == 249 {
-                let sdwa_src = (lit.unwrap_or(0) & 0xFF) as u16;
-                SrcOperand::Vgpr(sdwa_src as u8)
+            // Si es SDWA (src0 == 249), w1 codifica src0 (bits[7:0]), clmp (bit 13), neg (20), abs (21), s0 (23).
+            let (resolved_src0, neg, abs, clamp) = if src0_code == 249 {
+                let w1 = lit.unwrap_or(0);
+                let sdwa_src = (w1 & 0xFF) as u8;
+                let s0 = ((w1 >> 23) & 1) != 0;
+                let neg = ((w1 >> 20) & 1) != 0;
+                let abs = ((w1 >> 21) & 1) != 0;
+                let clamp = ((w1 >> 13) & 1) != 0;
+                (parse_sdwa_src(sdwa_src, s0), neg, abs, clamp)
+            } else if src0_code == 250 {
+                // DPP: el verdadero src0 esta en bits[7:0] del dword extra.
+                let w1 = lit.unwrap_or(0);
+                (SrcOperand::Vgpr((w1 & 0xFF) as u8), false, false, false)
             } else {
-                SrcOperand::from_code(src0_code, lit)
+                (SrcOperand::from_code(src0_code, lit), false, false, false)
             };
             let op = match raw_op {
                 0 => Vop1Op::Nop,
                 1 => Vop1Op::MovB32,
+                2 => Vop1Op::ReadfirstlaneB32,
                 5 => Vop1Op::CvtF32I32,
                 6 => Vop1Op::CvtF32U32,
                 7 => Vop1Op::CvtU32F32,
                 8 => Vop1Op::CvtI32F32,
+                11 => Vop1Op::CvtF32F16,
+                13 => Vop1Op::CvtFlrI32F32,
+                32 => Vop1Op::FractF32,
+                33 => Vop1Op::TruncF32,
+                34 => Vop1Op::CeilF32,
+                36 => Vop1Op::FloorF32,
                 37 => Vop1Op::ExpF32,
                 39 => Vop1Op::LogF32,
                 42 => Vop1Op::RcpF32,
+                46 => Vop1Op::RsqF32,
                 51 => Vop1Op::SqrtF32,
                 53 => Vop1Op::SinF32,
                 54 => Vop1Op::CosF32,
+                67 => Vop1Op::MovrelsB32,
                 other => Vop1Op::Other(other),
             };
             return DecodedInst {
@@ -790,12 +983,15 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                     op,
                     vdst,
                     src0: resolved_src0,
+                    neg,
+                    abs,
+                    clamp,
                 },
             };
         }
 
         if top7 == 0b0111_110 {
-            // VOPC: bits[31:25] == 0b0111110 (0x7C00_0000); escribe resultado en VCC.
+            // VOPC: bits[31:25] == 0b0111110 (0x7C00_0000); escribe resultado en VCC, SDST (SDWA sd=1) o EXEC (V_CMPX).
             let raw_op = ((w0 >> 17) & 0xFF) as u8;
             let vsrc1 = ((w0 >> 9) & 0xFF) as u8;
             let src0_code = (w0 & 0x1FF) as u16;
@@ -804,32 +1000,97 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
             if has_extra && lit.is_none() {
                 return truncated_inst(InstFamily::Vopc, offset, bytes.len() - offset, w0, None);
             }
-            let resolved_src0 = if src0_code == 249 {
-                let sdwa_src = (lit.unwrap_or(0) & 0xFF) as u16;
-                SrcOperand::from_code(sdwa_src, None)
+            let (resolved_src0, resolved_src1, neg, abs, sdst) = if src0_code == 249 {
+                let w1 = lit.unwrap_or(0);
+                let sdwa_src0 = (w1 & 0xFF) as u8;
+                let s0 = ((w1 >> 23) & 1) != 0;
+                let s1 = ((w1 >> 31) & 1) != 0;
+                let neg0 = ((w1 >> 20) & 1) as u8;
+                let abs0 = ((w1 >> 21) & 1) as u8;
+                let neg1 = ((w1 >> 28) & 1) as u8;
+                let abs1 = ((w1 >> 29) & 1) as u8;
+                let sd = ((w1 >> 15) & 1) != 0;
+                let sdst = if sd {
+                    Some(((w1 >> 8) & 0x7F) as Sgpr)
+                } else {
+                    None
+                };
+                (
+                    parse_sdwa_src(sdwa_src0, s0),
+                    parse_sdwa_src(vsrc1, s1),
+                    neg0 | (neg1 << 1),
+                    abs0 | (abs1 << 1),
+                    sdst,
+                )
+            } else if src0_code == 250 {
+                let w1 = lit.unwrap_or(0);
+                (
+                    SrcOperand::Vgpr((w1 & 0xFF) as u8),
+                    SrcOperand::Vgpr(vsrc1),
+                    0,
+                    0,
+                    None,
+                )
             } else {
-                SrcOperand::from_code(src0_code, lit)
+                (
+                    SrcOperand::from_code(src0_code, lit),
+                    SrcOperand::Vgpr(vsrc1),
+                    0,
+                    0,
+                    None,
+                )
             };
-            let op = match raw_op {
-                0x01 => VopcOp::CmpLtF32,
-                0x02 => VopcOp::CmpEqF32,
-                0x03 => VopcOp::CmpLeF32,
-                0x04 => VopcOp::CmpGtF32,
-                0x05 => VopcOp::CmpNeqF32,
-                0x06 => VopcOp::CmpGeF32,
-                0x81 => VopcOp::CmpLtI32,
-                0x82 => VopcOp::CmpEqI32,
-                0x83 => VopcOp::CmpLeI32,
-                0x84 => VopcOp::CmpGtI32,
-                0x85 => VopcOp::CmpNeI32,
-                0x86 => VopcOp::CmpGeI32,
-                0xC1 => VopcOp::CmpLtU32,
-                0xC2 => VopcOp::CmpEqU32,
-                0xC3 => VopcOp::CmpLeU32,
-                0xC4 => VopcOp::CmpGtU32,
-                0xC5 => VopcOp::CmpNeU32,
-                0xC6 => VopcOp::CmpGeU32,
-                other => VopcOp::Other(other),
+            let decode_f32_cmp = |sub: u8| -> VopcOp {
+                match sub {
+                    0x00 => VopcOp::CmpFF32,
+                    0x01 => VopcOp::CmpLtF32,
+                    0x02 => VopcOp::CmpEqF32,
+                    0x03 => VopcOp::CmpLeF32,
+                    0x04 => VopcOp::CmpGtF32,
+                    0x05 => VopcOp::CmpNeqF32,
+                    0x06 => VopcOp::CmpGeF32,
+                    0x07 => VopcOp::CmpOF32,
+                    0x08 => VopcOp::CmpUF32,
+                    0x09 => VopcOp::CmpNgeF32,
+                    0x0A => VopcOp::CmpNlgF32,
+                    0x0B => VopcOp::CmpNgtF32,
+                    0x0C => VopcOp::CmpNleF32,
+                    0x0D => VopcOp::CmpNeqUnordF32,
+                    0x0E => VopcOp::CmpNltF32,
+                    0x0F => VopcOp::CmpTF32,
+                    other => VopcOp::Other(other),
+                }
+            };
+            let (op, exec_write) = match raw_op {
+                0x00..=0x0F => (decode_f32_cmp(raw_op), false),
+                0x10..=0x1F => (decode_f32_cmp(raw_op & 0x0F), true),
+                0x81 => (VopcOp::CmpLtI32, false),
+                0x82 => (VopcOp::CmpEqI32, false),
+                0x83 => (VopcOp::CmpLeI32, false),
+                0x84 => (VopcOp::CmpGtI32, false),
+                0x85 => (VopcOp::CmpNeI32, false),
+                0x86 => (VopcOp::CmpGeI32, false),
+                0x88 => (VopcOp::CmpClassF32, false),
+                0x91 => (VopcOp::CmpLtI32, true),
+                0x92 => (VopcOp::CmpEqI32, true),
+                0x93 => (VopcOp::CmpLeI32, true),
+                0x94 => (VopcOp::CmpGtI32, true),
+                0x95 => (VopcOp::CmpNeI32, true),
+                0x96 => (VopcOp::CmpGeI32, true),
+                0x98 => (VopcOp::CmpClassF32, true),
+                0xC1 => (VopcOp::CmpLtU32, false),
+                0xC2 => (VopcOp::CmpEqU32, false),
+                0xC3 => (VopcOp::CmpLeU32, false),
+                0xC4 => (VopcOp::CmpGtU32, false),
+                0xC5 => (VopcOp::CmpNeU32, false),
+                0xC6 => (VopcOp::CmpGeU32, false),
+                0xD1 => (VopcOp::CmpLtU32, true),
+                0xD2 => (VopcOp::CmpEqU32, true),
+                0xD3 => (VopcOp::CmpLeU32, true),
+                0xD4 => (VopcOp::CmpGtU32, true),
+                0xD5 => (VopcOp::CmpNeU32, true),
+                0xD6 => (VopcOp::CmpGeU32, true),
+                other => (VopcOp::Other(other), false),
             };
             return DecodedInst {
                 offset,
@@ -837,7 +1098,11 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 kind: DecodedKind::Vopc {
                     op,
                     src0: resolved_src0,
-                    vsrc1,
+                    src1: resolved_src1,
+                    neg,
+                    abs,
+                    sdst,
+                    exec_write,
                 },
             };
         }
@@ -857,11 +1122,45 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
         if has_lit && lit.is_none() {
             return truncated_inst(InstFamily::Vop2, offset, bytes.len() - offset, w0, None);
         }
-        let resolved_src0 = if src0_code == 249 {
-            let sdwa_src = (lit.unwrap_or(0) & 0xFF) as u16;
-            SrcOperand::Vgpr(sdwa_src as u8)
+        let (resolved_src0, resolved_src1, neg, abs, clamp, sdwa_src1_word0_sext) = if src0_code == 249 {
+            let w1 = lit.unwrap_or(0);
+            let sdwa_src0 = (w1 & 0xFF) as u8;
+            let s0 = ((w1 >> 23) & 1) != 0;
+            let s1 = ((w1 >> 31) & 1) != 0;
+            let neg0 = ((w1 >> 20) & 1) as u8;
+            let abs0 = ((w1 >> 21) & 1) as u8;
+            let neg1 = ((w1 >> 28) & 1) as u8;
+            let abs1 = ((w1 >> 29) & 1) as u8;
+            let clamp = ((w1 >> 13) & 1) != 0;
+            let src1_sel = (w1 >> 24) & 0x7;
+            let src1_sext = ((w1 >> 27) & 1) != 0;
+            (
+                parse_sdwa_src(sdwa_src0, s0),
+                parse_sdwa_src(vsrc1, s1),
+                neg0 | (neg1 << 1),
+                abs0 | (abs1 << 1),
+                clamp,
+                src1_sel == 4 && src1_sext,
+            )
+        } else if src0_code == 250 {
+            let w1 = lit.unwrap_or(0);
+            (
+                SrcOperand::Vgpr((w1 & 0xFF) as u8),
+                SrcOperand::Vgpr(vsrc1),
+                0,
+                0,
+                false,
+                false,
+            )
         } else {
-            SrcOperand::from_code(src0_code, lit)
+            (
+                SrcOperand::from_code(src0_code, lit),
+                SrcOperand::Vgpr(vsrc1),
+                0,
+                0,
+                false,
+                false,
+            )
         };
         let op = match raw_op {
             1 => Vop2Op::CndmaskB32,
@@ -869,17 +1168,26 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
             4 => Vop2Op::SubF32,
             5 => Vop2Op::SubrevF32,
             8 => Vop2Op::MulF32,
+            11 => Vop2Op::MulU32U24,
             15 => Vop2Op::MinF32,
             16 => Vop2Op::MaxF32,
+            17 => Vop2Op::MinI32,
+            18 => Vop2Op::MaxI32,
+            19 => Vop2Op::MinU32,
+            20 => Vop2Op::MaxU32,
             22 => Vop2Op::LshrrevB32,
+            24 => Vop2Op::AshrrevI32,
             26 => Vop2Op::LshlrevB32,
             27 => Vop2Op::AndB32,
             28 => Vop2Op::OrB32,
             29 => Vop2Op::XorB32,
+            31 => Vop2Op::MacF32,
             32 | 44 => Vop2Op::FmamkF32,
             33 | 34 | 45 => Vop2Op::FmaakF32,
             37 => Vop2Op::AddNcU32,
             38 => Vop2Op::SubNcU32,
+            39 => Vop2Op::SubrevNcU32,
+            40 => Vop2Op::AddCoCiU32,
             43 => Vop2Op::FmacF32,
             47 => Vop2Op::CvtPkrtzF16F32,
             other => Vop2Op::Other(other),
@@ -891,8 +1199,12 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 op,
                 vdst,
                 src0: resolved_src0,
-                vsrc1,
+                src1: resolved_src1,
+                neg,
+                abs,
+                clamp,
                 literal: lit,
+                sdwa_src1_word0_sext,
             },
         };
     }
@@ -995,7 +1307,9 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
         // VOP3 (64 bits en GFX10.3, top6 = 0b110101 -> 0xD4000000).
         0b1101_01 => {
             let raw_op = ((w0 >> 16) & 0x3FF) as u16;
+            let clamp = ((w0 >> 15) & 1) != 0;
             let abs = ((w0 >> 8) & 0x7) as u8;
+            let sdst = ((w0 >> 8) & 0x7F) as u8;
             let vdst = (w0 & 0xFF) as u8;
 
             let neg = ((w1 >> 29) & 0x7) as u8;
@@ -1024,6 +1338,7 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
             };
 
             let op = match raw_op {
+                0x0E4 => Vop3Op::CmpGtU64,
                 0x141 | 0x14B => Vop3Op::FmaF32,
                 // Promocion VOP2 -> VOP3 en GFX10 (0x100 + op VOP2).
                 0x101 => Vop3Op::CndmaskB32,
@@ -1032,18 +1347,36 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 0x108 => Vop3Op::MulF32,
                 0x10F => Vop3Op::MinF32,
                 0x110 => Vop3Op::MaxF32,
+                0x11F => Vop3Op::MacF32,
+                0x128 => Vop3Op::AddCoCiU32,
                 0x12F => Vop3Op::CvtPkrtzF16F32,
-                0x148 | 0x169 => Vop3Op::MadU32,
+                0x143 => Vop3Op::MadU32U24,
+                0x148 => Vop3Op::BfeU32,
+                0x149 => Vop3Op::BfeI32,
+                0x14A => Vop3Op::BfiB32,
                 0x151 => Vop3Op::Min3F32,
                 0x154 => Vop3Op::Max3F32,
+                0x157 => Vop3Op::Med3F32,
+                0x158 => Vop3Op::Med3I32,
+                0x159 => Vop3Op::Med3U32,
+                0x169 => Vop3Op::MulLoU32,
+                0x178 => Vop3Op::Xor3B32,
                 // Promocion VOP1 -> VOP3 en GFX10 (0x181 = v_mov_b32).
                 0x181 => Vop3Op::MovB32,
-                // Operaciones enteras 3-operandos GFX10.3 usadas en Compute/UI.
-                0x345 => Vop3Op::LshlAddU32,
-                0x346 => Vop3Op::AddLshlU32,
-                0x347 => Vop3Op::LshlOrB32,
+                // Operaciones enteras 3-operandos GFX10.3 (verificadas contra LLVM AMDGPU Real_gfx10).
+                0x30F => Vop3Op::AddCoU32,
+                0x345 => Vop3Op::XadU32,
+                0x346 => Vop3Op::LshlAddU32,
+                0x347 => Vop3Op::AddLshlU32,
+                0x360 => Vop3Op::ReadlaneB32,
+                0x364 => Vop3Op::BcntU32B32,
+                0x365 => Vop3Op::MbcntLoU32B32,
+                0x366 => Vop3Op::MbcntHiU32B32,
+                0x36D => Vop3Op::Add3U32,
+                0x36F => Vop3Op::LshlOrB32,
                 0x371 => Vop3Op::AndOrB32,
                 0x372 => Vop3Op::Or3B32,
+                0x378 => Vop3Op::Permlanex16B32,
                 other => Vop3Op::Other(other),
             };
             DecodedInst {
@@ -1052,11 +1385,13 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 kind: DecodedKind::Vop3 {
                     op,
                     vdst,
+                    sdst,
                     src0: SrcOperand::from_code(src0_code, lit),
                     src1: SrcOperand::from_code(src1_code, lit),
                     src2: SrcOperand::from_code(src2_code, lit),
                     neg,
                     abs,
+                    clamp,
                 },
             }
         }
@@ -1064,17 +1399,18 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
         // MIMG (64 bits + nsa*4 en GFX10.3, top6 = 0b111100 -> 0xF0000000).
         0b1111_00 => {
             let raw_op = ((w0 >> 18) & 0xFF) as u8;
+            let dim = ((w0 >> 3) & 0x07) as u8;
             let dmask = ((w0 >> 8) & 0x0F) as u8;
             let nsa = ((w0 >> 1) & 0x03) as usize;
             let vaddr = (w1 & 0xFF) as u8;
-            // Fase 18: en GFX10.3, cuando `nsa > 0` (Non-Sequential Address), el segundo VGPR
-            // de dirección (coordenada Y/V) está codificado en los bits [7:0] del dword `offset+8`.
-            let vaddr_y = if nsa > 0 {
+            // Fase 18/19: en GFX10.3, cuando `nsa > 0` (Non-Sequential Address), los VGPRs
+            // Y/V y Z/W están en los bytes [7:0] y [15:8] de `w2` (`offset+8`).
+            let (vaddr_y, vaddr_z) = if nsa > 0 {
                 read_u32_le(bytes, offset + 8)
-                    .map(|w2| (w2 & 0xFF) as u8)
-                    .unwrap_or_else(|| vaddr.saturating_add(1))
+                    .map(|w2| ((w2 & 0xFF) as u8, ((w2 >> 8) & 0xFF) as u8))
+                    .unwrap_or_else(|| (vaddr.saturating_add(1), vaddr.saturating_add(2)))
             } else {
-                vaddr.saturating_add(1)
+                (vaddr.saturating_add(1), vaddr.saturating_add(2))
             };
             let vdata = ((w1 >> 8) & 0xFF) as u8;
             let srsrc = (((w1 >> 16) & 0x1F) as u8).saturating_mul(4);
@@ -1086,6 +1422,9 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 14 => MimgOp::GetResInfo,
                 32 => MimgOp::Sample,
                 39 => MimgOp::SampleLz,
+                // Fase 19: `0x47` = IMAGE_GATHER4_LZ y `0x57` = IMAGE_GATHER4_LZ_O (mismo
+                // muestreo LOD 0 con 4 texels; el offset de `_O` se modela en logica).
+                0x47 | 0x57 => MimgOp::Gather4Lz,
                 33..=63 => MimgOp::SampleExt(raw_op),
                 other => MimgOp::Other(other),
             };
@@ -1095,10 +1434,12 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 byte_len: total_len.max(8),
                 kind: DecodedKind::Mimg {
                     op,
+                    dim,
                     dmask,
                     vdata,
                     vaddr,
                     vaddr_y,
+                    vaddr_z,
                     srsrc,
                     ssamp,
                 },
@@ -1173,9 +1514,10 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
             }
         }
 
-        // DS / LDS (64 bits en GFX10.3, top6 = 0b110110 -> 0xD8000000).
+        // DS / LDS / GDS (64 bits en GFX10.3, top6 = 0b110110 -> 0xD8000000, bit 17 = GDS).
         0b1101_10 => {
             let raw_op = ((w0 >> 18) & 0xFF) as u8;
+            let gds = ((w0 >> 17) & 1) != 0;
             let off = (w0 & 0xFFFF) as u16;
             let addr = (w1 & 0xFF) as u8;
             let data0 = ((w1 >> 8) & 0xFF) as u8;
@@ -1185,6 +1527,7 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 byte_len: 8,
                 kind: DecodedKind::Ds {
                     raw_op,
+                    gds,
                     vdst,
                     addr,
                     data0,

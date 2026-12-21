@@ -16,6 +16,7 @@
 #endif
 #include <windows.h>
 
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -1439,7 +1440,7 @@ bool run_boot_probe(YoteiRuntime* runtime,
             }
             Sleep(15);
         }
-        WaitForSingleObject(guest_main_handle, 3000);
+        (void)WaitForSingleObject(guest_main_handle, 3000);
         CloseHandle(guest_main_handle);
         entry_ret = launch.ret_val;
         entry_returned = launch.returned.load(std::memory_order_acquire);

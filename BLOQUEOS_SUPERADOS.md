@@ -57,6 +57,15 @@
 | [BLK-047](#blk-047) | 2026-12-20 | `shader-lifter` (`ABI v7`, `MIMG` `Load`/`GetResInfo`/NSA) | `MimgOp::Load` emitido como muestreo normalizado, `0x0E` confundido con `Store` y `vaddr_y` NSA omitido | (Fase 18) |
 | [BLK-048](#blk-048) | 2026-12-20 | PM4 `T#` (`pm4.rs`) + FFI (`rust/ffi/src/lib.rs`) + `main.cpp` | Texturas `BCn`/HDR sin decodificar, swizzle `DST_SEL` ignorado y desalineación de slots SRT > 256 B | (Fase 18) |
 | [BLK-049](#blk-049) | 2026-12-20 | PM4 `VGT_PRIMITIVE_TYPE` + Vulkan 1.3 (`vk_swapchain`/`vk_lifted_pipeline`) | Topología `DI_PT_RECTLIST` (`0x11`) dibujada como triángulo único de 3 vértices y falta de `<array>` en cabecera | (Fase 18) |
+| [BLK-050](#blk-050) | 2026-12-20 | `shader-lifter` (`ABI v8`, `MIMG 0x47` + `EXP compr` f16x2) | `GATHER4_LZ` sin soporte y `EXP compr` leyendo F32 escalar sin `en_mask`, perdiendo el canal verde `G` en `CB0` | (Fase 19) |
+| [BLK-051](#blk-051) | 2026-12-20 | PM4 `T#`/detiling PS5 (`pm4.rs`) + opcodes Oberon `LOAD_*_REG` | Detiling PS5 GFX10 no-RB+ ausente, formatos `T#` desalineados de `kFormatLookup` y `LOAD_*_REG` (`0x5E..0x61`) ignorados en Oberon | (Fase 19) |
+| [BLK-052](#blk-052) | 2026-12-21 | `shader-lifter` (`ABI v9`, tabla VOP3 GFX10.3) | 7 opcodes VOP3 GFX10.3 permutados (`0x346` como `AddLshlU32` en vez de `LshlAddU32`) generando patrón rojo diádico en CS | (Fase 19) |
+| [BLK-053](#blk-053) | 2026-12-21 | `shader-lifter` (`ABI v10..v14`) + PM4/AGC + `VkSwapchain` | Multi-UAV, predicación `EXEC`, cadena GPU `GDS -> DMA_DATA -> vkCmdDispatchIndirect`, `VS` `V#`/`SMEM` y estado AGC/viewport PS5 | (Fase 19) |
+| [BLK-054](#blk-054) | 2026-12-21 | `shader-lifter` (`ABI v15`, CFG + `LoadSmemU32` + `ds_read_*` LDS) | Regresión GPU en `cs_8000375600` (`1926.55 ms` -> eliminado) por wraparound `& 0x3FF`, bucle CFG `16384` y `ds_read_*` LDS sin cero | (Fase 19) |
+| [BLK-055](#blk-055) | 2026-12-21 | Concurrencia / E/S (`sync.rs` + logging sondas en HDD `H:`) | Stalls multi-segundo bajo `Mutex<HleDispatcher>` hacia HDD SATA `H:` y deadlock de apagado en `SyncEngine::wake_all_waiters()` | (Fase 19) |
+| [BLK-056](#blk-056) | 2026-12-21 | `shader-lifter` (`ABI v18` 3D) + Vulkan 1.3 (`vk_swapchain.cpp`) | `OpTypeVector %uint 3` duplicado en `spirv_emit.rs`, `VkQueryPool` sin destruir (`VUID-05137`) y cableado 3D `b5`/`b6` validado | (Fase 19) |
+| [BLK-057](#blk-057) | 2026-12-21 | `shader-lifter` (GFX10.3 + LDS/`s_barrier`) + CPU `neg_tex_cache` | Emulación LDS `Workgroup` (16 KiB) + `s_barrier` y 10 opcodes GFX10.3 recuperan canal G en `0x50c0810000`; `neg_tex_cache` evita misses repetidos | (Fase 19) |
+| [BLK-058](#blk-058) | 2026-12-21 | PM4/FFI/`cpp` (snapshots inmutables) + `VkSwapchain` (`cb0_clear_rgba`/`preferred_cb0_va`) | Carrera TOCTOU entre `signal_agc_eop_events` y drain eliminada (`PM4_IN_SMEM=0`, `PM4_IN_VSH=0`); eliminado clear por defecto `(48,69,93)` y priorizado `vo.buffer_addr` | (Fase 19) |
 
 ---
 
@@ -649,3 +658,111 @@
 - **Solución:** añadido seguimiento de `VGT_PRIMITIVE_TYPE` (`0xC242` + respaldo Oberon `0xC003`) en `pm4.rs`, expansión `3 -> 6` vértices por rectángulo sobre `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST` en `vk_swapchain.cpp` y forzado de `VK_CULL_MODE_NONE` en `vk_lifted_pipeline.cpp` (incluyendo `#include <array>` en `vk_lifted_pipeline.hpp`).
 - **Archivos afectados:** `rust/hle/src/pm4.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
 - **Verificación:** test `fase18_bcn_dst_sel_rgba16f_exact_srt_and_rectlist` pasando (`80/80`) y corrida Release 120 s con `pm4_draws_vk=15.051 [guest=15.051]` y `validation_msgs=0`.
+
+### [BLK-050] `MIMG 0x47` (`GATHER4_LZ`) sin soporte y `EXP compr` f16x2 leyendo F32 escalar sin `en_mask` (canal verde `G=0.00` en `CB0`)
+
+- **ID:** `BLK-050`
+- **Fecha:** 2026-12-20
+- **Categoría:** `shader-lifter` (`ABI v8`, `MIMG 0x47` + `EXP compr` f16x2)
+- **Commit:** (Fase 19)
+- **Síntoma:** `phase18_cb0_capture.png` mostraba `MEAN_RGB=(16.56, 0.00, 1.01)` con el canal verde anulado (`G>0` solo `2/129600`) y la UI del menú salía sin nitidez; los PS que usaban `MIMG 0x47` (`PS=0x80003d6400`) o `EXP compr` f16x2 (`PS=0x8000418200`, `PS=0x80003f9b00`) perdían canales.
+- **Causa raíz:** `rdna2_decode.rs` no reconocía `0x47`/`0x57` (`IMAGE_GATHER4_LZ`/`GATHER4_LZ_O`); `ir.rs`/`spirv_emit.rs` interpretaban `EXP compr` como F32 escalar por `vsrc` sin empaquetar `f16x2` ni respetar `en_mask`, de modo que `MovB32 v0, 0x3C003C00` + `Exp Mrt(0) en_mask=3 compr=true` perdía `G`/`A`.
+- **Solución:** añadidos `MimgOp::Gather4Lz`/`Gather4LzO` (`0x47|0x57`), `IrOp::GatherTex2DComp` (`OpImageGather` sin `Lod`), `IrOp::UnpackHalf2x16` + `EXP compr` con `en_mask`/`packed_f16`, `vec2f32` perezoso, `Rdna2Asm::exp_with_compr` e incrementado `LIFTER_ABI_VERSION` de `7` a `8` (`ABI_SIGNATURE` con `gather4lz:exp-compr-f16x2`).
+- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,rdna2_asm,lib}.rs`.
+- **Verificación:** test `fase19_exp_compr_f16x2_and_gather4_lz_validate` con `spirv-val.exe --target-env vulkan1.3` y `cargo test -p yotei-shader-lifter` (`14/14` OK).
+
+### [BLK-051] Detiling PS5 GFX10 no-RB+ ausente, formatos `T#` desalineados de `kFormatLookup` y `LOAD_*_REG` (`0x5E..0x61`) ignorados en Oberon
+
+- **ID:** `BLK-051`
+- **Fecha:** 2026-12-20
+- **Categoría:** PM4 `T#`/detiling PS5 (`pm4.rs`) + opcodes Oberon `LOAD_*_REG`
+- **Commit:** (Fase 19)
+- **Síntoma:** `decode_to_rgba8` usaba un Morton 8x8 y pitch fijo en vez del tiling real de PS5 (swizzle XOR 64KB/4KB y `pipeBankXor`), clasificaba mal formatos PS5 (`0x82` como BC1, `0x17` como R32F, `0x32` como R10G10B10A2, etc.) y `execute_type3` ignoraba `LOAD_UCONFIG/SH/CONFIG/CONTEXT_REG` (`0x5E..0x61`), dejando `primitive_type()` en 0 cuando el microcódigo PM4 usaba esos paquetes.
+- **Causa raíz:** tablas de detiling PS5 no portadas; numeración de formatos heredada de GFX10.3 en vez de `kFormatLookup` PS5; `0x5E..0x61` caían en `_ => {}`.
+- **Solución:** portado el bloque PS5 completo en `rust/hle/src/pm4.rs` (`PsDetileGeom`, `resolve_ps_tile_mode`, `PS_SWIZZLE_EQUATIONS` con **80 entradas** [corrige la cifra "82" de notas previas: 16 modos × 5 elementos], `equationOffset`/`standardOffset`/`standard64Extra`, pitch lineal PS5), cableado en `decode_to_rgba8` (BCn como bloques 4x4), `BcFormat`/`bc_format()`/`bytes_per_pixel()`/flags alineados a `kFormatLookup` PS5 (BC1 `0xA9/0xAA` ... BC7 `0xB5/0xB6`, RGBA16F `0x47`, RGBA8 `0x38`, `img_type` `8..=14`), y `execute_type3` maneja `0x5E..0x61` con `Pm4QueueState::write_regs`.
+- **Archivos afectados:** `rust/hle/src/pm4.rs`.
+- **Verificación:** `cargo test --workspace` `84/84` (`16` en `pm4`, incl. `fase19_ps5_pipe_bank_xor_and_standard4kb_detile`, `fase19_ps5_linear_pitch_bcn_tiled_and_bijective_tables`, `fase19_load_reg_opcodes_0x5e_0x61_update_state_and_primitive`); pendiente captura/Release al cierre de Fase 19.
+
+### [BLK-052] 7 opcodes VOP3 GFX10.3 permutados (`0x346` `v_lshl_add_u32`) causando patrón rojo diádico en Compute Shaders
+
+- **ID:** `BLK-052`
+- **Fecha:** 2026-12-21
+- **Categoría:** `shader-lifter` (`ABI v9`, tabla VOP3 GFX10.3)
+- **Commit:** (Fase 19)
+- **Síntoma:** `frame_trace` aisló un patrón rojo diádico `(255,0,0,255)` en `cs_8000407f00` (`DISP #22`), `0x80003ed300`, `0x80003f5300`, `0x80003d2300` y `0x80003e3600` (`x` sólido `0..242`, paso 2 `244..484`, paso 4 `488..960`).
+- **Causa raíz:** En `rdna2_decode.rs`, 7 opcodes VOP3 GFX10.3 diferían del ISA oficial LLVM AMDGPU (`VOP3Instructions.td`): especialmente `0x346` se emitía como `AddLshlU32` (`(wgid.x + 3) << lid.x`) en lugar de `LshlAddU32` (`(wgid.x << 3) + lid.x`).
+- **Solución:** Corregidos los 7 opcodes VOP3 (`0x148` `BfeU32`, `0x169` `MulLoU32`, `0x345` `XadU32`, `0x346` `LshlAddU32`, `0x347` `AddLshlU32`, `0x36D` `Add3U32`, `0x36F` `LshlOrB32`), subido `LIFTER_ABI_VERSION=9`, y saneado de `rdna2_tex_images_` en `vk_swapchain.cpp` (`clear_tex_slot_if_dirty`).
+- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir}.rs`, `cpp/gpu-vk/vk_swapchain.cpp`.
+- **Verificación:** `16/16` tests en `yotei-shader-lifter` con `spirv-val`, `sonda_inspect` 26/26 VS/PS `VAL=OK` (`unk=0`), Release `p19i_trace_35s.log` (`RUN_EXIT=0`, `validation_msgs=0`, patrón rojo diádico eliminado en `phase19_cb0_capture.png`).
+
+### [BLK-053] Multi-UAV, predicación `EXEC`, cadena GPU `GDS -> DMA_DATA -> vkCmdDispatchIndirect`, `VS` `V#`/`SMEM` y estado AGC/viewport PS5 (`ABI v10..v14`)
+
+- **ID:** `BLK-053`
+- **Fecha:** 2026-12-21
+- **Categoría:** `shader-lifter` (`ABI v10..v14`) + PM4/AGC + `VkSwapchain`
+- **Commit:** (Fase 19, sin commitear)
+- **Síntoma:** (1) Compute Shaders con múltiples `storageImage` pisaban un único slot `b3`; (2) escrituras `StoreImage2D`/`StoreSsboU32`/`GdsAtomicAddU32` carecían de predicación `EXEC`; (3) `DS_APPEND`/`DS_CONSUME` (`gds=1`) y `DMA_DATA`/`IT_DISPATCH_INDIRECT` no formaban cadena GPU; (4) `VS` no enlazaba sus `V#`/`SMEM` propios ni se aplicaban viewport Y-flip, winding CW/CCW ni blending real de `CB_BLEND0_CONTROL`; (5) `prim=0` persistía por `agcPublicRegDefaultsV11` y `sceAgcCreatePrimState` ausentes.
+- **Causa raíz:** ABI de `shader-lifter` limitada a 1 UAV y sin `EXEC`/GDS/slots `VS`; `pm4.rs`/`agc.rs`/`vk_swapchain.cpp` no exponían la tabla de 137 registros AGC v11, `D9sr1xGUriE`, `rdna2_indirect_buffer_`, `vs_ud_vsharps`, ni el decodificador de estado de blending/viewport PS5.
+- **Solución:** `ABI v10` (`OpTypeArray` fijo de 8 `OpTypeImage` en `Set 0 b3` + `uav_srt_dwords[8]` + fix crash `nvoglv64.dll` + snapshot `EXCLUDED_SELF`), `ABI v11` (predicación single-lane `EXEC` + `OpPhi`), `ABI v12`/`v13` (SSBO GDS 64 KiB en `Set 0 b4` + `rdna2_indirect_buffer_` 128×16 B + `DS_APPEND`/`DS_CONSUME` con `(M0>>16)+offset` + `SMEM` Compute `sbase==0` vía `LoadSmemU32` + `cs_pc` desde `d.user_data_head`), `ABI v14` (`vs_mubuf_srsrc`/`vs_smem_sbase`, `vs_ud_vsharps`, `SMEM` VS en dwords `512..1023`), `agcPublicRegDefaultsV11`, `REG_CB_COLOR0_ATTRIB2=0xA3B0`, `D9sr1xGUriE`, `gds_mem`/`gds_gen`/`TC_L2`, `front_face_cw` + `cull_mode=3` + `vport_y_flip`, blending real y fallback NGG/GS-merged.
+- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/hle/src/{pm4,agc}.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
+- **Verificación:** `cargo test --workspace` `92/92`, `p19aa` Release 25 s (`BUILD_EXIT=0`, `RUN_EXIT=0`, `validation_msgs=0`, `frames=1749`, `flips=58`, `pm4_draws_vk=1299`, `pm4_dispatches_vk=4702 [ind_vk=744, ind_miss=184]`, `uav_writes=2843`, `chain_hits=7275`, `AudioOut2 nonzero=1618`, `peak=0.487`, `WASAPI drops=0`).
+
+### [BLK-054] Regresión GPU en `cs_8000375600` por wraparound `LoadSmemU32`, límite CFG `16384` y `ds_read_*` LDS no nulo (`ABI v15`)
+
+- **ID:** `BLK-054`
+- **Fecha:** 2026-12-21
+- **Categoría:** `shader-lifter` (`ABI v15`, CFG estructurado + `LoadSmemU32` + `ds_read_*` LDS)
+- **Commit:** (Fase 19, sin commitear)
+- **Síntoma:** al activar el CFG estructurado (`ABI v15`), `cs_8000375600` (`240x135x1`) tardaba `1926.55 ms` max en GPU (caída a `163` frames en 25 s), y tras corregir `LoadSmemU32` + `c_u32_max_steps` persistía en `110.46 ms` max.
+- **Causa raíz:** (1) `LoadSmemU32` usaba wraparound `& 0x3FF`, haciendo que índices `1526..1569` leyeran basura de SRT hacia un bucle CFG de `c_u32_max_steps = 16384`; (2) `ds_read_*` LDS (`gds=false`) dejaba `v0 = 4*tid` sin escribir `0`, sosteniendo 7 back-edges (`0x1A88..0x2168`) y `ds_read_b96` (`0x1248`) en 255/256 hilos.
+- **Solución:** añadido emisor lineal + state-machine CFG estructurado (`OpLoopMerge`/`OpSwitch`/`StorageClass::Function`) con `c_u32_max_steps = 1024`, bounds-check `index < 1024 ? val : 0` en `LoadSmemU32`, retorno `0` para `Smem` indirecto (`sbase != 0`) / `BufferLoad*` en Compute, `Smem.soffset` dinámico (`!= 125`), 17 opcodes GFX10.3 + SDWA, y escritura de `0` en `vdst..vdst+count` para `ds_read_*` LDS (`gds=false`).
+- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit}.rs`, `cpp/gpu-vk/vk_swapchain.cpp`.
+- **Verificación:** `92/92` tests Rust, `sonda_inspect` (`26` VS/PS y `59` CS con `val_fail=0`), y Release 25 s `p19aj` (`RUN_EXIT=0`, `validation_msgs=0`, `3293` frames, `flips=77`, `pm4_draws_vk=1386`, `pm4_dispatches_vk=8295 [ind_vk=1262, ind_miss=308]`, `gds_vk=(fill=320, copy=1185)`, `AudioOut2 nonzero=2631`, `peak=0.533`, `at9_sf_ok=1257`, `at9_sf_fail=667`, `WASAPI drops=0`).
+
+### [BLK-055] Stalls multi-segundo por logging bajo `Mutex<HleDispatcher>` hacia HDD SATA `H:` y deadlock de apagado en `SyncEngine`
+
+- **ID:** `BLK-055`
+- **Fecha:** 2026-12-21
+- **Categoría:** Concurrencia / E/S (`rust/hle/src/sync.rs` + logging de sondas hacia HDD `H:`)
+- **Commit:** (Fase 19, sin commitear)
+- **Síntoma:** congelamientos multi-segundo en ventana (`p19_diag15`, picos `609 ms` entre `p19_t0` y `p19_t_disp0` y bloqueos en `HLE_LOCK`) y riesgo de auto-deadlock durante el apagado cooperativo de `SyncEngine`.
+- **Causa raíz:** (1) `println!`/`eprintln!` de sondas P19 emitidos bajo `Mutex<HleDispatcher>` redirigidos al HDD mecánico SATA `H:` generaban contención severa de E/S; (2) `SyncEngine::should_stop()` y `wake_all_waiters()` interactuaban con `GuestCond::state` bajo lock, exponiendo un auto-deadlock al vencer el deadline.
+- **Solución:** en `rust/hle/src/sync.rs`, `SyncEngine::should_stop()` pasó a ser estrictamente lock-free (`stop_requested.store(true, Ordering::Release)` al vencer deadline) y `wake_all_waiters()` usa `GuestCond::wake_all()` sin lock; logs temporales de diagnóstico redirigidos a `C:\Users\juanl\AppData\Local\Temp\opencode\` (NVMe).
+- **Archivos afectados:** `rust/hle/src/sync.rs`.
+- **Verificación:** corrida Release 15 s `p19_ssd` con salida en NVMe (`HLE_LOCK` `101 ms`, `0` `STALL`s, `1516` frames ~101 FPS, `flips=41`, `guest_pipes=24/24+cs=87/87`, `uav_writes=3397`, `AudioOut2 nonzero=608`, `peak=0.326`, `WASAPI drops=0`, `BOOT WINDOW OK` en `16.2 s`).
+
+### [BLK-056] `OpTypeVector %uint 3` duplicado en `spirv_emit.rs`, `VkQueryPool` sin destruir (`VUID-05137`) y cableado 3D `ABI v18` validado
+
+- **ID:** `BLK-056`
+- **Fecha:** 2026-12-21
+- **Categoría:** `shader-lifter` (`ABI v18` 3D) + Vulkan 1.3 (`cpp/gpu-vk/vk_swapchain.cpp`)
+- **Commit:** (Fase 19, sin commitear)
+- **Síntoma:** al añadir `ABI v18` (`b5` `sampler3D[4]` / `b6` `image3D[4]` `RGBA16F`), la emisión SPIR-V generaba `OpTypeVector %uint 3` duplicado y la validación Vulkan reportaba los 4 `VkQueryPool` de `g_p19_prof` sin destruir al cerrar dispositivo (`VUID-vkDestroyDevice-device-05137`).
+- **Causa raíz:** `spirv_emit.rs` declaraba `ty_vec3u32_id` en vez de reutilizar `e.ty_vec3u32` (`:303`); `vk_swapchain.cpp` creaba `g_p19_prof.pools[0..4]` sin destruirlos en `VkSwapchain::shutdown()` y dejaba `g_p19_prof.used[p19_fi]` desfasado.
+- **Solución:** reutilizado `e.ty_vec3u32` en `spirv_emit.rs`, corregido `g_p19_prof.used[p19_fi]` y destruidos los 4 `VkQueryPool` en `VkSwapchain::shutdown()`; completado el cableado 3D `b5`/`b6` en Rust/FFI, `vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp` y `vk_swapchain.{hpp,cpp}` (`ensure_uav3d_surface`).
+- **Archivos afectados:** `rust/shader-lifter/src/spirv_emit.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp`, `rust/ffi/src/lib.rs`.
+- **Verificación:** corrida Release 15 s `p19_3d_probe` con `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` y `VK_LOADER_LAYERS_DISABLE=~implicit~` (`BUILD_EXIT=0`, `0` errores SPIR-V/timestamp/`VUID-05137`, `UAV3D_NEW` creando `25` superficies 3D incl. `0x5062bf0000` `64x64x64` y `0x50c0400000` `64x32x64`, `ps_80003b0a00` resolviendo `t3_dw=[48,64]` hacia ambas).
+
+### [BLK-057] 10 opcodes GFX10.3, emulación LDS `Workgroup` (16 KiB) + `s_barrier` y `neg_tex_cache` en `LiveBridgeState`
+
+- **ID:** `BLK-057`
+- **Fecha:** 2026-12-21
+- **Categoría:** `shader-lifter` (`GFX10.3` + `LDS`/`s_barrier`) + CPU `cpp/main.cpp` (`neg_tex_cache`)
+- **Commit:** (Fase 19, sin commitear)
+- **Síntoma:** `cs_80003d5800` producía `R=G=0` (`(0,0,0,1)`) en `0x50c0000000`/`0x50c0810000` por lecturas LDS (`ds_read_*`) forzadas a `0`, y los 4 CS 3D aún reportaban opcodes VOP GFX10.3 sin implementar; además `resolve_tsharp_slot` repetía lookups negativos en CPU y los miembros `static constexpr` en clase local `LiveBridgeState` disparaban `C2246` en MSVC.
+- **Causa raíz:** (1) `rdna2_decode.rs`/`ir.rs` carecían de 10 opcodes GFX10.3 (`CvtF32F16`, `MulU32U24`, `Min/Max{I,U}32`, `SubrevNcU32`, `MadU32U24`, `BfeI32`, `BfiB32`) y de `SoppOp::Barrier` (`10`); (2) `ir.rs` descartaba todas las ops LDS (`gds=false`) devolviendo `0` en `0x36`/`0x76` para los 6 opcodes de `cs_80003d5800` (`0x00`/`0x0D`/`0x36`/`0x40`/`0x4D`/`0x76`); (3) MSVC prohíbe `static` dentro de clases locales.
+- **Solución:** añadidos los 10 opcodes GFX10.3, `SoppOp::Barrier` (`10`), `IrOp::{LdsReadU32, LdsWriteU32, LdsAtomicAddU32, WorkgroupBarrier}`, `StorageClass::Workgroup` `uint[4096]` (16 KiB) con bounds-check `& 0xFFF` y `OpControlBarrier` (emulando 64-bit en 2 dwords con carry en `DS_ADD_U64`, manteniendo zero-fill para otros `ds_read_*`); añadida caché negativa `neg_tex_cache` (256 entradas, TTL `500 ms`, `enum : std::uint32_t`) en `LiveBridgeState`.
+- **Archivos afectados:** `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit}.rs`, `cpp/main.cpp`.
+- **Verificación:** `cargo test -p yotei-shader-lifter` (`18/18` OK), los 104 shaders reales en `frame_trace\shaders\` con `val_fail=0`, y corrida Release 15 s `p19_lds` con `VK_LAYER_KHRONOS_validation` (`BUILD_RC=0`, `VAL_ERRORS=0`, `887` frames ~59 FPS con validación, `0x50c0810000` pasó a `(0,1,0,1)`).
+
+### [BLK-058] Carrera TOCTOU en payloads PM4 (`smem`/`vsh`) y clear `(48,69,93,255)` en `CB_COLOR0`
+
+- **ID:** `BLK-058`
+- **Fecha:** 2026-12-21
+- **Categoría:** PM4/FFI/`cpp` (snapshots inmutables) + `VkSwapchain` (`cb0_clear_rgba`/`preferred_cb0_va`)
+- **Commit:** (Fase 19, sin commitear)
+- **Síntoma:** en `p19_vo`, 16/64 draws presentaban paquetes PM4 Type-3 en `smem` y `D#36,40..44,47` mostraban pares reg/val en `vsh[0:8]` por leer memoria invitada viva después del drain/EOP; además `CB_COLOR0` mostraba fondo plano `(48,69,93,255)` por reutilizar `frame.clear_rgba` (`{0.03,0.06,0.11,1.0}`).
+- **Causa raíz:** (1) `signal_agc_eop_events` permitía a la CPU invitada reciclar buffers SRT/`V#`/`vs_smem` antes de que `cpp/main.cpp` drenara `recent_draws`/`recent_dispatches` (doble lectura viva vía `peek_srt_tsharp*`); (2) `LOAD_OP_CLEAR` sobre `VK_FORMAT_B8G8R8A8_SRGB` usaba el default del host en vez del clear del invitado y no priorizaba `vo.buffer_addr` (`0x5005160000`/`0x5007190000`).
+- **Solución:** añadidos pools circulares de snapshots inmutables en `rust/hle/src/pm4.rs` (`capture_draw_snapshot`, `capture_dispatch_snapshot`, `copy_draw_snapshot`, `copy_dispatch_snapshot`, `PM4_SNAPSHOT_POOL_LEN=256`, `SRT<=4096 B`, `V#<=8192 B`), APIs FFI `yotei_runtime_pm4_copy_*_snapshot` y lectura `T#`/tabla indirecta desde bytes inmutables en `rust/ffi/src/lib.rs`, migración total en `cpp/main.cpp` (0 refs a `peek_srt_tsharp|copy_srt_tsharp|fill_indirect_smem_table(`), y separación `cb0_clear_rgba` + `preferred_cb0_va` en `vk_swapchain.{hpp,cpp}` y `cpp/main.cpp`.
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
+- **Verificación:** build Release `BUILD_RC=0` (41 s, `cbindgen` OK) + corrida Release 15 s `p19_snap` (`VK_LAYER_KHRONOS_validation`, `validation_msgs=0`, `688` frames, `pm4_draws_vk=724`, `pm4_dispatches_vk=2006 [ind_vk=321, ind_miss=77]`, `gds_vk=(fill=134, copy=489)`, `uav_writes=1479`, `chain_hits=3804`, `WASAPI drops=0`, `BOOT WINDOW OK`). En `frame_trace_snap\trace.jsonl` (`80` draws, `100` dispatches): **`DRAWS PM4_IN_SMEM=0 PM4_IN_VSH=0`**, **`DISPS PM4_IN_SMEM=0`**, `CB0_CAP va=0x5005160000` (`min=0, max=2, mean=0.99`, sin `(48,69,93)`).

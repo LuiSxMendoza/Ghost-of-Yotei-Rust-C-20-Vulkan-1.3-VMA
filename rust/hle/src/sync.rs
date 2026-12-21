@@ -397,6 +397,11 @@ impl GuestCond {
         self.cv.notify_all();
     }
 
+    /// Despierta a todos los hilos en espera sin adquirir `self.state` (seguro durante parada).
+    fn wake_all(&self) {
+        self.cv.notify_all();
+    }
+
     /// Espera en la condvar soltando `mutex` y readquiriendolo al despertar, con
     /// comprobacion cooperativa de `stop_requested` y `deadline` opcional.
     pub fn wait(
@@ -1095,7 +1100,9 @@ impl SyncEngine {
         if deadline_ns > 0 {
             let now_ns = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             if now_ns >= deadline_ns {
-                self.request_stop();
+                // Solo marcamos `stop_requested` sin adquirir locks (evita auto-deadlock si
+                // el invocador ya sostiene `GuestCond::state` u otro mutex de primitiva).
+                self.stop_requested.store(true, Ordering::Release);
                 return true;
             }
         }
@@ -1118,7 +1125,7 @@ impl SyncEngine {
             .unwrap_or_else(|e| e.into_inner())
             .values()
         {
-            c.broadcast();
+            c.wake_all();
         }
         for rw in self
             .rwlocks

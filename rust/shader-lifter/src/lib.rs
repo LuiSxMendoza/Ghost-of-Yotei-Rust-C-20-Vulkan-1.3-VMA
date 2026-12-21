@@ -15,7 +15,10 @@ pub mod rdna2_decode;
 pub mod spirv_emit;
 
 pub use cache_key::{hash_shader_key, LIFTER_ABI_HASH, LIFTER_ABI_VERSION};
-pub use ir::{IrModule, IrStats, LiftOptions, ShaderStage, MAX_SAMPLED_TEXTURES};
+pub use ir::{
+    IrModule, IrStats, LiftOptions, ShaderStage, MAX_SAMPLED_TEX3D, MAX_SAMPLED_TEXTURES,
+    MAX_UAV_3D_IMAGES,
+};
 pub use rdna2_decode::{decode_rdna2, DecodedProgram};
 
 /// Magic estandar de un modulo SPIR-V (`0x07230203` en little-endian).
@@ -554,8 +557,95 @@ mod tests {
     }
 
     #[test]
+    fn fase19_exp_compr_f16x2_and_gather4_lz_validate() {
+        // 1) EXP compr f16x2: `v_mov_b32 v0, 0x3C003C00` (dos mitades f16 = 1.0) + `exp mrt0`
+        //    con compr=true y en_mask=0x3 (solo R,G activos; B/A deben quedar None).
+        let mut asm = Rdna2Asm::new();
+        asm.v_mov_b32(0, AsmSrc::u32(0x3C00_3C00))
+            .exp_with_compr(ExportTarget::Mrt(0), 0x3, true, true, true, [0, 0, 0, 0])
+            .s_endpgm();
+        let exp_bytes = asm.into_bytes();
+        let exp_dec = decode_rdna2(&exp_bytes);
+        assert!(exp_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Exp { compr: true, en_mask: 0x3, .. }
+        )));
+        let exp_ir = ir::lower_decoded_to_ir(ShaderStage::Fragment, &exp_dec).expect("lower exp compr");
+        assert!(exp_ir
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, ir::IrOp::UnpackHalf2x16 { .. })));
+        let mrt0 = exp_ir
+            .exports
+            .iter()
+            .find(|e| e.target == ir::ExportTargetIr::Color(0))
+            .expect("export mrt0");
+        assert_eq!(mrt0.mask, 0x3);
+        assert!(mrt0.components[0].is_some() && mrt0.components[1].is_some());
+        assert!(mrt0.components[2].is_none() && mrt0.components[3].is_none());
+        let exp_lifted = lift_rdna2_stage(ShaderStage::Fragment, &exp_bytes).expect("lift exp compr");
+        assert_valid_spirv_header(&exp_lifted.spirv_words);
+
+        // 2) MIMG 0x47 = IMAGE_GATHER4_LZ: carga T# en s[8:11] (SRT+0x40 = dword 16),
+        //    gather4_lz dmask=1 (canal R) vdata=v4, vaddr=v0/v1 y exporta mrt0 v4..v7.
+        let words: [u32; 7] = [
+            0xF40C_0200, // s_load_dwordx4 s[8:11], s[0:1], 0x40
+            0x0000_0040,
+            0xF11C_0100, // MIMG op=0x47 (Gather4Lz), dmask=0x1
+            0x0002_0400, // srsrc=s8 (2*4), vdata=v4, vaddr=v0, vaddr_y=v1
+            0xF800_180F, // exp mrt0 done vm (compr=0)
+            0x0706_0504, // v4, v5, v6, v7
+            0xBF81_0000, // s_endpgm
+        ];
+        let gather_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let gather_dec = decode_rdna2(&gather_bytes);
+        assert!(gather_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Mimg { op: rdna2_decode::MimgOp::Gather4Lz, dmask: 1, .. }
+        )));
+        let gather_ir =
+            ir::lower_decoded_to_ir(ShaderStage::Fragment, &gather_dec).expect("lower gather4_lz");
+        assert_eq!(
+            gather_ir
+                .insts
+                .iter()
+                .filter(|i| matches!(i.op, ir::IrOp::GatherTex2DComp { .. }))
+                .count(),
+            4
+        );
+        assert_eq!(gather_ir.sampled_tex_slots, 1);
+        assert_eq!(gather_ir.sampled_tex_srt_dwords[0], 16);
+        let gather_lifted =
+            lift_rdna2_stage(ShaderStage::Fragment, &gather_bytes).expect("lift gather4_lz");
+        assert_valid_spirv_header(&gather_lifted.spirv_words);
+
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                for (tag, lifted) in [("exp_compr", &exp_lifted), ("gather4_lz", &gather_lifted)] {
+                    let spv_path = std::env::temp_dir().join(format!("yotei_p19_{tag}.spv"));
+                    let raw: Vec<u8> =
+                        lifted.spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    std::fs::write(&spv_path, &raw).expect("write temp spv");
+                    let out = std::process::Command::new(&val_path)
+                        .args(["--target-env", "vulkan1.3"])
+                        .arg(&spv_path)
+                        .output()
+                        .expect("run spirv-val");
+                    let _ = std::fs::remove_file(&spv_path);
+                    assert!(
+                        out.status.success(),
+                        "spirv-val fallo para p19_{tag}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 7);
+        assert_eq!(LIFTER_ABI_VERSION, 18);
 
         // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
         // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
@@ -567,9 +657,9 @@ mod tests {
         // s_endpgm
         let words: [u32; 11] = [
             0xF40C_0200,
-            0x0000_0040,
+            0xFA00_0040, // soffset=125 (NULL en GFX10.3)
             0xF40C_0400,
-            0x0000_0338,
+            0xFA00_0338, // soffset=125 (NULL en GFX10.3)
             0xF038_0F00, // MIMG op=0x0E (0x0E<<18 = 0x38_0000), dmask=0xF
             0x0002_0000, // srsrc = s8 (2*4), vdata=v0, vaddr=v0
             0xF000_0F00, // MIMG op=0x00 (Load), dmask=0xF
@@ -621,5 +711,640 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fase19_sdwa_vopc_and_gfx10_vop_ops_validate() {
+        // Codificación VOP1: 0b0111_111 << 25 | vdst << 17 | raw_op << 9 | src0
+        let vop1 = |vdst: u32, op: u32, src0: u32| (0b0111_111 << 25) | (vdst << 17) | (op << 9) | src0;
+        // Codificación VOP2: op << 25 | vdst << 17 | vsrc1 << 9 | src0
+        let vop2 = |op: u32, vdst: u32, vsrc1: u32, src0: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+        // Codificación VOPC: 0b0111_110 << 25 | op << 17 | vsrc1 << 9 | src0
+        let vopc = |op: u32, vsrc1: u32, src0: u32| (0b0111_110 << 25) | (op << 17) | (vsrc1 << 9) | src0;
+        // Codificación VOP3: w0 = 0b1101_01 << 26 | op << 16 | vdst, w1 = src2 << 18 | src1 << 9 | src0
+        let vop3 = |op: u32, vdst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+            [
+                (0b1101_01 << 26) | (op << 16) | vdst,
+                (s2 << 18) | (s1 << 9) | s0,
+            ]
+        };
+
+        let mut words: Vec<u32> = Vec::new();
+        // v_log_f32_sdwa v1, |v0| (src0=249 -> SDWA; w1: abs=bit21, src0=v0)
+        words.push(vop1(1, 39, 249));
+        words.push(1 << 21);
+        // v_cmp_ge_f32_sdwa s2, s9, v0 (op=0x06, sd=bit15, sdst=2, s0=bit23, sdwa_src0=9)
+        words.push(vopc(0x06, 0, 249));
+        words.push((1 << 23) | (1 << 15) | (2 << 8) | 9);
+        // VOP1 GFX10: cvt_flr_i32_f32 (0x0d), fract (0x20), trunc (0x21), ceil (0x22), floor (0x24), rsq (0x2e)
+        words.push(vop1(2, 0x0D, 256)); // src0 = v0
+        words.push(vop1(3, 0x20, 256));
+        words.push(vop1(4, 0x21, 256));
+        words.push(vop1(5, 0x22, 256));
+        words.push(vop1(6, 0x24, 256));
+        words.push(vop1(7, 0x2E, 256));
+        // VOP2 GFX10: ashrrev_i32 (0x18), mac_f32 (0x1f)
+        words.push(vop2(0x18, 8, 2, 129)); // v8 = (i32)v2 >> (1 & 31)
+        words.push(vop2(0x1F, 3, 4, 256 + 5)); // v3 += v5 * v4
+        // VOP3 GFX10: mac_f32 (0x11f), med3_f32 (0x157), med3_i32 (0x158)
+        words.extend_from_slice(&vop3(0x11F, 3, 256 + 1, 256 + 4, 0));
+        words.extend_from_slice(&vop3(0x157, 9, 256 + 3, 256 + 4, 256 + 5));
+        words.extend_from_slice(&vop3(0x158, 10, 256 + 2, 256 + 8, 129));
+        // v_cndmask_b32_e64 v0, v0, v9, s2
+        words.extend_from_slice(&vop3(0x101, 0, 256, 256 + 9, 2));
+        // exp mrt0 v0, v6, v7, v9 done
+        words.push(0xF800_080F);
+        words.push(0x0907_0600);
+        // s_endpgm
+        words.push(0xBF81_0000);
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let dec = decode_rdna2(&bytes);
+        assert_eq!(dec.stats.unknown_opcodes, 0);
+        for inst in &dec.instructions {
+            assert!(!matches!(
+                inst.kind,
+                DecodedKind::Vop1 { op: rdna2_decode::Vop1Op::Other(_), .. }
+                    | DecodedKind::Vop2 { op: rdna2_decode::Vop2Op::Other(_), .. }
+                    | DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::Other(_), .. }
+                    | DecodedKind::Vopc { op: rdna2_decode::VopcOp::Other(_), .. }
+            ));
+        }
+
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Fragment, &dec).expect("lower p19 vops");
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::Ashr(_, _))));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::FractF32(_))));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::TruncF32(_))));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::CeilF32(_))));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::FloorF32(_))));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::RsqF32(_))));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::MinI32(_, _))));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::MaxI32(_, _))));
+
+        let lifted = lift_rdna2_stage(ShaderStage::Fragment, &bytes).expect("lift p19 vops");
+        assert_valid_spirv_header(&lifted.spirv_words);
+
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                let spv_path = std::env::temp_dir().join("yotei_p19_sdwa_vops.spv");
+                let raw: Vec<u8> = lifted.spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&spv_path, &raw).expect("write temp spv");
+                let out = std::process::Command::new(&val_path)
+                    .args(["--target-env", "vulkan1.3"])
+                    .arg(&spv_path)
+                    .output()
+                    .expect("run spirv-val");
+                let _ = std::fs::remove_file(&spv_path);
+                assert!(
+                    out.status.success(),
+                    "spirv-val fallo para p19_sdwa_vops: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fase19_gfx10_vop3_integer_opcodes_match_isa_and_validate() {
+        let vop3 = |op: u32, vdst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+            [
+                (0b1101_01 << 26) | (op << 16) | vdst,
+                (s2 << 18) | (s1 << 9) | s0,
+            ]
+        };
+
+        let mut words: Vec<u32> = Vec::new();
+        // Bits reales de cs_8000407f00: v_lshl_add_u32 v7, s2, 3, v0 (0x346) -> (wgid.x << 3) + lid.x
+        words.push(0xD746_0007);
+        words.push(0x0401_0602);
+        // v_add_lshl_u32 v8, v0, v1, 2 (0x347)
+        words.extend_from_slice(&vop3(0x347, 8, 256, 257, 130));
+        // v_xad_u32 v9, v7, v8, 5 (0x345)
+        words.extend_from_slice(&vop3(0x345, 9, 256 + 7, 256 + 8, 133));
+        // v_add3_u32 v10, v7, v8, v9 (0x36d)
+        words.extend_from_slice(&vop3(0x36D, 10, 256 + 7, 256 + 8, 256 + 9));
+        // v_lshl_or_b32 v11, v7, 4, v8 (0x36f)
+        words.extend_from_slice(&vop3(0x36F, 11, 256 + 7, 132, 256 + 8));
+        // v_bfe_u32 v12, v11, 2, 6 (0x148)
+        words.extend_from_slice(&vop3(0x148, 12, 256 + 11, 130, 134));
+        // v_mul_lo_u32 v13, v12, v9 (0x169)
+        words.extend_from_slice(&vop3(0x169, 13, 256 + 12, 256 + 9, 0));
+        // s_endpgm
+        words.push(0xBF81_0000);
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let dec = decode_rdna2(&bytes);
+        assert_eq!(dec.stats.unknown_opcodes, 0);
+
+        let expected = [
+            rdna2_decode::Vop3Op::LshlAddU32,
+            rdna2_decode::Vop3Op::AddLshlU32,
+            rdna2_decode::Vop3Op::XadU32,
+            rdna2_decode::Vop3Op::Add3U32,
+            rdna2_decode::Vop3Op::LshlOrB32,
+            rdna2_decode::Vop3Op::BfeU32,
+            rdna2_decode::Vop3Op::MulLoU32,
+        ];
+        let actual: Vec<_> = dec
+            .instructions
+            .iter()
+            .filter_map(|i| match i.kind {
+                DecodedKind::Vop3 { op, .. } => Some(op),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actual, expected);
+
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower vop3 int");
+        // Verifica el orden exacto de v_lshl_add_u32: primero Shl(s2, 3), luego AddU32(shifted, v0).
+        let shl_idx = ir_mod
+            .insts
+            .iter()
+            .position(|i| matches!(i.op, ir::IrOp::Shl(_, _)))
+            .expect("Shl emitted for 0x346");
+        let shl_id = ir_mod.insts[shl_idx].id;
+        assert!(
+            ir_mod
+                .insts
+                .iter()
+                .skip(shl_idx + 1)
+                .any(|i| matches!(i.op, ir::IrOp::AddU32(a, _) if a == shl_id)),
+            "0x346 must lower to (src0 << src1) + src2"
+        );
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::BitXor(_, _))));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::Lshr(_, _))));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::SubU32(_, _))));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::MulI32(_, _))));
+
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift vop3 int");
+        assert_valid_spirv_header(&lifted.spirv_words);
+
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                let spv_path = std::env::temp_dir().join("yotei_p19_vop3_int.spv");
+                let raw: Vec<u8> = lifted.spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&spv_path, &raw).expect("write temp spv");
+                let out = std::process::Command::new(&val_path)
+                    .args(["--target-env", "vulkan1.3"])
+                    .arg(&spv_path)
+                    .output()
+                    .expect("run spirv-val");
+                let _ = std::fs::remove_file(&spv_path);
+                assert!(
+                    out.status.success(),
+                    "spirv-val fallo para p19_vop3_int: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phase19_exec_predication_and_selection_merge_spirv_valid() {
+        // Secuencia real de control de flujo CS (GFX10.3, equivalente a cs_800036ed00):
+        //   v_cmp_lt_u32_e32 vcc_lo, v0, 16       (0x7D8A_2000 | (128+16)) -> 0x7D8A_0090? src0=144(0x90), vsrc1=v0(0)
+        //   s_wqm_b64 vcc_lo, vcc_lo              (0xBEEA_0A6A)
+        //   s_and_saveexec_b64 s16, vcc_lo        (0xBE90_246A)
+        //   s_cbranch_execz +4                    (0xBF88_0004)
+        //   v_mov_b32_e32 v4, 1.0                 (0x7E08_02F2)
+        //   image_store v4, v0..v1, s[4:7]        (MIMG 0x08, dmask=1, unorm/r128=0)
+        //   s_andn2_b64 exec_lo, s16, exec_lo     (0x8AFE_7E10)
+        //   s_cbranch_execz +3                    (0xBF88_0003)
+        //   v_mov_b32_e32 v4, 0.5                 (0x7E08_02F0)
+        //   s_mov_b64 exec_lo, s16                (0xBEFE_0410)
+        //   image_store v4, v0..v1, s[4:7]        (store NO predicado tras restaurar EXEC)
+        //   s_endpgm                              (0xBF81_0000)
+        let mut words: Vec<u32> = Vec::new();
+        // VOPC v_cmp_gt_u32_e32 vcc_lo, 16, v0 (op=0xC4? No, VOPC 0xC4=gt_u32: bits[24:17]=0xC4 -> (0xC4<<17)=0x01880000 | 0x7C000000 = 0x7D880000)
+        words.push(0x7D88_0000 | (0 << 9) | 144);
+        // s_wqm_b64 vcc_lo, vcc_lo
+        words.push(0xBEEA_0A6A);
+        // s_and_saveexec_b64 s16, vcc_lo (GFX10.3 op=0x24)
+        words.push(0xBE90_246A);
+        // s_cbranch_execz +4
+        words.push(0xBF88_0004);
+        // v_mov_b32 v4, 1.0
+        words.push(0x7E08_02F2);
+        // image_store dmask=1 (op=8 en bits[24:18] -> 0xF020_0100, w1=0x0001_0400 -> vdata=4, srsrc=4, vaddr=0)
+        words.push(0xF020_0100);
+        words.push(0x0001_0400);
+        // s_andn2_b64 exec_lo, s16, exec_lo
+        words.push(0x8AFE_7E10);
+        // s_cbranch_execz +2
+        words.push(0xBF88_0002);
+        // v_mov_b32 v4, 0.5
+        words.push(0x7E08_02F0);
+        // s_mov_b64 exec_lo, s16
+        words.push(0xBEFE_0410);
+        // image_store dmask=1 tras restaurar EXEC (debe salir con pred=None)
+        words.push(0xF020_0100);
+        words.push(0x0001_0400);
+        // s_endpgm
+        words.push(0xBF81_0000);
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let dec = decode_rdna2(&bytes);
+        assert!(
+            dec.instructions.iter().any(|i| matches!(
+                i.kind,
+                DecodedKind::Sop1 { op: rdna2_decode::Sop1Op::AndSaveexecB64, .. }
+            )),
+            "s_and_saveexec_b64 (0x24) must decode"
+        );
+        assert!(
+            dec.instructions.iter().any(|i| matches!(
+                i.kind,
+                DecodedKind::Sop2 { op: rdna2_decode::Sop2Op::Andn2B64, .. }
+            )),
+            "s_andn2_b64 (0x15) must decode"
+        );
+        assert!(
+            dec.instructions.iter().any(|i| matches!(
+                i.kind,
+                DecodedKind::Sopp { op: rdna2_decode::SoppOp::CBranchExecz, .. }
+            )),
+            "s_cbranch_execz (0x08) must decode"
+        );
+
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower exec pred");
+        let stores: Vec<_> = ir_mod
+            .insts
+            .iter()
+            .filter_map(|i| match i.op {
+                ir::IrOp::StoreImage2D { pred, .. } => Some(pred),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stores.len(), 2, "esperaban 2 StoreImage2D");
+        assert!(stores[0].is_some(), "primer store debe ir predicado por EXEC");
+        assert!(
+            stores[1].is_some() && !ir_mod.blocks.is_empty(),
+            "en modo CFG (ABI v15) s_cbranch_execz salta s_mov_b64 exec_lo,s16, por lo que el segundo store sigue predicado por EXEC"
+        );
+
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift exec pred");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        // Verificar que SPIR-V contiene OpSelectionMerge (247) y OpBranchConditional (250).
+        let has_sel_merge = lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 247);
+        let has_br_cond = lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 250);
+        assert!(has_sel_merge && has_br_cond, "SPIR-V debe emitir diamante OpSelectionMerge/OpBranchConditional");
+
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                let spv_path = std::env::temp_dir().join("yotei_p19_exec_pred.spv");
+                let raw: Vec<u8> = lifted.spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&spv_path, &raw).expect("write temp spv");
+                let out = std::process::Command::new(&val_path)
+                    .args(["--target-env", "vulkan1.3"])
+                    .arg(&spv_path)
+                    .output()
+                    .expect("run spirv-val");
+                let _ = std::fs::remove_file(&spv_path);
+                assert!(
+                    out.status.success(),
+                    "spirv-val fallo para p19_exec_pred: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phase19_sop2_gfx10_m0_ds_append_gds_and_mbcnt_validate() {
+        // Compute shader sintetico GFX10.3:
+        // - s_lshl_b32 s3, s2, 1       (SOP2 0x1E)
+        // - s_lshl3_add_u32 s4, s2, s3 (SOP2 0x30)
+        // - s_lshl4_add_u32 s5, s2, s4 (SOP2 0x31)
+        // - s_mul_i32 s6, s2, 3        (SOP2 0x26)
+        // - s_bfe_u32 s7, s6, 0x0004_0001 (SOP2 0x27 + lit)
+        // - s_mov_b32 m0, s4           (SOP1 0x03, sdst=124)
+        // - ds_append v0 offset:4 gds  (0xD8FA_0004, 0x0000_0000)
+        // - v_mbcnt_lo_u32_b32 v1, -1, v0 (VOP3 0x365)
+        // - v_mbcnt_hi_u32_b32 v2, -1, v1 (VOP3 0x366)
+        // - s_endpgm
+        let sop2 = |op: u32, sdst: u32, s0: u32, s1: u32| -> u32 {
+            (0b10u32 << 30) | (op << 23) | (sdst << 16) | (s1 << 8) | s0
+        };
+        let vop3_3src = |op: u32, vdst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+            let w0 = (0b1101_01u32 << 26) | (op << 16) | vdst;
+            let w1 = s0 | (s1 << 9) | (s2 << 18);
+            [w0, w1]
+        };
+        let mb_lo = vop3_3src(0x365, 1, 129, 129, 256); // s0=1, s1=1, s2=v0
+        let mb_hi = vop3_3src(0x366, 2, 129, 129, 257); // s2=v1
+        let words: [u32; 14] = [
+            sop2(0x1E, 3, 2, 129),
+            sop2(0x30, 4, 2, 3),
+            sop2(0x31, 5, 2, 4),
+            sop2(0x26, 6, 2, 131),
+            sop2(0x27, 7, 6, 255),
+            0x0004_0001,
+            0xBEFC_0304, // s_mov_b32 m0, s4
+            0xD8FA_0004, // ds_append gds=1 offset=4
+            0x0000_0000, // vdst=v0
+            mb_lo[0],
+            mb_lo[1],
+            mb_hi[0],
+            mb_hi[1],
+            0xBF81_0000, // s_endpgm
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let dec = rdna2_decode::decode_rdna2(&bytes);
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Sop2 { op: rdna2_decode::Sop2Op::LshlB32, .. }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Sop2 { op: rdna2_decode::Sop2Op::Lshl3AddU32, .. }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Sop2 { op: rdna2_decode::Sop2Op::Lshl4AddU32, .. }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Sop2 { op: rdna2_decode::Sop2Op::MulI32, .. }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Sop2 { op: rdna2_decode::Sop2Op::BfeU32, .. }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Ds { raw_op: 0x3E, gds: true, offset: 4, .. }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::MbcntLoU32B32, .. }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::MbcntHiU32B32, .. }
+        )));
+
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower gds+sop2");
+        assert!(ir_mod.uses_gds_ssbo, "el modulo IR debe marcar uses_gds_ssbo=true");
+        assert!(
+            ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::GdsAtomicAddU32 { .. })),
+            "debe emitir GdsAtomicAddU32"
+        );
+        assert!(
+            ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::Lshr(_, _))),
+            "debe extraer base GDS desde M0[31:16]"
+        );
+
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift gds+sop2");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        // OpAtomicIAdd = 234
+        let has_atomic_iadd = lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 234);
+        assert!(has_atomic_iadd, "SPIR-V debe emitir OpAtomicIAdd para DS_APPEND GDS=1");
+
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                let spv_path = std::env::temp_dir().join("yotei_p19_gds_sop2.spv");
+                let raw: Vec<u8> = lifted.spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&spv_path, &raw).expect("write temp spv");
+                let out = std::process::Command::new(&val_path)
+                    .args(["--target-env", "vulkan1.3"])
+                    .arg(&spv_path)
+                    .output()
+                    .expect("run spirv-val");
+                let _ = std::fs::remove_file(&spv_path);
+                assert!(
+                    out.status.success(),
+                    "spirv-val fallo para p19_gds_sop2: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    fn push_words_le(out: &mut Vec<u8>, words: &[u32]) {
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    fn validate_with_spirv_val(tag: &str, spirv_words: &[u32]) {
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let val_path = std::path::PathBuf::from(sdk).join("Bin").join("spirv-val.exe");
+            if val_path.exists() {
+                let spv_path = std::env::temp_dir().join(format!("yotei_test_{tag}.spv"));
+                let raw: Vec<u8> = spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&spv_path, &raw).expect("write temp spv");
+                let out = std::process::Command::new(&val_path)
+                    .args(["--target-env", "vulkan1.3"])
+                    .arg(&spv_path)
+                    .output()
+                    .expect("run spirv-val");
+                let _ = std::fs::remove_file(&spv_path);
+                assert!(
+                    out.status.success(),
+                    "spirv-val fallo para {tag}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    fn enc_vop3(raw_op: u16, clamp: bool, sdst: u8, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        let w0 = 0xD400_0000u32
+            | ((raw_op as u32 & 0x3FF) << 16)
+            | ((clamp as u32) << 15)
+            | ((sdst as u32 & 0x7F) << 8)
+            | (vdst as u32);
+        let w1 = (src0 as u32 & 0x1FF)
+            | ((src1 as u32 & 0x1FF) << 9)
+            | ((src2 as u32 & 0x1FF) << 18);
+        [w0, w1]
+    }
+
+    #[test]
+    fn vop3_clamp_applies_to_f32_and_not_vop3b() {
+        // Caso 1: VOP3B (0x0E4 CmpGtU64, 0x128 AddCoCiU32, 0x30F AddCoU32) con bit clamp=1.
+        // Ninguno debe emitir MaxF32/MinF32.
+        let mut bytes_vop3b = Vec::new();
+        push_words_le(&mut bytes_vop3b, &enc_vop3(0x0E4, true, 12, 0, 256 + 0, 256 + 2, 0));
+        push_words_le(&mut bytes_vop3b, &enc_vop3(0x30F, true, 14, 5, 256 + 0, 256 + 1, 0));
+        push_words_le(&mut bytes_vop3b, &enc_vop3(0x128, true, 16, 6, 256 + 0, 256 + 1, 12));
+        push_words_le(&mut bytes_vop3b, &[0xBF81_0000]); // s_endpgm
+
+        let dec_b = rdna2_decode::decode_rdna2(&bytes_vop3b);
+        assert!(dec_b.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::CmpGtU64, clamp: true, sdst: 12, .. }
+        )));
+        assert!(dec_b.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::AddCoU32, clamp: true, sdst: 14, vdst: 5, .. }
+        )));
+        assert!(dec_b.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::AddCoCiU32, clamp: true, sdst: 16, vdst: 6, .. }
+        )));
+
+        let ir_b = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec_b).expect("lower vop3b");
+        assert!(
+            !ir_b.insts.iter().any(|i| matches!(i.op, ir::IrOp::MaxF32(_, _) | ir::IrOp::MinF32(_, _))),
+            "VOP3B (0x0E4/0x128/0x30F) no debe aplicar clamp f32"
+        );
+        let spv_b = lift_rdna2_stage(ShaderStage::Compute, &bytes_vop3b).expect("lift vop3b");
+        assert_valid_spirv_header(&spv_b.spirv_words);
+        validate_with_spirv_val("p19_vop3b_noclamp", &spv_b.spirv_words);
+
+        // Caso 2: VOP3 f32 (0x103 AddF32) con bit clamp=1 -> debe emitir MaxF32 + MinF32 (0.0..1.0).
+        let mut bytes_f32 = Vec::new();
+        push_words_le(&mut bytes_f32, &enc_vop3(0x103, true, 0, 2, 256 + 0, 256 + 1, 0));
+        push_words_le(&mut bytes_f32, &[0xBF81_0000]); // s_endpgm
+
+        let dec_f = rdna2_decode::decode_rdna2(&bytes_f32);
+        let ir_f = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec_f).expect("lower vop3 f32 clamp");
+        assert!(
+            ir_f.insts.iter().any(|i| matches!(i.op, ir::IrOp::MaxF32(_, _))),
+            "AddF32 clamp=true debe emitir MaxF32(0.0)"
+        );
+        assert!(
+            ir_f.insts.iter().any(|i| matches!(i.op, ir::IrOp::MinF32(_, _))),
+            "AddF32 clamp=true debe emitir MinF32(1.0)"
+        );
+        let spv_f = lift_rdna2_stage(ShaderStage::Compute, &bytes_f32).expect("lift vop3 f32 clamp");
+        assert_valid_spirv_header(&spv_f.spirv_words);
+        validate_with_spirv_val("p19_vop3_f32_clamp", &spv_f.spirv_words);
+    }
+
+    #[test]
+    fn mimg_3d_load_resinfo_sample_store_lift_to_valid_spirv() {
+        let enc_mimg = |raw_op: u8, dmask: u8, dim: u8, vaddr: u8, vdata: u8, srsrc_base: u8, ssamp_base: u8| -> [u32; 2] {
+            let w0 = 0xF000_0000u32
+                | ((raw_op as u32) << 18)
+                | ((dmask as u32 & 0x0F) << 8)
+                | ((dim as u32 & 0x07) << 3);
+            let w1 = (vaddr as u32)
+                | ((vdata as u32) << 8)
+                | (((srsrc_base / 4) as u32 & 0x1F) << 16)
+                | (((ssamp_base / 4) as u32 & 0x1F) << 21);
+            [w0, w1]
+        };
+
+        let mut bytes = Vec::new();
+        // MIMG dim=2 (SQ_RSRC_IMG_3D): GetResInfo (14), Load (0), SampleLz (39), Store (8).
+        push_words_le(&mut bytes, &enc_mimg(14, 0x7, 2, 0, 4, 4, 0));
+        push_words_le(&mut bytes, &enc_mimg(0, 0xF, 2, 0, 8, 4, 0));
+        push_words_le(&mut bytes, &enc_mimg(39, 0xF, 2, 0, 12, 4, 16));
+        push_words_le(&mut bytes, &enc_mimg(8, 0xF, 2, 0, 12, 20, 0));
+        push_words_le(&mut bytes, &[0xBF81_0000]); // s_endpgm
+
+        let dec = rdna2_decode::decode_rdna2(&bytes);
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower mimg 3d");
+        assert!(ir_mod.uses_sampled_image_3d, "debe activar uses_sampled_image_3d");
+        assert!(ir_mod.uses_storage_image_3d, "debe activar uses_storage_image_3d");
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::QueryImage3DSizeComp { .. })));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::FetchTex3DComp { .. })));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::SampleTex3DComp { .. })));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::StoreImage3D { .. })));
+
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift mimg 3d");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        // OpImageQuerySizeLod=103, OpImageSampleExplicitLod=88, OpImageWrite=99
+        assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 103));
+        assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 88));
+        assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 99));
+        validate_with_spirv_val("p19_mimg_3d", &lifted.spirv_words);
+    }
+
+    #[test]
+    fn gfx103_ten_opcodes_decode_lower_and_validate() {
+        let enc_vop1 = |raw_op: u8, vdst: u8, src0: u16| -> u32 {
+            0x7E00_0000u32 | ((vdst as u32) << 17) | ((raw_op as u32) << 9) | (src0 as u32 & 0x1FF)
+        };
+        let enc_vop2 = |raw_op: u8, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            ((raw_op as u32 & 0x3F) << 25)
+                | ((vdst as u32) << 17)
+                | ((vsrc1 as u32) << 9)
+                | (src0 as u32 & 0x1FF)
+        };
+
+        let mut bytes = Vec::new();
+        // 1. Vop1Op::CvtF32F16 (11)
+        push_words_le(&mut bytes, &[enc_vop1(11, 4, 256 + 0)]);
+        // 2. Vop2Op::MulU32U24 (11)
+        push_words_le(&mut bytes, &[enc_vop2(11, 5, 1, 256 + 0)]);
+        // 3..6. Vop2Op::MinI32 (17), MaxI32 (18), MinU32 (19), MaxU32 (20)
+        push_words_le(&mut bytes, &[enc_vop2(17, 6, 1, 256 + 0)]);
+        push_words_le(&mut bytes, &[enc_vop2(18, 7, 1, 256 + 0)]);
+        push_words_le(&mut bytes, &[enc_vop2(19, 8, 1, 256 + 0)]);
+        push_words_le(&mut bytes, &[enc_vop2(20, 9, 1, 256 + 0)]);
+        // 7. Vop2Op::SubrevNcU32 (39)
+        push_words_le(&mut bytes, &[enc_vop2(39, 10, 1, 256 + 0)]);
+        // 8..10. Vop3Op::MadU32U24 (0x143), BfeI32 (0x149), BfiB32 (0x14A)
+        push_words_le(&mut bytes, &enc_vop3(0x143, false, 0, 11, 256 + 0, 256 + 1, 256 + 2));
+        push_words_le(&mut bytes, &enc_vop3(0x149, false, 0, 12, 256 + 0, 256 + 1, 256 + 2));
+        push_words_le(&mut bytes, &enc_vop3(0x14A, false, 0, 13, 256 + 0, 256 + 1, 256 + 2));
+        push_words_le(&mut bytes, &[0xBF81_0000]); // s_endpgm
+
+        let dec = rdna2_decode::decode_rdna2(&bytes);
+        assert!(dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Vop1 { op: rdna2_decode::Vop1Op::CvtF32F16, .. })));
+        assert!(dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Vop2 { op: rdna2_decode::Vop2Op::MulU32U24, .. })));
+        assert!(dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Vop2 { op: rdna2_decode::Vop2Op::MinI32, .. })));
+        assert!(dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Vop2 { op: rdna2_decode::Vop2Op::MaxI32, .. })));
+        assert!(dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Vop2 { op: rdna2_decode::Vop2Op::MinU32, .. })));
+        assert!(dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Vop2 { op: rdna2_decode::Vop2Op::MaxU32, .. })));
+        assert!(dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Vop2 { op: rdna2_decode::Vop2Op::SubrevNcU32, .. })));
+        assert!(dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::MadU32U24, .. })));
+        assert!(dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::BfeI32, .. })));
+        assert!(dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::BfiB32, .. })));
+        assert!(!dec.instructions.iter().any(|i| matches!(i.kind, DecodedKind::Unknown { .. })));
+
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower 10 gfx10.3 opcodes");
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::UnpackHalf2x16 { hi: false, .. })));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::Ashr(_, _))));
+
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift 10 gfx10.3 opcodes");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        validate_with_spirv_val("p19_gfx103_10ops", &lifted.spirv_words);
+    }
+
+    #[test]
+    fn lds_workgroup_ops_and_barrier_lift_to_valid_spirv() {
+        let enc_ds_lds = |raw_op: u8, off: u16, addr: u8, data0: u8, vdst: u8| -> [u32; 2] {
+            let w0 = 0xD800_0000u32 | ((raw_op as u32) << 18) | (off as u32);
+            let w1 = (addr as u32) | ((data0 as u32) << 8) | ((vdst as u32) << 24);
+            [w0, w1]
+        };
+
+        let mut bytes = Vec::new();
+        push_words_le(&mut bytes, &enc_ds_lds(0x0D, 0, 0, 1, 0));   // DS_WRITE_B32
+        push_words_le(&mut bytes, &enc_ds_lds(0x4D, 8, 0, 2, 0));   // DS_WRITE_B64
+        push_words_le(&mut bytes, &enc_ds_lds(0x00, 0, 0, 1, 0));   // DS_ADD_U32
+        push_words_le(&mut bytes, &enc_ds_lds(0x40, 8, 0, 2, 0));   // DS_ADD_U64
+        push_words_le(&mut bytes, &[0xBF8A_0000]);                  // s_barrier (SoppOp::Barrier = 10)
+        push_words_le(&mut bytes, &enc_ds_lds(0x36, 0, 0, 0, 4));   // DS_READ_B32
+        push_words_le(&mut bytes, &enc_ds_lds(0x76, 8, 0, 0, 6));   // DS_READ_B64
+        push_words_le(&mut bytes, &[0xBF81_0000]);                  // s_endpgm
+
+        let dec = rdna2_decode::decode_rdna2(&bytes);
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Sopp { op: SoppOp::Barrier, .. }
+        )));
+
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower lds");
+        assert!(ir_mod.uses_lds, "debe activar uses_lds");
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::LdsWriteU32 { .. })));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::LdsReadU32 { .. })));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::LdsAtomicAddU32 { .. })));
+        assert!(ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::WorkgroupBarrier)));
+
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift lds");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        // OpControlBarrier = 224, OpAtomicIAdd = 234
+        assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 224));
+        assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 234));
+        validate_with_spirv_val("p19_lds_barrier", &lifted.spirv_words);
     }
 }

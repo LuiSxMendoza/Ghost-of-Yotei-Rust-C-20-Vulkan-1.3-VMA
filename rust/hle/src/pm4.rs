@@ -22,7 +22,7 @@
 //! (`RELEASE_MEM`, `WRITE_DATA`, `COPY_DATA`) y transferencias `DMA_DATA`, y registra eventos
 //! estructurados de `DRAW_*` y `DISPATCH_*`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::guest_heap::{
     ensure_guest_range_readable, ensure_guest_range_writable, has_registered_guest_ranges,
@@ -84,7 +84,8 @@ pub const IT_SET_SH_REG: u8 = 0x76;
 pub const IT_SET_SH_REG_OFFSET: u8 = 0x77;
 pub const IT_SET_QUEUE_REG: u8 = 0x78;
 pub const IT_SET_UCONFIG_REG: u8 = 0x79;
-pub const IT_SET_SH_REG_INDEX: u8 = 0x7A;
+/// En PS5/RDNA2 el opcode `0x7A` es `SET_UCONFIG_REG_INDEX` (base `0xC000`, no `SH_REG`).
+pub const IT_SET_UCONFIG_REG_INDEX: u8 = 0x7A;
 pub const IT_WAIT_REG_MEM64: u8 = 0x93;
 pub const IT_LOAD_CONTEXT_REG_INDEX: u8 = 0x9F;
 pub const IT_SET_CONTEXT_REG_INDEX: u8 = 0xA0;
@@ -125,14 +126,21 @@ pub const REG_CB_COLOR0_ATTRIB: u32 = 0xA31D;
 pub const REG_CB_COLOR0_CLEAR_WORD0: u32 = 0xA323;
 pub const REG_CB_COLOR0_CLEAR_WORD1: u32 = 0xA324;
 pub const REG_CB_COLOR0_BASE_EXT: u32 = 0xA394;
-pub const REG_CB_COLOR0_ATTRIB2: u32 = 0xA3A1;
+pub const REG_CB_COLOR0_ATTRIB2: u32 = 0xA3B0;
+pub const REG_CB_COLOR0_ATTRIB2_LEGACY: u32 = 0xA3A1;
 pub const REG_DB_Z_READ_BASE: u32 = 0xA010;
 pub const REG_DB_Z_WRITE_BASE: u32 = 0xA012;
 pub const REG_DB_Z_READ_BASE_EXT: u32 = 0xA01A;
 pub const REG_DB_Z_WRITE_BASE_EXT: u32 = 0xA01C;
-// Fase 15: registros de estado de blending y rasterizacion GFX10.3 / RDNA2.
+// Fase 15/19: registros de estado de blending, mascara y rasterizacion GFX10.3 / RDNA2.
+pub const REG_CB_TARGET_MASK: u32 = 0xA08E;
+pub const REG_CB_SHADER_MASK: u32 = 0xA08F;
 pub const REG_CB_BLEND0_CONTROL: u32 = 0xA1E0;
 pub const REG_PA_SU_SC_MODE_CNTL: u32 = 0xA205;
+/// Fase 19: escala vertical del viewport 0 (`PA_CL_VPORT_YSCALE`, f32). Cuando es negativa
+/// (convencion PS5/DX), Vulkan requiere altura de viewport negativa para preservar tanto
+/// la orientacion vertical como el sentido de winding (`frontFace`/culling).
+pub const REG_PA_CL_VPORT_YSCALE: u32 = 0xA111;
 pub const REG_VGT_PRIMITIVE_TYPE: u32 = 0xC242;
 /// Fase 18: registro UCONFIG alternativo observado en PS5 Oberon para topologia de primitivas.
 pub const REG_VGT_PRIMITIVE_TYPE_OBERON: u32 = 0xC003;
@@ -378,9 +386,11 @@ pub fn apply_rdna2_dst_sel(raw: (u8, u8, u8, u8), dst_sel_12: u16) -> (u8, u8, u
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BcFormat {
     Bc1,
+    Bc2,
     Bc3,
     Bc4,
     Bc5,
+    Bc6H,
     Bc7,
 }
 
@@ -389,7 +399,7 @@ impl BcFormat {
     const fn block_bytes(self) -> usize {
         match self {
             Self::Bc1 | Self::Bc4 => 8,
-            Self::Bc3 | Self::Bc5 | Self::Bc7 => 16,
+            Self::Bc2 | Self::Bc3 | Self::Bc5 | Self::Bc6H | Self::Bc7 => 16,
         }
     }
 }
@@ -541,61 +551,424 @@ fn decode_bc7_texel(blk: &[u8], lx: u32, ly: u32) -> (u8, u8, u8, u8) {
     (r, g, b, 255)
 }
 
-/// Offset de byte para un bloque BCn `(bx, by)` con soporte lineal (`sw_mode == 0`) y Morton 8x8.
-#[inline]
-fn rdna2_bc_block_byte_offset(bx: u32, by: u32, blocks_w: u32, blk_bytes: usize, sw_mode: u8) -> usize {
-    if sw_mode == 0 {
-        return ((by as usize) * (blocks_w as usize) + (bx as usize)) * blk_bytes;
-    }
-    let tile_w = (blocks_w.max(8) + 7) / 8;
-    let tx = bx >> 3;
-    let ty = by >> 3;
-    let lx = bx & 7;
-    let ly = by & 7;
-    let morton = (lx & 1)
-        | ((ly & 1) << 1)
-        | (((lx >> 1) & 1) << 2)
-        | (((ly >> 1) & 1) << 3)
-        | (((lx >> 2) & 1) << 4)
-        | (((ly >> 2) & 1) << 5);
-    let tile_idx = (ty as usize) * (tile_w as usize) + (tx as usize);
-    (tile_idx * 64 + (morton as usize)) * blk_bytes
+// --- Fase 19: tiling PS5 / GFX10 no-RB+ (fuente autoritativa: libSceAgcDriver via AnyPS5) ---
+
+/// Modo de tile PS5 (`resolveTileMode` en GuestTextureResource.cpp). Los valores crudos
+/// `sw_mode` del T# (0x00..0x1b) mapean a esta numeracion; otros crudos son error en el driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PsTileMode {
+    Linear,
+    Standard256B,
+    D256B,
+    Standard4KB,
+    D4KB,
+    Standard64KB,
+    D64KB,
+    S64KBT,
+    D64KBT,
+    S4KBX,
+    D4KBX,
+    Z64KBX,
+    S64KBX,
+    D64KBX,
+    R64KBX,
 }
 
-/// Calcula el desplazamiento de byte en memoria para un texel `(x, y)` segun `sw_mode` RDNA2.
-///
-/// - `sw_mode == 0`: lineal (`y * width + x`).
-/// - `sw_mode != 0` (p. ej. `sw=24` / `sw=27`, modos `SW_64KB_S_X` / `SW_64KB_D_X` en Oberon):
-///   aplica micro-tiling Morton 8x8 dentro de tiles de 64x64 para deshacer el entrelazado
-///   2D de bloques RDNA2 sin requerir tablas propietarias de `AddrLib`.
-#[inline]
-fn rdna2_texel_byte_offset(x: u32, y: u32, width: u32, bpp: u32, sw_mode: u8) -> usize {
-    if sw_mode == 0 {
-        return ((y as usize) * (width as usize) + (x as usize)) * (bpp as usize);
+/// Familia de direccionamiento PS5 (`TILE_FAMILY` en TextureDetile.comp):
+/// 0 lineal, 1 estandar (`standardOffset`), 2 ecuacion XOR de tabla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PsTileFamily {
+    Linear,
+    Standard,
+    Equation,
+}
+
+/// Resuelve `sw_mode` crudo del T# a `PsTileMode` (`resolveTileMode` PS5).
+fn resolve_ps_tile_mode(raw: u8) -> Option<PsTileMode> {
+    match raw {
+        0x00 => Some(PsTileMode::Linear),
+        0x01 => Some(PsTileMode::Standard256B),
+        0x02 => Some(PsTileMode::D256B),
+        0x05 => Some(PsTileMode::Standard4KB),
+        0x06 => Some(PsTileMode::D4KB),
+        0x09 => Some(PsTileMode::Standard64KB),
+        0x0a => Some(PsTileMode::D64KB),
+        0x11 => Some(PsTileMode::S64KBT),
+        0x12 => Some(PsTileMode::D64KBT),
+        0x15 => Some(PsTileMode::S4KBX),
+        0x16 => Some(PsTileMode::D4KBX),
+        0x18 => Some(PsTileMode::Z64KBX),
+        0x19 => Some(PsTileMode::S64KBX),
+        0x1a => Some(PsTileMode::D64KBX),
+        0x1b => Some(PsTileMode::R64KBX),
+        _ => None,
     }
-    // Micro-tile 8x8 con orden Morton (Z-order) dentro de macro-tiles de 64x64.
-    let tile_w = (width.max(8) + 7) / 8;
-    let tx = x >> 3;
-    let ty = y >> 3;
-    let lx = x & 7;
-    let ly = y & 7;
-    // Intercalar 3 bits de lx y ly: b0=lx0, b1=ly0, b2=lx1, b3=ly1, b4=lx2, b5=ly2.
-    let morton = ((lx & 1))
-        | ((ly & 1) << 1)
-        | (((lx >> 1) & 1) << 2)
-        | (((ly >> 1) & 1) << 3)
-        | (((lx >> 2) & 1) << 4)
-        | (((ly >> 2) & 1) << 5);
-    let tile_idx = (ty as usize) * (tile_w as usize) + (tx as usize);
-    (tile_idx * 64 + (morton as usize)) * (bpp as usize)
+}
+
+/// `XorSwizzleMode` PS5: SW_MODE hardware de los modos XOR (0 si no usan ecuacion de tabla).
+fn ps_xor_swizzle_mode(mode: PsTileMode) -> u32 {
+    match mode {
+        PsTileMode::Z64KBX => 24,
+        PsTileMode::S64KBX => 25,
+        PsTileMode::D64KBX => 26,
+        PsTileMode::R64KBX => 27,
+        PsTileMode::S64KBT => 17,
+        PsTileMode::D64KBT => 18,
+        PsTileMode::S4KBX => 21,
+        PsTileMode::D4KBX => 22,
+        _ => 0,
+    }
+}
+
+/// `EquationSwizzleMode` PS5: modo con el que se busca la ecuacion XOR en la tabla.
+fn ps_equation_swizzle_mode(mode: PsTileMode) -> u32 {
+    match mode {
+        PsTileMode::D256B => 2,
+        PsTileMode::D4KB => 6,
+        PsTileMode::D64KB => 10,
+        m => ps_xor_swizzle_mode(m),
+    }
+}
+
+/// `BlockBytesFor` PS5: tamano de bloque por modo de tile.
+fn ps_block_bytes(mode: PsTileMode) -> u32 {
+    match mode {
+        PsTileMode::Linear => 0,
+        PsTileMode::Standard256B | PsTileMode::D256B => 256,
+        PsTileMode::Standard4KB | PsTileMode::D4KB | PsTileMode::S4KBX | PsTileMode::D4KBX => 4096,
+        _ => 65536,
+    }
+}
+
+/// Alinea `v` hacia arriba a multiplo de `a` (`AlignUp` PS5).
+#[inline]
+fn ps_align_up(v: u32, a: u32) -> u32 {
+    (v + a - 1) / a * a
+}
+
+/// `blockExtent()` de TextureDetile.comp: extension del bloque en elementos por bytes de bloque
+/// (coincide exactamente con `kLog2BlockThin256B/4KB/64KB` de TextureTiling.cpp).
+fn ps_block_extent(block_bytes: u32, element_bytes: u32) -> (u32, u32) {
+    let w = if block_bytes <= 256 {
+        if element_bytes <= 2 { 16 } else if element_bytes <= 8 { 8 } else { 4 }
+    } else if block_bytes <= 4096 {
+        if element_bytes <= 2 { 64 } else if element_bytes <= 8 { 32 } else { 16 }
+    } else if element_bytes <= 2 {
+        256
+    } else if element_bytes <= 8 {
+        128
+    } else {
+        64
+    };
+    (w, block_bytes / (w * element_bytes))
+}
+
+/// `equationBit` de TextureDetile.comp: paridad XOR de los bits de x/y/slice que selecciona
+/// la mascara (bits 0-11 = x, 12-23 = y, 24-31 = slice).
+#[inline]
+fn ps_equation_bit(mask: u32, x: u32, y: u32, slice: u32) -> u32 {
+    let selected = (x & (mask & 0xfff))
+        ^ ((y << 12) & (mask & 0xfff_000))
+        ^ ((slice << 24) & (mask & 0xff00_0000));
+    selected.count_ones() & 1
+}
+
+/// `equationOffset` de TextureDetile.comp: offset dentro del bloque para la familia ecuacion.
+fn ps_equation_offset(eq: &[u32; 16], x: u32, y: u32, slice: u32) -> u32 {
+    let mut offset = 0;
+    for bit in 0..16u32 {
+        offset |= ps_equation_bit(eq[bit as usize], x, y, slice) << bit;
+    }
+    offset
+}
+
+/// `standardOffset` de TextureDetile.comp (familia estandar, por bytes por elemento).
+fn ps_standard_offset(element_bytes: u32, x: u32, y: u32) -> u32 {
+    match element_bytes {
+        1 => ((y << 4) & 0x1f0)
+            ^ ((y << 5) & 0x400)
+            ^ (x & 0x00f)
+            ^ ((x << 5) & 0x200)
+            ^ ((x << 6) & 0x800),
+        2 => ((y << 4) & 0x070)
+            ^ ((y << 5) & 0x100)
+            ^ ((y << 6) & 0x400)
+            ^ ((x << 1) & 0x00e)
+            ^ ((x << 4) & 0x080)
+            ^ ((x << 5) & 0x200)
+            ^ ((x << 6) & 0x800),
+        4 => ((y << 4) & 0x070)
+            ^ ((y << 5) & 0x100)
+            ^ ((y << 6) & 0x400)
+            ^ ((x << 2) & 0x00c)
+            ^ ((x << 5) & 0x080)
+            ^ ((x << 6) & 0x200)
+            ^ ((x << 7) & 0x800),
+        8 => ((y << 4) & 0x030)
+            ^ ((y << 6) & 0x100)
+            ^ ((y << 7) & 0x400)
+            ^ ((x << 3) & 0x008)
+            ^ ((x << 5) & 0x0c0)
+            ^ ((x << 6) & 0x200)
+            ^ ((x << 7) & 0x800),
+        _ => ((y << 4) & 0x030)
+            ^ ((y << 6) & 0x100)
+            ^ ((y << 7) & 0x400)
+            ^ ((x << 6) & 0x0c0)
+            ^ ((x << 7) & 0x200)
+            ^ ((x << 8) & 0x800),
+    }
+}
+
+/// `standard64Extra` de TextureDetile.comp: bits extra del bloque de 64 KiB (familia estandar).
+fn ps_standard64_extra(element_bytes: u32, x: u32, y: u32) -> u32 {
+    match element_bytes {
+        1 => ((x << 7) & 0x2000) ^ ((x << 8) & 0x8000) ^ ((y << 6) & 0x1000) ^ ((y << 7) & 0x4000),
+        2 => ((x << 7) & 0x2000) ^ ((x << 8) & 0x8000) ^ ((y << 7) & 0x1000) ^ ((y << 8) & 0x4000),
+        4 => ((x << 8) & 0x2000) ^ ((x << 9) & 0x8000) ^ ((y << 7) & 0x1000) ^ ((y << 8) & 0x4000),
+        8 => ((x << 8) & 0x2000) ^ ((x << 9) & 0x8000) ^ ((y << 8) & 0x1000) ^ ((y << 9) & 0x4000),
+        _ => ((x << 9) & 0x2000) ^ ((x << 10) & 0x8000) ^ ((y << 8) & 0x1000) ^ ((y << 9) & 0x4000),
+    }
+}
+
+/// Fase 19: transcripcion literal de `kTextureSwizzleEquations` del driver PS5
+/// (GPU Navi1x-class, 16 pipes, patrones GFX10 no-RB+). Cada entrada es
+/// `(swizzle_mode, element_bytes, [16 mascaras u32])`: la mascara `bits[i]` da los bits de
+/// coordenada que se XOR al bit `i` del offset de byte dentro del bloque.
+const PS_SWIZZLE_EQUATIONS: &[(u32, u32, [u32; 16])] = &[
+    (24, 1, [0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x00000004, 0x00004000, 0x00000008, 0x00010000, 0x08008008, 0x04010010, 0x02020040, 0x01040020, 0x00040000, 0x00000040, 0x00080000, 0x00000080]),
+    (24, 2, [0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x00000004, 0x00004000, 0x00000008, 0x08008008, 0x04010010, 0x02020040, 0x01040020, 0x00010000, 0x00000040, 0x00040000, 0x00000080]),
+    (24, 4, [0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x00000004, 0x00004000, 0x08008008, 0x04010010, 0x02020040, 0x01040020, 0x00008000, 0x00000010, 0x00040000, 0x00000040]),
+    (24, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x00000004, 0x08008008, 0x04010010, 0x02020040, 0x01040020, 0x00004000, 0x00000008, 0x00010000, 0x00000040]),
+    (24, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x08008008, 0x04010010, 0x02020040, 0x01040020, 0x00004000, 0x00000004, 0x00008000, 0x00000010]),
+    (25, 1, [0x00000001, 0x00000002, 0x00000004, 0x00000008, 0x00001000, 0x00002000, 0x00004000, 0x00008000, 0x08010080, 0x04080010, 0x02020040, 0x01040020, 0x00040000, 0x00000040, 0x00080000, 0x00000080]),
+    (25, 2, [0x00000000, 0x00000001, 0x00000002, 0x00000004, 0x00001000, 0x00002000, 0x00004000, 0x00000008, 0x08008080, 0x04040010, 0x02010040, 0x01020020, 0x00020000, 0x00000040, 0x00040000, 0x00000080]),
+    (25, 4, [0x00000000, 0x00000000, 0x00000001, 0x00000002, 0x00001000, 0x00002000, 0x00004000, 0x00000004, 0x08008040, 0x04040008, 0x02010020, 0x01020010, 0x00020000, 0x00000020, 0x00040000, 0x00000040]),
+    (25, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00002000, 0x00000002, 0x00000004, 0x08004040, 0x04020008, 0x02008020, 0x01010010, 0x00010000, 0x00000020, 0x00020000, 0x00000040]),
+    (25, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00001000, 0x00002000, 0x00000001, 0x00000002, 0x08004020, 0x04020004, 0x02008010, 0x01010008, 0x00010000, 0x00000010, 0x00020000, 0x00000020]),
+    (26, 1, [0x00000001, 0x00000002, 0x00000004, 0x00002000, 0x00001000, 0x00004000, 0x00000008, 0x00008000, 0x08010080, 0x04080010, 0x02020040, 0x01040020, 0x00040000, 0x00000040, 0x00080000, 0x00000080]),
+    (26, 2, [0x00000000, 0x00000001, 0x00000002, 0x00000004, 0x00001000, 0x00002000, 0x00004000, 0x00000008, 0x08008080, 0x04040010, 0x02010040, 0x01020020, 0x00020000, 0x00000040, 0x00040000, 0x00000080]),
+    (26, 4, [0x00000000, 0x00000000, 0x00000001, 0x00000002, 0x00001000, 0x00002000, 0x00004000, 0x00000004, 0x08008040, 0x04040008, 0x02010020, 0x01020010, 0x00020000, 0x00000020, 0x00040000, 0x00000040]),
+    (26, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00000004, 0x00002000, 0x08004040, 0x04020008, 0x02008020, 0x01010010, 0x00010000, 0x00000020, 0x00020000, 0x00000040]),
+    (26, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x08004020, 0x04020004, 0x02008010, 0x01010008, 0x00010000, 0x00000010, 0x00020000, 0x00000020]),
+    (27, 1, [0x00000001, 0x00000002, 0x00000004, 0x00002000, 0x00001000, 0x00004000, 0x00000008, 0x00010000, 0x08008008, 0x04010010, 0x02020040, 0x01040020, 0x00040000, 0x00000040, 0x00080000, 0x00000080]),
+    (27, 2, [0x00000000, 0x00000001, 0x00000002, 0x00000004, 0x00001000, 0x00002000, 0x00004000, 0x00000008, 0x08008008, 0x04010010, 0x02020040, 0x01040020, 0x00010000, 0x00000040, 0x00040000, 0x00000080]),
+    (27, 4, [0x00000000, 0x00000000, 0x00000001, 0x00000002, 0x00001000, 0x00002000, 0x00004000, 0x00000004, 0x08008008, 0x04010010, 0x02020040, 0x01040020, 0x00008000, 0x00000010, 0x00040000, 0x00000040]),
+    (27, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00000004, 0x00002000, 0x08008008, 0x04010010, 0x02020040, 0x01040020, 0x00004000, 0x00000008, 0x00010000, 0x00000040]),
+    (27, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x08008008, 0x04010010, 0x02020040, 0x01040020, 0x00004000, 0x00000004, 0x00008000, 0x00000010]),
+    (2, 1, [0x00000001, 0x00000002, 0x00000004, 0x00002000, 0x00001000, 0x00004000, 0x00000008, 0x00008000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (2, 2, [0x00000000, 0x00000001, 0x00000002, 0x00000004, 0x00001000, 0x00002000, 0x00004000, 0x00000008, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (2, 4, [0x00000000, 0x00000000, 0x00000001, 0x00000002, 0x00001000, 0x00002000, 0x00004000, 0x00000004, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (2, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00000004, 0x00002000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (2, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (6, 1, [0x00000001, 0x00000002, 0x00000004, 0x00002000, 0x00001000, 0x00004000, 0x00000008, 0x00008000, 0x00010000, 0x00000010, 0x00020000, 0x00000020, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (6, 2, [0x00000000, 0x00000001, 0x00000002, 0x00000004, 0x00001000, 0x00002000, 0x00004000, 0x00000008, 0x00008000, 0x00000010, 0x00010000, 0x00000020, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (6, 4, [0x00000000, 0x00000000, 0x00000001, 0x00000002, 0x00001000, 0x00002000, 0x00004000, 0x00000004, 0x00008000, 0x00000008, 0x00010000, 0x00000010, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (6, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00000004, 0x00002000, 0x00004000, 0x00000008, 0x00008000, 0x00000010, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (6, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x00004000, 0x00000004, 0x00008000, 0x00000008, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (10, 1, [0x00000001, 0x00000002, 0x00000004, 0x00002000, 0x00001000, 0x00004000, 0x00000008, 0x00008000, 0x00010000, 0x00000010, 0x00020000, 0x00000020, 0x00040000, 0x00000040, 0x00080000, 0x00000080]),
+    (10, 2, [0x00000000, 0x00000001, 0x00000002, 0x00000004, 0x00001000, 0x00002000, 0x00004000, 0x00000008, 0x00008000, 0x00000010, 0x00010000, 0x00000020, 0x00020000, 0x00000040, 0x00040000, 0x00000080]),
+    (10, 4, [0x00000000, 0x00000000, 0x00000001, 0x00000002, 0x00001000, 0x00002000, 0x00004000, 0x00000004, 0x00008000, 0x00000008, 0x00010000, 0x00000010, 0x00020000, 0x00000020, 0x00040000, 0x00000040]),
+    (10, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00000004, 0x00002000, 0x00004000, 0x00000008, 0x00008000, 0x00000010, 0x00010000, 0x00000020, 0x00020000, 0x00000040]),
+    (10, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x00004000, 0x00000004, 0x00008000, 0x00000008, 0x00010000, 0x00000010, 0x00020000, 0x00000020]),
+    (17, 1, [0x00000001, 0x00000002, 0x00000004, 0x00000008, 0x00001000, 0x00002000, 0x00004000, 0x00008000, 0x00010080, 0x00080010, 0x00020040, 0x00040020, 0x00040000, 0x00000040, 0x00080000, 0x00000080]),
+    (17, 2, [0x00000000, 0x00000001, 0x00000002, 0x00000004, 0x00001000, 0x00002000, 0x00004000, 0x00000008, 0x00008080, 0x00040010, 0x00010040, 0x00020020, 0x00020000, 0x00000040, 0x00040000, 0x00000080]),
+    (17, 4, [0x00000000, 0x00000000, 0x00000001, 0x00000002, 0x00001000, 0x00002000, 0x00004000, 0x00000004, 0x00008040, 0x00040008, 0x00010020, 0x00020010, 0x00020000, 0x00000020, 0x00040000, 0x00000040]),
+    (17, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00002000, 0x00000002, 0x00000004, 0x00004040, 0x00020008, 0x00008020, 0x00010010, 0x00010000, 0x00000020, 0x00020000, 0x00000040]),
+    (17, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00001000, 0x00002000, 0x00000001, 0x00000002, 0x00004020, 0x00020004, 0x00008010, 0x00010008, 0x00010000, 0x00000010, 0x00020000, 0x00000020]),
+    (18, 1, [0x00000001, 0x00000002, 0x00000004, 0x00002000, 0x00001000, 0x00004000, 0x00000008, 0x00008000, 0x00010080, 0x00080010, 0x00020040, 0x00040020, 0x00040000, 0x00000040, 0x00080000, 0x00000080]),
+    (18, 2, [0x00000000, 0x00000001, 0x00000002, 0x00000004, 0x00001000, 0x00002000, 0x00004000, 0x00000008, 0x00008080, 0x00040010, 0x00010040, 0x00020020, 0x00020000, 0x00000040, 0x00040000, 0x00000080]),
+    (18, 4, [0x00000000, 0x00000000, 0x00000001, 0x00000002, 0x00001000, 0x00002000, 0x00004000, 0x00000004, 0x00008040, 0x00040008, 0x00010020, 0x00020010, 0x00020000, 0x00000020, 0x00040000, 0x00000040]),
+    (18, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00000004, 0x00002000, 0x00004040, 0x00020008, 0x00008020, 0x00010010, 0x00010000, 0x00000020, 0x00020000, 0x00000040]),
+    (18, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x00004020, 0x00020004, 0x00008010, 0x00010008, 0x00010000, 0x00000010, 0x00020000, 0x00000020]),
+    (21, 1, [0x00000001, 0x00000002, 0x00000004, 0x00000008, 0x00001000, 0x00002000, 0x00004000, 0x00008000, 0x08010080, 0x04080010, 0x02020040, 0x01040020, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (21, 2, [0x00000000, 0x00000001, 0x00000002, 0x00000004, 0x00001000, 0x00002000, 0x00004000, 0x00000008, 0x08008080, 0x04040010, 0x02010040, 0x01020020, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (21, 4, [0x00000000, 0x00000000, 0x00000001, 0x00000002, 0x00001000, 0x00002000, 0x00004000, 0x00000004, 0x08008040, 0x04040008, 0x02010020, 0x01020010, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (21, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00002000, 0x00000002, 0x00000004, 0x08004040, 0x04020008, 0x02008020, 0x01010010, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (21, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00001000, 0x00002000, 0x00000001, 0x00000002, 0x08004020, 0x04020004, 0x02008010, 0x01010008, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (22, 1, [0x00000001, 0x00000002, 0x00000004, 0x00002000, 0x00001000, 0x00004000, 0x00000008, 0x00008000, 0x08010080, 0x04080010, 0x02020040, 0x01040020, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (22, 2, [0x00000000, 0x00000001, 0x00000002, 0x00000004, 0x00001000, 0x00002000, 0x00004000, 0x00000008, 0x08008080, 0x04040010, 0x02010040, 0x01020020, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (22, 4, [0x00000000, 0x00000000, 0x00000001, 0x00000002, 0x00001000, 0x00002000, 0x00004000, 0x00000004, 0x08008040, 0x04040008, 0x02010020, 0x01020010, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (22, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00000004, 0x00002000, 0x08004040, 0x04020008, 0x02008020, 0x01010010, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (22, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x00002000, 0x08004020, 0x04020004, 0x02008010, 0x01010008, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    // Thick 3D (SW_4KB_S / SW_64KB_S / SW_4KB_S_X / SW_64KB_S_X / SW_64KB_D_X), clave 0x100|SW_MODE.
+    (0x105, 1, [0x00000001, 0x00000002, 0x01000000, 0x00001000, 0x02000000, 0x00002000, 0x00000004, 0x04000000, 0x00004000, 0x00000008, 0x08000000, 0x00008000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (0x105, 2, [0x00000000, 0x00000001, 0x01000000, 0x00001000, 0x02000000, 0x00002000, 0x00000002, 0x04000000, 0x00004000, 0x00000004, 0x08000000, 0x00008000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (0x105, 4, [0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x01000000, 0x00002000, 0x00000002, 0x02000000, 0x00004000, 0x00000004, 0x04000000, 0x00008000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (0x105, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x01000000, 0x00001000, 0x00000002, 0x02000000, 0x00002000, 0x00000004, 0x04000000, 0x00004000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (0x105, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x01000000, 0x00001000, 0x00000001, 0x02000000, 0x00002000, 0x00000002, 0x04000000, 0x00004000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (0x109, 1, [0x00000001, 0x00000002, 0x01000000, 0x00001000, 0x02000000, 0x00002000, 0x00000004, 0x04000000, 0x00004000, 0x00000008, 0x08000000, 0x00008000, 0x00000010, 0x10000000, 0x00010000, 0x00000020]),
+    (0x109, 2, [0x00000000, 0x00000001, 0x01000000, 0x00001000, 0x02000000, 0x00002000, 0x00000002, 0x04000000, 0x00004000, 0x00000004, 0x08000000, 0x00008000, 0x00000008, 0x10000000, 0x00010000, 0x00000010]),
+    (0x109, 4, [0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x01000000, 0x00002000, 0x00000002, 0x02000000, 0x00004000, 0x00000004, 0x04000000, 0x00008000, 0x00000008, 0x08000000, 0x00010000, 0x00000010]),
+    (0x109, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x01000000, 0x00001000, 0x00000002, 0x02000000, 0x00002000, 0x00000004, 0x04000000, 0x00004000, 0x00000008, 0x08000000, 0x00008000, 0x00000010]),
+    (0x109, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x01000000, 0x00001000, 0x00000001, 0x02000000, 0x00002000, 0x00000002, 0x04000000, 0x00004000, 0x00000004, 0x08000000, 0x00008000, 0x00000008]),
+    (0x115, 1, [0x00000001, 0x00000002, 0x01000000, 0x00001000, 0x02000000, 0x00002000, 0x00000004, 0x04000000, 0x40004040, 0x20020008, 0x08010020, 0x10008010, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (0x115, 2, [0x00000000, 0x00000001, 0x01000000, 0x00001000, 0x02000000, 0x00002000, 0x00000002, 0x04000000, 0x40004020, 0x20020004, 0x08010010, 0x10008008, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (0x115, 4, [0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x01000000, 0x00002000, 0x00000002, 0x02000000, 0x20004020, 0x10020004, 0x04010010, 0x08008008, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (0x115, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x01000000, 0x00001000, 0x00000002, 0x02000000, 0x20002020, 0x10010004, 0x04008010, 0x08004008, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (0x115, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x01000000, 0x00001000, 0x00000001, 0x02000000, 0x20002010, 0x10010002, 0x04008008, 0x08004004, 0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+    (0x119, 1, [0x00000001, 0x00000002, 0x01000000, 0x00001000, 0x02000000, 0x00002000, 0x00000004, 0x04000000, 0x40004040, 0x20020008, 0x08010020, 0x10008010, 0x00000010, 0x10000000, 0x00010000, 0x00000020]),
+    (0x119, 2, [0x00000000, 0x00000001, 0x01000000, 0x00001000, 0x02000000, 0x00002000, 0x00000002, 0x04000000, 0x40004020, 0x20020004, 0x08010010, 0x10008008, 0x00000008, 0x10000000, 0x00010000, 0x00000010]),
+    (0x119, 4, [0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x01000000, 0x00002000, 0x00000002, 0x02000000, 0x20004020, 0x10020004, 0x04010010, 0x08008008, 0x00000008, 0x08000000, 0x00010000, 0x00000010]),
+    (0x119, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x01000000, 0x00001000, 0x00000002, 0x02000000, 0x20002020, 0x10010004, 0x04008010, 0x08004008, 0x00000008, 0x08000000, 0x00008000, 0x00000010]),
+    (0x119, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x01000000, 0x00001000, 0x00000001, 0x02000000, 0x20002010, 0x10010002, 0x04008008, 0x08004004, 0x00000004, 0x08000000, 0x00008000, 0x00000008]),
+    (0x11a, 1, [0x00000001, 0x00000002, 0x01000000, 0x00001000, 0x00002000, 0x02000000, 0x00000004, 0x04000000, 0x00008008, 0x00010010, 0x00024040, 0x00040020, 0x08000000, 0x00008000, 0x00000010, 0x10000000]),
+    (0x11a, 2, [0x00000000, 0x00000001, 0x01000000, 0x00001000, 0x00000002, 0x02000000, 0x00002000, 0x04000000, 0x00008008, 0x00010010, 0x08020040, 0x00044020, 0x00000004, 0x10000000, 0x00008000, 0x00000010]),
+    (0x11a, 4, [0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x00000002, 0x01000000, 0x00002000, 0x02000000, 0x00008008, 0x00010010, 0x04020040, 0x00044020, 0x00000004, 0x08000000, 0x00008000, 0x00000010]),
+    (0x11a, 8, [0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00001000, 0x01000000, 0x00000002, 0x02000000, 0x00008008, 0x00010010, 0x04020040, 0x00042020, 0x00000004, 0x08000000, 0x00004000, 0x00000008]),
+    (0x11a, 16, [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x01000000, 0x00001000, 0x02000000, 0x00008008, 0x00010012, 0x04020040, 0x00042020, 0x00000004, 0x08000000, 0x00004000, 0x00000008]),
+];
+
+/// `FindTextureSwizzleEquation` PS5: coincidencia exacta `(swizzle_mode, element_bytes)`.
+fn find_ps_swizzle_equation(swizzle_mode: u32, element_bytes: u32) -> Option<&'static [u32; 16]> {
+    PS_SWIZZLE_EQUATIONS
+        .iter()
+        .find(|e| e.0 == swizzle_mode && e.1 == element_bytes)
+        .map(|e| &e.2)
+}
+
+/// Geometria de detiling PS5 para un T# de un solo nivel (en vivo `dw5=0x00700000`, maxMip=0).
+///
+/// Reproduce `ComputeMipLayout` + `locate()` de TextureDetile.comp para 2D: pitch lineal,
+/// bloques por fila, `pipeBankXor` (bits bajos de la base en modos XOR,
+/// `normalizedDescriptorBaseAddress`) y el offset tiled de cada elemento. Para BCn el
+/// "elemento" es el bloque 4x4 y `element_bytes` son los bytes del bloque (como el driver).
+#[derive(Debug, Clone, Copy)]
+struct PsDetileGeom {
+    family: PsTileFamily,
+    element_bytes: u32,
+    block_bytes: u32,
+    block_w: u32,
+    block_h: u32,
+    padded_w: u32,
+    padded_h: u32,
+    blocks_per_row: u32,
+    pitch_bytes: u32,
+    pipe_bank_xor: u32,
+    /// Base normalizada (sin los bits XOR); direccion real de lectura del surface tiled.
+    norm_base: u64,
+    eq: Option<[u32; 16]>,
+}
+
+impl PsDetileGeom {
+    /// Construye la geometria PS5; `width_elems`/`height_elems` en elementos (texeles o bloques BCn).
+    fn new(
+        base_addr: u64,
+        width_elems: u32,
+        height_elems: u32,
+        element_bytes: u32,
+        sw_mode: u8,
+    ) -> Option<Self> {
+        if !element_bytes.is_power_of_two() || element_bytes > 16 || element_bytes == 0 {
+            return None;
+        }
+        let mode = resolve_ps_tile_mode(sw_mode)?;
+        // pipeBankXor: en modos XOR los bits bajos de la base se aplican como XOR dentro del
+        // bloque y la lectura parte de la base normalizada (sin esos bits).
+        let (norm_base, pipe_bank_xor) = if ps_xor_swizzle_mode(mode) != 0 {
+            let mask: u64 = if matches!(mode, PsTileMode::S4KBX | PsTileMode::D4KBX) {
+                0xfff
+            } else {
+                0xffff
+            };
+            let xor_bytes = (base_addr & mask) as u32;
+            (base_addr - u64::from(xor_bytes), xor_bytes)
+        } else {
+            (base_addr, 0)
+        };
+        if mode == PsTileMode::Linear {
+            // FillLinearMipLayout (linearPitch=0): pitch = AlignUp(width, 256/bpe) * bpe.
+            let block_w = (256 / element_bytes).max(1);
+            let padded_w = ps_align_up(width_elems.max(1), block_w);
+            let pitch_bytes = padded_w * element_bytes;
+            return Some(Self {
+                family: PsTileFamily::Linear,
+                element_bytes,
+                block_bytes: 0,
+                block_w: 0,
+                block_h: 0,
+                padded_w,
+                padded_h: height_elems.max(1),
+                blocks_per_row: 0,
+                pitch_bytes,
+                pipe_bank_xor: 0,
+                norm_base,
+                eq: None,
+            });
+        }
+        let block_bytes = ps_block_bytes(mode);
+        let (block_w, block_h) = ps_block_extent(block_bytes, element_bytes);
+        let padded_w = ps_align_up(width_elems.max(1), block_w);
+        let padded_h = ps_align_up(height_elems.max(1), block_h);
+        let blocks_per_row = padded_w / block_w;
+        let pitch_bytes = padded_w * element_bytes;
+        let eq_mode = ps_equation_swizzle_mode(mode);
+        let (family, eq) = if eq_mode != 0 {
+            (
+                PsTileFamily::Equation,
+                Some(*find_ps_swizzle_equation(eq_mode, element_bytes)?),
+            )
+        } else {
+            (PsTileFamily::Standard, None)
+        };
+        Some(Self {
+            family,
+            element_bytes,
+            block_bytes,
+            block_w,
+            block_h,
+            padded_w,
+            padded_h,
+            blocks_per_row,
+            pitch_bytes,
+            pipe_bank_xor,
+            norm_base,
+            eq,
+        })
+    }
+
+    /// Tamano total del nivel (tiled: `padded_w*padded_h*bpe`; lineal: `pitch*height`).
+    fn total_bytes(&self) -> u64 {
+        if self.family == PsTileFamily::Linear {
+            u64::from(self.pitch_bytes) * u64::from(self.padded_h)
+        } else {
+            u64::from(self.padded_w) * u64::from(self.padded_h) * u64::from(self.element_bytes)
+        }
+    }
+
+    /// `locate()` de TextureDetile.comp (detile, slice 0, sin mip tail): offset de lectura
+    /// del elemento `(x, y)` medido desde `norm_base`.
+    fn tiled_offset(&self, x: u32, y: u32) -> usize {
+        if self.family == PsTileFamily::Linear {
+            return (y * self.pitch_bytes + x * self.element_bytes) as usize;
+        }
+        let block_x = x / self.block_w;
+        let block_y = y / self.block_h;
+        let block_index = block_y * self.blocks_per_row + block_x;
+        let inside = match self.family {
+            PsTileFamily::Equation => {
+                let eq = self.eq.expect("familia ecuacion requiere tabla XOR");
+                ps_equation_offset(&eq, x, y, 0) ^ self.pipe_bank_xor
+            }
+            PsTileFamily::Standard => {
+                let mut off = ps_standard_offset(self.element_bytes, x, y);
+                if self.block_bytes > 4096 {
+                    off ^= ps_standard64_extra(self.element_bytes, x, y);
+                }
+                off & (self.block_bytes - 1)
+            }
+            PsTileFamily::Linear => unreachable!("lineal manejado arriba"),
+        };
+        (u64::from(block_index) * u64::from(self.block_bytes) + u64::from(inside)) as usize
+    }
 }
 
 impl Rdna2ImageDesc {
-    /// Decodifica 8 dwords como descriptor `T#` RDNA2. Valida `type` en `8..=15` (1D/2D/3D/Cube/Array)
-    /// y dimensiones acotadas (`1..=16384`).
+    /// Decodifica 8 dwords como descriptor `T#` RDNA2. Valida `type` en `8..=14` (`resolveDimension`
+    /// PS5: 1D/2D/3D/Cube/1DArray/2DArray/2DMsaa) y dimensiones acotadas (`1..=16384`).
     pub fn decode(dw: [u32; 8]) -> Option<Self> {
         let img_type = ((dw[3] >> 28) & 0xF) as u8;
-        if !(8..=15).contains(&img_type) {
+        if !(8..=14).contains(&img_type) {
             return None;
         }
         let base_lo = u64::from(dw[0]);
@@ -625,33 +998,43 @@ impl Rdna2ImageDesc {
         })
     }
 
-    /// Fase 18: identifica si `self.format` corresponde a un formato comprimido BCn (GFX10.3).
+    /// Fase 19: identifica formatos comprimidos BCn con la numeracion PS5 (`kFormatLookup`):
+    /// BC1 `0xA9/0xAA`, BC2 `0xAB/0xAC`, BC3 `0xAD/0xAE`, BC4 `0xAF/0xB0`,
+    /// BC5 `0xB1/0xB2`, BC6H `0xB3/0xB4`, BC7 `0xB5/0xB6` (pares UNORM/SRGB o UFLOAT/SFLOAT).
     #[inline]
     fn bc_format(&self) -> Option<BcFormat> {
         match self.format {
-            0x7A..=0x7D | 0x82..=0x83 => Some(BcFormat::Bc1),
-            0x7E..=0x81 | 0x84..=0x87 => Some(BcFormat::Bc3),
-            0x88..=0x8A => Some(BcFormat::Bc4),
-            0x8B..=0x8D => Some(BcFormat::Bc5),
-            0x8E..=0x94 => Some(BcFormat::Bc7),
+            0xA9 | 0xAA => Some(BcFormat::Bc1),
+            0xAB | 0xAC => Some(BcFormat::Bc2),
+            0xAD | 0xAE => Some(BcFormat::Bc3),
+            0xAF | 0xB0 => Some(BcFormat::Bc4),
+            0xB1 | 0xB2 => Some(BcFormat::Bc5),
+            0xB3 | 0xB4 => Some(BcFormat::Bc6H),
+            0xB5 | 0xB6 => Some(BcFormat::Bc7),
             _ => None,
         }
     }
 
-    /// Bytes por texel estimados para los formatos GFX10.3/Oberon observados en Ghost of Yotei:
-    /// - `0x46`/`0x47`/`0x3B`/`0x3C` (`IMG_FORMAT_16_16_16_16_FLOAT` = 8 B/px)
-    /// - `0x32`..`0x38` (`IMG_FORMAT_8_8_8_8_UNORM/SRGB/UINT` = 4 B/px)
-    /// - `0x1D` (`RG16F` = 4 B/px), `0x24` (`R11G11B10F` = 4 B/px), `0x16`/`0x17` (`R32F` = 4 B/px)
-    /// - `0x05`..`0x0A` (`R16`/`R16F`/`RG8` = 2 B/px), `0x01`..`0x04` (`R8` = 1 B/px)
+    /// Bytes por texel (o por bloque BCn) segun `kFormatLookup` PS5 (`kMaxGuestFormat=182`).
     #[inline]
     pub fn bytes_per_pixel(&self) -> u8 {
         if let Some(bc) = self.bc_format() {
             return bc.block_bytes() as u8;
         }
         match self.format {
-            0x3B | 0x3C | 0x46 | 0x47 | 0x48 => 8,
-            0x01..=0x04 => 1,
-            0x05..=0x0A => 2,
+            // R8 (1..6) / R8_SRGB (128) / R4G4 (137)
+            0x01..=0x06 | 0x80 | 0x89 => 1,
+            // R16 (7..13) / R8G8 (14..19) / R8G8_SRGB (129) / R5G6B5..B4G4R4A4 (133..136)
+            0x07..=0x13 | 0x81 | 0x85..=0x88 => 2,
+            // R32 (20..22) / R16G16 (23..29) / B10G11R11F (36) / A2B10G10R10 (50..55)
+            // / RGBA8 (56..61) / RGBA8_SRGB (130) / E5B9G9R9 (132) / D24S8 (141)
+            0x14..=0x1D | 0x24 | 0x32..=0x3D | 0x82 | 0x84 | 0x8D => 4,
+            // R32G32 (62..64) / R16G16B16A16 (65..71)
+            0x3E..=0x47 => 8,
+            // R32G32B32 (72..74)
+            0x48..=0x4A => 12,
+            // R32G32B32A32 (75..77)
+            0x4B..=0x4D => 16,
             _ => 4,
         }
     }
@@ -679,22 +1062,27 @@ impl Rdna2ImageDesc {
         let mut fnv64: u64 = 0xcbf2_9ce4_8422_2325;
         let mut has_nonzero = false;
 
-        // Ruta 1 (Fase 18): texturas comprimidas por bloques 4x4 (`BC1`/`BC3`/`BC4`/`BC5`/`BC7`).
+        // Ruta 1 (Fase 18/19): texturas comprimidas por bloques 4x4 (`BCn`). El "elemento" PS5
+        // es el bloque 4x4 (`element_bytes` = bytes del bloque) y `PsDetileGeom` aplica el tiling
+        // real de PS5 (pitch lineal, bloques por fila, familia estandar/XOR y `pipeBankXor`).
         if let Some(bc) = self.bc_format() {
             let blk_bytes = bc.block_bytes();
             let blocks_w = self.width.div_ceil(4).max(1);
             let blocks_h = self.height.div_ceil(4).max(1);
-            let aligned_bw = if self.sw_mode == 0 { blocks_w } else { (blocks_w + 7) & !7 };
-            let aligned_bh = if self.sw_mode == 0 { blocks_h } else { (blocks_h + 7) & !7 };
-            let src_bytes = (aligned_bw as usize)
-                .checked_mul(aligned_bh as usize)?
-                .checked_mul(blk_bytes)?;
+            let geom = PsDetileGeom::new(
+                self.base_addr,
+                blocks_w,
+                blocks_h,
+                blk_bytes as u32,
+                self.sw_mode,
+            )?;
+            let src_bytes = usize::try_from(geom.total_bytes()).ok()?;
             let check_bytes = src_bytes.min(64 * 1024 * 1024);
-            if check_bytes < blk_bytes || !ensure_guest_range_readable(self.base_addr, check_bytes) {
+            if check_bytes < blk_bytes || !ensure_guest_range_readable(geom.norm_base, check_bytes) {
                 return None;
             }
             let src_slice = unsafe {
-                std::slice::from_raw_parts(self.base_addr as usize as *const u8, check_bytes)
+                std::slice::from_raw_parts(geom.norm_base as usize as *const u8, check_bytes)
             };
             for dy in 0..dst_h {
                 let sy = ((u64::from(dy) * u64::from(self.height)) / u64::from(dst_h)) as u32;
@@ -704,11 +1092,18 @@ impl Rdna2ImageDesc {
                     let sx = ((u64::from(dx) * u64::from(self.width)) / u64::from(dst_w)) as u32;
                     let bx = sx >> 2;
                     let lx = sx & 3;
-                    let off = rdna2_bc_block_byte_offset(bx, by, aligned_bw, blk_bytes, self.sw_mode);
+                    let off = geom.tiled_offset(bx, by);
                     let raw_rgba = if off + blk_bytes <= src_slice.len() {
                         let blk = &src_slice[off..off + blk_bytes];
                         match bc {
                             BcFormat::Bc1 => decode_bc1_texel(blk, lx, ly),
+                            BcFormat::Bc2 => {
+                                // BC2: alfa explicito de 4 bits por texel (8 B) + bloque BC1.
+                                let a_bits = u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
+                                let nib = (a_bits >> (((ly & 3) * 4 + (lx & 3)) * 4)) & 0xF;
+                                let (r, g, b, _) = decode_bc1_texel(&blk[8..16], lx, ly);
+                                (r, g, b, (nib * 17) as u8)
+                            }
                             BcFormat::Bc3 => {
                                 let a = decode_bc4_channel(&blk[0..8], lx, ly);
                                 let (r, g, b, _) = decode_bc1_texel(&blk[8..16], lx, ly);
@@ -723,6 +1118,8 @@ impl Rdna2ImageDesc {
                                 let g = decode_bc4_channel(&blk[8..16], lx, ly);
                                 (r, g, 0, 255)
                             }
+                            // BC6H (HDR): sin uso en vivo; devolver negro determinista sin panico.
+                            BcFormat::Bc6H => (0, 0, 0, 255),
                             BcFormat::Bc7 => decode_bc7_texel(blk, lx, ly),
                         }
                     } else {
@@ -758,51 +1155,49 @@ impl Rdna2ImageDesc {
             });
         }
 
-        // Ruta 2: formatos sin comprimir GFX10.3 (RGBA16F, RG16F, R11G11B10F, R10G10B10A2, RGBA8, R16F/R16, R8).
+        // Ruta 2 (Fase 19): formatos sin comprimir GFX10.3 con detiling PS5 real (pitch lineal
+        // PS5 `AlignUp(w, 256/bpe)*bpe`, bloques estandar/XOR y `pipeBankXor`).
         let bpp = u32::from(self.bytes_per_pixel());
-        let aligned_w = if self.sw_mode == 0 {
-            self.width
-        } else {
-            (self.width + 7) & !7
-        };
-        let aligned_h = if self.sw_mode == 0 {
-            self.height
-        } else {
-            (self.height + 7) & !7
-        };
-        let src_bytes = (aligned_w as usize)
-            .checked_mul(aligned_h as usize)?
-            .checked_mul(bpp as usize)?;
+        let geom = PsDetileGeom::new(self.base_addr, self.width, self.height, bpp, self.sw_mode)?;
+        let src_bytes = usize::try_from(geom.total_bytes()).ok()?;
         // Acotar la lectura a 64 MiB para evitar lecturas descontroladas en descriptores corruptos.
         let check_bytes = src_bytes.min(64 * 1024 * 1024);
-        if check_bytes == 0 || !ensure_guest_range_readable(self.base_addr, check_bytes) {
+        if check_bytes == 0 || !ensure_guest_range_readable(geom.norm_base, check_bytes) {
             return None;
         }
 
         let src_slice = unsafe {
-            std::slice::from_raw_parts(self.base_addr as usize as *const u8, check_bytes)
+            std::slice::from_raw_parts(geom.norm_base as usize as *const u8, check_bytes)
         };
 
-        let is_rgba16f = matches!(self.format, 0x3B | 0x3C | 0x46 | 0x47 | 0x48);
+        // Flags alineados a `kFormatLookup` PS5 (no a la numeracion antigua GFX10.3).
+        let is_rgba16 = matches!(self.format, 0x41..=0x47);
+        let is_rgba16f = self.format == 0x47;
         let is_rg16f = self.format == 0x1D;
+        let is_r16g16_unorm = self.format == 0x17;
         let is_r11g11b10f = self.format == 0x24;
-        let is_r10g10b10a2 = matches!(self.format, 0x2A..=0x30);
-        let is_r32f = matches!(self.format, 0x16 | 0x17);
-        let is_r16f = self.format == 0x07;
-        let is_rg8 = matches!(self.format, 0x09 | 0x0A);
+        let is_r10g10b10a2 = matches!(self.format, 0x32..=0x37);
+        let is_r32f = self.format == 0x16;
+        let is_r16f = self.format == 0x0D;
+        let is_rg8 = matches!(self.format, 0x0E..=0x13);
 
         for dy in 0..dst_h {
             let sy = ((u64::from(dy) * u64::from(self.height)) / u64::from(dst_h)) as u32;
             for dx in 0..dst_w {
                 let sx = ((u64::from(dx) * u64::from(self.width)) / u64::from(dst_w)) as u32;
-                let off = rdna2_texel_byte_offset(sx, sy, aligned_w, bpp, self.sw_mode);
+                let off = geom.tiled_offset(sx, sy);
                 let raw_rgba = if off + (bpp as usize) <= src_slice.len() {
-                    if is_rgba16f {
+                    if is_rgba16 {
                         let r16 = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]);
                         let g16 = u16::from_le_bytes([src_slice[off + 2], src_slice[off + 3]]);
                         let b16 = u16::from_le_bytes([src_slice[off + 4], src_slice[off + 5]]);
                         let a16 = u16::from_le_bytes([src_slice[off + 6], src_slice[off + 7]]);
-                        (f16_to_u8(r16), f16_to_u8(g16), f16_to_u8(b16), f16_to_u8(a16))
+                        if is_rgba16f {
+                            (f16_to_u8(r16), f16_to_u8(g16), f16_to_u8(b16), f16_to_u8(a16))
+                        } else {
+                            // 0x41..0x46: 16-bit UNORM/SNORM/USCALED/SSCALED/UINT/SINT (byte alto).
+                            ((r16 >> 8) as u8, (g16 >> 8) as u8, (b16 >> 8) as u8, (a16 >> 8) as u8)
+                        }
                     } else if is_rg16f {
                         let r16 = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]);
                         let g16 = u16::from_le_bytes([src_slice[off + 2], src_slice[off + 3]]);
@@ -840,6 +1235,9 @@ impl Rdna2ImageDesc {
                             0
                         };
                         (v, 0, 0, 255)
+                    } else if is_r16g16_unorm {
+                        // 0x17 = R16G16_UNORM (dos canales de 16 bits; usar el byte alto).
+                        (src_slice[off + 1], src_slice[off + 3], 0, 255)
                     } else if bpp == 4 {
                         (src_slice[off], src_slice[off + 1], src_slice[off + 2], src_slice[off + 3])
                     } else if bpp == 2 {
@@ -883,6 +1281,252 @@ impl Rdna2ImageDesc {
             src_height: self.height,
             dst_width: dst_w,
             dst_height: dst_h,
+            format: self.format,
+            sw_mode: self.sw_mode,
+            bytes_per_pixel: bpp as u8,
+            has_nonzero_pixels: has_nonzero,
+            fnv64,
+        })
+    }
+
+    /// Fase 19: decodifica una textura 3D (`SQ_RSRC_IMG_3D`, `sw_mode == 0` lineal) a `RGBA16F`
+    /// (`dst_rgba16f` con `width * height * depth * 4` elementos `u16`).
+    /// Respeta el pitch lineal de PS5 (`AlignUp(w, 256 / bpe) * bpe`, `slice_pitch = pitch * h`)
+    /// y aplica `DST_SEL_X/Y/Z/W` en punto flotante.
+    pub fn decode_3d_to_rgba16f(&self, dst_rgba16f: &mut [u16]) -> Option<DecodedTSharpInfo> {
+        if self.img_type != 10 || self.sw_mode != 0 {
+            return None;
+        }
+        let w = self.width;
+        let h = self.height;
+        let d = self.depth;
+        if w == 0 || h == 0 || d == 0 {
+            return None;
+        }
+        let total_texels = (w as usize).checked_mul(h as usize)?.checked_mul(d as usize)?;
+        if total_texels > 64 * 64 * 64 {
+            return None;
+        }
+        let needed_u16 = total_texels.checked_mul(4)?;
+        if dst_rgba16f.len() < needed_u16 {
+            return None;
+        }
+        let bpp = u32::from(self.bytes_per_pixel());
+        if !matches!(bpp, 1 | 2 | 4 | 8 | 16) {
+            return None;
+        }
+        let geom = PsDetileGeom::new(self.base_addr, w, h, bpp, self.sw_mode)?;
+        let pitch_bytes = geom.pitch_bytes as usize;
+        let slice_bytes = pitch_bytes.checked_mul(h as usize)?;
+        let total_bytes = slice_bytes.checked_mul(d as usize)?;
+        if total_bytes == 0 || total_bytes > 16 * 1024 * 1024 {
+            return None;
+        }
+        let readable = if has_registered_guest_ranges() {
+            is_guest_readable_cached(geom.norm_base, total_bytes)
+                || (is_guest_mapped_address(geom.norm_base, total_bytes)
+                    && ensure_guest_range_readable(geom.norm_base, total_bytes))
+        } else {
+            ensure_guest_range_readable(geom.norm_base, total_bytes)
+        };
+        if !readable {
+            return None;
+        }
+        let src_slice = unsafe {
+            std::slice::from_raw_parts(geom.norm_base as usize as *const u8, total_bytes)
+        };
+        let dst_sel = (self.raw[3] & 0x0FFF) as u16;
+        let is_rgba16f = self.format == 0x47;
+        let is_rgba16 = matches!(self.format, 0x41..=0x47);
+        let is_rg16f = self.format == 0x1D;
+        let is_r11g11b10f = self.format == 0x24;
+        let is_r10g10b10a2 = matches!(self.format, 0x32..=0x37);
+        let is_r32f = self.format == 0x16;
+        let is_r16f = self.format == 0x0D;
+        let is_rg8 = matches!(self.format, 0x0E..=0x13);
+        let is_rgba8_srgb = self.format == 0x82;
+
+        let f16_to_f32 = |bits: u16| -> f32 {
+            let sign = ((bits >> 15) & 1) as u32;
+            let exp = ((bits >> 10) & 0x1F) as i32;
+            let frac = (bits & 0x03FF) as u32;
+            let val = if exp == 0 {
+                if frac == 0 { 0.0 } else { (frac as f32 / 1024.0) * 2.0f32.powi(-14) }
+            } else if exp == 31 {
+                if frac == 0 { f32::INFINITY } else { 0.0 }
+            } else {
+                (1.0 + frac as f32 / 1024.0) * 2.0f32.powi(exp - 15)
+            };
+            if sign != 0 { -val } else { val }
+        };
+        let f11_to_f32 = |bits: u32| -> f32 {
+            let exp = ((bits >> 6) & 0x1F) as i32;
+            let frac = bits & 0x3F;
+            if exp == 0 {
+                if frac == 0 { 0.0 } else { (frac as f32 / 64.0) * 2.0f32.powi(-14) }
+            } else if exp == 31 {
+                0.0
+            } else {
+                (1.0 + frac as f32 / 64.0) * 2.0f32.powi(exp - 15)
+            }
+        };
+        let f10_to_f32 = |bits: u32| -> f32 {
+            let exp = ((bits >> 5) & 0x1F) as i32;
+            let frac = bits & 0x1F;
+            if exp == 0 {
+                if frac == 0 { 0.0 } else { (frac as f32 / 32.0) * 2.0f32.powi(-14) }
+            } else if exp == 31 {
+                0.0
+            } else {
+                (1.0 + frac as f32 / 32.0) * 2.0f32.powi(exp - 15)
+            }
+        };
+        let f32_to_f16 = |x: f32| -> u16 {
+            let v = if x.is_finite() { x } else { 0.0 };
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32;
+            let mant = bits & 0x007F_FFFF;
+            if exp == 0 {
+                sign
+            } else if exp >= 143 {
+                sign | 0x7BFF
+            } else if exp <= 112 {
+                let shift = 113 - exp;
+                if shift > 24 {
+                    sign
+                } else {
+                    let m = (mant | 0x0080_0000) >> (shift + 13);
+                    sign | (m as u16)
+                }
+            } else {
+                let e = (exp - 112) as u16;
+                let m = (mant >> 13) as u16;
+                sign | (e << 10) | m
+            }
+        };
+        let srgb_to_lin = |c: u8| -> f32 {
+            let s = c as f32 / 255.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+
+        let mut fnv64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut has_nonzero = false;
+        for z in 0..d {
+            let z_off = (z as usize) * slice_bytes;
+            for y in 0..h {
+                let y_off = z_off + (y as usize) * pitch_bytes;
+                for x in 0..w {
+                    let off = y_off + (x as usize) * (bpp as usize);
+                    let raw = if off + (bpp as usize) <= src_slice.len() {
+                        if is_rgba16 {
+                            let r16 = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]);
+                            let g16 = u16::from_le_bytes([src_slice[off + 2], src_slice[off + 3]]);
+                            let b16 = u16::from_le_bytes([src_slice[off + 4], src_slice[off + 5]]);
+                            let a16 = u16::from_le_bytes([src_slice[off + 6], src_slice[off + 7]]);
+                            if is_rgba16f {
+                                (f16_to_f32(r16), f16_to_f32(g16), f16_to_f32(b16), f16_to_f32(a16))
+                            } else {
+                                (
+                                    r16 as f32 / 65535.0,
+                                    g16 as f32 / 65535.0,
+                                    b16 as f32 / 65535.0,
+                                    a16 as f32 / 65535.0,
+                                )
+                            }
+                        } else if is_rg16f {
+                            let r16 = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]);
+                            let g16 = u16::from_le_bytes([src_slice[off + 2], src_slice[off + 3]]);
+                            (f16_to_f32(r16), f16_to_f32(g16), 0.0, 1.0)
+                        } else if is_r11g11b10f {
+                            let word = u32::from_le_bytes([
+                                src_slice[off], src_slice[off + 1], src_slice[off + 2], src_slice[off + 3],
+                            ]);
+                            (f11_to_f32(word & 0x7FF), f11_to_f32((word >> 11) & 0x7FF), f10_to_f32((word >> 22) & 0x3FF), 1.0)
+                        } else if is_r10g10b10a2 {
+                            let word = u32::from_le_bytes([
+                                src_slice[off], src_slice[off + 1], src_slice[off + 2], src_slice[off + 3],
+                            ]);
+                            (
+                                (word & 0x3FF) as f32 / 1023.0,
+                                ((word >> 10) & 0x3FF) as f32 / 1023.0,
+                                ((word >> 20) & 0x3FF) as f32 / 1023.0,
+                                ((word >> 30) & 0x3) as f32 / 3.0,
+                            )
+                        } else if is_r32f {
+                            let f = f32::from_le_bytes([
+                                src_slice[off], src_slice[off + 1], src_slice[off + 2], src_slice[off + 3],
+                            ]);
+                            (if f.is_finite() { f } else { 0.0 }, 0.0, 0.0, 1.0)
+                        } else if bpp == 4 {
+                            if is_rgba8_srgb {
+                                (
+                                    srgb_to_lin(src_slice[off]),
+                                    srgb_to_lin(src_slice[off + 1]),
+                                    srgb_to_lin(src_slice[off + 2]),
+                                    src_slice[off + 3] as f32 / 255.0,
+                                )
+                            } else {
+                                (
+                                    src_slice[off] as f32 / 255.0,
+                                    src_slice[off + 1] as f32 / 255.0,
+                                    src_slice[off + 2] as f32 / 255.0,
+                                    src_slice[off + 3] as f32 / 255.0,
+                                )
+                            }
+                        } else if bpp == 2 {
+                            if is_r16f {
+                                let r16 = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]);
+                                (f16_to_f32(r16), 0.0, 0.0, 1.0)
+                            } else if is_rg8 {
+                                (src_slice[off] as f32 / 255.0, src_slice[off + 1] as f32 / 255.0, 0.0, 1.0)
+                            } else {
+                                let v = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]) as f32 / 65535.0;
+                                (v, 0.0, 0.0, 1.0)
+                            }
+                        } else if bpp == 1 {
+                            (src_slice[off] as f32 / 255.0, 0.0, 0.0, 1.0)
+                        } else {
+                            (0.0, 0.0, 0.0, 1.0)
+                        }
+                    } else {
+                        (0.0, 0.0, 0.0, 1.0)
+                    };
+                    let (r, g, b, a) = if dst_sel == 0x0FAC || dst_sel == 0 {
+                        raw
+                    } else {
+                        let pick = |sel: u16| -> f32 {
+                            match sel & 0x7 {
+                                0 => 0.0,
+                                1 => 1.0,
+                                4 => raw.0,
+                                5 => raw.1,
+                                6 => raw.2,
+                                7 => raw.3,
+                                _ => 0.0,
+                            }
+                        };
+                        (pick(dst_sel), pick(dst_sel >> 3), pick(dst_sel >> 6), pick(dst_sel >> 9))
+                    };
+                    let h4 = [f32_to_f16(r), f32_to_f16(g), f32_to_f16(b), f32_to_f16(a)];
+                    let di = (((z as usize) * (h as usize) + (y as usize)) * (w as usize) + (x as usize)) * 4;
+                    dst_rgba16f[di..di + 4].copy_from_slice(&h4);
+                    if (h4[0] | h4[1] | h4[2] | h4[3]) != 0 {
+                        has_nonzero = true;
+                    }
+                    for hv in h4 {
+                        fnv64 ^= u64::from(hv);
+                        fnv64 = fnv64.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+        }
+        Some(DecodedTSharpInfo {
+            base_addr: self.base_addr,
+            src_width: w,
+            src_height: h,
+            dst_width: w,
+            dst_height: h,
             format: self.format,
             sw_mode: self.sw_mode,
             bytes_per_pixel: bpp as u8,
@@ -1037,6 +1681,110 @@ pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> Dec
     out
 }
 
+/// Fase 19: lee un descriptor `T#` exacto (8 dwords = 32 B) desde bytes de SRT ya snapshoteados
+/// sin leer el ring buffer vivo del invitado.
+pub fn read_tsharp_from_srt_bytes(srt_bytes: &[u8], dword_offset: i32) -> Option<Rdna2ImageDesc> {
+    if dword_offset < 0 || dword_offset > 1024 {
+        return None;
+    }
+    let byte_off = (dword_offset as usize).checked_mul(4)?;
+    let end = byte_off.checked_add(32)?;
+    if end > srt_bytes.len() {
+        return None;
+    }
+    let mut dw8 = [0u32; 8];
+    for (i, slot) in dw8.iter_mut().enumerate() {
+        let o = byte_off + i * 4;
+        *slot = u32::from_le_bytes([
+            srt_bytes[o],
+            srt_bytes[o + 1],
+            srt_bytes[o + 2],
+            srt_bytes[o + 3],
+        ]);
+    }
+    let desc = Rdna2ImageDesc::decode(dw8)?;
+    if !is_valid_guest_resource_addr(desc.base_addr, 64) {
+        return None;
+    }
+    Some(desc)
+}
+
+/// Fase 19: copia segura de hasta `max_bytes` de un buffer `V#` desde memoria invitada hacia `dst`
+/// evitando `VirtualQuery` innecesarios cuando el mapa de rangos ya está registrado.
+#[inline]
+fn copy_guest_vsharp_bytes(addr: u64, guest_size: u64, dst: &mut [u8]) -> usize {
+    if addr < 0x0001_0000 || guest_size == 0 || dst.is_empty() {
+        return 0;
+    }
+    let copy_len = (guest_size as usize).min(dst.len());
+    if copy_len == 0 {
+        return 0;
+    }
+    let readable = if has_registered_guest_ranges() {
+        is_guest_readable_cached(addr, copy_len)
+            || (is_guest_mapped_address(addr, copy_len)
+                && ensure_guest_range_readable(addr, copy_len))
+    } else {
+        ensure_guest_range_readable(addr, copy_len)
+    };
+    if !readable {
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(addr as usize as *const u8, dst.as_mut_ptr(), copy_len);
+    }
+    copy_len
+}
+
+/// Fase 19: copia hasta 4096 B de SRT/SMEM usando `is_guest_readable_cached` antes de caer a
+/// `ensure_guest_range_readable`, con fallback a los 16 SGPRs inline `USER_DATA` (64 B).
+#[inline]
+fn capture_srt_snapshot_bytes(
+    srt_ptr: u64,
+    fallback_user_data: &[u32; USER_DATA_REG_COUNT],
+    dst: &mut [u8],
+) -> usize {
+    if dst.is_empty() {
+        return 0;
+    }
+    if srt_ptr >= 0x0001_0000 && (srt_ptr & 0x3) == 0 {
+        let max_len = dst.len().min(PM4_SRT_SNAP_MAX_BYTES) & !3;
+        let has_ranges = has_registered_guest_ranges();
+        for &cand in &[max_len, 2048, 1024, 512, 256, 128, 64] {
+            let len = cand.min(max_len);
+            if len < 16 {
+                continue;
+            }
+            let readable = if has_ranges {
+                is_guest_readable_cached(srt_ptr, len)
+                    || (is_guest_mapped_address(srt_ptr, len)
+                        && ensure_guest_range_readable(srt_ptr, len))
+            } else {
+                ensure_guest_range_readable(srt_ptr, len)
+            };
+            if readable {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        srt_ptr as usize as *const u8,
+                        dst.as_mut_ptr(),
+                        len,
+                    );
+                }
+                return len;
+            }
+        }
+    }
+    if fallback_user_data.iter().any(|&w| w != 0) {
+        let bytes = (USER_DATA_REG_COUNT * 4).min(dst.len());
+        let dwords = bytes / 4;
+        for (i, &w) in fallback_user_data.iter().take(dwords).enumerate() {
+            dst[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        return dwords * 4;
+    }
+    0
+}
+
 /// Fase 18: lee un descriptor `T#` exacto (8 dwords = 32 B) en `srt_ptr + dword_offset * 4`
 /// para emparejar cada slot `sampler2D[slot]` emitido por `shader-lifter` con su descriptor
 /// real en la Shader Resource Table sin depender del orden heurístico del escaneo.
@@ -1102,6 +1850,125 @@ pub fn copy_stage_smem_constants(
         return dwords * 4;
     }
     0
+}
+
+/// Fase 19 (ABI v16): pre-resuelve en CPU lecturas `s_buffer_load*` estáticas de `Fragment`
+/// (`V#` ubicado en `srt_ptr + srt_dw * 4`) hacia la tabla indirecta en bytes `1024..1535`
+/// (`dwords 256..383`, 8 slots × 64 B) de `Set 0 binding 2`.
+pub fn fill_indirect_smem_table(
+    srt_ptr: u64,
+    srt_dwords: &[i32; 8],
+    byte_offsets: &[i32; 8],
+    dst: &mut [u8],
+) -> bool {
+    const TABLE_BASE: usize = 256 * 4;
+    const SLOT_BYTES: usize = 16 * 4;
+    if dst.len() < TABLE_BASE + SLOT_BYTES * 8 || srt_ptr < 0x0001_0000 || (srt_ptr & 0x3) != 0 {
+        return false;
+    }
+    let mut wrote_any = false;
+    for k in 0..8usize {
+        let srt_dw = srt_dwords[k];
+        if srt_dw < 0 {
+            continue;
+        }
+        let dst_off = TABLE_BASE + k * SLOT_BYTES;
+        dst[dst_off..dst_off + SLOT_BYTES].fill(0);
+        let Some(desc_addr) = srt_ptr.checked_add((srt_dw as u64).checked_mul(4).unwrap_or(u64::MAX)) else {
+            continue;
+        };
+        if !ensure_guest_range_readable(desc_addr, 16) {
+            continue;
+        }
+        let mut desc = [0u32; 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping(desc_addr as usize as *const u8, desc.as_mut_ptr() as *mut u8, 16);
+        }
+        let base_addr = (desc[0] as u64) | (((desc[1] & 0xFFFF) as u64) << 32);
+        let off = byte_offsets[k].max(0) as u64;
+        let Some(src_addr) = base_addr.checked_add(off) else {
+            continue;
+        };
+        if src_addr < 0x0001_0000 || (src_addr & 0x3) != 0 {
+            continue;
+        }
+        for &cand in &[SLOT_BYTES, 32usize, 16usize, 8usize, 4usize] {
+            if ensure_guest_range_readable(src_addr, cand) {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_addr as usize as *const u8,
+                        dst.as_mut_ptr().add(dst_off),
+                        cand,
+                    );
+                }
+                wrote_any = true;
+                break;
+            }
+        }
+    }
+    wrote_any
+}
+
+/// Fase 19: pre-resuelve lecturas `s_buffer_load*` estaticas de `Fragment` leyendo los
+/// descriptores `V#` desde la copia inmutable `srt_bytes` (no desde `srt_ptr` vivo).
+pub fn fill_indirect_smem_table_from_snapshot(
+    srt_bytes: &[u8],
+    srt_dwords: &[i32; 8],
+    byte_offsets: &[i32; 8],
+    dst: &mut [u8],
+) -> bool {
+    const TABLE_BASE: usize = 256 * 4;
+    const SLOT_BYTES: usize = 16 * 4;
+    if dst.len() < TABLE_BASE + SLOT_BYTES * 8 || srt_bytes.len() < 16 {
+        return false;
+    }
+    let mut wrote_any = false;
+    for k in 0..8usize {
+        let srt_dw = srt_dwords[k];
+        if srt_dw < 0 {
+            continue;
+        }
+        let dst_off = TABLE_BASE + k * SLOT_BYTES;
+        dst[dst_off..dst_off + SLOT_BYTES].fill(0);
+        let Some(desc_off) = (srt_dw as usize).checked_mul(4) else {
+            continue;
+        };
+        if desc_off.checked_add(16).map(|e| e <= srt_bytes.len()).unwrap_or(false) == false {
+            continue;
+        }
+        let mut desc = [0u32; 4];
+        for (i, slot) in desc.iter_mut().enumerate() {
+            let o = desc_off + i * 4;
+            *slot = u32::from_le_bytes([
+                srt_bytes[o],
+                srt_bytes[o + 1],
+                srt_bytes[o + 2],
+                srt_bytes[o + 3],
+            ]);
+        }
+        let base_addr = (desc[0] as u64) | (((desc[1] & 0xFFFF) as u64) << 32);
+        let off = byte_offsets[k].max(0) as u64;
+        let Some(src_addr) = base_addr.checked_add(off) else {
+            continue;
+        };
+        if src_addr < 0x0001_0000 || (src_addr & 0x3) != 0 {
+            continue;
+        }
+        for &cand in &[SLOT_BYTES, 32usize, 16usize, 8usize, 4usize] {
+            if ensure_guest_range_readable(src_addr, cand) {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_addr as usize as *const u8,
+                        dst.as_mut_ptr().add(dst_off),
+                        cand,
+                    );
+                }
+                wrote_any = true;
+                break;
+            }
+        }
+    }
+    wrote_any
 }
 
 /// Valida de forma barata si una direccion GPU/VRAM o heap invitada pertenece al espacio
@@ -1238,7 +2105,7 @@ pub fn pm4_opcode_name(opcode: u8) -> &'static str {
         IT_SET_SH_REG_OFFSET => "SET_SH_REG_OFFSET",
         IT_SET_QUEUE_REG => "SET_QUEUE_REG",
         IT_SET_UCONFIG_REG => "SET_UCONFIG_REG",
-        IT_SET_SH_REG_INDEX => "SET_SH_REG_INDEX",
+        IT_SET_UCONFIG_REG_INDEX => "SET_UCONFIG_REG_INDEX",
         IT_WAIT_REG_MEM64 => "WAIT_REG_MEM64",
         IT_LOAD_SH_REG_INDEX => "LOAD_SH_REG_INDEX",
         IT_SET_CONTEXT_REG_INDEX => "SET_CONTEXT_REG_INDEX",
@@ -1275,10 +2142,16 @@ pub struct Pm4DrawEvent {
     pub matched_ps_shader: bool,
     /// Topologia capturada de `VGT_PRIMITIVE_TYPE` (`0xC242`).
     pub primitive_type: u32,
-    /// Fase 15: estado PM4 de blending (`CB_BLEND0_CONTROL`), culling (`PA_SU_SC_MODE_CNTL`)
-    /// y bandera de clear previo por `DMA_DATA` fill sobre `cb0_base`.
+    /// Fase 15/19: estado PM4 de blending (`CB_BLEND0_CONTROL`), mascara (`CB_TARGET_MASK`),
+    /// culling (`PA_SU_SC_MODE_CNTL`) y bandera de clear previo por `DMA_DATA` fill sobre `cb0_base`.
     pub blend_enable: bool,
+    pub cb0_blend_control: u32,
+    pub cb0_color_write_mask: u8,
     pub cull_mode: u8,
+    /// Fase 19: `PA_SU_SC_MODE_CNTL` bit 2 (`FACE`: 1 = CW, 0 = CCW) y signo negativo de
+    /// `PA_CL_VPORT_YSCALE` (`0xA111`, viewport Vulkan con altura negativa).
+    pub front_face_cw: bool,
+    pub vport_y_flip: bool,
     pub cb0_cleared_before: bool,
     /// Fase 15: punteros SRT/SMEM 64-bit del VS y PS para enlazar constantes > 16 B.
     pub vs_srt_ptr: u64,
@@ -1295,6 +2168,8 @@ pub struct Pm4DrawEvent {
     pub tsharp_slot_count: u8,
     /// Primer descriptor de buffer `V#` valido enlazado al draw (si existe).
     pub primary_vsharp: Option<Rdna2BufferDesc>,
+    /// Fase 19 (ABI v14): descriptores `V#` de `USER_DATA_VS` por bloque de 4 SGPRs (`s8/s12/s16/s20`).
+    pub vs_ud_vsharps: [Option<Rdna2BufferDesc>; 4],
 }
 
 /// Evento de computo capturado al decodificar `DISPATCH_DIRECT` / `DISPATCH_INDIRECT`.
@@ -1302,9 +2177,13 @@ pub struct Pm4DrawEvent {
 pub struct Pm4DispatchEvent {
     /// Fase 15: numero secuencial global monotono del dispatch (1..N) para drenaje sin perdidas.
     pub dispatch_seq: u64,
+    /// Fase 19: secuencia PM4 compartida entre dispatches y ops GDS (`DMA_DATA`) para ordenar en GPU.
+    pub op_seq: u64,
     pub submit_seq: u64,
     pub is_async_compute: bool,
     pub opcode: u8,
+    pub is_indirect: bool,
+    pub indirect_addr: u64,
     pub groups_x: u32,
     pub groups_y: u32,
     pub groups_z: u32,
@@ -1318,6 +2197,8 @@ pub struct Pm4DispatchEvent {
     pub matched_cs_shader: bool,
     /// Fase 15: puntero SRT/SMEM 64-bit del Compute Shader.
     pub cs_srt_ptr: u64,
+    /// Fase 19: primeros 4 registros inline `COMPUTE_USER_DATA_0..3` (`s0..s3`, p. ej. base GDS en `s2`).
+    pub user_data_head: [u32; 4],
     /// Conteo de descriptores RDNA2 decodificados desde `COMPUTE_USER_DATA_*`.
     pub vsharp_count: u32,
     pub tsharp_count: u32,
@@ -1329,6 +2210,43 @@ pub struct Pm4DispatchEvent {
     pub tsharp_slot_count: u8,
     pub primary_vsharp: Option<Rdna2BufferDesc>,
 }
+
+/// Fase 19: operacion GDS ordenada en cola PM4 (`DMA_DATA` fill/copy) para ejecutarse en GPU
+/// intercalada con `DISPATCH_*` y `vkCmdDispatchIndirect` por `op_seq`.
+#[derive(Debug, Clone, Copy)]
+pub struct Pm4GdsOp {
+    pub op_seq: u64,
+    /// 1 = Fill GDS, 2 = Copy GDS -> Mem/IndirectArgs, 3 = Copy Mem -> GDS, 4 = Copy GDS -> GDS.
+    pub kind: u8,
+    pub src_gds_off: u32,
+    pub dst_gds_off: u32,
+    pub mem_va: u64,
+    pub size_bytes: u32,
+    pub fill_value: u32,
+    pub inline_len: u32,
+    pub inline_data: [u8; 64],
+}
+
+impl Default for Pm4GdsOp {
+    fn default() -> Self {
+        Self {
+            op_seq: 0,
+            kind: 0,
+            src_gds_off: 0,
+            dst_gds_off: 0,
+            mem_va: 0,
+            size_bytes: 0,
+            fill_value: 0,
+            inline_len: 0,
+            inline_data: [0u8; 64],
+        }
+    }
+}
+
+pub const PM4_GDS_OP_FILL: u8 = 1;
+pub const PM4_GDS_OP_COPY_GDS_TO_MEM: u8 = 2;
+pub const PM4_GDS_OP_COPY_MEM_TO_GDS: u8 = 3;
+pub const PM4_GDS_OP_COPY_GDS_TO_GDS: u8 = 4;
 
 /// Evento `DMA_DATA` (fill o copy) registrado durante el procesamiento de un command buffer.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1352,6 +2270,8 @@ pub struct Pm4QueueState {
     pub index_type: u32,
     pub index_base: u64,
     pub index_buffer_size: u32,
+    pub dispatch_indirect_base: u64,
+    pub draw_indirect_base: u64,
 }
 
 impl Pm4QueueState {
@@ -1363,42 +2283,29 @@ impl Pm4QueueState {
         }
     }
 
-    /// Reconstruye la direccion base de `CB_COLOR0` priorizando el offset PS5 Oberon
-    /// (`0xA04B`, direccion 40-bit en unidades de 256 B) con respaldo GFX10.3 (`0xA318` + `0xA394`).
+    /// Reconstruye la direccion base de `CB_COLOR0` (GFX10.3 real `0xA318` + `0xA394`).
     pub fn cb0_base_addr(&self) -> u64 {
+        if let Some(&lo) = self.context_regs.get(&REG_CB_COLOR0_BASE) {
+            if lo != 0 {
+                let hi = self
+                    .context_regs
+                    .get(&REG_CB_COLOR0_BASE_EXT)
+                    .copied()
+                    .unwrap_or(0);
+                return combine_shifted_addr_256(lo, hi);
+            }
+        }
         if let Some(&lo_oberon) = self.context_regs.get(&REG_CB_COLOR0_BASE_OBERON) {
             if lo_oberon != 0 {
                 return combine_shifted_addr_256(lo_oberon, 0);
             }
         }
-        let Some(&lo) = self.context_regs.get(&REG_CB_COLOR0_BASE) else {
-            return 0;
-        };
-        if lo == 0 {
-            return 0;
-        }
-        let hi = self
-            .context_regs
-            .get(&REG_CB_COLOR0_BASE_EXT)
-            .copied()
-            .unwrap_or(0);
-        combine_shifted_addr_256(lo, hi)
+        0
     }
 
-    /// Reconstruye la direccion base de Depth Buffer (`DB_Z`) priorizando offsets PS5 Oberon
-    /// (`0xA028`/`0xA027`/`0xA031`) con respaldo GFX10.3 (`0xA012`/`0xA010`).
+    /// Reconstruye la direccion base de Depth Buffer (`DB_Z`) en offsets GFX10.3 reales
+    /// (`0xA012`/`0xA010`).
     pub fn db_z_base_addr(&self) -> u64 {
-        for &reg in &[
-            REG_DB_Z_WRITE_BASE_OBERON,
-            REG_DB_Z_READ_BASE_OBERON,
-            REG_DB_HTILE_BASE_OBERON,
-        ] {
-            if let Some(&lo) = self.context_regs.get(&reg) {
-                if lo != 0 {
-                    return combine_shifted_addr_256(lo, 0);
-                }
-            }
-        }
         for &(lo_reg, hi_reg) in &[
             (REG_DB_Z_WRITE_BASE, REG_DB_Z_WRITE_BASE_EXT),
             (REG_DB_Z_READ_BASE, REG_DB_Z_READ_BASE_EXT),
@@ -1410,28 +2317,47 @@ impl Pm4QueueState {
                 }
             }
         }
+        for &reg in &[
+            REG_DB_Z_WRITE_BASE_OBERON,
+            REG_DB_Z_READ_BASE_OBERON,
+            REG_DB_HTILE_BASE_OBERON,
+        ] {
+            if let Some(&lo) = self.context_regs.get(&reg) {
+                if lo != 0 {
+                    return combine_shifted_addr_256(lo, 0);
+                }
+            }
+        }
         0
     }
 
     /// Reconstruye dimensiones `(width, height)` activas desde `CB_COLOR0_ATTRIB2` o scissor
-    /// (priorizando offsets PS5 Oberon `0xA02F`/`0xA034`/`0xA039` y respaldo GFX10.3).
+    /// GFX10.3 (`0xA095`/`0xA091`/`0xA00D`).
     pub fn cb0_dimensions(&self) -> (u32, u32) {
-        // En GFX10+, `CB_COLOR0_ATTRIB2` codifica `MIP0_HEIGHT[27:14]` y `MIP0_WIDTH[13:0]` (menos 1).
+        // En PS5 Oberon / GFX10.3, `CB_COLOR0_ATTRIB2` (`0xA3B0`, p. ej. `0x03bfc86f` = 3840x2160)
+        // codifica `MIP0_WIDTH[27:14]` y `MIP0_HEIGHT[13:0]` (menos 1).
         if let Some(&attr2) = self.context_regs.get(&REG_CB_COLOR0_ATTRIB2) {
+            let h = (attr2 & 0x3FFF) + 1;
+            let w = ((attr2 >> 14) & 0x3FFF) + 1;
+            if w > 1 && h > 1 && w <= 16384 && h <= 16384 {
+                return (w, h);
+            }
+        }
+        if let Some(&attr2) = self.context_regs.get(&REG_CB_COLOR0_ATTRIB2_LEGACY) {
             let w = (attr2 & 0x3FFF) + 1;
             let h = ((attr2 >> 14) & 0x3FFF) + 1;
             if w > 1 && h > 1 && w <= 16384 && h <= 16384 {
                 return (w, h);
             }
         }
-        // Scissor/viewport `BR_Y[30:16]`, `BR_X[14:0]` en PS5 Oberon y GFX10.3.
+        // Scissor/viewport `BR_Y[30:16]`, `BR_X[14:0]` en GFX10.3.
         for &reg in &[
-            REG_PA_SC_VPORT_SCISSOR_0_BR_OBERON,
-            REG_PA_SC_GENERIC_SCISSOR_BR_OBERON,
-            REG_PA_SC_SCREEN_SCISSOR_BR_OBERON,
             REG_PA_SC_VPORT_SCISSOR_0_BR,
             REG_PA_SC_GENERIC_SCISSOR_BR,
             REG_PA_SC_SCREEN_SCISSOR_BR,
+            REG_PA_SC_VPORT_SCISSOR_0_BR_OBERON,
+            REG_PA_SC_GENERIC_SCISSOR_BR_OBERON,
+            REG_PA_SC_SCREEN_SCISSOR_BR_OBERON,
         ] {
             if let Some(&br) = self.context_regs.get(&reg) {
                 let w = br & 0x7FFF;
@@ -1500,15 +2426,35 @@ impl Pm4QueueState {
         Some([r, g, b, a])
     }
 
-    /// Fase 15: indica si `CB_BLEND0_CONTROL` (`0xA1E0`, bit 30 `ENABLE`) habilita alpha blending.
-    pub fn cb0_blend_enabled(&self) -> bool {
+    /// Fase 15/19: lee `CB_BLEND0_CONTROL` (`0xA1E0`) crudo.
+    pub fn cb0_blend_control(&self) -> u32 {
         self.context_regs
             .get(&REG_CB_BLEND0_CONTROL)
-            .map(|&v| (v & (1 << 30)) != 0)
-            .unwrap_or(false)
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// Fase 15: decodifica `PA_SU_SC_MODE_CNTL` (`0xA205`): `0=none`, `1=front`, `2=back`.
+    /// Fase 15/19: indica si `CB_BLEND0_CONTROL` (`0xA1E0`, bit 30 `ENABLE`) habilita blending
+    /// y `CB_COLOR0_INFO` (`0xA31C`, bit 16 `BLEND_BYPASS`) no lo desactiva.
+    pub fn cb0_blend_enabled(&self) -> bool {
+        let blend = self.cb0_blend_control();
+        let cb0_info = self
+            .context_regs
+            .get(&REG_CB_COLOR0_INFO)
+            .copied()
+            .unwrap_or(0);
+        ((blend >> 30) & 1) != 0 && (cb0_info & 0x10000) == 0
+    }
+
+    /// Fase 19: mascara de escritura de `CB_TARGET_MASK` (`0xA08E`) para MRT0 (bits `[3:0]`).
+    pub fn cb0_color_write_mask(&self) -> u8 {
+        self.context_regs
+            .get(&REG_CB_TARGET_MASK)
+            .map(|&v| (v & 0xF) as u8)
+            .unwrap_or(0xF)
+    }
+
+    /// Fase 15/19: decodifica `PA_SU_SC_MODE_CNTL` (`0xA205`): `0=none`, `1=front`, `2=back`, `3=both`.
     pub fn pa_cull_mode(&self) -> u8 {
         let v = self
             .context_regs
@@ -1520,8 +2466,28 @@ impl Pm4QueueState {
         match (cull_front, cull_back) {
             (true, false) => 1,
             (false, true) => 2,
-            _ => 0,
+            (true, true) => 3,
+            (false, false) => 0,
         }
+    }
+
+    /// Fase 19: `PA_SU_SC_MODE_CNTL` (`0xA205`) bit 2 (`FACE`): `true=CW`, `false=CCW`.
+    pub fn pa_front_face_cw(&self) -> bool {
+        self.context_regs
+            .get(&REG_PA_SU_SC_MODE_CNTL)
+            .map(|&v| (v & 4) != 0)
+            .unwrap_or(false)
+    }
+
+    /// Fase 19: devuelve `true` si `PA_CL_VPORT_YSCALE` (`0xA111`) es negativo (flip Y estilo PS5/DX).
+    pub fn pa_vport_y_flip(&self) -> bool {
+        self.context_regs
+            .get(&REG_PA_CL_VPORT_YSCALE)
+            .map(|&v| {
+                let ys = f32::from_bits(v);
+                ys.is_finite() && ys < 0.0
+            })
+            .unwrap_or(false)
     }
 
     /// Devuelve la topologia de primitivas configurada en `VGT_PRIMITIVE_TYPE` (`0xC242` o
@@ -1555,9 +2521,19 @@ impl Pm4QueueState {
     pub fn user_data_vs(&self) -> [u32; USER_DATA_REG_COUNT] {
         let primary = self.read_user_data(REG_SPI_SHADER_USER_DATA_VS_0);
         if primary.iter().any(|&w| w != 0) {
-            primary
+            return primary;
+        }
+        let alt = self.read_user_data(REG_SPI_SHADER_USER_DATA_VS_ALT_0);
+        if alt.iter().any(|&w| w != 0) {
+            return alt;
+        }
+        // En RDNA2/PS5 (NGG / GS-merged, p. ej. vs_8000410c00 con EXP PRIM), los USER_DATA
+        // del vertex shader viven en GS_0 (0x2C8C) o HS_0 (0x2D0C) cuando VS_0 esta en cero.
+        let gs = self.read_user_data(REG_SPI_SHADER_USER_DATA_GS_0);
+        if gs.iter().any(|&w| w != 0) {
+            gs
         } else {
-            self.read_user_data(REG_SPI_SHADER_USER_DATA_VS_ALT_0)
+            self.read_user_data(REG_SPI_SHADER_USER_DATA_HS_0)
         }
     }
 
@@ -1631,6 +2607,76 @@ enum Pm4RegSpace {
 }
 
 /// Maquina de estados y telemetria PM4 global compartida por DCB y ACB dentro de `AgcState`.
+/// Fase 19: tamano del pool circular de snapshots inmutables de SRT/`V#` por cola (draws/dispatches).
+pub const PM4_SNAPSHOT_POOL_LEN: usize = 256;
+pub const PM4_SRT_SNAP_MAX_BYTES: usize = 4096;
+pub const PM4_VSHARP_SNAP_MAX_BYTES: usize = 8192;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Pm4DrawSnapMeta {
+    seq: u64,
+    srt_len: u32,
+    primary_vsharp_len: u32,
+    vs_vsharp_lens: [u32; 4],
+}
+
+pub struct Pm4DrawSnapPool {
+    metas: Vec<Pm4DrawSnapMeta>,
+    srt: Vec<u8>,
+    primary_v: Vec<u8>,
+    vs_v: Vec<u8>,
+}
+
+impl std::fmt::Debug for Pm4DrawSnapPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pm4DrawSnapPool")
+            .field("slots", &self.metas.len())
+            .finish()
+    }
+}
+
+impl Pm4DrawSnapPool {
+    fn new() -> Self {
+        Self {
+            metas: vec![Pm4DrawSnapMeta::default(); PM4_SNAPSHOT_POOL_LEN],
+            srt: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_SRT_SNAP_MAX_BYTES],
+            primary_v: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_VSHARP_SNAP_MAX_BYTES],
+            vs_v: vec![0u8; PM4_SNAPSHOT_POOL_LEN * 4 * PM4_VSHARP_SNAP_MAX_BYTES],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Pm4DispatchSnapMeta {
+    seq: u64,
+    srt_len: u32,
+    vsharp_len: u32,
+}
+
+pub struct Pm4DispatchSnapPool {
+    metas: Vec<Pm4DispatchSnapMeta>,
+    srt: Vec<u8>,
+    v: Vec<u8>,
+}
+
+impl std::fmt::Debug for Pm4DispatchSnapPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pm4DispatchSnapPool")
+            .field("slots", &self.metas.len())
+            .finish()
+    }
+}
+
+impl Pm4DispatchSnapPool {
+    fn new() -> Self {
+        Self {
+            metas: vec![Pm4DispatchSnapMeta::default(); PM4_SNAPSHOT_POOL_LEN],
+            srt: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_SRT_SNAP_MAX_BYTES],
+            v: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_VSHARP_SNAP_MAX_BYTES],
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Pm4Tracker {
     pub dcb_state: Pm4QueueState,
@@ -1695,9 +2741,177 @@ pub struct Pm4Tracker {
     /// Fase 16: direcciones VRAM de superficies escritas por GPU (CB0 o UAV de Compute)
     /// para priorizar el encadenamiento GPU-to-GPU sobre texturas vacias en RAM.
     pub gpu_written_surfaces: HashSet<u64>,
+    /// Fase 19: memoria GDS de 64 KiB (Global Data Share) compartida para `DMA_DATA` (`0x50`).
+    pub gds_mem: Vec<u8>,
+    /// Fase 19 (ABI v12): generacion de escrituras CPU->GDS (`DMA_DATA`) para sincronizar `Set 0 binding 4`.
+    pub gds_gen: u64,
+    /// Fase 19: secuencia monotona compartida entre ops GDS y dispatches PM4.
+    pub op_seq: u64,
+    /// Fase 19: cola acotada (512 entradas) de ops GDS (`DMA_DATA`) para ejecucion ordenada en GPU.
+    pub recent_gds_ops: VecDeque<Pm4GdsOp>,
+    pub gds_ops_count: u64,
+    pub gds_ops_dropped: u64,
+    /// Fase 19: pools circulares de snapshots inmutables (SRT/`V#`) capturados antes de EOP/RELEASE_MEM.
+    pub draw_snaps: Option<Box<Pm4DrawSnapPool>>,
+    pub dispatch_snaps: Option<Box<Pm4DispatchSnapPool>>,
 }
 
 impl Pm4Tracker {
+    fn capture_draw_snapshot(
+        &mut self,
+        draw_seq: u64,
+        srt_ptr: u64,
+        fallback_ud: &[u32; USER_DATA_REG_COUNT],
+        primary_vsharp: Option<Rdna2BufferDesc>,
+        vs_ud_vsharps: &[Option<Rdna2BufferDesc>; 4],
+    ) {
+        let pool = self
+            .draw_snaps
+            .get_or_insert_with(|| Box::new(Pm4DrawSnapPool::new()));
+        let slot = (draw_seq as usize) % PM4_SNAPSHOT_POOL_LEN;
+        let srt_base = slot * PM4_SRT_SNAP_MAX_BYTES;
+        let srt_len = capture_srt_snapshot_bytes(
+            srt_ptr,
+            fallback_ud,
+            &mut pool.srt[srt_base..srt_base + PM4_SRT_SNAP_MAX_BYTES],
+        );
+        let pv_base = slot * PM4_VSHARP_SNAP_MAX_BYTES;
+        let pv_len = if let Some(v) = primary_vsharp {
+            copy_guest_vsharp_bytes(
+                v.base_addr,
+                v.byte_size(),
+                &mut pool.primary_v[pv_base..pv_base + PM4_VSHARP_SNAP_MAX_BYTES],
+            )
+        } else {
+            0
+        };
+        let mut vs_lens = [0u32; 4];
+        for (k, v_opt) in vs_ud_vsharps.iter().enumerate() {
+            if let Some(v) = *v_opt {
+                let off = (slot * 4 + k) * PM4_VSHARP_SNAP_MAX_BYTES;
+                vs_lens[k] = copy_guest_vsharp_bytes(
+                    v.base_addr,
+                    v.byte_size(),
+                    &mut pool.vs_v[off..off + PM4_VSHARP_SNAP_MAX_BYTES],
+                ) as u32;
+            }
+        }
+        pool.metas[slot] = Pm4DrawSnapMeta {
+            seq: draw_seq,
+            srt_len: srt_len as u32,
+            primary_vsharp_len: pv_len as u32,
+            vs_vsharp_lens: vs_lens,
+        };
+    }
+
+    fn capture_dispatch_snapshot(
+        &mut self,
+        dispatch_seq: u64,
+        srt_ptr: u64,
+        fallback_ud: &[u32; USER_DATA_REG_COUNT],
+        primary_vsharp: Option<Rdna2BufferDesc>,
+    ) {
+        let pool = self
+            .dispatch_snaps
+            .get_or_insert_with(|| Box::new(Pm4DispatchSnapPool::new()));
+        let slot = (dispatch_seq as usize) % PM4_SNAPSHOT_POOL_LEN;
+        let srt_base = slot * PM4_SRT_SNAP_MAX_BYTES;
+        let srt_len = capture_srt_snapshot_bytes(
+            srt_ptr,
+            fallback_ud,
+            &mut pool.srt[srt_base..srt_base + PM4_SRT_SNAP_MAX_BYTES],
+        );
+        let v_base = slot * PM4_VSHARP_SNAP_MAX_BYTES;
+        let v_len = if let Some(v) = primary_vsharp {
+            copy_guest_vsharp_bytes(
+                v.base_addr,
+                v.byte_size(),
+                &mut pool.v[v_base..v_base + PM4_VSHARP_SNAP_MAX_BYTES],
+            )
+        } else {
+            0
+        };
+        pool.metas[slot] = Pm4DispatchSnapMeta {
+            seq: dispatch_seq,
+            srt_len: srt_len as u32,
+            vsharp_len: v_len as u32,
+        };
+    }
+
+    /// Copia el snapshot inmutable de un `DRAW` si su `draw_seq` sigue vivo en el pool circular.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_draw_snapshot(
+        &self,
+        draw_seq: u64,
+        dst_srt: &mut [u8],
+        vs_mubuf_slot: i32,
+        dst_vsharp: &mut [u8],
+        vs_smem_slot: i32,
+        dst_vs_smem: &mut [u8],
+    ) -> Option<(usize, usize, usize)> {
+        let pool = self.draw_snaps.as_ref()?;
+        let slot = (draw_seq as usize) % PM4_SNAPSHOT_POOL_LEN;
+        let meta = pool.metas[slot];
+        if meta.seq != draw_seq || draw_seq == 0 {
+            return None;
+        }
+        let srt_base = slot * PM4_SRT_SNAP_MAX_BYTES;
+        let srt_len = (meta.srt_len as usize).min(dst_srt.len());
+        if srt_len > 0 {
+            dst_srt[..srt_len].copy_from_slice(&pool.srt[srt_base..srt_base + srt_len]);
+        }
+        let mut v_len = 0usize;
+        if !dst_vsharp.is_empty() {
+            if (0..4).contains(&vs_mubuf_slot) && meta.vs_vsharp_lens[vs_mubuf_slot as usize] > 0 {
+                let k = vs_mubuf_slot as usize;
+                let off = (slot * 4 + k) * PM4_VSHARP_SNAP_MAX_BYTES;
+                v_len = (meta.vs_vsharp_lens[k] as usize).min(dst_vsharp.len());
+                dst_vsharp[..v_len].copy_from_slice(&pool.vs_v[off..off + v_len]);
+            } else if meta.primary_vsharp_len > 0 {
+                let pv_base = slot * PM4_VSHARP_SNAP_MAX_BYTES;
+                v_len = (meta.primary_vsharp_len as usize).min(dst_vsharp.len());
+                dst_vsharp[..v_len].copy_from_slice(&pool.primary_v[pv_base..pv_base + v_len]);
+            }
+        }
+        let mut vs_smem_len = 0usize;
+        if !dst_vs_smem.is_empty() && (0..4).contains(&vs_smem_slot) {
+            let k = vs_smem_slot as usize;
+            let raw_len = meta.vs_vsharp_lens[k] as usize;
+            if raw_len > 0 {
+                let off = (slot * 4 + k) * PM4_VSHARP_SNAP_MAX_BYTES;
+                vs_smem_len = raw_len.min(dst_vs_smem.len());
+                dst_vs_smem[..vs_smem_len].copy_from_slice(&pool.vs_v[off..off + vs_smem_len]);
+            }
+        }
+        Some((srt_len, v_len, vs_smem_len))
+    }
+
+    /// Copia el snapshot inmutable de un `DISPATCH` si su `dispatch_seq` sigue vivo en el pool circular.
+    pub fn copy_dispatch_snapshot(
+        &self,
+        dispatch_seq: u64,
+        dst_srt: &mut [u8],
+        dst_vsharp: &mut [u8],
+    ) -> Option<(usize, usize)> {
+        let pool = self.dispatch_snaps.as_ref()?;
+        let slot = (dispatch_seq as usize) % PM4_SNAPSHOT_POOL_LEN;
+        let meta = pool.metas[slot];
+        if meta.seq != dispatch_seq || dispatch_seq == 0 {
+            return None;
+        }
+        let srt_base = slot * PM4_SRT_SNAP_MAX_BYTES;
+        let srt_len = (meta.srt_len as usize).min(dst_srt.len());
+        if srt_len > 0 {
+            dst_srt[..srt_len].copy_from_slice(&pool.srt[srt_base..srt_base + srt_len]);
+        }
+        let v_base = slot * PM4_VSHARP_SNAP_MAX_BYTES;
+        let v_len = (meta.vsharp_len as usize).min(dst_vsharp.len());
+        if v_len > 0 {
+            dst_vsharp[..v_len].copy_from_slice(&pool.v[v_base..v_base + v_len]);
+        }
+        Some((srt_len, v_len))
+    }
+
     /// Decodifica y ejecuta un command buffer PM4 en memoria invitada.
     ///
     /// `has_shader_fn` permite cruzar direcciones de programa RDNA2 (reconstruidas desde
@@ -1974,7 +3188,7 @@ impl Pm4Tracker {
                     }
                 }
             }
-            IT_SET_SH_REG | IT_SET_SH_REG_INDEX | IT_SET_SH_REG_OFFSET => {
+            IT_SET_SH_REG | IT_SET_SH_REG_OFFSET => {
                 self.set_sh_reg_pkts = self.set_sh_reg_pkts.saturating_add(1);
                 if payload.len() >= 2 {
                     let reg_off = payload[0] & 0xFFFF;
@@ -1999,6 +3213,87 @@ impl Pm4Tracker {
                     }
                 }
             }
+            // Fase 19: `LOAD_UCONFIG/SH/CONFIG/CONTEXT_REG` (`0x5E..0x61`). El driver PS5
+            // (`libSceAgc`) no los emite, pero el microcodigo PM4 los usa con la misma forma que
+            // `SET_*_REG`: `[offset, valores...]`. Antes caian en `_ => {}` y `primitive_type()`
+            // leia 0 (topologia perdida en Oberon).
+            IT_LOAD_UCONFIG_REG => {
+                self.set_uconfig_reg_pkts = self.set_uconfig_reg_pkts.saturating_add(1);
+                if payload.len() >= 2 {
+                    let reg_off = payload[0] & 0xFFFF;
+                    let q = self.queue_mut(is_async_compute);
+                    Pm4QueueState::write_regs(
+                        &mut q.uconfig_regs,
+                        PM4_UCONFIG_REG_BASE,
+                        reg_off,
+                        &payload[1..],
+                    );
+                }
+            }
+            IT_LOAD_SH_REG => {
+                self.set_sh_reg_pkts = self.set_sh_reg_pkts.saturating_add(1);
+                if payload.len() >= 2 {
+                    let reg_off = payload[0] & 0xFFFF;
+                    let q = self.queue_mut(is_async_compute);
+                    Pm4QueueState::write_regs(
+                        &mut q.sh_regs,
+                        PM4_SH_REG_BASE,
+                        reg_off,
+                        &payload[1..],
+                    );
+                    let vs = q.vs_pgm();
+                    let ps = q.ps_pgm();
+                    let cs = q.cs_pgm();
+                    if vs != 0 {
+                        self.last_vs_pgm = vs;
+                    }
+                    if ps != 0 {
+                        self.last_ps_pgm = ps;
+                    }
+                    if cs != 0 {
+                        self.last_cs_pgm = cs;
+                    }
+                }
+            }
+            IT_LOAD_CONFIG_REG => {
+                self.set_config_reg_pkts = self.set_config_reg_pkts.saturating_add(1);
+                if payload.len() >= 2 {
+                    let reg_off = payload[0] & 0xFFFF;
+                    let q = self.queue_mut(is_async_compute);
+                    Pm4QueueState::write_regs(
+                        &mut q.config_regs,
+                        PM4_CONFIG_REG_BASE,
+                        reg_off,
+                        &payload[1..],
+                    );
+                }
+            }
+            IT_LOAD_CONTEXT_REG => {
+                self.set_context_reg_pkts = self.set_context_reg_pkts.saturating_add(1);
+                if payload.len() >= 2 {
+                    let reg_off = payload[0] & 0xFFFF;
+                    let (cb0, (w, h), clr) = {
+                        let q = self.queue_mut(is_async_compute);
+                        Pm4QueueState::write_regs(
+                            &mut q.context_regs,
+                            PM4_CONTEXT_REG_BASE,
+                            reg_off,
+                            &payload[1..],
+                        );
+                        (q.cb0_base_addr(), q.cb0_dimensions(), q.cb0_clear_color_rgba())
+                    };
+                    if cb0 != 0 {
+                        self.last_cb0_base = cb0;
+                    }
+                    if w > 0 && h > 0 {
+                        self.last_cb0_width = w;
+                        self.last_cb0_height = h;
+                    }
+                    if let Some(clr) = clr {
+                        self.last_clear_rgba = Some(clr);
+                    }
+                }
+            }
             IT_LOAD_CONTEXT_REG_INDEX => {
                 self.set_context_reg_pkts = self.set_context_reg_pkts.saturating_add(1);
                 self.apply_load_reg_index(payload, is_async_compute, Pm4RegSpace::Context);
@@ -2020,7 +3315,7 @@ impl Pm4Tracker {
             IT_ACQUIRE_MEM => {
                 self.acquire_mem_pkts = self.acquire_mem_pkts.saturating_add(1);
             }
-            IT_SET_UCONFIG_REG => {
+            IT_SET_UCONFIG_REG | IT_SET_UCONFIG_REG_INDEX => {
                 self.set_uconfig_reg_pkts = self.set_uconfig_reg_pkts.saturating_add(1);
                 if payload.len() >= 2 {
                     let reg_off = payload[0] & 0xFFFF;
@@ -2076,6 +3371,22 @@ impl Pm4Tracker {
             | IT_DRAW_INDEX_INDIRECT_MULTI
             | IT_DRAW_INDEX_MULTI_AUTO => {
                 self.record_draw(opcode, payload, is_async_compute, summary, has_shader_fn);
+            }
+            IT_SET_BASE => {
+                if payload.len() >= 3 {
+                    let base_index = payload[0] & 0xF;
+                    let addr = (u64::from(payload[2]) << 32) | u64::from(payload[1] & !7u32);
+                    let q = self.queue_mut(is_async_compute);
+                    match base_index {
+                        // En PS5/GFX10 `SET_BASE` con `base_index=1` fija la base de buffers
+                        // indirectos (`DISPATCH_INDIRECT` / `DRAW_INDIRECT`), verificado en vivo.
+                        1 => {
+                            q.dispatch_indirect_base = addr;
+                            q.draw_indirect_base = addr;
+                        }
+                        _ => {}
+                    }
+                }
             }
             IT_DISPATCH_DIRECT | IT_DISPATCH_INDIRECT => {
                 self.record_dispatch(opcode, payload, is_async_compute, summary, has_shader_fn);
@@ -2171,16 +3482,16 @@ impl Pm4Tracker {
                 Pm4RegSpace::Sh => &mut q.sh_regs,
                 Pm4RegSpace::UConfig => &mut q.uconfig_regs,
             };
-            for i in 0..num_entries {
-                let raw_off = pairs[i * 2];
-                let val = pairs[i * 2 + 1];
-                let abs_reg = if raw_off >= PM4_CONFIG_REG_BASE {
-                    raw_off
-                } else {
-                    base.wrapping_add(raw_off)
-                };
-                regs.insert(abs_reg, val);
-            }
+                for i in 0..num_entries {
+                    let raw_off = pairs[i * 2];
+                    let val = pairs[i * 2 + 1];
+                    let abs_reg = if raw_off >= PM4_CONFIG_REG_BASE {
+                        raw_off
+                    } else {
+                        base.wrapping_add(raw_off)
+                    };
+                    regs.insert(abs_reg, val);
+                }
         } else {
             // Modo bloque secuencial desde `direct_or_off` con `num_entries` dwords.
             let bytes = num_entries.saturating_mul(4);
@@ -2279,15 +3590,22 @@ impl Pm4Tracker {
         } else {
             &self.dcb_state
         };
-        // Fase 15: preservar `cb0_base` y dimensiones activas cuando un draw consecutivo
-        // del mismo render pass no reescribe `CB_COLOR0_BASE` en el command buffer.
+        // Fase 15/19: preservar `cb0_base` y dimensiones activas solo cuando un draw consecutivo
+        // del mismo render pass no reescribe `CB_COLOR0_BASE` y las dimensiones coinciden.
+        // Si `raw_cb0_base == 0` pero llegan dimensiones distintas (p. ej. 256x256 o 960x540 sobre
+        // 3840x2160), no heredar `last_cb0_base` para evitar mezclar pases en `0x5056b90000`.
         let raw_cb0_base = q.cb0_base_addr();
+        let (raw_w, raw_h) = q.cb0_dimensions();
+        let dims_match_last = raw_w == 0
+            || raw_h == 0
+            || (raw_w == self.last_cb0_width && raw_h == self.last_cb0_height);
         let cb0_base = if raw_cb0_base != 0 {
             raw_cb0_base
-        } else {
+        } else if dims_match_last {
             self.last_cb0_base
+        } else {
+            0
         };
-        let (raw_w, raw_h) = q.cb0_dimensions();
         let (cb0_w, cb0_h) = if raw_w > 0 && raw_h > 0 {
             (raw_w, raw_h)
         } else {
@@ -2300,7 +3618,11 @@ impl Pm4Tracker {
         let instance_count = q.num_instances.max(1);
         let primitive_type = q.primitive_type();
         let blend_enable = q.cb0_blend_enabled();
+        let cb0_blend_control = q.cb0_blend_control();
+        let cb0_color_write_mask = q.cb0_color_write_mask();
         let cull_mode = q.pa_cull_mode();
+        let front_face_cw = q.pa_front_face_cw();
+        let vport_y_flip = q.pa_vport_y_flip();
         let vs_ud = q.user_data_vs();
         let ps_ud = q.user_data_ps();
         let gs_ud = q.user_data_gs();
@@ -2311,6 +3633,8 @@ impl Pm4Tracker {
         let gs_res = decode_user_data_resources(&gs_ud);
         let vs_srt_ptr = if vs_res.primary_srt_ptr != 0 {
             vs_res.primary_srt_ptr
+        } else if gs_res.primary_srt_ptr != 0 {
+            gs_res.primary_srt_ptr
         } else {
             self.last_vs_srt_ptr
         };
@@ -2386,6 +3710,15 @@ impl Pm4Tracker {
             tsharp_slot_count += 1;
         }
         // En draws graficos, priorizar V# del Vertex/NGG shader (vertex buffer) sobre PS.
+        let mut vs_ud_vsharps: [Option<Rdna2BufferDesc>; 4] = [None; 4];
+        for (slot, chunk) in vs_ud.chunks_exact(4).take(4).enumerate() {
+            let dw4 = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            if let Some(buf) = Rdna2BufferDesc::decode(dw4) {
+                if is_valid_guest_resource_addr(buf.base_addr, 16) {
+                    vs_ud_vsharps[slot] = Some(buf);
+                }
+            }
+        }
         let primary_vsharp = vs_res
             .buffers
             .first()
@@ -2464,6 +3797,19 @@ impl Pm4Tracker {
         if self.recent_draws.len() >= 256 {
             self.recent_draws.remove(0);
         }
+        let draw_srt_ptr = if ps_srt_ptr != 0 {
+            ps_srt_ptr
+        } else {
+            vs_srt_ptr
+        };
+        let draw_srt_ud = if ps_srt_ptr != 0 { &ps_ud } else { &vs_ud };
+        self.capture_draw_snapshot(
+            self.draw_count,
+            draw_srt_ptr,
+            draw_srt_ud,
+            primary_vsharp,
+            &vs_ud_vsharps,
+        );
         self.recent_draws.push(Pm4DrawEvent {
             draw_seq: self.draw_count,
             submit_seq: self.submit_seq,
@@ -2481,7 +3827,11 @@ impl Pm4Tracker {
             matched_ps_shader: matched_ps,
             primitive_type,
             blend_enable,
+            cb0_blend_control,
+            cb0_color_write_mask,
             cull_mode,
+            front_face_cw,
+            vport_y_flip,
             cb0_cleared_before,
             vs_srt_ptr,
             ps_srt_ptr,
@@ -2493,6 +3843,7 @@ impl Pm4Tracker {
             tsharps,
             tsharp_slot_count: tsharp_slot_count as u8,
             primary_vsharp,
+            vs_ud_vsharps,
         });
     }
 
@@ -2506,8 +3857,48 @@ impl Pm4Tracker {
     ) where
         F: Fn(u64) -> bool,
     {
+        let mut indirect_addr_out = 0u64;
+        let is_indirect = opcode == IT_DISPATCH_INDIRECT;
         let (gx, gy, gz) = if opcode == IT_DISPATCH_DIRECT && payload.len() >= 3 {
             (payload[0], payload[1], payload[2])
+        } else if is_indirect {
+            let base = if is_async_compute {
+                self.acb_state.dispatch_indirect_base
+            } else {
+                self.dcb_state.dispatch_indirect_base
+            };
+            let indirect_addr = if payload.len() >= 3 {
+                (u64::from(payload[1]) << 32) | u64::from(payload[0])
+            } else if !payload.is_empty() {
+                base.wrapping_add(u64::from(payload[0]))
+            } else {
+                0
+            };
+            indirect_addr_out = indirect_addr;
+            let mut dims = (0u32, 0u32, 0u32);
+            let mut raw_xyz = (0u32, 0u32, 0u32);
+            let readable = indirect_addr >= 0x10000
+                && (if has_registered_guest_ranges() {
+                    is_guest_readable_cached(indirect_addr, 12)
+                } else {
+                    ensure_guest_range_readable(indirect_addr, 12)
+                });
+            if readable {
+                let raw = unsafe {
+                    std::slice::from_raw_parts(indirect_addr as usize as *const u32, 3)
+                };
+                raw_xyz = (raw[0], raw[1], raw[2]);
+                if raw[0] > 0
+                    && raw[1] > 0
+                    && raw[2] > 0
+                    && raw[0] <= 65535
+                    && raw[1] <= 65535
+                    && raw[2] <= 65535
+                {
+                    dims = raw_xyz;
+                }
+            }
+            dims
         } else {
             (0, 0, 0)
         };
@@ -2623,14 +4014,24 @@ impl Pm4Tracker {
         if cs_pgm != 0 {
             self.last_cs_pgm = cs_pgm;
         }
+        let op_seq = self.next_op_seq();
         if self.recent_dispatches.len() >= 256 {
             self.recent_dispatches.remove(0);
         }
+        self.capture_dispatch_snapshot(
+            self.dispatch_count,
+            cs_srt_ptr,
+            &cs_ud,
+            primary_vsharp,
+        );
         self.recent_dispatches.push(Pm4DispatchEvent {
             dispatch_seq: self.dispatch_count,
+            op_seq,
             submit_seq: self.submit_seq,
             is_async_compute,
             opcode,
+            is_indirect,
+            indirect_addr: indirect_addr_out,
             groups_x: gx,
             groups_y: gy,
             groups_z: gz,
@@ -2641,6 +4042,7 @@ impl Pm4Tracker {
             cs_pgm,
             matched_cs_shader: matched_cs,
             cs_srt_ptr,
+            user_data_head: [cs_ud[0], cs_ud[1], cs_ud[2], cs_ud[3]],
             vsharp_count,
             tsharp_count,
             ssharp_count,
@@ -2746,13 +4148,13 @@ impl Pm4Tracker {
         }
         let control = payload[0];
         let dst_sel = (control >> 8) & 0xF;
+        let addr_lo = u64::from(payload[1]) & !3u64;
+        let addr_hi = u64::from(payload[2]);
+        let dst_addr = (addr_hi << 32) | addr_lo;
         // `2` = memory_async, `5` = memory_sync en PM4 GFX10+.
         if dst_sel != 2 && dst_sel != 5 {
             return;
         }
-        let addr_lo = u64::from(payload[1]) & !3u64;
-        let addr_hi = u64::from(payload[2]);
-        let dst_addr = (addr_hi << 32) | addr_lo;
         let data = &payload[3..];
         let bytes = data.len().saturating_mul(4);
         if bytes > 0 && ensure_guest_range_writable(dst_addr, bytes) {
@@ -2775,11 +4177,11 @@ impl Pm4Tracker {
         let src_sel = flags & 0xF;
         let dst_sel = (flags >> 8) & 0xF;
         let is_64 = ((flags >> 16) & 1) != 0;
+        let dst_addr = (u64::from(payload[4]) << 32) | (u64::from(payload[3]) & !3u64);
         let dst_is_mem = dst_sel == 2 || dst_sel == 5;
         if !dst_is_mem {
             return;
         }
-        let dst_addr = (u64::from(payload[4]) << 32) | (u64::from(payload[3]) & !3u64);
         let src_val: Option<u64> = match src_sel {
             // `src_sel == 4`: valor inmediato en payload[1..=2].
             4 => Some((u64::from(payload[2]) << 32) | u64::from(payload[1])),
@@ -2818,20 +4220,42 @@ impl Pm4Tracker {
         }
     }
 
-    /// Procesa `DMA_DATA` (`0x50`): soporta rellenos (`src_sel == 2`) y copias memoria->memoria
-    /// (`src_sel == 0`, `dst_sel == 0`) en memoria invitada validada.
+    /// Procesa `DMA_DATA` (`0x50`): soporta rellenos (`src_sel == 2`), copias memoria<->memoria
+    /// (`sel == 0 | 3 TC_L2`) y buffer GDS de 64 KiB (`sel == 1`, segun `anyps5_Pm4.cpp`).
+    #[inline]
+    fn next_op_seq(&mut self) -> u64 {
+        self.op_seq = self.op_seq.saturating_add(1);
+        self.op_seq
+    }
+
+    fn push_gds_op(&mut self, mut op: Pm4GdsOp) {
+        const MAX_GDS_OPS: usize = 512;
+        op.op_seq = self.next_op_seq();
+        self.gds_ops_count = self.gds_ops_count.saturating_add(1);
+        if self.recent_gds_ops.len() >= MAX_GDS_OPS {
+            self.recent_gds_ops.pop_front();
+            self.gds_ops_dropped = self.gds_ops_dropped.saturating_add(1);
+        }
+        self.recent_gds_ops.push_back(op);
+    }
+
     fn apply_dma_data(&mut self, payload: &[u32]) {
+        const GDS_BYTES: usize = 0x1_0000;
         if payload.len() < 6 {
             return;
         }
         let header = payload[0];
-        let dst_sel = (header >> 20) & 0x3;
-        let src_sel = (header >> 29) & 0x3;
+        let command = payload[5];
+        let raw_dst_sel =
+            ((header >> 20) & 0x3) | ((command >> 25) & 0x4) | ((command >> 26) & 0x8);
+        let raw_src_sel =
+            ((header >> 29) & 0x3) | ((command >> 24) & 0x4) | ((command >> 25) & 0x8);
+        let dst_sel = if raw_dst_sel == (1 | 12) { 1 } else { raw_dst_sel };
+        let src_sel = if raw_src_sel == (1 | 12) { 1 } else { raw_src_sel };
         let src_lo = u64::from(payload[1]);
         let src_hi = u64::from(payload[2]);
         let dst_lo = u64::from(payload[3]);
         let dst_hi = u64::from(payload[4]);
-        let command = payload[5];
         let byte_count = command & 0x03FF_FFFF;
 
         let src_or_pattern = (src_hi << 32) | src_lo;
@@ -2843,10 +4267,35 @@ impl Pm4Tracker {
             self.dma_copy_pkts = self.dma_copy_pkts.saturating_add(1);
         }
 
+        let is_mem_sel = |sel: u32| sel == 0 || sel == 3;
+        let gds_ok = |off: u64, len: usize| {
+            off <= GDS_BYTES as u64 && len <= GDS_BYTES - (off as usize)
+        };
+
         let mut applied = false;
         let count_usize = byte_count as usize;
-        if dst_sel == 0 && count_usize > 0 && count_usize <= MAX_SAFE_DMA_BYTES {
-            if is_fill {
+        if count_usize > 0 && count_usize <= MAX_SAFE_DMA_BYTES && dst_sel != 2 {
+            if is_fill && dst_sel == 1 {
+                if dst_hi == 0 && gds_ok(dst_lo, count_usize) {
+                    if self.gds_mem.len() < GDS_BYTES {
+                        self.gds_mem.resize(GDS_BYTES, 0);
+                    }
+                    let pat = payload[1].to_le_bytes();
+                    let base = dst_lo as usize;
+                    for i in 0..count_usize {
+                        self.gds_mem[base + i] = pat[i & 3];
+                    }
+                    self.gds_gen = self.gds_gen.wrapping_add(1);
+                    self.push_gds_op(Pm4GdsOp {
+                        kind: PM4_GDS_OP_FILL,
+                        dst_gds_off: dst_lo as u32,
+                        size_bytes: byte_count,
+                        fill_value: payload[1],
+                        ..Pm4GdsOp::default()
+                    });
+                    applied = true;
+                }
+            } else if is_fill && is_mem_sel(dst_sel) {
                 if ensure_guest_range_writable(dst_addr, count_usize) {
                     let pattern = payload[1];
                     let dwords = count_usize / 4;
@@ -2874,7 +4323,80 @@ impl Pm4Tracker {
                         ]);
                     }
                 }
-            } else if src_sel == 0
+            } else if src_sel == 1 && is_mem_sel(dst_sel) {
+                if src_hi == 0 && gds_ok(src_lo, count_usize) {
+                    if self.gds_mem.len() < GDS_BYTES {
+                        self.gds_mem.resize(GDS_BYTES, 0);
+                    }
+                    // Fase 19: NO pisar dst_addr en RAM CPU con ceros frios de self.gds_mem;
+                    // encolamos la copia GDS -> indirect_args_buf en GPU con su op_seq exacto.
+                    if dst_addr >= 0x10000 {
+                        self.push_gds_op(Pm4GdsOp {
+                            kind: PM4_GDS_OP_COPY_GDS_TO_MEM,
+                            src_gds_off: src_lo as u32,
+                            mem_va: dst_addr,
+                            size_bytes: byte_count,
+                            ..Pm4GdsOp::default()
+                        });
+                        applied = true;
+                    }
+                }
+            } else if is_mem_sel(src_sel) && dst_sel == 1 {
+                if dst_hi == 0
+                    && gds_ok(dst_lo, count_usize)
+                    && ensure_guest_range_readable(src_or_pattern, count_usize)
+                {
+                    if self.gds_mem.len() < GDS_BYTES {
+                        self.gds_mem.resize(GDS_BYTES, 0);
+                    }
+                    let base = dst_lo as usize;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_or_pattern as usize as *const u8,
+                            self.gds_mem[base..base + count_usize].as_mut_ptr(),
+                            count_usize,
+                        );
+                    }
+                    self.gds_gen = self.gds_gen.wrapping_add(1);
+                    let mut inline_data = [0u8; 64];
+                    let inline_len = count_usize.min(64);
+                    inline_data[..inline_len]
+                        .copy_from_slice(&self.gds_mem[base..base + inline_len]);
+                    self.push_gds_op(Pm4GdsOp {
+                        kind: PM4_GDS_OP_COPY_MEM_TO_GDS,
+                        dst_gds_off: dst_lo as u32,
+                        mem_va: src_or_pattern,
+                        size_bytes: byte_count,
+                        inline_len: inline_len as u32,
+                        inline_data,
+                        ..Pm4GdsOp::default()
+                    });
+                    applied = true;
+                }
+            } else if src_sel == 1 && dst_sel == 1 {
+                if src_hi == 0
+                    && dst_hi == 0
+                    && gds_ok(src_lo, count_usize)
+                    && gds_ok(dst_lo, count_usize)
+                {
+                    if self.gds_mem.len() < GDS_BYTES {
+                        self.gds_mem.resize(GDS_BYTES, 0);
+                    }
+                    let s = src_lo as usize;
+                    let d = dst_lo as usize;
+                    self.gds_mem.copy_within(s..s + count_usize, d);
+                    self.gds_gen = self.gds_gen.wrapping_add(1);
+                    self.push_gds_op(Pm4GdsOp {
+                        kind: PM4_GDS_OP_COPY_GDS_TO_GDS,
+                        src_gds_off: src_lo as u32,
+                        dst_gds_off: dst_lo as u32,
+                        size_bytes: byte_count,
+                        ..Pm4GdsOp::default()
+                    });
+                    applied = true;
+                }
+            } else if is_mem_sel(src_sel)
+                && is_mem_sel(dst_sel)
                 && ensure_guest_range_readable(src_or_pattern, count_usize)
                 && ensure_guest_range_writable(dst_addr, count_usize)
             {
@@ -3160,27 +4682,41 @@ mod tests {
         assert_eq!(draw.primary_vsharp.map(|v| v.byte_size()), Some(1024));
     }
 
+    /// Alinea `raw` hacia arriba a `align` bytes y devuelve el offset dentro del buffer.
+    fn aligned_offset(raw: usize, align: usize) -> (usize, usize) {
+        let a = (raw + align - 1) & !(align - 1);
+        (a, a - raw)
+    }
+
     #[test]
     fn decodes_rdna2_tsharp_linear_and_swizzled_to_rgba8() {
-        // Buffer alineado a 256 bytes con patron RGBA8 8x8.
-        let mut backing = vec![0u8; 4096];
-        let base_raw = backing.as_ptr() as usize;
-        let aligned = (base_raw + 255) & !255usize;
-        let off_in_vec = aligned - base_raw;
-        for i in 0..64usize {
-            let p = off_in_vec + i * 4;
-            backing[p] = (i * 3) as u8;
-            backing[p + 1] = 0x80;
-            backing[p + 2] = 0xFF;
-            backing[p + 3] = 0xFF;
-        }
+        // Fase 19: RGBA8 (`0x38` PS5) con sw_mode=27 (R64KBX, bloque 64 KiB) sobre base
+        // alineada a 64 KiB (pipeBankXor=0) y patron RGBA8 8x8 colocado con `PsDetileGeom`.
+        let mut backing = vec![0u8; 128 * 1024];
+        let (aligned, off_in_vec) = aligned_offset(backing.as_ptr() as usize, 64 * 1024);
         let addr = aligned as u64;
+        let geom = PsDetileGeom::new(addr, 8, 8, 4, 27).expect("geometria R64KBX");
+        // Offsets conocidos de la tabla XOR PS5 (modo 27, elemento 4): (1,0)=4, (4,0)=128, (0,1)=16.
+        assert_eq!(geom.pipe_bank_xor, 0);
+        assert_eq!(geom.tiled_offset(0, 0), 0);
+        assert_eq!(geom.tiled_offset(1, 0), 4);
+        assert_eq!(geom.tiled_offset(4, 0), 128);
+        assert_eq!(geom.tiled_offset(0, 1), 16);
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let p = off_in_vec + geom.tiled_offset(x, y);
+                backing[p] = (x * 16 + 3) as u8;
+                backing[p + 1] = 0x80;
+                backing[p + 2] = 0xFF;
+                backing[p + 3] = 0xFF;
+            }
+        }
+        let _g = ScopedGuestReadable::new(backing.as_ptr() as u64, backing.len());
         let w_m1 = 8u32 - 1;
         let h_m1 = 8u32 - 1;
-        // T# sw_mode=27 (swizzled) y fmt=0x32 (RGBA8).
         let t_dw = [
             ((addr >> 8) & 0xFFFF_FFFF) as u32,
-            (((addr >> 40) & 0xFF) as u32) | (0x32u32 << 20) | ((w_m1 & 0x3) << 30),
+            (((addr >> 40) & 0xFF) as u32) | (0x38u32 << 20) | ((w_m1 & 0x3) << 30),
             ((w_m1 >> 2) & 0x0FFF) | ((h_m1 & 0x3FFF) << 14),
             (9u32 << 28) | (27u32 << 20) | 0x0FAC,
             0,
@@ -3195,8 +4731,192 @@ mod tests {
         let info = desc.decode_to_rgba8(&mut out, 8, 8).expect("decode_to_rgba8 ok");
         assert!(info.has_nonzero_pixels);
         assert_ne!(info.fnv64, 0);
-        assert_eq!(out[1], 0x80);
-        assert_eq!(out[2], 0xFF);
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let o = (y * 8 + x) * 4;
+                assert_eq!(out[o], (x * 16 + 3) as u8, "R en ({x},{y})");
+                assert_eq!(out[o + 1], 0x80, "G en ({x},{y})");
+                assert_eq!(out[o + 2], 0xFF, "B en ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn fase19_ps5_pipe_bank_xor_and_standard4kb_detile() {
+        // 1) sw=27 con base = norm_base + 0x1000: pipeBankXor=0x1000 se aplica como XOR dentro
+        // del bloque y la lectura parte de norm_base (normalizedDescriptorBaseAddress).
+        let mut backing = vec![0u8; 128 * 1024];
+        let (norm, off) = aligned_offset(backing.as_ptr() as usize, 64 * 1024);
+        let base = norm as u64 + 0x1000;
+        let geom = PsDetileGeom::new(base, 8, 8, 4, 27).expect("geometria con xor");
+        assert_eq!(geom.norm_base, norm as u64);
+        assert_eq!(geom.pipe_bank_xor, 0x1000);
+        assert_eq!(geom.tiled_offset(0, 0), 0x1000);
+        assert_eq!(geom.tiled_offset(1, 0), 0x1004);
+        assert_eq!(geom.tiled_offset(4, 0), 0x1080);
+        assert_eq!(geom.tiled_offset(0, 1), 0x1010);
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let p = off + geom.tiled_offset(x, y);
+                backing[p] = 10 + x as u8;
+                backing[p + 1] = 20 + y as u8;
+                backing[p + 2] = 30;
+                backing[p + 3] = 255;
+            }
+        }
+        let _g = ScopedGuestReadable::new(backing.as_ptr() as u64, backing.len());
+        let w_m1 = 8u32 - 1;
+        let h_m1 = 8u32 - 1;
+        let dw = [
+            ((base >> 8) & 0xFFFF_FFFF) as u32,
+            (((base >> 40) & 0xFF) as u32) | (0x38u32 << 20) | ((w_m1 & 0x3) << 30),
+            ((w_m1 >> 2) & 0x0FFF) | ((h_m1 & 0x3FFF) << 14),
+            (9u32 << 28) | (27u32 << 20) | 0x0FAC,
+            0, 0, 0, 0,
+        ];
+        let desc = Rdna2ImageDesc::decode(dw).expect("T# con xor valido");
+        let mut out = vec![0u8; 8 * 8 * 4];
+        let info = desc.decode_to_rgba8(&mut out, 8, 8).expect("decode con xor ok");
+        assert!(info.has_nonzero_pixels);
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let o = (y * 8 + x) * 4;
+                assert_eq!(out[o], 10 + x as u8);
+                assert_eq!(out[o + 1], 20 + y as u8);
+                assert_eq!(out[o + 2], 30);
+            }
+        }
+
+        // 2) sw=5 = Standard4KB (`standardOffset`, sin pipeBankXor), RGBA8 8x8.
+        let mut back2 = vec![0u8; 8192];
+        let (a2, off2) = aligned_offset(back2.as_ptr() as usize, 256);
+        let g2 = PsDetileGeom::new(a2 as u64, 8, 8, 4, 5).expect("geometria Standard4KB");
+        assert_eq!(g2.family, PsTileFamily::Standard);
+        assert_eq!(g2.block_bytes, 4096);
+        assert_eq!(g2.tiled_offset(0, 0), 0);
+        assert_eq!(g2.tiled_offset(1, 0), 4);
+        assert_eq!(g2.tiled_offset(0, 1), 16);
+        assert_eq!(g2.tiled_offset(4, 0), 128);
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let p = off2 + g2.tiled_offset(x, y);
+                back2[p] = 100 + x as u8;
+                back2[p + 1] = 50 + y as u8;
+                back2[p + 2] = 7;
+                back2[p + 3] = 255;
+            }
+        }
+        let _g2 = ScopedGuestReadable::new(back2.as_ptr() as u64, back2.len());
+        let dw2 = [
+            (((a2 as u64) >> 8) & 0xFFFF_FFFF) as u32,
+            ((((a2 as u64) >> 40) & 0xFF) as u32) | (0x38u32 << 20) | ((w_m1 & 0x3) << 30),
+            ((w_m1 >> 2) & 0x0FFF) | ((h_m1 & 0x3FFF) << 14),
+            (9u32 << 28) | (5u32 << 20) | 0x0FAC,
+            0, 0, 0, 0,
+        ];
+        let d2 = Rdna2ImageDesc::decode(dw2).expect("T# Standard4KB valido");
+        let mut out2 = vec![0u8; 8 * 8 * 4];
+        d2.decode_to_rgba8(&mut out2, 8, 8).expect("decode Standard4KB ok");
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let o = (y * 8 + x) * 4;
+                assert_eq!(out2[o], 100 + x as u8);
+                assert_eq!(out2[o + 1], 50 + y as u8);
+                assert_eq!(out2[o + 2], 7);
+            }
+        }
+    }
+
+    #[test]
+    fn fase19_ps5_linear_pitch_bcn_tiled_and_bijective_tables() {
+        // 1) Lineal PS5: pitch = AlignUp(8, 256/4)*4 = 256 B (no 32 B).
+        let mut back = vec![0u8; 4096];
+        let (a, off) = aligned_offset(back.as_ptr() as usize, 256);
+        let gl = PsDetileGeom::new(a as u64, 8, 8, 4, 0).expect("geometria lineal");
+        assert_eq!(gl.family, PsTileFamily::Linear);
+        assert_eq!(gl.pitch_bytes, 256);
+        assert_eq!(gl.total_bytes(), 2048);
+        let p77 = off + gl.tiled_offset(7, 7);
+        assert_eq!(gl.tiled_offset(7, 7), 7 * 256 + 7 * 4);
+        back[p77..p77 + 4].copy_from_slice(&[9, 8, 7, 255]);
+        let _g = ScopedGuestReadable::new(back.as_ptr() as u64, back.len());
+        let dw = [
+            ((a as u64) >> 8) as u32,
+            ((((a as u64) >> 40) & 0xFF) as u32) | (0x38u32 << 20) | ((7u32 & 0x3) << 30),
+            ((7u32 >> 2) & 0x0FFF) | ((7u32 & 0x3FFF) << 14),
+            (9u32 << 28) | 0x0FAC,
+            0, 0, 0, 0,
+        ];
+        let d = Rdna2ImageDesc::decode(dw).expect("T# lineal valido");
+        let mut out = vec![0u8; 8 * 8 * 4];
+        d.decode_to_rgba8(&mut out, 8, 8).expect("decode lineal ok");
+        let o = (7 * 8 + 7) * 4;
+        assert_eq!((out[o], out[o + 1], out[o + 2]), (9, 8, 7));
+
+        // 2) BC1 tiled (`0xA9`) con sw=27 (R64KBX, elemento=bloque 8 B): 4x4 texeles = 1 bloque
+        // 4x4; offset (0,0)=0 y lectura desde la base normalizada.
+        let mut back_bc = vec![0u8; 128 * 1024];
+        let (abc, offbc) = aligned_offset(back_bc.as_ptr() as usize, 64 * 1024);
+        let gbc = PsDetileGeom::new(abc as u64, 1, 1, 8, 27).expect("geometria BC1 tiled");
+        assert_eq!(gbc.family, PsTileFamily::Equation);
+        assert_eq!(gbc.total_bytes(), 65536);
+        let p = offbc + gbc.tiled_offset(0, 0);
+        back_bc[p..p + 8].copy_from_slice(&[0x00, 0xF8, 0x1F, 0x00, 0, 0, 0, 0]);
+        let _g2 = ScopedGuestReadable::new(back_bc.as_ptr() as u64, back_bc.len());
+        let dw_bc = [
+            ((abc as u64) >> 8) as u32,
+            ((((abc as u64) >> 40) & 0xFF) as u32) | (0xA9u32 << 20) | ((3u32 & 0x3) << 30),
+            ((3u32 >> 2) & 0x0FFF) | ((3u32 & 0x3FFF) << 14),
+            (9u32 << 28) | (27u32 << 20) | 0x0FAC,
+            0, 0, 0, 0,
+        ];
+        let dbc = Rdna2ImageDesc::decode(dw_bc).expect("T# BC1 tiled valido");
+        assert_eq!(dbc.bytes_per_pixel(), 8);
+        let mut out_bc = vec![0u8; 4 * 4 * 4];
+        dbc.decode_to_rgba8(&mut out_bc, 4, 4).expect("decode BC1 tiled ok");
+        assert_eq!((out_bc[0], out_bc[1], out_bc[2], out_bc[3]), (255, 0, 0, 255));
+
+        // 3) Modo crudo no PS5 (0x03) y modo no potencia de 2 (12 B) se rechazan explicitamente.
+        assert!(PsDetileGeom::new(abc as u64, 1, 1, 4, 3).is_none());
+        assert!(PsDetileGeom::new(abc as u64, 4, 4, 12, 0).is_none());
+
+        // 4) Tabla XOR: 80 entradas unicas (16 modos x 5 elementos) y biyectividad de offsets
+        // dentro de un bloque para modos representativos de cada familia.
+        assert_eq!(PS_SWIZZLE_EQUATIONS.len(), 80);
+        let mut keys: Vec<(u32, u32)> = PS_SWIZZLE_EQUATIONS.iter().map(|e| (e.0, e.1)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 80);
+        let mut base = vec![0u8; 128 * 1024];
+        let (norm, _) = aligned_offset(base.as_mut_ptr() as usize, 64 * 1024);
+        let _g3 = ScopedGuestReadable::new(base.as_ptr() as u64, base.len());
+        let cases: &[(u8, u32)] = &[
+            (0x01, 1), (0x01, 4), (0x02, 4), (0x05, 4), (0x06, 4), (0x09, 4), (0x0a, 4),
+            (0x11, 4), (0x12, 4), (0x15, 4), (0x16, 4), (0x18, 4), (0x19, 4), (0x1a, 4),
+            (0x1b, 4), (0x1b, 1), (0x1b, 2), (0x1b, 8), (0x1b, 16), (0x05, 1), (0x05, 8),
+        ];
+        for &(sw, elem) in cases {
+            let probe = PsDetileGeom::new(norm as u64, 1, 1, elem, sw).expect("modo PS5 valido");
+            let bw = probe.block_w;
+            let bh = probe.block_h;
+            let g = PsDetileGeom::new(norm as u64, bw, bh, elem, sw).expect("geom bloque");
+            assert_eq!(g.padded_w, bw);
+            assert_eq!(g.padded_h, bh);
+            let count = (bw as usize) * (bh as usize);
+            let mut seen = vec![false; g.block_bytes as usize / elem as usize];
+            assert_eq!(seen.len(), count, "sw={sw:#x} elem={elem}");
+            for y in 0..bh {
+                for x in 0..bw {
+                    let o = g.tiled_offset(x, y) as u32;
+                    assert_eq!(o % elem, 0, "sw={sw:#x} elem={elem} ({x},{y})");
+                    let idx = (o / elem) as usize;
+                    assert!(idx < seen.len(), "sw={sw:#x} elem={elem} o={o}");
+                    assert!(!seen[idx], "colision sw={sw:#x} elem={elem} idx={idx}");
+                    seen[idx] = true;
+                }
+            }
+            assert!(seen.into_iter().all(|s| s), "offsets no cubren bloque sw={sw:#x} elem={elem}");
+        }
     }
 
     #[test]
@@ -3431,20 +5151,21 @@ mod tests {
         // 0x924 = X=4(R), Y=4(R), Z=4(R), W=4(R)
         assert_eq!(apply_rdna2_dst_sel((55, 10, 20, 30), 0x0924), (55, 55, 55, 55));
 
-        // 2) Decodificación BC1 (fmt=0x82) lineal 4x4: c0=0xF800 (rojo puro), c1=0x001F (azul puro), todos índice 0.
-        let mut bc1_buf = vec![0u8; 512];
-        let bc1_addr = ((bc1_buf.as_ptr() as usize) + 255) & !255;
-        let bc1_off = bc1_addr - (bc1_buf.as_ptr() as usize);
+        // 2) Decodificación BC1 (`0xA9` PS5, UNORM) lineal 4x4: c0=0xF800 (rojo puro), c1=0x001F (azul puro), todos índice 0.
+        // Lineal PS5 con elemento 8 B: pitch = AlignUp(1 bloque, 256/8=32)*8 = 256 B; el bloque vive en offset 0.
+        let mut bc1_buf = vec![0u8; 1024];
+        let (bc1_addr, bc1_off) = aligned_offset(bc1_buf.as_ptr() as usize, 256);
         bc1_buf[bc1_off..bc1_off + 8].copy_from_slice(&[0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00]);
         let _g_bc1 = ScopedGuestReadable::new(bc1_buf.as_ptr() as u64, bc1_buf.len());
         let bc1_dw = [
             ((bc1_addr as u64) >> 8) as u32,
-            (((bc1_addr as u64) >> 40) as u32 & 0xFF) | (0x82u32 << 20) | ((3u32 & 0x3) << 30),
+            (((bc1_addr as u64) >> 40) as u32 & 0xFF) | (0xA9u32 << 20) | ((3u32 & 0x3) << 30),
             ((3u32 >> 2) & 0x0FFF) | ((3u32 & 0x3FFF) << 14),
             (9u32 << 28) | 0x0FAC,
             0, 0, 0, 0,
         ];
         let bc1_desc = Rdna2ImageDesc::decode(bc1_dw).expect("T# BC1 valido");
+        assert_eq!(bc1_desc.bytes_per_pixel(), 8);
         let mut bc1_rgba = vec![0u8; 4 * 4 * 4];
         let bc1_info = bc1_desc.decode_to_rgba8(&mut bc1_rgba, 4, 4).expect("decode BC1 ok");
         assert!(bc1_info.has_nonzero_pixels);
@@ -3452,15 +5173,17 @@ mod tests {
 
         // 3) Lectura exacta de T# en SRT > 256 B (offset 0x338 = dword 206) con RGBA16F (fmt=0x47).
         let mut fp16_buf = vec![0u8; 4096];
-        let fp16_addr = ((fp16_buf.as_ptr() as usize) + 255) & !255;
-        let fp16_off = fp16_addr - (fp16_buf.as_ptr() as usize);
-        // 1.0 en half = 0x3C00 -> Reinhard(1.0)=0.5 -> ~128
-        for i in 0..64usize {
-            let p = fp16_off + i * 8;
-            fp16_buf[p..p + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
-            fp16_buf[p + 2..p + 4].copy_from_slice(&0x0000u16.to_le_bytes());
-            fp16_buf[p + 4..p + 6].copy_from_slice(&0x3C00u16.to_le_bytes());
-            fp16_buf[p + 6..p + 8].copy_from_slice(&0x3C00u16.to_le_bytes());
+        let (fp16_addr, fp16_off) = aligned_offset(fp16_buf.as_ptr() as usize, 256);
+        // 1.0 en half = 0x3C00 -> Reinhard(1.0)=0.5 -> ~128. Lineal PS5 con elemento 8 B:
+        // pitch = AlignUp(8, 256/8=32)*8 = 256 B; texel (x,y) en fp16_off + y*256 + x*8.
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let p = fp16_off + y * 256 + x * 8;
+                fp16_buf[p..p + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                fp16_buf[p + 2..p + 4].copy_from_slice(&0x0000u16.to_le_bytes());
+                fp16_buf[p + 4..p + 6].copy_from_slice(&0x3C00u16.to_le_bytes());
+                fp16_buf[p + 6..p + 8].copy_from_slice(&0x3C00u16.to_le_bytes());
+            }
         }
         let mut srt = vec![0u32; 256];
         let w_m1 = 8u32 - 1;
@@ -3501,5 +5224,244 @@ mod tests {
         assert_eq!(tracker.recent_draws.len(), 1);
         assert_eq!(tracker.recent_draws[0].primitive_type, DI_PT_RECTLIST);
         let _ = (bc1_buf[0], fp16_buf[0], srt[0]);
+    }
+
+    #[test]
+    fn fase19_load_reg_opcodes_0x5e_0x61_update_state_and_primitive() {
+        // Fase 19: `LOAD_UCONFIG_REG` (0x5E), `LOAD_SH_REG` (0x5F), `LOAD_CONFIG_REG` (0x60) y
+        // `LOAD_CONTEXT_REG` (0x61) usan `[offset, valores...]` y antes se ignoraban.
+        let vs_addr: u64 = 0x0000_0080_0040_B500;
+        let ps_addr: u64 = 0x0000_0080_0041_6A00;
+        let cb0: u64 = 0x0000_5056_B900_00;
+        let mut tracker = Pm4Tracker::default();
+        let dcb = vec![
+            // prim = TRIANGLELIST (4) en UCONFIG Oberon 0xC003 (offset 0x003).
+            pm4_type3(IT_LOAD_UCONFIG_REG, 2),
+            REG_VGT_PRIMITIVE_TYPE_OBERON - PM4_UCONFIG_REG_BASE,
+            4,
+            // VS en SH (REG_SPI_SHADER_PGM_LO_VS - PM4_SH_REG_BASE).
+            pm4_type3(IT_LOAD_SH_REG, 3),
+            REG_SPI_SHADER_PGM_LO_VS - PM4_SH_REG_BASE,
+            (vs_addr >> 8) as u32,
+            (vs_addr >> 40) as u32,
+            // PS en SH.
+            pm4_type3(IT_LOAD_SH_REG, 3),
+            REG_SPI_SHADER_PGM_LO_PS - PM4_SH_REG_BASE,
+            (ps_addr >> 8) as u32,
+            (ps_addr >> 40) as u32,
+            // CB0 en CONTEXT (Oberon 0xA04B -> offset 0x4B; 40-bit en unidades de 256 B).
+            pm4_type3(IT_LOAD_CONTEXT_REG, 2),
+            REG_CB_COLOR0_BASE_OBERON - PM4_CONTEXT_REG_BASE,
+            (cb0 >> 8) as u32,
+            // CONFIG: un valor cualquiera (no debe paniquear ni alterar el estado).
+            pm4_type3(IT_LOAD_CONFIG_REG, 2),
+            0x0010,
+            0xDEAD_BEEF,
+            pm4_type3(IT_DRAW_INDEX_AUTO, 2),
+            3,
+            0,
+        ];
+        tracker.process_words(&dcb, false, 321, &|a| a == vs_addr || a == ps_addr);
+        assert_eq!(tracker.recent_draws.len(), 1);
+        let d = tracker.recent_draws[0];
+        assert_eq!(d.primitive_type, 4, "LOAD_UCONFIG_REG debe fijar VGT_PRIMITIVE_TYPE");
+        assert_eq!(d.vs_pgm, vs_addr);
+        assert_eq!(d.ps_pgm, ps_addr);
+        assert_eq!(tracker.last_primitive_type, 4);
+        assert_eq!(tracker.last_cb0_base, cb0);
+        // Los contadores de paquetes SET_* reflejan tambien los LOAD_* equivalentes.
+        assert!(tracker.set_uconfig_reg_pkts >= 1);
+        assert!(tracker.set_sh_reg_pkts >= 2);
+        assert!(tracker.set_context_reg_pkts >= 1);
+        assert!(tracker.set_config_reg_pkts >= 1);
+    }
+
+    #[test]
+    fn fase19_set_uconfig_reg_index_0x7a_updates_primitive_type() {
+        // AnyPS5 (`Pm4.cpp`): en PS5/RDNA2 el opcode `0x7A` es `SET_UCONFIG_REG_INDEX`
+        // (base 0xC000). `0x1000_0242` fija `VGT_PRIMITIVE_TYPE` (0xC242), y `0x2000_0243`
+        // escribe en `0xC243` (`VGT_INDEX_TYPE`).
+        let mut tracker = Pm4Tracker::default();
+        let dcb = vec![
+            pm4_type3(IT_SET_UCONFIG_REG_INDEX, 2),
+            0x1000_0242,
+            DI_PT_RECTLIST,
+            pm4_type3(IT_SET_UCONFIG_REG_INDEX, 2),
+            0x2000_0243,
+            1,
+            pm4_type3(IT_DRAW_INDEX_AUTO, 2),
+            3,
+            0,
+        ];
+        tracker.process_words(&dcb, false, 456, &|_| false);
+        assert_eq!(tracker.recent_draws.len(), 1);
+        assert_eq!(tracker.recent_draws[0].primitive_type, DI_PT_RECTLIST);
+        assert_eq!(tracker.last_primitive_type, DI_PT_RECTLIST);
+        assert_eq!(tracker.set_uconfig_reg_pkts, 2);
+        assert_eq!(tracker.set_sh_reg_pkts, 0);
+        assert_eq!(tracker.dcb_state.uconfig_regs.get(&0xC243), Some(&1));
+    }
+
+    #[test]
+    fn fase19_set_base_idx1_and_dispatch_indirect() {
+        let args: [u32; 4] = [0, 7, 5, 2]; // en offset +4 bytes: (7, 5, 2)
+        let base_ptr = args.as_ptr() as u64;
+        let _g = ScopedGuestReadable::new(base_ptr, args.len() * 4);
+        let mut tracker = Pm4Tracker::default();
+        let cs_addr: u64 = 0x0000_0080_0036_ED00;
+        let dcb = vec![
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_COMPUTE_PGM_LO - PM4_SH_REG_BASE,
+            (cs_addr >> 8) as u32,
+            (cs_addr >> 40) as u32,
+            // SET_BASE (0x11) con base_index=1 fijando `dispatch_indirect_base` y `draw_indirect_base`.
+            pm4_type3(0x11, 3),
+            1,
+            (base_ptr & 0xFFFF_FFFF) as u32,
+            (base_ptr >> 32) as u32,
+            // DISPATCH_INDIRECT plen=2 (offset relativo = 4 bytes desde base_ptr).
+            pm4_type3(IT_DISPATCH_INDIRECT, 2),
+            4,
+            0x41,
+            // DISPATCH_INDIRECT plen=3 (direccion absoluta de 64 bits en base_ptr + 4).
+            pm4_type3(IT_DISPATCH_INDIRECT, 3),
+            ((base_ptr + 4) & 0xFFFF_FFFF) as u32,
+            ((base_ptr + 4) >> 32) as u32,
+            0x41,
+        ];
+        tracker.process_words(&dcb, false, 789, &|a| a == cs_addr);
+        assert_eq!(tracker.dcb_state.dispatch_indirect_base, base_ptr);
+        assert_eq!(tracker.dcb_state.draw_indirect_base, base_ptr);
+        assert_eq!(tracker.recent_dispatches.len(), 2);
+        for d in &tracker.recent_dispatches {
+            assert_eq!((d.groups_x, d.groups_y, d.groups_z), (7, 5, 2));
+        }
+        let _ = args[0];
+    }
+
+    #[test]
+    fn phase19_blending_user_data_vs_gs_and_gds_gen() {
+        let mut tracker = Pm4Tracker::default();
+        assert!(!tracker.dcb_state.cb0_blend_enabled());
+        assert_eq!(tracker.dcb_state.cb0_color_write_mask(), 0xF);
+
+        let dcb: [u32; 22] = [
+            // CB_BLEND0_CONTROL (0xA1E0): ENABLE=1 (bit 30)
+            pm4_type3(IT_SET_CONTEXT_REG, 2),
+            REG_CB_BLEND0_CONTROL - PM4_CONTEXT_REG_BASE,
+            (1u32 << 30) | 0x0001_0001,
+            // CB_TARGET_MASK (0xA08E): solo RG (0b0011)
+            pm4_type3(IT_SET_CONTEXT_REG, 2),
+            REG_CB_TARGET_MASK - PM4_CONTEXT_REG_BASE,
+            0x0000_0003,
+            // USER_DATA_GS_0 (0x2C8C): poblar cuando VS_0 esta en cero (NGG/GS-merged)
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_SPI_SHADER_USER_DATA_GS_0 - PM4_SH_REG_BASE,
+            0x1234_5678,
+            0x0000_0050,
+            // DMA_DATA fill a GDS (dst_sel=1 en bits [21:20], src_sel=2 en bits [30:29])
+            pm4_type3(IT_DMA_DATA, 6),
+            0x4010_0000,
+            0xDEAD_BEEF,
+            0,
+            0x0000_0010,
+            0,
+            16,
+            // CB_COLOR0_INFO (0xA31C): BLEND_BYPASS=1 (bit 16)
+            pm4_type3(IT_SET_CONTEXT_REG, 2),
+            REG_CB_COLOR0_INFO - PM4_CONTEXT_REG_BASE,
+            0x0001_0000,
+            0,
+            0,
+        ];
+        // Procesar primero hasta antes de CB_COLOR0_INFO para confirmar ENABLE=1 sin bypass.
+        tracker.process_words(&dcb[..17], false, 901, &|_| false);
+        assert!(tracker.dcb_state.cb0_blend_enabled());
+        assert_eq!(tracker.dcb_state.cb0_color_write_mask(), 0x3);
+        let vs_ud = tracker.dcb_state.user_data_vs();
+        assert_eq!(vs_ud[0], 0x1234_5678);
+        assert_eq!(vs_ud[1], 0x0000_0050);
+        assert!(tracker.gds_gen >= 1);
+        assert_eq!(
+            &tracker.gds_mem[0x10..0x14],
+            &0xDEAD_BEEFu32.to_le_bytes()
+        );
+
+        // Ahora activar BLEND_BYPASS (bit 16 de CB_COLOR0_INFO).
+        tracker.process_words(&dcb[17..20], false, 902, &|_| false);
+        assert!(!tracker.dcb_state.cb0_blend_enabled());
+    }
+
+    #[test]
+    fn phase19_gds_ops_order_and_dispatch_indirect_addr() {
+        let mut tracker = Pm4Tracker::default();
+        let mut indirect_args = [0u32; 3];
+        indirect_args[0] = 0;
+        indirect_args[1] = 1;
+        indirect_args[2] = 1;
+        let ind_addr = indirect_args.as_ptr() as u64;
+
+        let hdr = |op: u32, payload_len: u32| -> u32 {
+            (3u32 << 30) | ((payload_len - 1) << 16) | (op << 8)
+        };
+        let dma_fill_hdr = (0u32 << 20) | (1u32 << 20) | (2u32 << 29); // dst_sel=1 (GDS), src_sel=2 (fill)
+        let dma_gds_to_mem_hdr = (3u32 << 20) | (1u32 << 29); // dst_sel=3 (TC_L2), src_sel=1 (GDS)
+        let dcb: Vec<u32> = vec![
+            // 1) DMA_DATA fill GDS[0xd18..0xd28] = 0
+            hdr(IT_DMA_DATA as u32, 6),
+            dma_fill_hdr,
+            0,
+            0,
+            0x0d18,
+            0,
+            16,
+            // 2) DISPATCH_DIRECT 60x34x1
+            hdr(IT_DISPATCH_DIRECT as u32, 3),
+            60,
+            34,
+            1,
+            // 3) DMA_DATA copy GDS[0xd18] (4 B) -> ind_addr
+            hdr(IT_DMA_DATA as u32, 6),
+            dma_gds_to_mem_hdr,
+            0x0d18,
+            0,
+            ind_addr as u32,
+            (ind_addr >> 32) as u32,
+            4,
+            // 4) IT_SET_BASE (base_index=1) -> ind_addr
+            hdr(IT_SET_BASE as u32, 3),
+            1,
+            ind_addr as u32,
+            (ind_addr >> 32) as u32,
+            // 5) DISPATCH_INDIRECT (2 dwords, offset 0)
+            hdr(IT_DISPATCH_INDIRECT as u32, 2),
+            0,
+            0,
+        ];
+        // Pre-cargar un valor testigo != 0 en RAM para confirmar que GdsToMem NO lo pisa con ceros frios.
+        indirect_args[0] = 0x55;
+        tracker.process_words(&dcb, false, 910, &|_| false);
+
+        assert_eq!(tracker.recent_gds_ops.len(), 2);
+        assert_eq!(tracker.recent_dispatches.len(), 2);
+        let fill = tracker.recent_gds_ops[0];
+        let cs0 = tracker.recent_dispatches[0];
+        let copy = tracker.recent_gds_ops[1];
+        let ind = tracker.recent_dispatches[1];
+        assert_eq!(fill.kind, PM4_GDS_OP_FILL);
+        assert_eq!(fill.dst_gds_off, 0x0d18);
+        assert_eq!(fill.size_bytes, 16);
+        assert_eq!(copy.kind, PM4_GDS_OP_COPY_GDS_TO_MEM);
+        assert_eq!(copy.src_gds_off, 0x0d18);
+        assert_eq!(copy.mem_va, ind_addr);
+        assert_eq!(copy.size_bytes, 4);
+        assert!(fill.op_seq < cs0.op_seq);
+        assert!(cs0.op_seq < copy.op_seq);
+        assert!(copy.op_seq < ind.op_seq);
+        assert!(!cs0.is_indirect);
+        assert!(ind.is_indirect);
+        assert_eq!(ind.indirect_addr, ind_addr);
+        // No debe haberse pisado RAM CPU con 0 desde gds_mem frio.
+        assert_eq!(indirect_args[0], 0x55);
     }
 }

@@ -195,7 +195,7 @@ impl Rdna2Asm {
     }
 
     pub fn s_mul_i32(&mut self, sdst: Sgpr, ssrc0: AsmSrc, ssrc1: AsmSrc) -> &mut Self {
-        self.emit_sop2(36, sdst, ssrc0, ssrc1);
+        self.emit_sop2(38, sdst, ssrc0, ssrc1);
         self
     }
 
@@ -204,8 +204,8 @@ impl Rdna2Asm {
             | (2u32 << 18) // s_load_dwordx4
             | (((sdata & 0x7F) as u32) << 6)
             | (((sbase / 2) & 0x3F) as u32);
-        // soffset = 124 (NULL/0 en SMEM GFX10), offset de 21 bits con signo.
-        let w1 = (124u32 << 25) | ((offset as u32) & 0x1F_FFFF);
+        // soffset = 125 (0x7D = NULL/0 en SMEM GFX10; 124 es M0), offset de 21 bits con signo.
+        let w1 = (125u32 << 25) | ((offset as u32) & 0x1F_FFFF);
         self.push_u32(w0);
         self.push_u32(w1);
         self
@@ -289,9 +289,23 @@ impl Rdna2Asm {
         vm: bool,
         vsrcs: [Vgpr; 4],
     ) -> &mut Self {
+        self.exp_with_compr(target, en_mask, done, vm, false, vsrcs)
+    }
+
+    /// Fase 19: variante de `exp` con bit `compr` explicito (f16x2 empaquetado en vsrcs[0]/vsrcs[1]).
+    pub fn exp_with_compr(
+        &mut self,
+        target: ExportTarget,
+        en_mask: u8,
+        done: bool,
+        vm: bool,
+        compr: bool,
+        vsrcs: [Vgpr; 4],
+    ) -> &mut Self {
         let w0 = (0b1111_10u32 << 26)
             | ((vm as u32) << 12)
             | ((done as u32) << 11)
+            | ((compr as u32) << 10)
             | (((target.to_raw() & 0x3F) as u32) << 4)
             | ((en_mask & 0xF) as u32);
         let w1 = (vsrcs[0] as u32)

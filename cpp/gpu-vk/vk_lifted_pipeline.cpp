@@ -69,7 +69,10 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
     // - binding 1: Arreglo de 8 Combined Image Samplers (`sampler2D[8]`, slots T# ordenados por SRT)
     // - binding 2: Storage Buffer (SMEM/SRT — hasta 4 KiB de constantes escalares s_load_dword*)
     // - binding 3: Storage Image UAV (MIMG store / OpImageWrite en Compute Shaders)
-    std::array<VkDescriptorSetLayoutBinding, 4> bindings{};
+    // - binding 4: Storage Buffer RW (GDS 64 KiB — DS_APPEND/DS_CONSUME atomicos en Compute Shaders)
+    // - binding 5: Arreglo de 4 Combined Image Samplers 3D (`sampler3D[4]`, ABI v18)
+    // - binding 6: Arreglo de 4 Storage Images 3D (`image3D[4]` RGBA16F, ABI v18)
+    std::array<VkDescriptorSetLayoutBinding, 7> bindings{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[0].descriptorCount = 1;
@@ -78,7 +81,7 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
 
     bindings[1].binding = 1;
     bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bindings[1].descriptorCount = 8;
+    bindings[1].descriptorCount = 16;
     bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
     bindings[2].binding = 2;
@@ -89,8 +92,24 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
 
     bindings[3].binding = 3;
     bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    bindings[3].descriptorCount = 1;
+    bindings[3].descriptorCount = 8;
     bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    bindings[4].binding = 4;
+    bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[4].descriptorCount = 1;
+    bindings[4].stageFlags =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+
+    bindings[5].binding = 5;
+    bindings[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[5].descriptorCount = 4;
+    bindings[5].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+
+    bindings[6].binding = 6;
+    bindings[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[6].descriptorCount = 4;
+    bindings[6].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
     VkDescriptorSetLayoutCreateInfo dsl_ci{};
     dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -395,13 +414,46 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     std::uint8_t cull_mode,
     std::uint32_t primitive_type,
     std::uint8_t* out_sampled_tex_slots,
-    std::int32_t* out_sampled_tex_srt_dwords) {
+    std::int32_t* out_sampled_tex_srt_dwords,
+    bool front_face_cw,
+    std::uint32_t blend_control,
+    std::uint8_t color_write_mask,
+    std::int8_t* out_vs_mubuf_srsrc,
+    std::int8_t* out_vs_smem_sbase,
+    std::int32_t* out_ind_smem_srt_dwords,
+    std::int32_t* out_ind_smem_byte_offsets,
+    std::uint8_t* out_sampled_tex3d_slots,
+    std::int32_t* out_sampled_tex3d_srt_dwords) {
     if (out_sampled_tex_slots != nullptr) {
         *out_sampled_tex_slots = 0;
     }
     if (out_sampled_tex_srt_dwords != nullptr) {
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 16; ++i) {
             out_sampled_tex_srt_dwords[i] = -1;
+        }
+    }
+    if (out_sampled_tex3d_slots != nullptr) {
+        *out_sampled_tex3d_slots = 0;
+    }
+    if (out_sampled_tex3d_srt_dwords != nullptr) {
+        for (int i = 0; i < 4; ++i) {
+            out_sampled_tex3d_srt_dwords[i] = -1;
+        }
+    }
+    if (out_vs_mubuf_srsrc != nullptr) {
+        *out_vs_mubuf_srsrc = -1;
+    }
+    if (out_vs_smem_sbase != nullptr) {
+        *out_vs_smem_sbase = -1;
+    }
+    if (out_ind_smem_srt_dwords != nullptr) {
+        for (int i = 0; i < 8; ++i) {
+            out_ind_smem_srt_dwords[i] = -1;
+        }
+    }
+    if (out_ind_smem_byte_offsets != nullptr) {
+        for (int i = 0; i < 8; ++i) {
+            out_ind_smem_byte_offsets[i] = 0;
         }
     }
     if (runtime == nullptr || device_ == VK_NULL_HANDLE || layout_ == VK_NULL_HANDLE ||
@@ -428,14 +480,32 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         topo_key = 4;
         effective_cull = 0u;
     }
-    const GfxKey key{vs_addr, ps_addr, blend_enable, effective_cull, topo_key};
+    const GfxKey key{vs_addr, ps_addr, blend_enable, blend_control, color_write_mask, effective_cull, topo_key, front_face_cw};
     if (const auto it = guest_gfx_cache_.find(key); it != guest_gfx_cache_.end()) {
         ++guest_cache_hits_;
         if (out_sampled_tex_slots != nullptr) {
             *out_sampled_tex_slots = it->second.sampled_tex_slots;
         }
         if (out_sampled_tex_srt_dwords != nullptr) {
-            std::memcpy(out_sampled_tex_srt_dwords, it->second.sampled_tex_srt_dwords.data(), 8 * sizeof(std::int32_t));
+            std::memcpy(out_sampled_tex_srt_dwords, it->second.sampled_tex_srt_dwords.data(), 16 * sizeof(std::int32_t));
+        }
+        if (out_vs_mubuf_srsrc != nullptr) {
+            *out_vs_mubuf_srsrc = it->second.vs_mubuf_srsrc;
+        }
+        if (out_vs_smem_sbase != nullptr) {
+            *out_vs_smem_sbase = it->second.vs_smem_sbase;
+        }
+        if (out_ind_smem_srt_dwords != nullptr) {
+            std::memcpy(out_ind_smem_srt_dwords, it->second.ind_smem_srt_dwords.data(), 8 * sizeof(std::int32_t));
+        }
+        if (out_ind_smem_byte_offsets != nullptr) {
+            std::memcpy(out_ind_smem_byte_offsets, it->second.ind_smem_byte_offsets.data(), 8 * sizeof(std::int32_t));
+        }
+        if (out_sampled_tex3d_slots != nullptr) {
+            *out_sampled_tex3d_slots = it->second.sampled_tex3d_slots;
+        }
+        if (out_sampled_tex3d_srt_dwords != nullptr) {
+            std::memcpy(out_sampled_tex3d_srt_dwords, it->second.sampled_tex3d_srt_dwords.data(), 4 * sizeof(std::int32_t));
         }
         return it->second.pipeline;
     }
@@ -508,28 +578,73 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.cullMode = (effective_cull == 1u)
         ? VK_CULL_MODE_FRONT_BIT
-        : ((effective_cull == 2u) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
-    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        : ((effective_cull == 2u)
+               ? VK_CULL_MODE_BACK_BIT
+               : ((effective_cull == 3u) ? VK_CULL_MODE_FRONT_AND_BACK : VK_CULL_MODE_NONE));
+    raster.frontFace = front_face_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
 
     VkPipelineMultisampleStateCreateInfo msaa{};
     msaa.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     msaa.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
+    auto decode_pm4_blend_factor = [](std::uint32_t value) -> VkBlendFactor {
+        switch (value & 0x1Fu) {
+            case 0u: return VK_BLEND_FACTOR_ZERO;
+            case 1u: return VK_BLEND_FACTOR_ONE;
+            case 2u: return VK_BLEND_FACTOR_SRC_COLOR;
+            case 3u: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+            case 4u: return VK_BLEND_FACTOR_SRC_ALPHA;
+            case 5u: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            case 6u: return VK_BLEND_FACTOR_DST_ALPHA;
+            case 7u: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+            case 8u: return VK_BLEND_FACTOR_DST_COLOR;
+            case 9u: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+            case 10u: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+            case 13u: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+            case 14u: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+            case 15u: return VK_BLEND_FACTOR_SRC1_COLOR;
+            case 16u: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+            case 17u: return VK_BLEND_FACTOR_SRC1_ALPHA;
+            case 18u: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+            case 19u: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+            case 20u: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+            default: return VK_BLEND_FACTOR_ONE;
+        }
+    };
+    auto decode_pm4_blend_op = [](std::uint32_t value) -> VkBlendOp {
+        switch (value & 0x7u) {
+            case 0u: return VK_BLEND_OP_ADD;
+            case 1u: return VK_BLEND_OP_SUBTRACT;
+            case 2u: return VK_BLEND_OP_MIN;
+            case 3u: return VK_BLEND_OP_MAX;
+            case 4u: return VK_BLEND_OP_REVERSE_SUBTRACT;
+            default: return VK_BLEND_OP_ADD;
+        }
+    };
     VkPipelineColorBlendAttachmentState blend_att{};
     blend_att.blendEnable = blend_enable ? VK_TRUE : VK_FALSE;
-    blend_att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-    blend_att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    blend_att.colorBlendOp = VK_BLEND_OP_ADD;
-    blend_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    blend_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    blend_att.alphaBlendOp = VK_BLEND_OP_ADD;
-    // Fase 16: si el Pixel Shader invitado no emite ninguna exportacion de color (`exp mrt*`,
-    // p. ej. pases de solo profundidad/HiZ o auxiliares), desactivar la mascara de escritura de
-    // color para evitar sobrescribir CB0 con negro solido (0,0,0,1).
+    if (blend_enable && blend_control != 0u) {
+        blend_att.srcColorBlendFactor = decode_pm4_blend_factor(blend_control & 0x1Fu);
+        blend_att.colorBlendOp = decode_pm4_blend_op((blend_control >> 5u) & 0x7u);
+        blend_att.dstColorBlendFactor = decode_pm4_blend_factor((blend_control >> 8u) & 0x1Fu);
+        const std::uint32_t alpha_bits =
+            ((blend_control & 0x20000000u) != 0u) ? (blend_control >> 16u) : blend_control;
+        blend_att.srcAlphaBlendFactor = decode_pm4_blend_factor(alpha_bits & 0x1Fu);
+        blend_att.alphaBlendOp = decode_pm4_blend_op((alpha_bits >> 5u) & 0x7u);
+        blend_att.dstAlphaBlendFactor = decode_pm4_blend_factor((alpha_bits >> 8u) & 0x1Fu);
+    } else {
+        blend_att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blend_att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_att.colorBlendOp = VK_BLEND_OP_ADD;
+        blend_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_att.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+    // Fase 16/19: si el Pixel Shader invitado no emite ninguna exportacion de color (`exp mrt*`),
+    // desactivar escritura de color; en otro caso respetar `CB_TARGET_MASK` (MRT0).
     blend_att.colorWriteMask = (fs_st.export_count > 0u)
-        ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)
+        ? static_cast<VkColorComponentFlags>(color_write_mask & 0xFu)
         : 0u;
 
     VkPipelineColorBlendStateCreateInfo blend{};
@@ -585,8 +700,24 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         const auto& src_dwords = (fs_st.sampled_tex_slots >= vs_st.sampled_tex_slots)
             ? fs_st.sampled_tex_srt_dwords
             : vs_st.sampled_tex_srt_dwords;
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 16; ++i) {
             entry.sampled_tex_srt_dwords[static_cast<std::size_t>(i)] = src_dwords[i];
+        }
+        entry.vs_mubuf_srsrc = vs_st.vs_mubuf_srsrc;
+        entry.vs_smem_sbase = vs_st.vs_smem_sbase;
+        for (int i = 0; i < 8; ++i) {
+            entry.ind_smem_srt_dwords[static_cast<std::size_t>(i)] = fs_st.ind_smem_srt_dwords[i];
+            entry.ind_smem_byte_offsets[static_cast<std::size_t>(i)] = fs_st.ind_smem_byte_offsets[i];
+        }
+        const std::uint8_t tex3d_slots = (fs_st.sampled_tex3d_slots > vs_st.sampled_tex3d_slots)
+            ? fs_st.sampled_tex3d_slots
+            : vs_st.sampled_tex3d_slots;
+        entry.sampled_tex3d_slots = tex3d_slots;
+        const auto& src3d_dwords = (fs_st.sampled_tex3d_slots >= vs_st.sampled_tex3d_slots)
+            ? fs_st.sampled_tex3d_srt_dwords
+            : vs_st.sampled_tex3d_srt_dwords;
+        for (int i = 0; i < 4; ++i) {
+            entry.sampled_tex3d_srt_dwords[static_cast<std::size_t>(i)] = src3d_dwords[i];
         }
     }
     guest_gfx_cache_.emplace(key, entry);
@@ -594,7 +725,25 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         *out_sampled_tex_slots = sampled_slots;
     }
     if (out_sampled_tex_srt_dwords != nullptr) {
-        std::memcpy(out_sampled_tex_srt_dwords, entry.sampled_tex_srt_dwords.data(), 8 * sizeof(std::int32_t));
+        std::memcpy(out_sampled_tex_srt_dwords, entry.sampled_tex_srt_dwords.data(), 16 * sizeof(std::int32_t));
+    }
+    if (out_vs_mubuf_srsrc != nullptr) {
+        *out_vs_mubuf_srsrc = entry.vs_mubuf_srsrc;
+    }
+    if (out_vs_smem_sbase != nullptr) {
+        *out_vs_smem_sbase = entry.vs_smem_sbase;
+    }
+    if (out_ind_smem_srt_dwords != nullptr) {
+        std::memcpy(out_ind_smem_srt_dwords, entry.ind_smem_srt_dwords.data(), 8 * sizeof(std::int32_t));
+    }
+    if (out_ind_smem_byte_offsets != nullptr) {
+        std::memcpy(out_ind_smem_byte_offsets, entry.ind_smem_byte_offsets.data(), 8 * sizeof(std::int32_t));
+    }
+    if (out_sampled_tex3d_slots != nullptr) {
+        *out_sampled_tex3d_slots = entry.sampled_tex3d_slots;
+    }
+    if (out_sampled_tex3d_srt_dwords != nullptr) {
+        std::memcpy(out_sampled_tex3d_srt_dwords, entry.sampled_tex3d_srt_dwords.data(), 4 * sizeof(std::int32_t));
     }
     return compiled;
 }
@@ -608,7 +757,14 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     std::uint32_t compute_pgm_rsrc2,
     bool* out_writes_uav,
     std::uint8_t* out_sampled_tex_slots,
-    std::int32_t* out_sampled_tex_srt_dwords) {
+    std::int32_t* out_sampled_tex_srt_dwords,
+    std::uint8_t* out_uav_image_slots,
+    std::int32_t* out_uav_srt_dwords,
+    std::uint8_t* out_sampled_tex3d_slots,
+    std::int32_t* out_sampled_tex3d_srt_dwords,
+    bool* out_writes_uav3d,
+    std::uint8_t* out_uav3d_image_slots,
+    std::int32_t* out_uav3d_srt_dwords) {
     if (out_writes_uav != nullptr) {
         *out_writes_uav = false;
     }
@@ -616,8 +772,35 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         *out_sampled_tex_slots = 0;
     }
     if (out_sampled_tex_srt_dwords != nullptr) {
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 16; ++i) {
             out_sampled_tex_srt_dwords[i] = -1;
+        }
+    }
+    if (out_uav_image_slots != nullptr) {
+        *out_uav_image_slots = 0;
+    }
+    if (out_uav_srt_dwords != nullptr) {
+        for (int i = 0; i < 8; ++i) {
+            out_uav_srt_dwords[i] = -1;
+        }
+    }
+    if (out_sampled_tex3d_slots != nullptr) {
+        *out_sampled_tex3d_slots = 0;
+    }
+    if (out_sampled_tex3d_srt_dwords != nullptr) {
+        for (int i = 0; i < 4; ++i) {
+            out_sampled_tex3d_srt_dwords[i] = -1;
+        }
+    }
+    if (out_writes_uav3d != nullptr) {
+        *out_writes_uav3d = false;
+    }
+    if (out_uav3d_image_slots != nullptr) {
+        *out_uav3d_image_slots = 0;
+    }
+    if (out_uav3d_srt_dwords != nullptr) {
+        for (int i = 0; i < 4; ++i) {
+            out_uav3d_srt_dwords[i] = -1;
         }
     }
     if (runtime == nullptr || device_ == VK_NULL_HANDLE || compute_layout_ == VK_NULL_HANDLE ||
@@ -648,7 +831,28 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
             *out_sampled_tex_slots = it->second.sampled_tex_slots;
         }
         if (out_sampled_tex_srt_dwords != nullptr) {
-            std::memcpy(out_sampled_tex_srt_dwords, it->second.sampled_tex_srt_dwords.data(), 8 * sizeof(std::int32_t));
+            std::memcpy(out_sampled_tex_srt_dwords, it->second.sampled_tex_srt_dwords.data(), 16 * sizeof(std::int32_t));
+        }
+        if (out_uav_image_slots != nullptr) {
+            *out_uav_image_slots = it->second.uav_image_slots;
+        }
+        if (out_uav_srt_dwords != nullptr) {
+            std::memcpy(out_uav_srt_dwords, it->second.uav_srt_dwords.data(), 8 * sizeof(std::int32_t));
+        }
+        if (out_sampled_tex3d_slots != nullptr) {
+            *out_sampled_tex3d_slots = it->second.sampled_tex3d_slots;
+        }
+        if (out_sampled_tex3d_srt_dwords != nullptr) {
+            std::memcpy(out_sampled_tex3d_srt_dwords, it->second.sampled_tex3d_srt_dwords.data(), 4 * sizeof(std::int32_t));
+        }
+        if (out_writes_uav3d != nullptr) {
+            *out_writes_uav3d = it->second.writes_storage_image_3d;
+        }
+        if (out_uav3d_image_slots != nullptr) {
+            *out_uav3d_image_slots = it->second.uav3d_image_slots;
+        }
+        if (out_uav3d_srt_dwords != nullptr) {
+            std::memcpy(out_uav3d_srt_dwords, it->second.uav3d_srt_dwords.data(), 4 * sizeof(std::int32_t));
         }
         return it->second.pipeline;
     }
@@ -696,13 +900,27 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     }
     const bool writes_uav = (compiled != VK_NULL_HANDLE) && st_info.uses_storage_image;
     const std::uint8_t sampled_slots = (compiled != VK_NULL_HANDLE) ? st_info.sampled_tex_slots : 0u;
+    const std::uint8_t uav_slots = (compiled != VK_NULL_HANDLE) ? st_info.uav_image_slots : 0u;
     CachedCsEntry entry{};
     entry.pipeline = compiled;
     entry.writes_storage_image = writes_uav;
     entry.sampled_tex_slots = sampled_slots;
+    entry.uav_image_slots = uav_slots;
     if (compiled != VK_NULL_HANDLE) {
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 16; ++i) {
             entry.sampled_tex_srt_dwords[static_cast<std::size_t>(i)] = st_info.sampled_tex_srt_dwords[i];
+        }
+        for (int i = 0; i < 8; ++i) {
+            entry.uav_srt_dwords[static_cast<std::size_t>(i)] = st_info.uav_srt_dwords[i];
+        }
+        entry.sampled_tex3d_slots = st_info.sampled_tex3d_slots;
+        for (int i = 0; i < 4; ++i) {
+            entry.sampled_tex3d_srt_dwords[static_cast<std::size_t>(i)] = st_info.sampled_tex3d_srt_dwords[i];
+        }
+        entry.writes_storage_image_3d = st_info.uses_storage_image_3d;
+        entry.uav3d_image_slots = st_info.uav3d_image_slots;
+        for (int i = 0; i < 4; ++i) {
+            entry.uav3d_srt_dwords[static_cast<std::size_t>(i)] = st_info.uav3d_srt_dwords[i];
         }
     }
     guest_cs_cache_.emplace(key, entry);
@@ -713,7 +931,28 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         *out_sampled_tex_slots = sampled_slots;
     }
     if (out_sampled_tex_srt_dwords != nullptr) {
-        std::memcpy(out_sampled_tex_srt_dwords, entry.sampled_tex_srt_dwords.data(), 8 * sizeof(std::int32_t));
+        std::memcpy(out_sampled_tex_srt_dwords, entry.sampled_tex_srt_dwords.data(), 16 * sizeof(std::int32_t));
+    }
+    if (out_uav_image_slots != nullptr) {
+        *out_uav_image_slots = uav_slots;
+    }
+    if (out_uav_srt_dwords != nullptr) {
+        std::memcpy(out_uav_srt_dwords, entry.uav_srt_dwords.data(), 8 * sizeof(std::int32_t));
+    }
+    if (out_sampled_tex3d_slots != nullptr) {
+        *out_sampled_tex3d_slots = entry.sampled_tex3d_slots;
+    }
+    if (out_sampled_tex3d_srt_dwords != nullptr) {
+        std::memcpy(out_sampled_tex3d_srt_dwords, entry.sampled_tex3d_srt_dwords.data(), 4 * sizeof(std::int32_t));
+    }
+    if (out_writes_uav3d != nullptr) {
+        *out_writes_uav3d = entry.writes_storage_image_3d;
+    }
+    if (out_uav3d_image_slots != nullptr) {
+        *out_uav3d_image_slots = entry.uav3d_image_slots;
+    }
+    if (out_uav3d_srt_dwords != nullptr) {
+        std::memcpy(out_uav3d_srt_dwords, entry.uav3d_srt_dwords.data(), 4 * sizeof(std::int32_t));
     }
     return compiled;
 }

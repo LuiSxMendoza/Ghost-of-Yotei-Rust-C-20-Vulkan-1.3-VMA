@@ -7,11 +7,11 @@
 
 use crate::ir::{LiftOptions, ShaderStage};
 
-/// Versión numérica explícita de la ABI del shader lifter (Fase 18: OpImageFetch, GetResInfo, NSA y offsets SRT exactos).
-pub const LIFTER_ABI_VERSION: u32 = 7;
+/// Versión numérica explícita de la ABI del shader lifter (Fase 19: soporte 3D b5/b6, VOP3 clamp bit 15, multitex=16).
+pub const LIFTER_ABI_VERSION: u32 = 18;
 
 const ABI_SIGNATURE: &[u8] =
-    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=7:pushc=16B:smem-ssbo=4KB:vsharp-rw=64KB:multitex=8:img-fetch:resinfo:nsa:srt-offsets:uav-img=b3:localsize-dyn:vs-out4:ps-rt0:mubuf-idx:logical-glsl450";
+    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=18:pushc=16B:smem-ssbo=4KB:vsharp-rw=64KB:multitex=16:img-fetch:resinfo:nsa:srt-offsets:multi-uav=8:uav-img=b3:tex3d=4:uav3d=4:localsize-dyn:vs-out4:ps-rt0:mubuf-idx:logical-glsl450:gather4lz:exp-compr-f16x2:vop3-gfx10-fix:exec-pred:sop2-gfx10-fix:gds-b4:mbcnt:vs-smem-hi:vs-srsrc:smem-soffset:cfg-switch:cs-smem-base0:smem-oob-zero:ds-read-lds-zero:ps-ind-vsharp=8:vop3-cndmask-mod:vop3-clamp";
 
 /// Hash determinista FNV-1a de 64 bits de la ABI actual del lifter.
 pub const LIFTER_ABI_HASH: u64 = fnv1a_64_const(ABI_SIGNATURE);

@@ -41,6 +41,10 @@ struct GuestFramePresentData {
     std::uint32_t height = 0;
     /// Color de limpieza de respaldo (p. ej. `CB_COLOR0_CLEAR_WORD0` capturado por PM4).
     float clear_rgba[4] = {0.03f, 0.06f, 0.11f, 1.0f};
+    /// Color de limpieza exclusivo para superficies offscreen CB0 (`LOAD_OP_CLEAR`).
+    float cb0_clear_rgba[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    /// Direccion VRAM preferida del buffer presentable (`libSceVideoOut::buffer_addr`).
+    std::uint64_t preferred_cb0_va = 0;
     /// Dibuja opcionalmente el triangulo/overlay RDNA2 cuando no hay imagen invitado no nula.
     bool draw_lifted_overlay = false;
     /// Fase 11: ejecuta en GPU un `DISPATCH_*` real capturado del stream PM4 RDNA2/Oberon.
@@ -83,7 +87,12 @@ struct GuestFramePresentData {
     bool present_cb0_surface = false;
 
     /// Fase 17 (ABI v6): descriptor de un slot de textura muestreada en `Set 0` binding 1 (`sampler2D[8]`).
-    static constexpr std::uint32_t kMaxSampledTexSlots = 8;
+    static constexpr std::uint32_t kMaxSampledTexSlots = 16;
+    /// Fase 19 (ABI v10): numero maximo de imagenes UAV en `Set 0` binding 3 (`image2D[8]`).
+    static constexpr std::uint32_t kMaxUavImageSlots = 8;
+    /// Fase 19 (ABI v18): numero maximo de texturas 3D (`binding 5`) y UAVs 3D (`binding 6`).
+    static constexpr std::uint32_t kMaxSampledTex3DSlots = 4;
+    static constexpr std::uint32_t kMaxUav3DImageSlots = 4;
     struct TexSlotBind {
         std::uint64_t addr = 0;
         const std::uint8_t* rgba = nullptr;
@@ -91,20 +100,38 @@ struct GuestFramePresentData {
         std::uint32_t rgba_h = 0;
         std::uint64_t hash = 0;
     };
+    /// Fase 19 (ABI v18): carga util CPU->GPU de una textura 3D (`RGBA16F`) hacia `cb0_surface_cache_`.
+    struct Tex3DSlotBind {
+        std::uint64_t addr = 0;
+        const std::uint16_t* rgba16f = nullptr;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t depth = 0;
+        std::uint64_t hash = 0;
+    };
 
-    /// Fase 15/16/17: comando individual de dispatch drenado de la cola PM4 del frame.
+    /// Fase 15/16/17/19: comando individual de dispatch drenado de la cola PM4 del frame.
     struct GuestDispatchCmd {
         VkPipeline pipeline = VK_NULL_HANDLE;
+        std::uint64_t op_seq = 0;
+        std::uint64_t indirect_addr = 0;
+        bool is_indirect = false;
+        std::array<std::uint32_t, 4> user_data_head{};
         std::uint32_t groups_x = 1;
         std::uint32_t groups_y = 1;
         std::uint32_t groups_z = 1;
         std::uint32_t threads_x = 1;
         std::uint32_t threads_y = 1;
         std::uint32_t threads_z = 1;
-        /// Fase 16: superficie UAV destino (T# o V# 2D) para enlazar en Set 0 binding 3 (`storageImage`).
+        /// Fase 16: superficie UAV destino principal (alias del slot 0) para logs/traza.
         std::uint64_t uav_addr = 0;
         std::uint32_t uav_width = 0;
         std::uint32_t uav_height = 0;
+        /// Fase 19 (ABI v10): hasta 8 superficies UAV en `Set 0` binding 3 (`image2D[8]`).
+        std::uint32_t uav_slot_count = 0;
+        std::array<std::uint64_t, kMaxUavImageSlots> uav_addrs{};
+        std::array<std::uint32_t, kMaxUavImageSlots> uav_widths{};
+        std::array<std::uint32_t, kMaxUavImageSlots> uav_heights{};
         const std::uint8_t* vsharp_bytes = nullptr;
         std::size_t vsharp_bytes_len = 0;
         const std::uint8_t* smem_bytes = nullptr;
@@ -112,6 +139,18 @@ struct GuestFramePresentData {
         /// Fase 17: hasta 8 texturas `T#` ordenadas por SRT para lectura multi-textura en Compute.
         std::uint32_t tex_slot_count = 0;
         std::array<TexSlotBind, kMaxSampledTexSlots> tex_slots{};
+        /// Fase 19 (ABI v18): texturas 3D (`binding 5`) y UAVs 3D (`binding 6`).
+        std::uint32_t tex3d_slot_count = 0;
+        std::array<std::uint64_t, kMaxSampledTex3DSlots> tex3d_addrs{};
+        std::uint32_t uav3d_slot_count = 0;
+        std::array<std::uint64_t, kMaxUav3DImageSlots> uav3d_addrs{};
+        std::array<std::uint32_t, kMaxUav3DImageSlots> uav3d_widths{};
+        std::array<std::uint32_t, kMaxUav3DImageSlots> uav3d_heights{};
+        std::array<std::uint32_t, kMaxUav3DImageSlots> uav3d_depths{};
+        /// Metadatos de traza (YOTEI_TRACE_FRAME=1):
+        std::uint64_t trace_seq = 0;
+        std::uint64_t cs_va = 0;
+        std::uint64_t srt_va = 0;
     };
 
     /// Fase 15/17: comando individual de draw drenado de la cola PM4 para acumular sobre CB0.
@@ -129,6 +168,9 @@ struct GuestFramePresentData {
         std::size_t vsharp_bytes_len = 0;
         const std::uint8_t* smem_bytes = nullptr;
         std::size_t smem_bytes_len = 0;
+        /// Fase 19 (ABI v14): constantes/V# SMEM del Vertex Shader (mitad superior de Set 0 binding 2, 2048 B).
+        const std::uint8_t* vs_smem_bytes = nullptr;
+        std::size_t vs_smem_bytes_len = 0;
         const std::uint8_t* tsharp_rgba = nullptr;
         std::uint32_t tsharp_rgba_w = 0;
         std::uint32_t tsharp_rgba_h = 0;
@@ -137,12 +179,46 @@ struct GuestFramePresentData {
         /// Fase 17: hasta 8 texturas `T#` ordenadas por SRT para `Set 0` binding 1 (`sampler2D[8]`).
         std::uint32_t tex_slot_count = 0;
         std::array<TexSlotBind, kMaxSampledTexSlots> tex_slots{};
+        /// Fase 19 (ABI v18): texturas 3D muestreadas (`Set 0` binding 5, `sampler3D[4]`).
+        std::uint32_t tex3d_slot_count = 0;
+        std::array<std::uint64_t, kMaxSampledTex3DSlots> tex3d_addrs{};
+        /// Metadatos de traza (YOTEI_TRACE_FRAME=1):
+        std::uint64_t trace_seq = 0;
+        std::uint64_t vs_va = 0;
+        std::uint64_t ps_va = 0;
+        std::uint64_t srt_va = 0;
+        bool blend_enable = false;
+        std::uint8_t cull_mode = 0;
+        bool front_face_cw = false;
+        bool vport_y_flip = false;
+    };
+
+    /// Fase 19: operacion GDS (`DMA_DATA` fill/copy) ordenada con `GuestDispatchCmd` por `op_seq`.
+    struct GuestGdsOpCmd {
+        std::uint64_t op_seq = 0;
+        std::uint8_t kind = 0;
+        std::uint32_t src_gds_off = 0;
+        std::uint32_t dst_gds_off = 0;
+        std::uint64_t mem_va = 0;
+        std::uint32_t size_bytes = 0;
+        std::uint32_t fill_value = 0;
+        std::uint32_t inline_len = 0;
+        std::array<std::uint8_t, 64> inline_data{};
     };
 
     const GuestDispatchCmd* pm4_dispatches = nullptr;
     std::size_t pm4_dispatches_count = 0;
+    const GuestGdsOpCmd* pm4_gds_ops = nullptr;
+    std::size_t pm4_gds_ops_count = 0;
     const GuestDrawCmd* pm4_draws = nullptr;
     std::size_t pm4_draws_count = 0;
+    /// Fase 19 (ABI v18): texturas 3D decodificadas en CPU (`RGBA16F`) a subir una vez por lote.
+    const Tex3DSlotBind* pm4_tex3d_uploads = nullptr;
+    std::size_t pm4_tex3d_uploads_count = 0;
+    /// Fase 19 (ABI v12): snapshot GDS (64 KiB) desde `Pm4Tracker::gds_mem` para `Set 0 binding 4`.
+    const std::uint8_t* pm4_gds_bytes = nullptr;
+    std::size_t pm4_gds_bytes_len = 0;
+    std::uint64_t pm4_gds_gen = 0;
 };
 
 /// Fase 15: metricas objetivas de la captura PNG de la superficie CB0.
@@ -210,6 +286,10 @@ public:
     [[nodiscard]] std::uint64_t pm4_guest_dispatches_executed() const noexcept { return pm4_guest_dispatch_counter_; }
     [[nodiscard]] std::uint64_t pm4_uav_writes() const noexcept { return pm4_uav_write_counter_; }
     [[nodiscard]] std::uint64_t pm4_surface_chain_hits() const noexcept { return pm4_surface_chain_hit_counter_; }
+    [[nodiscard]] std::uint64_t pm4_gds_fills_vk() const noexcept { return pm4_gds_fill_counter_; }
+    [[nodiscard]] std::uint64_t pm4_gds_copies_vk() const noexcept { return pm4_gds_copy_counter_; }
+    [[nodiscard]] std::uint64_t pm4_dispatch_indirect_vk() const noexcept { return pm4_dispatch_indirect_vk_counter_; }
+    [[nodiscard]] std::uint64_t pm4_dispatch_indirect_misses() const noexcept { return pm4_dispatch_indirect_miss_counter_; }
     // Fase 15/16: consulta si una direccion VRAM ya tiene una superficie renderizada o escrita
     // por GPU (CB0 o UAV) para encadenar GPU Surface Cache -> T# sin decodificar ceros desde RAM.
     [[nodiscard]] bool has_cb0_surface(std::uint64_t guest_va) const noexcept {
@@ -256,15 +336,20 @@ private:
         VkImageView view = VK_NULL_HANDLE;
         std::uint32_t width = 0;
         std::uint32_t height = 0;
+        std::uint32_t depth = 1;
         VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         /// Fase 15: `false` solo antes del primer clear inicial; luego preserva contenido con LOAD_OP_LOAD.
         bool initialized = false;
         /// Fase 16: `true` cuando la imagen soporta `VK_IMAGE_USAGE_STORAGE_BIT` (`R8G8B8A8_UNORM`).
         bool is_storage_uav = false;
+        /// Fase 19 (ABI v18): `true` para superficies 3D (`VK_IMAGE_TYPE_3D`, `R16G16B16A16_SFLOAT`).
+        bool is_3d = false;
         /// Fase 16: `true` una vez que un Compute Shader (`OpImageWrite`) o Draw escribio en GPU.
         bool gpu_written = false;
         /// Fase 17: generacion monotona de escritura GPU para omitir blits GPU->T# redundantes.
         std::uint64_t write_gen = 0;
+        /// Fase 19: hash FNV-64 de la ultima subida CPU->GPU (usado en texturas 3D `RGBA16F`).
+        std::uint64_t cpu_hash = 0;
         /// Fase 17: conteo acumulado de draws graficos para elegir el CB0 principal estable.
         std::uint64_t draw_count = 0;
     };
@@ -275,6 +360,12 @@ private:
     Cb0Surface* ensure_cb0_surface(std::uint64_t guest_va, std::uint32_t width, std::uint32_t height);
     /// Fase 16: obtiene o crea una superficie UAV (`R8G8B8A8_UNORM`, `STORAGE_BIT`) en el GPU Surface Cache.
     Cb0Surface* ensure_uav_surface(std::uint64_t guest_va, std::uint32_t width, std::uint32_t height);
+    /// Fase 19 (ABI v18): obtiene o crea una superficie UAV 3D (`VK_IMAGE_TYPE_3D`, `R16G16B16A16_SFLOAT`).
+    Cb0Surface* ensure_uav3d_surface(
+        std::uint64_t guest_va,
+        std::uint32_t width,
+        std::uint32_t height,
+        std::uint32_t depth);
     void collect_retired_cb0_surfaces(bool force_all) noexcept;
     void destroy_cb0_surfaces() noexcept;
 
@@ -309,11 +400,18 @@ private:
     //  binding 2 = SMEM/SRT SSBO 4 KiB, binding 3 = UAV storageImage RGBA8).
     static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 64;
     static constexpr std::uint32_t kMaxSampledTexSlots = GuestFramePresentData::kMaxSampledTexSlots;
-    static constexpr std::uint32_t kMaxTexUploadsPerFrame = 8;
+    static constexpr std::uint32_t kMaxUavImageSlots = GuestFramePresentData::kMaxUavImageSlots;
+    static constexpr std::uint32_t kMaxSampledTex3DSlots = GuestFramePresentData::kMaxSampledTex3DSlots;
+    static constexpr std::uint32_t kMaxUav3DImageSlots = GuestFramePresentData::kMaxUav3DImageSlots;
+    static constexpr std::uint32_t kMaxTexUploadsPerFrame = 16;
     static constexpr std::uint32_t kRdna2TexWidth = 256;
     static constexpr std::uint32_t kRdna2TexHeight = 256;
     static constexpr VkDeviceSize kRdna2SsboBytes = 65536;
     static constexpr VkDeviceSize kRdna2SmemBytes = 4096;
+    static constexpr VkDeviceSize kRdna2GdsBytes = 65536;
+    static constexpr std::uint32_t kRdna2IndirectSlots = 128;
+    static constexpr VkDeviceSize kRdna2IndirectStride = 16;
+    static constexpr VkDeviceSize kRdna2IndirectBytes = kRdna2IndirectSlots * kRdna2IndirectStride;
     VkDescriptorPool rdna2_desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout rdna2_desc_layout_cached_ = VK_NULL_HANDLE;
     std::array<std::array<VkDescriptorSet, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_desc_sets_{};
@@ -323,6 +421,15 @@ private:
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_smem_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_smem_allocs_{};
     std::array<void*, kMaxFramesInFlight> rdna2_smem_mapped_{};
+    VkBuffer rdna2_gds_buffer_ = VK_NULL_HANDLE;
+    VmaAllocation rdna2_gds_alloc_ = nullptr;
+    void* rdna2_gds_mapped_ = nullptr;
+    std::uint64_t rdna2_gds_synced_gen_ = 0;
+    VkBuffer rdna2_indirect_buffer_ = VK_NULL_HANDLE;
+    VmaAllocation rdna2_indirect_alloc_ = nullptr;
+    std::unordered_map<std::uint64_t, std::uint32_t> rdna2_indirect_va_to_off_{};
+    std::array<std::uint64_t, kRdna2IndirectSlots> rdna2_indirect_slot_va_{};
+    std::uint32_t rdna2_indirect_next_slot_ = 0;
     /// Fase 17: banco residente de 8 texturas `256x256 RGBA8` (`Set 0` binding 1 `[0..7]`) para
     /// separar multiples texturas `T#` (p. ej. escena/UI vs blue-noise `0x9000020000`) sin colision.
     std::array<VkImage, kMaxSampledTexSlots> rdna2_tex_images_{};
@@ -332,10 +439,24 @@ private:
     VkImage rdna2_uav_image_ = VK_NULL_HANDLE;
     VmaAllocation rdna2_uav_alloc_ = nullptr;
     VkImageView rdna2_uav_view_ = VK_NULL_HANDLE;
+    /// Fase 19 (ABI v18): imagenes 3D dummy (`R16G16B16A16_SFLOAT`, 4x4x4) para Set 0 binding 5/6.
+    std::array<VkImage, kMaxSampledTex3DSlots> rdna2_tex3d_images_{};
+    std::array<VmaAllocation, kMaxSampledTex3DSlots> rdna2_tex3d_allocs_{};
+    std::array<VkImageView, kMaxSampledTex3DSlots> rdna2_tex3d_views_{};
+    VkImage rdna2_uav3d_image_ = VK_NULL_HANDLE;
+    VmaAllocation rdna2_uav3d_alloc_ = nullptr;
+    VkImageView rdna2_uav3d_view_ = VK_NULL_HANDLE;
+    bool rdna2_3d_format_ok_ = false;
+    std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_3d_{};
     VkSampler rdna2_sampler_ = VK_NULL_HANDLE;
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_tex_staging_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_tex_staging_allocs_{};
     std::array<void*, kMaxFramesInFlight> rdna2_tex_staging_mapped_{};
+    /// Fase 19 (ABI v18): staging buffers de subida CPU->GPU para texturas 3D (`RGBA16F`, hasta 4 MiB/frame).
+    static constexpr VkDeviceSize kRdna2Tex3DStagingBytes = 4u * 1024u * 1024u;
+    std::array<VkBuffer, kMaxFramesInFlight> rdna2_tex3d_staging_buffers_{};
+    std::array<VmaAllocation, kMaxFramesInFlight> rdna2_tex3d_staging_allocs_{};
+    std::array<void*, kMaxFramesInFlight> rdna2_tex3d_staging_mapped_{};
     bool rdna2_tex_layout_ready_ = false;
     std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_addrs_{};
     std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_hashes_{};
@@ -352,6 +473,10 @@ private:
     std::uint64_t pm4_guest_draw_counter_ = 0;
     std::uint64_t pm4_guest_dispatch_counter_ = 0;
     std::uint64_t pm4_uav_write_counter_ = 0;
+    std::uint64_t pm4_gds_fill_counter_ = 0;
+    std::uint64_t pm4_gds_copy_counter_ = 0;
+    std::uint64_t pm4_dispatch_indirect_vk_counter_ = 0;
+    std::uint64_t pm4_dispatch_indirect_miss_counter_ = 0;
     std::uint64_t pm4_surface_chain_hit_counter_ = 0;
     std::uint64_t cb0_blit_counter_ = 0;
     std::unordered_map<std::uint64_t, Cb0Surface> cb0_surface_cache_;
@@ -362,6 +487,25 @@ private:
     bool supports_transfer_dst_ = false;
     bool needs_recreate_ = false;
     std::string last_error_;
+
+    // Mini-RenderDoc nativo (`YOTEI_TRACE_FRAME=1`): volcado por pase de CB0, UAV y slots T#.
+    struct TraceSlotInfo {
+        const char* status = "UNUSED";
+        std::uint64_t addr = 0;
+        std::uint64_t gen = 0;
+        std::uint32_t w = 0;
+        std::uint32_t h = 0;
+    };
+    bool trace_init_done_ = false;
+    bool trace_enabled_ = false;
+    std::string trace_dir_;
+    std::uint64_t trace_after_draw_ = 0;
+    std::uint64_t trace_max_draws_ = 64;
+    std::uint64_t trace_max_disps_ = 48;
+    std::uint64_t trace_draws_dumped_ = 0;
+    std::uint64_t trace_disps_dumped_ = 0;
+    std::unordered_map<std::uint64_t, std::uint64_t> trace_dumped_tex_keys_;
+    std::array<TraceSlotInfo, kMaxSampledTexSlots> trace_last_slots_{};
 };
 
 } // namespace yotei::gpu

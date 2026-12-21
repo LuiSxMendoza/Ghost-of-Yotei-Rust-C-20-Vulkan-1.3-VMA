@@ -432,7 +432,7 @@ mod tests {
             assert_ne!(std::ptr::read_unaligned(base.add(0x30) as *const u64), 0);
             assert_eq!(
                 std::ptr::read_unaligned(base.add(0x38) as *const u32),
-                agc::AGC_CONFIG_HASHES.len() as u32
+                agc::AGC_REG_DEFAULTS_COUNT as u32
             );
         }
 
@@ -1272,27 +1272,33 @@ mod tests {
 
         let mut disp = dispatcher::HleDispatcher::with_default_tables();
 
-        // 1. Regresion 0x16c2884: todos los 51 hashes de 2JtWUUiYBXs deben existir en la tabla
-        //    con bloques validos y offsets de registro acotados (1..=60), nunca 0xffffffff.
+        // 1. Regresion 0x16c2884 + Fase 19: todos los 51 hashes usados por eboot.bin deben
+        //    existir en la tabla real V11 (137 entradas) con offsets GFX10.3/Oberon validos.
         let table_ptr = disp.dispatch_nid("libSceAgc", "2JtWUUiYBXs", &[0]).value;
         assert_ne!(table_ptr, 0);
         unsafe {
             let tbl = table_ptr as usize as *const u8;
             let entries_ptr = std::ptr::read_unaligned(tbl.add(0x30) as *const u64) as usize as *const u32;
             let count = std::ptr::read_unaligned(tbl.add(0x38) as *const u32) as usize;
-            assert_eq!(count, agc::AGC_CONFIG_HASHES.len());
-            assert_eq!(count, 51);
-            for (i, &(expected_hash, _size)) in agc::AGC_CONFIG_HASHES.iter().enumerate() {
+            assert_eq!(count, agc::AGC_REG_DEFAULTS_COUNT);
+            assert_eq!(count, 137);
+            let mut by_hash = std::collections::HashMap::new();
+            for i in 0..count {
                 let hash = std::ptr::read_unaligned(entries_ptr.add(i * 3));
                 let slot_ref = std::ptr::read_unaligned(entries_ptr.add(i * 3 + 1));
-                assert_eq!(hash, expected_hash);
+                by_hash.insert(hash, slot_ref);
+            }
+            for &(expected_hash, _size) in agc::AGC_CONFIG_HASHES.iter() {
+                let slot_ref = *by_hash
+                    .get(&expected_hash)
+                    .expect("hash esperado de AGC debe existir en tabla V11");
                 let sub_idx = (slot_ref & 3) as usize;
                 let entry_idx = ((slot_ref & 0x3fc) >> 2) as usize;
                 let sub_ptr = std::ptr::read_unaligned(tbl.add(sub_idx * 8) as *const u64) as usize as *const u64;
                 let block_ptr = std::ptr::read_unaligned(sub_ptr.add(entry_idx)) as usize as *const u32;
                 let reg_offset = std::ptr::read_unaligned(block_ptr);
                 assert_ne!(reg_offset, u32::MAX, "offset no puede ser centinela -1 (0xffffffff)");
-                assert!((1..=60).contains(&reg_offset));
+                assert!(reg_offset <= 0x04ff, "offset fuera de rango GFX10.3: 0x{reg_offset:x}");
             }
         }
 
