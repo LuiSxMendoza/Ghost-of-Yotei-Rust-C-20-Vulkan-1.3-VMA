@@ -1939,14 +1939,10 @@ fn hle_agc_build_linkage_registers(_state: &mut HleRuntimeState, args: &[u64]) -
     let mut uc1 = (GE_USER_VGPR_EN, 0u32);
     let uc2 = (VGT_PRIMITIVE_TYPE, prim_type);
 
-    let mut gs_ok = false;
-    let mut gs_hdr = 0u32;
-    let mut gs_type = 0u8;
     if gs_ptr != 0 && ensure_guest_range_readable(gs_ptr, 0x60) {
         unsafe {
-            gs_hdr = std::ptr::read_unaligned(gs_ptr as usize as *const u32);
+            let gs_hdr = std::ptr::read_unaligned(gs_ptr as usize as *const u32);
             let gs_specials = std::ptr::read_unaligned((gs_ptr as usize + 0x28) as *const u64);
-            gs_type = std::ptr::read_unaligned((gs_ptr as usize + 0x5A) as *const u8);
             if gs_hdr == SHADER_MAGIC
                 && gs_specials != 0
                 && ensure_guest_range_readable(gs_specials, 0x30)
@@ -1956,7 +1952,6 @@ fn hle_agc_build_linkage_registers(_state: &mut HleRuntimeState, args: &[u64]) -
                 let gs_out = read_shader_reg(gs_specials, 0x20);
                 let uvgpr = read_shader_reg(gs_specials, 0x28);
                 if stages.0 == VGT_SHADER_STAGES_EN && ge_cntl.0 == GE_CNTL {
-                    gs_ok = true;
                     cx0 = stages;
                     uc0 = ge_cntl;
                     uc1 = uvgpr;

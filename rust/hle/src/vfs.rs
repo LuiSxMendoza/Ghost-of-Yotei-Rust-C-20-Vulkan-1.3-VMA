@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Codigos errno POSIX/FreeBSD relevantes para el VFS.
 pub const ERRNO_ENOENT: i32 = 2;
@@ -114,6 +116,8 @@ pub struct ReadOnlyVfs {
     apr_path_to_id: BTreeMap<String, u32>,
     /// Colas de comandos `libSceAmpr` pendientes por direccion del objeto invitado.
     apr_cmd_buffers: BTreeMap<u64, AprCommandBufferState>,
+    /// Fase 20: bytes leidos desde trabajos APR ejecutados fuera de `Mutex<HleDispatcher>`.
+    apr_bytes_read: Arc<AtomicU64>,
     pub stats: VfsStats,
 }
 
@@ -129,8 +133,159 @@ impl Default for ReadOnlyVfs {
             apr_files: BTreeMap::new(),
             apr_path_to_id: BTreeMap::new(),
             apr_cmd_buffers: BTreeMap::new(),
+            apr_bytes_read: Arc::new(AtomicU64::new(0)),
             stats: VfsStats::default(),
         }
+    }
+}
+
+/// Comando APR ya resuelto bajo `Mutex<HleDispatcher>` para ejecutarse sin locks.
+#[derive(Debug, Clone)]
+pub enum ResolvedAprCmd {
+    Read {
+        host_path: Option<PathBuf>,
+        dst_addr: u64,
+        len: usize,
+        file_offset: u64,
+    },
+    WriteU64 {
+        dst_addr: u64,
+        value: u64,
+    },
+}
+
+/// Trabajo diferido de `sceKernelAprSubmitCommandBuffer*` ejecutado fuera de `Mutex<HleDispatcher>`
+/// (evita contencion de 50-600 ms entre hilos de E/S y render mientras se leen archivos y se copia memoria).
+#[derive(Debug)]
+pub struct AprExecuteJob {
+    pub cmds: Vec<ResolvedAprCmd>,
+    pub apr_bytes_read: Arc<AtomicU64>,
+    pub out_res: u64,
+    pub out_id: u64,
+    pub submit_id: u32,
+}
+
+impl AprExecuteJob {
+    /// Ejecuta lecturas APR estrictamente de solo lectura y escrituras de marcador en orden.
+    /// Reutiliza el descriptor de archivo entre lecturas consecutivas del mismo `host_path`.
+    pub fn execute(self) -> u64 {
+        self.execute_with_bytes().0
+    }
+
+    /// Igual que `execute`, devolviendo además los bytes leídos en el lote
+    /// para que el wrapper `apr_cmdbuf_execute` preserve su contrato `Result<usize, i32>`.
+    pub fn execute_with_bytes(self) -> (u64, u64) {
+        let mut last_file: Option<(PathBuf, File)> = None;
+        let mut bytes_read_batch: u64 = 0;
+        let mut exec_res: Result<usize, i32> = Ok(0);
+
+        for item in self.cmds {
+            match item {
+                ResolvedAprCmd::Read {
+                    host_path,
+                    dst_addr,
+                    len,
+                    file_offset,
+                } => {
+                    if len == 0 {
+                        continue;
+                    }
+                    // Barandilla anti-AV fuera de lock: validamos/comprometemos el destino antes de leer.
+                    if len > 64 * 1024 * 1024
+                        || !crate::guest_heap::ensure_guest_range_writable(dst_addr, len)
+                    {
+                        exec_res = Err(ERRNO_EINVAL);
+                        break;
+                    }
+                    let Some(path) = host_path else {
+                        exec_res = Err(ERRNO_ENOENT);
+                        break;
+                    };
+                    let reuse = last_file
+                        .as_ref()
+                        .map(|(p, _)| p == &path)
+                        .unwrap_or(false);
+                    if !reuse {
+                        match File::open(&path) {
+                            Ok(f) => last_file = Some((path, f)),
+                            Err(_) => {
+                                exec_res = Err(ERRNO_ENOENT);
+                                break;
+                            }
+                        }
+                    }
+                    let (_, file) = last_file.as_mut().expect("archivo APR recien abierto");
+                    if file.seek(SeekFrom::Start(file_offset)).is_err() {
+                        exec_res = Err(ERRNO_EINVAL);
+                        break;
+                    }
+                    let dst_slice = unsafe {
+                        std::slice::from_raw_parts_mut(dst_addr as usize as *mut u8, len)
+                    };
+                    let mut total = 0usize;
+                    let mut read_err = false;
+                    while total < len {
+                        match file.read(&mut dst_slice[total..]) {
+                            Ok(0) => break,
+                            Ok(n) => total += n,
+                            Err(_) => {
+                                read_err = true;
+                                break;
+                            }
+                        }
+                    }
+                    if read_err {
+                        exec_res = Err(ERRNO_EINVAL);
+                        break;
+                    }
+                    if total < len {
+                        dst_slice[total..].fill(0);
+                    }
+                    bytes_read_batch = bytes_read_batch.saturating_add(total as u64);
+                    if let Ok(acc) = exec_res.as_mut() {
+                        *acc = acc.saturating_add(total);
+                    }
+                }
+                ResolvedAprCmd::WriteU64 { dst_addr, value } => {
+                    if !crate::guest_heap::ensure_guest_range_writable(dst_addr, 8) {
+                        exec_res = Err(ERRNO_EINVAL);
+                        break;
+                    }
+                    unsafe {
+                        if (dst_addr & 7) == 0 {
+                            let atomic = &*(dst_addr as usize as *const AtomicU64);
+                            atomic.store(value, Ordering::Release);
+                        } else {
+                            std::ptr::write_unaligned(dst_addr as usize as *mut u64, value);
+                        }
+                    }
+                }
+            }
+        }
+
+        if bytes_read_batch > 0 {
+            self.apr_bytes_read
+                .fetch_add(bytes_read_batch, Ordering::Relaxed);
+        }
+
+        let sce_rc = match exec_res {
+            Ok(_) => 0u64,
+            Err(errno) => errno_to_sce(errno),
+        };
+        if self.out_res != 0 {
+            unsafe {
+                let p = self.out_res as usize as *mut u32;
+                std::ptr::write_unaligned(p.add(0), sce_rc as i32 as u32);
+                std::ptr::write_unaligned(p.add(1), 0u32);
+                std::ptr::write_unaligned(p.add(2), 0u32);
+            }
+        }
+        if self.out_id != 0 {
+            unsafe {
+                std::ptr::write_unaligned(self.out_id as usize as *mut u32, self.submit_id);
+            }
+        }
+        (sce_rc, bytes_read_batch)
     }
 }
 
@@ -490,60 +645,68 @@ impl ReadOnlyVfs {
         entry.cmds.push(AprCmd::WriteU64 { dst_addr, value });
     }
 
+    /// Devuelve el total de bytes leidos combinando POSIX sincrono y trabajos APR split-lock.
+    pub fn total_bytes_read(&self) -> u64 {
+        self.stats
+            .bytes_read
+            .saturating_add(self.apr_bytes_read.load(Ordering::Relaxed))
+    }
+
+    /// Extrae y resuelve `SceAprFileId -> host_path` bajo lock para ejecutar la E/S fuera de
+    /// `Mutex<HleDispatcher>` mediante `AprExecuteJob`.
+    pub fn apr_cmdbuf_take_job(
+        &mut self,
+        cmd_buf_addr: u64,
+        out_res: u64,
+        out_id: u64,
+        submit_id: u32,
+    ) -> Option<AprExecuteJob> {
+        let cmds: Vec<AprCmd> = self
+            .apr_cmd_buffers
+            .get_mut(&cmd_buf_addr)
+            .map(|st| std::mem::take(&mut st.cmds))
+            .unwrap_or_default();
+        if cmds.is_empty() {
+            return None;
+        }
+        let resolved = cmds
+            .into_iter()
+            .map(|item| match item {
+                AprCmd::Read(cmd) => ResolvedAprCmd::Read {
+                    host_path: self.apr_files.get(&cmd.file_id).map(|e| e.host_path.clone()),
+                    dst_addr: cmd.dst_addr,
+                    len: cmd.len,
+                    file_offset: cmd.file_offset,
+                },
+                AprCmd::WriteU64 { dst_addr, value } => {
+                    ResolvedAprCmd::WriteU64 { dst_addr, value }
+                }
+            })
+            .collect();
+        Some(AprExecuteJob {
+            cmds: resolved,
+            apr_bytes_read: Arc::clone(&self.apr_bytes_read),
+            out_res,
+            out_id,
+            submit_id,
+        })
+    }
+
     /// Extrae y ejecuta en orden los comandos pendientes de un `AprCommandBuffer`:
     /// lecturas estrictamente solo lectura y escrituras de marcador en memoria invitada.
     ///
     /// # Safety
     /// Los `dst_addr` registrados en los comandos deben ser buffers escribibles del invitado.
     pub unsafe fn apr_cmdbuf_execute(&mut self, cmd_buf_addr: u64) -> Result<usize, i32> {
-        let cmds: Vec<AprCmd> = match self.apr_cmd_buffers.get_mut(&cmd_buf_addr) {
-            Some(st) => std::mem::take(&mut st.cmds),
-            None => return Ok(0),
+        let Some(job) = self.apr_cmdbuf_take_job(cmd_buf_addr, 0, 0, 0) else {
+            return Ok(0);
         };
-        let mut total_bytes = 0usize;
-        for item in cmds {
-            match item {
-                AprCmd::Read(cmd) => {
-                    if cmd.len == 0 {
-                        continue;
-                    }
-                    // Barandilla anti-AV bajo Mutex<HleDispatcher>: validamos y comprometemos
-                    // (si estuviera en MEM_RESERVE) todo el rango destino antes de escribir.
-                    if cmd.len > 64 * 1024 * 1024
-                        || !crate::guest_heap::ensure_guest_range_writable(cmd.dst_addr, cmd.len)
-                    {
-                        return Err(ERRNO_EINVAL);
-                    }
-                    let mut tmp = vec![0u8; cmd.len];
-                    let read_n = self.apr_read_at(cmd.file_id, cmd.file_offset, &mut tmp)?;
-                    std::ptr::copy_nonoverlapping(
-                        tmp.as_ptr(),
-                        cmd.dst_addr as usize as *mut u8,
-                        read_n,
-                    );
-                    if read_n < cmd.len {
-                        std::ptr::write_bytes(
-                            (cmd.dst_addr as usize as *mut u8).add(read_n),
-                            0,
-                            cmd.len - read_n,
-                        );
-                    }
-                    total_bytes = total_bytes.saturating_add(read_n);
-                }
-                AprCmd::WriteU64 { dst_addr, value } => {
-                    if !crate::guest_heap::ensure_guest_range_writable(dst_addr, 8) {
-                        return Err(ERRNO_EINVAL);
-                    }
-                    if (dst_addr & 7) == 0 {
-                        let atomic = &*(dst_addr as usize as *const std::sync::atomic::AtomicU64);
-                        atomic.store(value, std::sync::atomic::Ordering::Release);
-                    } else {
-                        std::ptr::write_unaligned(dst_addr as usize as *mut u64, value);
-                    }
-                }
-            }
+        let (sce_rc, bytes_read) = job.execute_with_bytes();
+        if sce_rc == 0 {
+            Ok(bytes_read as usize)
+        } else {
+            Err((sce_rc & 0xFFFF) as i32)
         }
-        Ok(total_bytes)
     }
 }
 

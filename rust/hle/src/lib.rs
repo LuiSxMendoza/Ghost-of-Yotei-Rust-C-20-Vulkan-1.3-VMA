@@ -949,6 +949,119 @@ mod tests {
     }
 
     #[test]
+    fn fase20_apr_split_lock_deferred_and_bytes_read() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "yotei_vk_apr_split_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).expect("crear temp root");
+        let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        std::fs::write(tmp_root.join("stream.bin"), payload).expect("escribir stream.bin");
+
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+        disp.state.vfs.set_root_dir(tmp_root.clone());
+
+        let path_cstr = b"/app0/stream.bin\0";
+        let path_ptrs = [path_cstr.as_ptr() as usize as u64];
+        let mut ids = [0u32; 1];
+        let mut err_idx = 99u32;
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "WT-5NKy42fw",
+                &[
+                    path_ptrs.as_ptr() as usize as u64,
+                    1,
+                    ids.as_mut_ptr() as usize as u64,
+                    (&mut err_idx as *mut u32) as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+
+        let cmd_buf_obj: u64 = 0x0000_5555_0000_2000;
+        let mut dst_a = [0u8; 10];
+        let mut dst_b = [0u8; 16];
+        let marker = std::sync::atomic::AtomicU64::new(0);
+        let mut res_buf = [0xFFu32; 3];
+        let mut submit_id: u32 = 0;
+
+        // Dos lecturas consecutivas del mismo archivo + marcador de finalizacion en orden.
+        assert_eq!(disp.dispatch_nid("libSceAmpr", "8aI7R7WaOlc", &[cmd_buf_obj]).value, 0);
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAmpr",
+                "mQ16-QdKv7k",
+                &[cmd_buf_obj, 0, 0, ids[0] as u64, dst_a.as_mut_ptr() as usize as u64, dst_a.len() as u64, 0],
+            )
+            .value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAmpr",
+                "mQ16-QdKv7k",
+                &[cmd_buf_obj, 0, 0, ids[0] as u64, dst_b.as_mut_ptr() as usize as u64, dst_b.len() as u64, 10],
+            )
+            .value,
+            0
+        );
+        assert_eq!(
+            disp.dispatch_nid(
+                "libSceAmpr",
+                "j0+3uJMxYJY",
+                &[cmd_buf_obj, (&marker as *const std::sync::atomic::AtomicU64) as usize as u64, 0xCAFE_BABE_1234_5678, 0],
+            )
+            .value,
+            0
+        );
+
+        // `dispatch_nid_deferred` debe devolver `PendingBlockingOp::AprExecute` sin haber leido aun.
+        let (out, pending) = disp.dispatch_nid_deferred(
+            "libkernel",
+            "ASoW5WE-UPo",
+            &[
+                cmd_buf_obj,
+                0,
+                res_buf.as_mut_ptr() as usize as u64,
+                (&mut submit_id as *mut u32) as usize as u64,
+            ],
+        );
+        assert_eq!(out.value, 0);
+        assert_eq!(marker.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(submit_id, 0);
+        let op = pending.expect("se esperaba PendingBlockingOp::AprExecute");
+        assert!(matches!(op, sync::PendingBlockingOp::AprExecute(_)));
+
+        // Al ejecutar fuera de lock se leen ambos rangos, se escribe el marcador, out_res y out_id.
+        assert_eq!(op.execute(), 0);
+        assert_eq!(&dst_a, &payload[0..10]);
+        assert_eq!(&dst_b, &payload[10..26]);
+        assert_eq!(
+            marker.load(std::sync::atomic::Ordering::Acquire),
+            0xCAFE_BABE_1234_5678
+        );
+        assert_eq!(res_buf[0], 0);
+        assert_ne!(submit_id, 0);
+        assert_eq!(disp.state.vfs.total_bytes_read(), 26);
+
+        // Camino rapido: command buffer vacio no encola PendingBlockingOp.
+        let mut empty_id: u32 = 0;
+        let (out_empty, pending_empty) = disp.dispatch_nid_deferred(
+            "libkernel",
+            "qvMUCyyaCSI",
+            &[cmd_buf_obj, 0, (&mut empty_id as *mut u32) as usize as u64],
+        );
+        assert_eq!(out_empty.value, 0);
+        assert!(pending_empty.is_none());
+        assert_ne!(empty_id, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
     fn fase7_map_fixed_region_subrangos_16kib_y_range_writable() {
         let mut heap = guest_heap::GuestAllocator::new();
 

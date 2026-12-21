@@ -564,29 +564,55 @@ fn hle_apr_get_file_size(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     }
 }
 
+fn hle_apr_submit_common(
+    state: &mut HleRuntimeState,
+    cmd_buf: u64,
+    out_res: u64,
+    out_id: u64,
+) -> u64 {
+    // Fase 20 (split-lock APR): reservamos `submit_id` y resolvemos rutas bajo lock,
+    // y delegamos validacion de memoria + E/S de disco + copia/escrituras a
+    // `PendingBlockingOp::AprExecute` fuera de `Mutex<HleDispatcher>`.
+    let valid_res = out_res != 0 && crate::guest_heap::ensure_guest_range_writable(out_res, 12);
+    let valid_id = out_id != 0 && crate::guest_heap::ensure_guest_range_writable(out_id, 4);
+    let dst_res = if valid_res { out_res } else { 0 };
+    let dst_id = if valid_id { out_id } else { 0 };
+    let submit_id = if valid_id {
+        state.alloc_handle() as u32
+    } else {
+        0
+    };
+    if let Some(job) = state.vfs.apr_cmdbuf_take_job(cmd_buf, dst_res, dst_id, submit_id) {
+        state.pending_blocking_op = Some(PendingBlockingOp::AprExecute(job));
+        return SCE_OK;
+    }
+    // Camino rapido sin doble lock cuando el command buffer no tiene comandos pendientes.
+    if dst_res != 0 {
+        unsafe {
+            let p = dst_res as usize as *mut u32;
+            std::ptr::write_unaligned(p.add(0), 0u32);
+            std::ptr::write_unaligned(p.add(1), 0u32);
+            std::ptr::write_unaligned(p.add(2), 0u32);
+        }
+    }
+    if dst_id != 0 {
+        unsafe {
+            std::ptr::write_unaligned(dst_id as usize as *mut u32, submit_id);
+        }
+    }
+    SCE_OK
+}
+
 fn hle_apr_submit_command_buffer(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let cmd_buf = args.first().copied().unwrap_or(0);
-    match unsafe { state.vfs.apr_cmdbuf_execute(cmd_buf) } {
-        Ok(_) => SCE_OK,
-        Err(errno) => errno_to_sce(errno),
-    }
+    hle_apr_submit_common(state, cmd_buf, 0, 0)
 }
 
 fn hle_apr_submit_command_buffer_and_get_id(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     // Firma PS5: `sceKernelAprSubmitCommandBufferAndGetId(const SceAprCommandBuffer* buf, SceAprSubmitPriority prio, SceAprSubmitId* out_id)`.
     let cmd_buf = args.first().copied().unwrap_or(0);
-    let exec_res = unsafe { state.vfs.apr_cmdbuf_execute(cmd_buf) };
     let out_id = args.get(2).copied().unwrap_or(0);
-    if crate::guest_heap::ensure_guest_range_writable(out_id, 4) {
-        let id = state.alloc_handle() as u32;
-        unsafe {
-            std::ptr::write_unaligned(out_id as usize as *mut u32, id);
-        }
-    }
-    match exec_res {
-        Ok(_) => SCE_OK,
-        Err(errno) => errno_to_sce(errno),
-    }
+    hle_apr_submit_common(state, cmd_buf, 0, out_id)
 }
 
 fn hle_apr_submit_command_buffer_and_get_result(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
@@ -594,29 +620,7 @@ fn hle_apr_submit_command_buffer_and_get_result(state: &mut HleRuntimeState, arg
     let cmd_buf = args.first().copied().unwrap_or(0);
     let out_res = args.get(2).copied().unwrap_or(0);
     let out_id = args.get(3).copied().unwrap_or(0);
-    let exec_res = unsafe { state.vfs.apr_cmdbuf_execute(cmd_buf) };
-    let result_code: i32 = match exec_res {
-        Ok(_) => 0,
-        Err(errno) => errno_to_sce(errno) as i32,
-    };
-    if crate::guest_heap::ensure_guest_range_writable(out_res, 12) {
-        unsafe {
-            let p = out_res as usize as *mut u32;
-            std::ptr::write_unaligned(p.add(0), result_code as u32);
-            std::ptr::write_unaligned(p.add(1), 0u32);
-            std::ptr::write_unaligned(p.add(2), 0u32);
-        }
-    }
-    if crate::guest_heap::ensure_guest_range_writable(out_id, 4) {
-        let id = state.alloc_handle() as u32;
-        unsafe {
-            std::ptr::write_unaligned(out_id as usize as *mut u32, id);
-        }
-    }
-    match exec_res {
-        Ok(_) => SCE_OK,
-        Err(errno) => errno_to_sce(errno),
-    }
+    hle_apr_submit_common(state, cmd_buf, out_res, out_id)
 }
 
 fn hle_apr_wait_command_buffer(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {

@@ -390,8 +390,10 @@ std::int32_t Atrac9HostDecoderManager::decode_superframes(std::uint64_t handle,
         }
 
         if (!sf_ok) {
-            // Si un superframe falla la validacion de bitstream, emitir silencio limpio
-            // en ese superframe en lugar de ruido y resincronizar al inicio del siguiente.
+            // Decision Fase 20 (`h=2`, ~769 superframes residuales): streams estereo secundarios
+            // con cabecera `09 xx xx xx ff fc/fd` (`ch_cfg=7` PS5 remapeado a `1`) que no superan
+            // la validacion estricta de `LibAtrac9`. Se mantiene silencio limpio + resincronizacion
+            // y se contabiliza de forma honesta en `superframes_failed_` (sin enmascarar como OK).
             std::memset(out_s16 + total_smp_out * dst_ch,
                         0,
                         sf_samples * dst_ch * sizeof(std::int16_t));

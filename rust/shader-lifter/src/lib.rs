@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 18);
+        assert_eq!(LIFTER_ABI_VERSION, 19);
 
         // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
         // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
@@ -1346,5 +1346,66 @@ mod tests {
         assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 224));
         assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 234));
         validate_with_spirv_val("p19_lds_barrier", &lifted.spirv_words);
+    }
+
+    #[test]
+    fn fase20_cfg_mode_gds_preloads_user_sgpr_s2_from_push_constants() {
+        // Compute shader con ramas (`cfg_mode=true`) y `COMPUTE_PGM_RSRC2=0x986`
+        // (`user_sgpr=3`, `tgid_x=s3`, `tgid_y=s4`), equivalente a `cs_80003f7b00`/`cs_80003a8a00`:
+        // - s_cmp_eq_u32 s0, 0
+        // - s_cbranch_scc1 +3  (crea rama -> activa cfg_mode)
+        // - s_mov_b32 m0, s2   (debe leer PushConstF32[2], nunca 0)
+        // - ds_append v0 gds   (OpAtomicIAdd sobre Set 0 b4)
+        // - s_endpgm
+        let words: [u32; 6] = [
+            0xBF00_8000, // s_cmp_eq_u32 s0, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBEFC_0302, // s_mov_b32 m0, s2
+            0xD8FA_0000, // ds_append gds=1 offset=0
+            0x0000_0000, // vdst=v0
+            0xBF81_0000, // s_endpgm
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let dec = rdna2_decode::decode_rdna2(&bytes);
+        let opts = ir::LiftOptions {
+            workgroup_size: [8, 8, 1],
+            compute_pgm_rsrc2: 0x986,
+        };
+        let ir_mod =
+            ir::lower_decoded_to_ir_with_options(ShaderStage::Compute, &dec, opts)
+                .expect("lower cfg+gds");
+        assert!(ir_mod.uses_push_constants, "debe activar uses_push_constants");
+        assert!(ir_mod.uses_gds_ssbo, "debe activar uses_gds_ssbo");
+        assert!(ir_mod.uses_workgroup_id, "debe preservar WorkgroupId en s3/s4");
+        assert!(
+            ir_mod.insts.iter().any(|i| matches!(
+                i.op,
+                ir::IrOp::LoadInput(ir::InputSemantic::PushConstF32 { dword_index: 2 })
+            )),
+            "s2 debe precargarse desde PushConstF32[2] en el prologo cfg_mode"
+        );
+        assert!(
+            !ir_mod.insts.iter().any(|i| matches!(
+                i.op,
+                ir::IrOp::LoadInput(ir::InputSemantic::PushConstF32 { dword_index: 3 })
+            )),
+            "s3 es WorkgroupId.x con rsrc2=0x986 y no debe pisarse con PushConstF32[3]"
+        );
+        assert!(
+            ir_mod
+                .insts
+                .iter()
+                .any(|i| matches!(i.op, ir::IrOp::GdsAtomicAddU32 { .. })),
+            "debe emitir GdsAtomicAddU32"
+        );
+
+        let lifted =
+            lift_rdna2_stage_with_options(ShaderStage::Compute, &bytes, opts)
+                .expect("lift cfg+gds");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        // OpAccessChain = 65 (sobre PushConstant), OpAtomicIAdd = 234 (GDS b4).
+        assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 65));
+        assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 234));
+        validate_with_spirv_val("p20_cfg_gds_pc_s2", &lifted.spirv_words);
     }
 }

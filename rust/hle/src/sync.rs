@@ -1641,6 +1641,8 @@ pub enum PendingBlockingOp {
     AudioOut2Push(crate::audio_out2::AudioOut2PushJob),
     /// Fase 13: decodificacion ATRAC9 de `libSceAjm` fuera de `Mutex<HleDispatcher>` (BLK-015).
     AjmDecode(crate::ajm::AjmDecodeJob),
+    /// Fase 20: ejecucion de lecturas y marcadores APR fuera de `Mutex<HleDispatcher>`.
+    AprExecute(crate::vfs::AprExecuteJob),
 }
 
 impl PendingBlockingOp {
@@ -1791,6 +1793,7 @@ impl PendingBlockingOp {
             Self::AgcExpandAndEmit(job) => job.execute(),
             Self::AudioOut2Push(job) => job.execute(),
             Self::AjmDecode(job) => job.execute(),
+            Self::AprExecute(job) => job.execute(),
         }
     }
 }

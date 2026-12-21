@@ -1938,7 +1938,7 @@ pub unsafe extern "C" fn yotei_runtime_boot_probe_stats(
         vfs_opens_ok: disp.state.vfs.stats.opens_ok,
         vfs_opens_not_found: disp.state.vfs.stats.opens_not_found,
         vfs_writes_rejected: disp.state.vfs.stats.writes_rejected,
-        vfs_bytes_read: disp.state.vfs.stats.bytes_read,
+        vfs_bytes_read: disp.state.vfs.total_bytes_read(),
         spawned_thread_requests: disp.state.spawned_thread_requests,
         hle_timeout_reached: disp.state.timeout_reached,
         real_threads_spawned: runtime.sync.real_threads_spawned.load(Ordering::Relaxed),
@@ -2341,6 +2341,125 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_dispatches(
         }
     }
     *out_count = written as u32;
+    YoteiStatus::Ok
+}
+
+/// Fase 20: drena eventos `DISPATCH_*` junto con sus snapshots inmutables SRT/`V#`
+/// bajo el mismo lock de `HleDispatcher`, eliminando la carrera entre `drain` y `copy_snapshot`.
+///
+/// # Safety
+/// Los punteros de salida deben ser validos; `dst_srt_flat` y `dst_vsharp_flat` deben tener
+/// capacidad para `max_count * srt_stride` y `max_count * vsharp_stride` bytes respectivamente.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_drain_dispatches_with_snapshots(
+    runtime: *mut YoteiRuntime,
+    after_seq: u64,
+    out_dispatches: *mut YoteiPm4DispatchEvent,
+    max_count: u32,
+    out_count: *mut u32,
+    dst_srt_flat: *mut u8,
+    srt_stride: usize,
+    out_srt_lens: *mut usize,
+    dst_vsharp_flat: *mut u8,
+    vsharp_stride: usize,
+    out_vsharp_lens: *mut usize,
+    out_snap_ok: *mut u8,
+    out_snap_misses: *mut u64,
+) -> YoteiStatus {
+    if runtime.is_null() || out_dispatches.is_null() || out_count.is_null() || max_count == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_count = 0;
+    if !out_snap_misses.is_null() {
+        *out_snap_misses = 0;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let dst = std::slice::from_raw_parts_mut(out_dispatches, max_count as usize);
+    let mut written = 0usize;
+    let mut misses = 0u64;
+    for ev in &disp.state.agc.pm4.recent_dispatches {
+        if ev.dispatch_seq > after_seq {
+            if written >= dst.len() {
+                break;
+            }
+            dst[written] = map_pm4_dispatch_event(ev);
+            let srt_slice: &mut [u8] = if !dst_srt_flat.is_null() && srt_stride > 0 {
+                std::slice::from_raw_parts_mut(dst_srt_flat.add(written * srt_stride), srt_stride)
+            } else {
+                &mut []
+            };
+            let v_slice: &mut [u8] = if !dst_vsharp_flat.is_null() && vsharp_stride > 0 {
+                std::slice::from_raw_parts_mut(
+                    dst_vsharp_flat.add(written * vsharp_stride),
+                    vsharp_stride,
+                )
+            } else {
+                &mut []
+            };
+            if let Some((slen, vlen)) =
+                disp.state
+                    .agc
+                    .pm4
+                    .copy_dispatch_snapshot(ev.dispatch_seq, srt_slice, v_slice)
+            {
+                if !out_srt_lens.is_null() {
+                    *out_srt_lens.add(written) = slen;
+                }
+                if !out_vsharp_lens.is_null() {
+                    *out_vsharp_lens.add(written) = vlen;
+                }
+                if !out_snap_ok.is_null() {
+                    *out_snap_ok.add(written) = 1;
+                }
+            } else {
+                if !out_srt_lens.is_null() {
+                    *out_srt_lens.add(written) = 0;
+                }
+                if !out_vsharp_lens.is_null() {
+                    *out_vsharp_lens.add(written) = 0;
+                }
+                if !out_snap_ok.is_null() {
+                    *out_snap_ok.add(written) = 0;
+                }
+                misses = misses.saturating_add(1);
+            }
+            written += 1;
+        }
+    }
+    *out_count = written as u32;
+    if !out_snap_misses.is_null() {
+        *out_snap_misses = misses;
+    }
+    YoteiStatus::Ok
+}
+
+/// Fase 20: devuelve el acumulado de eventos expulsados de los ring buffers PM4 (draws/dispatches/gds).
+///
+/// # Safety
+/// `runtime` debe ser valido; los punteros de salida pueden ser nulos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_drop_counts(
+    runtime: *mut YoteiRuntime,
+    out_draws_dropped: *mut u64,
+    out_dispatches_dropped: *mut u64,
+    out_gds_dropped: *mut u64,
+) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let pm4 = &disp.state.agc.pm4;
+    if !out_draws_dropped.is_null() {
+        *out_draws_dropped = pm4.draws_dropped;
+    }
+    if !out_dispatches_dropped.is_null() {
+        *out_dispatches_dropped = pm4.dispatches_dropped;
+    }
+    if !out_gds_dropped.is_null() {
+        *out_gds_dropped = pm4.gds_ops_dropped;
+    }
     YoteiStatus::Ok
 }
 

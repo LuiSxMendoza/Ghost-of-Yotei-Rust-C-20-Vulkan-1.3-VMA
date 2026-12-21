@@ -2607,8 +2607,8 @@ enum Pm4RegSpace {
 }
 
 /// Maquina de estados y telemetria PM4 global compartida por DCB y ACB dentro de `AgcState`.
-/// Fase 19: tamano del pool circular de snapshots inmutables de SRT/`V#` por cola (draws/dispatches).
-pub const PM4_SNAPSHOT_POOL_LEN: usize = 256;
+/// Fase 19/20: tamano del pool circular de snapshots inmutables de SRT/`V#` por cola (draws/dispatches).
+pub const PM4_SNAPSHOT_POOL_LEN: usize = 1024;
 pub const PM4_SRT_SNAP_MAX_BYTES: usize = 4096;
 pub const PM4_VSHARP_SNAP_MAX_BYTES: usize = 8192;
 
@@ -2747,10 +2747,13 @@ pub struct Pm4Tracker {
     pub gds_gen: u64,
     /// Fase 19: secuencia monotona compartida entre ops GDS y dispatches PM4.
     pub op_seq: u64,
-    /// Fase 19: cola acotada (512 entradas) de ops GDS (`DMA_DATA`) para ejecucion ordenada en GPU.
+    /// Fase 19/20: cola acotada (2048 entradas) de ops GDS (`DMA_DATA`) para ejecucion ordenada en GPU.
     pub recent_gds_ops: VecDeque<Pm4GdsOp>,
     pub gds_ops_count: u64,
     pub gds_ops_dropped: u64,
+    /// Fase 20: contadores de expulsiones en los ring buffers circulares de draws/dispatches (`>= PM4_SNAPSHOT_POOL_LEN`, incluye eventos ya drenados).
+    pub draws_dropped: u64,
+    pub dispatches_dropped: u64,
     /// Fase 19: pools circulares de snapshots inmutables (SRT/`V#`) capturados antes de EOP/RELEASE_MEM.
     pub draw_snaps: Option<Box<Pm4DrawSnapPool>>,
     pub dispatch_snaps: Option<Box<Pm4DispatchSnapPool>>,
@@ -3794,8 +3797,9 @@ impl Pm4Tracker {
         if cb0_cleared_before {
             self.pending_cb0_clear_addr = 0;
         }
-        if self.recent_draws.len() >= 256 {
+        if self.recent_draws.len() >= PM4_SNAPSHOT_POOL_LEN {
             self.recent_draws.remove(0);
+            self.draws_dropped = self.draws_dropped.saturating_add(1);
         }
         let draw_srt_ptr = if ps_srt_ptr != 0 {
             ps_srt_ptr
@@ -3876,7 +3880,6 @@ impl Pm4Tracker {
             };
             indirect_addr_out = indirect_addr;
             let mut dims = (0u32, 0u32, 0u32);
-            let mut raw_xyz = (0u32, 0u32, 0u32);
             let readable = indirect_addr >= 0x10000
                 && (if has_registered_guest_ranges() {
                     is_guest_readable_cached(indirect_addr, 12)
@@ -3887,7 +3890,6 @@ impl Pm4Tracker {
                 let raw = unsafe {
                     std::slice::from_raw_parts(indirect_addr as usize as *const u32, 3)
                 };
-                raw_xyz = (raw[0], raw[1], raw[2]);
                 if raw[0] > 0
                     && raw[1] > 0
                     && raw[2] > 0
@@ -3895,7 +3897,7 @@ impl Pm4Tracker {
                     && raw[1] <= 65535
                     && raw[2] <= 65535
                 {
-                    dims = raw_xyz;
+                    dims = (raw[0], raw[1], raw[2]);
                 }
             }
             dims
@@ -4015,8 +4017,9 @@ impl Pm4Tracker {
             self.last_cs_pgm = cs_pgm;
         }
         let op_seq = self.next_op_seq();
-        if self.recent_dispatches.len() >= 256 {
+        if self.recent_dispatches.len() >= PM4_SNAPSHOT_POOL_LEN {
             self.recent_dispatches.remove(0);
+            self.dispatches_dropped = self.dispatches_dropped.saturating_add(1);
         }
         self.capture_dispatch_snapshot(
             self.dispatch_count,
@@ -4152,12 +4155,13 @@ impl Pm4Tracker {
         let addr_hi = u64::from(payload[2]);
         let dst_addr = (addr_hi << 32) | addr_lo;
         // `2` = memory_async, `5` = memory_sync en PM4 GFX10+.
+        let data = &payload[3..];
+        let bytes = data.len().saturating_mul(4);
         if dst_sel != 2 && dst_sel != 5 {
             return;
         }
-        let data = &payload[3..];
-        let bytes = data.len().saturating_mul(4);
-        if bytes > 0 && ensure_guest_range_writable(dst_addr, bytes) {
+        let writable = bytes > 0 && ensure_guest_range_writable(dst_addr, bytes);
+        if writable {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     data.as_ptr(),
@@ -4229,7 +4233,7 @@ impl Pm4Tracker {
     }
 
     fn push_gds_op(&mut self, mut op: Pm4GdsOp) {
-        const MAX_GDS_OPS: usize = 512;
+        const MAX_GDS_OPS: usize = 2048;
         op.op_seq = self.next_op_seq();
         self.gds_ops_count = self.gds_ops_count.saturating_add(1);
         if self.recent_gds_ops.len() >= MAX_GDS_OPS {

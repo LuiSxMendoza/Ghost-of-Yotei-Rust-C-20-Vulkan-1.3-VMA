@@ -66,6 +66,10 @@
 | [BLK-056](#blk-056) | 2026-12-21 | `shader-lifter` (`ABI v18` 3D) + Vulkan 1.3 (`vk_swapchain.cpp`) | `OpTypeVector %uint 3` duplicado en `spirv_emit.rs`, `VkQueryPool` sin destruir (`VUID-05137`) y cableado 3D `b5`/`b6` validado | (Fase 19) |
 | [BLK-057](#blk-057) | 2026-12-21 | `shader-lifter` (GFX10.3 + LDS/`s_barrier`) + CPU `neg_tex_cache` | Emulación LDS `Workgroup` (16 KiB) + `s_barrier` y 10 opcodes GFX10.3 recuperan canal G en `0x50c0810000`; `neg_tex_cache` evita misses repetidos | (Fase 19) |
 | [BLK-058](#blk-058) | 2026-12-21 | PM4/FFI/`cpp` (snapshots inmutables) + `VkSwapchain` (`cb0_clear_rgba`/`preferred_cb0_va`) | Carrera TOCTOU entre `signal_agc_eop_events` y drain eliminada (`PM4_IN_SMEM=0`, `PM4_IN_VSH=0`); eliminado clear por defecto `(48,69,93)` y priorizado `vo.buffer_addr` | (Fase 19) |
+| [BLK-059](#blk-059) | 2026-12-21 | `shader-lifter` (`ABI v19`, prólogo `cfg_mode`) | Shaders compute GDS en `cfg_mode` sin precarga `PushConstF32` en `s0..s2` (`s2` leía `0` en vez de push constant) | (Fase 20) |
+| [BLK-060](#blk-060) | 2026-12-21 | Concurrencia / APR (`vfs.rs`, `sync.rs`, `kernel.rs`, `ffi`) | Retención prolongada de `Mutex<HleDispatcher>` durante `hle_apr_submit_common`; split-lock vía `PendingBlockingOp::AprExecute` y `apr_bytes_read` atómico | (Fase 20) |
+| [BLK-061](#blk-061) | 2026-12-21 | PM4/FFI/`cpp` (`dispatch_snaps`/`draw_snaps` y ring buffers) | Lock-gap entre drain de eventos y copia de snapshots eliminado (`snap_miss=(disp=0,draw=0)`), `PM4_SNAPSHOT_POOL_LEN=1024`, `MAX_GDS_OPS=2048` y diagnóstico de `ind_miss`/`pm4_drops`/`GDS` | (Fase 20) |
+| [BLK-062](#blk-062) | 2026-12-21 | Audio (`LibAtrac9` `h=2`) + Higiene warnings | Decisión final para ~`769` superframes `h=2` (`ch_cfg=7 -> 1`: silencio limpio + resync + conteo honesto en `superframes_failed_`) y limpieza de warnings MSVC/Rust | (Fase 20) |
 
 ---
 
@@ -766,3 +770,51 @@
 - **Solución:** añadidos pools circulares de snapshots inmutables en `rust/hle/src/pm4.rs` (`capture_draw_snapshot`, `capture_dispatch_snapshot`, `copy_draw_snapshot`, `copy_dispatch_snapshot`, `PM4_SNAPSHOT_POOL_LEN=256`, `SRT<=4096 B`, `V#<=8192 B`), APIs FFI `yotei_runtime_pm4_copy_*_snapshot` y lectura `T#`/tabla indirecta desde bytes inmutables en `rust/ffi/src/lib.rs`, migración total en `cpp/main.cpp` (0 refs a `peek_srt_tsharp|copy_srt_tsharp|fill_indirect_smem_table(`), y separación `cb0_clear_rgba` + `preferred_cb0_va` en `vk_swapchain.{hpp,cpp}` y `cpp/main.cpp`.
 - **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
 - **Verificación:** build Release `BUILD_RC=0` (41 s, `cbindgen` OK) + corrida Release 15 s `p19_snap` (`VK_LAYER_KHRONOS_validation`, `validation_msgs=0`, `688` frames, `pm4_draws_vk=724`, `pm4_dispatches_vk=2006 [ind_vk=321, ind_miss=77]`, `gds_vk=(fill=134, copy=489)`, `uav_writes=1479`, `chain_hits=3804`, `WASAPI drops=0`, `BOOT WINDOW OK`). En `frame_trace_snap\trace.jsonl` (`80` draws, `100` dispatches): **`DRAWS PM4_IN_SMEM=0 PM4_IN_VSH=0`**, **`DISPS PM4_IN_SMEM=0`**, `CB0_CAP va=0x5005160000` (`min=0, max=2, mean=0.99`, sin `(48,69,93)`).
+
+### [BLK-059] Prólogo `cfg_mode` sin precarga `PushConstF32` en `s0..s2` (`ABI v19`)
+
+- **ID:** `BLK-059`
+- **Fecha:** 2026-12-21
+- **Categoría:** `shader-lifter` (`ABI v19`, prólogo `cfg_mode`)
+- **Commit:** (Fase 20, sin commitear)
+- **Síntoma:** en shaders compute GDS compilados con flujo estructurado (`cfg_mode`), `s0..s2` arrancaban en `0` en lugar de recibir las push constants (`PushConstF32`), arriesgando offsets/máscaras inválidas en la cadena GDS.
+- **Causa raíz:** la precarga de push constants hacia SGPRs de usuario no se ejecutaba en el prólogo del modo `cfg_mode`.
+- **Solución:** añadida precarga `PushConstF32` en `s0..pc_limit` (sin pisar `WorkgroupId`) en `rust/shader-lifter/src/ir.rs`, bump de `LIFTER_ABI_VERSION=19` (`cfg-pc-preload`, `abi=0x5876dc229cee4fa6`) en `rust/shader-lifter/src/cache_key.rs` y test unitario `fase20_cfg_mode_gds_preloads_user_sgpr_s2_from_push_constants`.
+- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,ir,lib}.rs`.
+- **Verificación:** `cargo test --workspace` `98/98` (validado con `spirv-val.exe --target-env vulkan1.3`), y en trazas `p20_trace5`/`p20_trace7` el buffer `rdna2_gds_buffer_` registró `total_nz_dwords=6` (`0xd18..0xd64`) con cadena `fill -> cs_80003f7b00 -> copy -> cs_8000304100`.
+
+### [BLK-060] Contención de `Mutex<HleDispatcher>` en envíos APR (`hle_apr_submit_common`)
+
+- **ID:** `BLK-060`
+- **Fecha:** 2026-12-21
+- **Categoría:** Concurrencia / APR (`vfs.rs`, `sync.rs`, `kernel.rs`, `ffi`)
+- **Commit:** (Fase 20, sin commitear)
+- **Síntoma:** `qvMUCyyaCSI` (`sceKernelAprSubmitCommandBufferAndGetId`) y `ASoW5WE-UPo` (`sceKernelAprSubmitCommandBufferAndGetResult`) retenían el lock global `Mutex<HleDispatcher>` durante E/S de lectura y marcadores APR (picos de decenas a cientos de ms).
+- **Causa raíz:** `hle_apr_submit_common` ejecutaba `apr_cmdbuf_execute` de forma síncrona dentro del despachador bloqueado.
+- **Solución:** aplicado split-lock mediante `PendingBlockingOp::AprExecute` y `AprExecuteJob` en `rust/hle/src/{vfs,sync,kernel}.rs` + `rust/ffi/src/lib.rs`, ejecutando las lecturas APR fuera de `Mutex<HleDispatcher>`, contabilizando bytes con `apr_bytes_read: Arc<AtomicU64>` y devolviendo `Result<usize, i32>` desde `apr_cmdbuf_execute`. Test unitario `fase20_apr_split_lock_deferred_and_bytes_read`.
+- **Archivos afectados:** `rust/hle/src/{vfs,sync,kernel,lib}.rs`, `rust/ffi/src/lib.rs`.
+- **Verificación:** `cargo test --workspace` `98/98`, Gate 3 (`bytes_read=54.503.714`, `writes_rejected=0`, `fallbacks=0`), Gate 4 (`validation_msgs=0`) y Release 120 s (`bytes_read=74.288.217`, `15.721` frames, `EXIT=0`).
+
+### [BLK-061] Lock-gap en snapshots de dispatches/draws PM4 y diagnóstico de `ind_miss`/`pm4_drops`/`GDS`
+
+- **ID:** `BLK-061`
+- **Fecha:** 2026-12-21
+- **Categoría:** PM4/FFI/`cpp` (`dispatch_snaps`/`draw_snaps` y ring buffers)
+- **Commit:** (Fase 20, sin commitear)
+- **Síntoma:** separar el drain de dispatches de la copia de sus snapshots introducía riesgo de lock-gap (`snap_miss`), mientras `recent_gds_ops` expulsaba entradas bajo ráfaga (`gds_ops_dropped=716` en 25 s) y no quedaba claro si `ind_miss`/`pm4_drops` provenían de snapshots perdidos o de memoria invitada.
+- **Causa raíz:** (1) la API FFI no drenaba eventos y snapshots en la misma adquisición del lock; (2) `PM4_SNAPSHOT_POOL_LEN=256` y `MAX_GDS_OPS=512` resultaban pequeños bajo ráfaga; (3) `draws_dropped`/`dispatches_dropped` registran toda expulsión histórica del ring buffer (`total - 1024`), y `ind_miss` ocurre con `raw=(0,1,1)` (`readable=true`, sin `WRITE_DATA`/`COPY_DATA` CPU hacia esas direcciones).
+- **Solución:** añadidas `yotei_runtime_pm4_drain_dispatches_with_snapshots` y `yotei_runtime_pm4_drop_counts` en `rust/ffi/src/lib.rs`, `draws_dropped`/`dispatches_dropped` en `rust/hle/src/pm4.rs`, ampliación a `PM4_SNAPSHOT_POOL_LEN=1024` y `MAX_GDS_OPS=2048`, y telemetría `snap_miss`/`pm4_drops` en `cpp/main.cpp`. Mantenido GPU-only GDS→mem (sin forzar `grid` ni readback CPU).
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`.
+- **Verificación:** Gate 4 (`snap_miss=(disp=0,draw=0)`, `pm4_drops=(draw=0,disp=1537,gds=0)`, `validation_msgs=0`) y Release 120 s (`snap_miss=(disp=0,draw=0)`, `pm4_draws_vk=11.517 [guest=11.517]`, `pm4_dispatches_vk=66.507 [guest=66.507, ind_vk=8.359, ind_miss=1.804]`, `gds_vk=(fill=2.157, copy=7.908)`).
+
+### [BLK-062] Decisión final `LibAtrac9` `h=2` y limpieza de warnings residuales
+
+- **ID:** `BLK-062`
+- **Fecha:** 2026-12-21
+- **Categoría:** Audio (`LibAtrac9` `h=2`) + Higiene warnings
+- **Commit:** (Fase 20, sin commitear)
+- **Síntoma:** ~`769` superframes residuales en `LibAtrac9` (streams estéreo secundarios con cabecera `09 xx xx xx ff fc/fd`, `ch_cfg=7 -> 1`) fallan la validación estricta de `LibAtrac9`; además persistían warnings menores de MSVC/Rust (`getenv`, variables sin usar).
+- **Causa raíz:** streams `h=2` no compatibles con la validación estricta de `LibAtrac9` sin enmascarar errores reales, y warnings menores en `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`, `rust/hle/src/agc.rs` y `rust/hle/src/pm4.rs`.
+- **Solución:** formalizado en `cpp/audio/atrac9_host_decoder.cpp` emitir silencio limpio + resincronizar al siguiente superframe e incrementar de forma honesta `superframes_failed_` (sin falsear OK). Migrado `getenv` a `_dupenv_s` en `cpp/gpu-vk/vk_swapchain.cpp` y limpiados warnings en `cpp/main.cpp`, `rust/hle/src/agc.rs` y `rust/hle/src/pm4.rs`.
+- **Archivos afectados:** `cpp/audio/atrac9_host_decoder.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`, `rust/hle/src/{agc,pm4}.rs`.
+- **Verificación:** builds Debug y Release con `0` warnings (`BUILD_DBG_EXIT=0`, `BUILD_REL_EXIT=0`), `AudioOut2 nonzero=3.090`, `peak=0.533`, `at9_sf_ok=3.989`, `at9_sf_fail=769`, `WASAPI drops=0`.

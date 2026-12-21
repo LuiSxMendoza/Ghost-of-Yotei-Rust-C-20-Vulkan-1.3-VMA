@@ -1005,9 +1005,6 @@ impl LowerCtx {
             return self.coerce(m0, expected);
         }
         if self.cfg_mode && idx < self.sgpr.len() {
-            if s < 4 {
-                self.uses_push_constants = true;
-            }
             let val = self.load_reg_val(RegKind::Sgpr, idx as u16, ValueType::U32);
             self.sgpr[idx] = Some(val);
             return self.coerce(val, expected);
@@ -1683,6 +1680,29 @@ pub fn lower_decoded_to_ir_with_options(
         ctx.cfg_uses_exec = decoded.instructions[..cfg_limit]
             .iter()
             .any(|di| kind_writes_exec(&di.kind));
+        // Fase 20: precargar `PushConstF32` en el prólogo para SGPR de usuario `s0..s3`
+        // que la ABI no haya asignado a `WorkgroupId`. Evita que `read_sgpr` en `cfg_mode`
+        // lea `0` desde la variable `Function` (causa raíz de `m0 == 0` en GDS `cs_80003f7b00`/
+        // `cs_80003a8a00`, donde `rsrc2=0x986` asigna `user_sgpr=3` y `tgid_x=s3`).
+        let pc_limit = if stage == ShaderStage::Compute
+            && opts.compute_pgm_rsrc2 != 0
+            && ((opts.compute_pgm_rsrc2 >> 7) & 0x7) != 0
+        {
+            (((opts.compute_pgm_rsrc2 >> 1) & 0x1F) as usize).min(4)
+        } else {
+            4
+        };
+        for s in 0..pc_limit {
+            if ctx.sgpr[s].is_none() {
+                ctx.uses_push_constants = true;
+                let pc_f32 = ctx.emit(
+                    ValueType::F32,
+                    IrOp::LoadInput(InputSemantic::PushConstF32 { dword_index: s as u8 }),
+                );
+                let pc_u32 = ctx.coerce(pc_f32, ValueType::U32);
+                ctx.sgpr[s] = Some(pc_u32);
+            }
+        }
         if ctx.cfg_uses_exec {
             let t_init = ctx.emit(ValueType::Bool, IrOp::ConstBool(true));
             ctx.exec = Some(t_init);

@@ -1410,21 +1410,39 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
     // Mini-RenderDoc nativo (`YOTEI_TRACE_FRAME=1`): inicializacion perezosa por env vars.
     if (!trace_init_done_) {
         trace_init_done_ = true;
-        const char* en = std::getenv("YOTEI_TRACE_FRAME");
-        if (en != nullptr && en[0] == '1') {
+        auto read_env = [](const char* name) -> std::string {
+#ifdef _WIN32
+            char* buf = nullptr;
+            std::size_t len = 0;
+            std::string out;
+            if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+                out.assign(buf);
+                std::free(buf);
+            }
+            return out;
+#else
+            const char* v = std::getenv(name);
+            return (v != nullptr) ? std::string(v) : std::string();
+#endif
+        };
+        const std::string en = read_env("YOTEI_TRACE_FRAME");
+        if (!en.empty() && en[0] == '1') {
             trace_enabled_ = true;
-            const char* d = std::getenv("YOTEI_TRACE_DIR");
-            trace_dir_ = (d != nullptr && d[0] != '\0')
-                ? std::string(d)
+            const std::string d = read_env("YOTEI_TRACE_DIR");
+            trace_dir_ = !d.empty()
+                ? d
                 : std::string("H:\\PC Ports Rooms\\PS5\\Ghost of Yotei\\_yotei_vk_cache\\runtime\\frame_trace");
-            if (const char* a = std::getenv("YOTEI_TRACE_AFTER")) {
-                trace_after_draw_ = std::strtoull(a, nullptr, 10);
+            const std::string a = read_env("YOTEI_TRACE_AFTER");
+            if (!a.empty()) {
+                trace_after_draw_ = std::strtoull(a.c_str(), nullptr, 10);
             }
-            if (const char* md = std::getenv("YOTEI_TRACE_MAX_DRAWS")) {
-                trace_max_draws_ = std::strtoull(md, nullptr, 10);
+            const std::string md = read_env("YOTEI_TRACE_MAX_DRAWS");
+            if (!md.empty()) {
+                trace_max_draws_ = std::strtoull(md.c_str(), nullptr, 10);
             }
-            if (const char* mc = std::getenv("YOTEI_TRACE_MAX_DISPS")) {
-                trace_max_disps_ = std::strtoull(mc, nullptr, 10);
+            const std::string mc = read_env("YOTEI_TRACE_MAX_DISPS");
+            if (!mc.empty()) {
+                trace_max_disps_ = std::strtoull(mc.c_str(), nullptr, 10);
             }
             std::error_code ec;
             std::filesystem::create_directories(trace_dir_, ec);
@@ -2755,8 +2773,10 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 vkCmdPushConstants(
                     cmd, overlay_pipeline->compute_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cs_pc), &cs_pc);
                 bool dispatched_any = false;
+                std::uint32_t resolved_ind_off = UINT32_MAX;
                 if (d.is_indirect) {
                     const std::uint32_t ind_off = resolve_indirect_slot(d.indirect_addr, false);
+                    resolved_ind_off = ind_off;
                     if (ind_off != UINT32_MAX && (ind_off & 3u) == 0 && ind_off + 12u <= kRdna2IndirectBytes) {
                         vkCmdDispatchIndirect(cmd, rdna2_indirect_buffer_, ind_off);
                         ++pm4_dispatch_indirect_vk_counter_;
@@ -2827,6 +2847,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                   << ",\"srt_va\":\"0x" << d.srt_va << "\""
                                   << ",\"uav_va\":\"0x" << d.uav_addrs[u] << "\"" << std::dec
                                   << ",\"grid\":[" << gx << "," << gy << "," << gz << "]"
+                                  << ",\"raw_grid\":[" << d.groups_x << "," << d.groups_y << "," << d.groups_z << "]"
+                                  << ",\"is_indirect\":" << (d.is_indirect ? "true" : "false")
+                                  << ",\"indirect_addr\":\"0x" << std::hex << d.indirect_addr << "\""
+                                  << ",\"dispatched\":" << (dispatched_any ? "true" : "false")
+                                  << std::dec
+                                  << ",\"ind_resolved\":" << (resolved_ind_off == UINT32_MAX ? -1 : static_cast<std::int64_t>(resolved_ind_off))
+                                  << std::hex
+                                  << ",\"ud_head\":[\"0x" << d.user_data_head[0] << "\",\"0x" << d.user_data_head[1]
+                                  << "\",\"0x" << d.user_data_head[2] << "\",\"0x" << d.user_data_head[3] << "\"]" << std::dec
                                   << ",\"threads\":[" << d.threads_x << "," << d.threads_y << "," << d.threads_z << "]"
                                   << ",\"w\":" << uav->width << ",\"h\":" << uav->height
                                   << ",\"smem_len\":" << d.smem_bytes_len

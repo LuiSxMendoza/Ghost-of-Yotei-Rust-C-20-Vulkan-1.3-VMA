@@ -580,6 +580,11 @@ int main(int argc, char** argv) {
             std::size_t last_vsharp_payload_len = 0;
             std::array<std::vector<std::uint8_t>, kMaxBatchDispatches> batch_disp_vsharp;
             std::array<std::vector<std::uint8_t>, kMaxBatchDispatches> batch_disp_smem;
+            // Fase 20: buffers planos contiguos para drenar eventos+snapshots de dispatch bajo un unico lock.
+            std::vector<std::uint8_t> batch_disp_vsharp_flat;
+            std::vector<std::uint8_t> batch_disp_smem_flat;
+            std::uint64_t disp_snap_misses = 0;
+            std::uint64_t draw_snap_misses = 0;
             std::array<std::vector<std::uint8_t>, kMaxBatchDraws> batch_draw_vsharp;
             std::array<std::vector<std::uint8_t>, kMaxBatchDraws> batch_draw_smem;
             std::array<std::vector<std::uint8_t>, kMaxBatchDraws> batch_draw_vs_smem;
@@ -644,6 +649,10 @@ int main(int argc, char** argv) {
         live.vsharp_payload_buf.resize(LiveBridgeState::kMaxVSharpPayload, 0u);
         for (auto& b : live.batch_disp_vsharp) b.resize(LiveBridgeState::kMaxVSharpPayload, 0u);
         for (auto& b : live.batch_disp_smem) b.resize(LiveBridgeState::kMaxSmemBytes, 0u);
+        live.batch_disp_vsharp_flat.resize(
+            static_cast<std::size_t>(LiveBridgeState::kMaxBatchDispatches) * LiveBridgeState::kMaxVSharpPayload, 0u);
+        live.batch_disp_smem_flat.resize(
+            static_cast<std::size_t>(LiveBridgeState::kMaxBatchDispatches) * LiveBridgeState::kMaxSmemBytes, 0u);
         for (auto& b : live.batch_draw_vsharp) b.resize(LiveBridgeState::kMaxVSharpPayload, 0u);
         for (auto& b : live.batch_draw_smem) b.resize(LiveBridgeState::kMaxSmemBytes, 0u);
         for (auto& b : live.batch_draw_vs_smem) b.resize(LiveBridgeState::kMaxSmemBytes / 2u, 0u);
@@ -1038,14 +1047,27 @@ int main(int argc, char** argv) {
 
             if (have_pm4 && pm4.dispatch_count > st->last_pm4_dispatch_seq) {
                 std::array<YoteiPm4DispatchEvent, LiveBridgeState::kMaxBatchDispatches> drained_disps{};
+                std::array<std::size_t, LiveBridgeState::kMaxBatchDispatches> disp_srt_lens{};
+                std::array<std::size_t, LiveBridgeState::kMaxBatchDispatches> disp_vsharp_lens{};
+                std::array<std::uint8_t, LiveBridgeState::kMaxBatchDispatches> disp_snap_ok{};
+                std::uint64_t batch_misses = 0;
                 std::uint32_t d_count = 0;
-                if (yotei_runtime_pm4_drain_dispatches(
+                if (yotei_runtime_pm4_drain_dispatches_with_snapshots(
                         rt,
                         st->last_pm4_dispatch_seq,
                         drained_disps.data(),
                         static_cast<std::uint32_t>(drained_disps.size()),
-                        &d_count) == YoteiStatus::Ok &&
+                        &d_count,
+                        st->batch_disp_smem_flat.data(),
+                        LiveBridgeState::kMaxSmemBytes,
+                        disp_srt_lens.data(),
+                        st->batch_disp_vsharp_flat.data(),
+                        LiveBridgeState::kMaxVSharpPayload,
+                        disp_vsharp_lens.data(),
+                        disp_snap_ok.data(),
+                        &batch_misses) == YoteiStatus::Ok &&
                     d_count > 0) {
+                    st->disp_snap_misses += batch_misses;
                     for (std::uint32_t i = 0; i < d_count; ++i) {
                         const auto& ev = drained_disps[i];
                         if (ev.dispatch_seq > st->last_pm4_dispatch_seq) {
@@ -1097,20 +1119,16 @@ int main(int argc, char** argv) {
                                 &cs_uav3d_slots,
                                 cs_uav3d_srt_dwords.data());
                         }
-                        // Fase 19: capturar snapshot inmutable SRT/V# de `record_dispatch` (sin leer RAM viva post-EOP).
-                        std::size_t vlen = 0;
-                        std::size_t slen = 0;
-                        const bool has_disp_snap = (yotei_runtime_pm4_copy_dispatch_snapshot(
-                                                        rt,
-                                                        ev.dispatch_seq,
-                                                        st->batch_disp_smem[i].data(),
-                                                        st->batch_disp_smem[i].size(),
-                                                        &slen,
-                                                        st->batch_disp_vsharp[i].data(),
-                                                        st->batch_disp_vsharp[i].size(),
-                                                        &vlen) == YoteiStatus::Ok);
+                        // Fase 19/20: snapshot inmutable SRT/V# ya copiado bajo el mismo lock que el drenaje.
+                        const std::size_t slen = disp_srt_lens[i];
+                        const std::size_t vlen = disp_vsharp_lens[i];
+                        const bool has_disp_snap = (disp_snap_ok[i] != 0);
+                        std::uint8_t* disp_srt_buf =
+                            st->batch_disp_smem_flat.data() + static_cast<std::size_t>(i) * LiveBridgeState::kMaxSmemBytes;
+                        std::uint8_t* disp_vsharp_buf =
+                            st->batch_disp_vsharp_flat.data() + static_cast<std::size_t>(i) * LiveBridgeState::kMaxVSharpPayload;
                         const std::uint8_t* disp_srt_bytes =
-                            (has_disp_snap && slen >= 32) ? st->batch_disp_smem[i].data() : nullptr;
+                            (has_disp_snap && slen >= 32) ? disp_srt_buf : nullptr;
                         // Fase 19 (ABI v18): resolver hasta 4 imagenes UAV 3D (`image3D[4]` RGBA16F)
                         // en Set 0 binding 6 y hasta 4 texturas 3D (`sampler3D[4]`) en binding 5.
                         if (cs_writes_uav3d && disp_srt_bytes != nullptr) {
@@ -1249,11 +1267,11 @@ int main(int argc, char** argv) {
                                 cmd_item.tex_slots[t]);
                         }
                         if (has_disp_snap && vlen > 0) {
-                            cmd_item.vsharp_bytes = st->batch_disp_vsharp[i].data();
+                            cmd_item.vsharp_bytes = disp_vsharp_buf;
                             cmd_item.vsharp_bytes_len = vlen;
                         }
                         if (has_disp_snap && slen > 0) {
-                            cmd_item.smem_bytes = st->batch_disp_smem[i].data();
+                            cmd_item.smem_bytes = disp_srt_buf;
                             cmd_item.smem_bytes_len = slen;
                         }
                         st->batch_disp_cmds.push_back(cmd_item);
@@ -1376,8 +1394,6 @@ int main(int argc, char** argv) {
                                 &gfx_sampled3d_slots,
                                 gfx_srt3d_dwords.data());
                         }
-                        const std::uint64_t draw_srt3d_ptr = (ev.ps_srt_ptr != 0) ? ev.ps_srt_ptr : ev.vs_srt_ptr;
-                        const std::uint64_t srt_ptr = draw_srt3d_ptr;
                         // Fase 19 (ABI v14/v19): seleccionar el V# exacto indicado por `srsrc`/`sbase` del VS
                         // y copiar el snapshot inmutable de SRT/V#/vs_smem capturado en `record_draw`.
                         std::int32_t vs_mubuf_slot = -1;
@@ -1413,6 +1429,9 @@ int main(int argc, char** argv) {
                                                         st->batch_draw_vs_smem[i].data(),
                                                         st->batch_draw_vs_smem[i].size(),
                                                         &vs_slen) == YoteiStatus::Ok);
+                        if (!has_draw_snap) {
+                            ++st->draw_snap_misses;
+                        }
                         const std::uint8_t* draw_srt_bytes =
                             (has_draw_snap && slen >= 32) ? st->batch_draw_smem[i].data() : nullptr;
                         if (gfx_sampled3d_slots > 0 && draw_srt_bytes != nullptr) {
@@ -1697,6 +1716,8 @@ int main(int argc, char** argv) {
         YoteiGuestRangeCacheStats cache_rep{};
         const bool have_pad_rep = (yotei_runtime_pad_report(runtime, &pad_rep) == YoteiStatus::Ok);
         const bool have_cache_rep = (yotei_guest_range_cache_report(&cache_rep) == YoteiStatus::Ok);
+        std::uint64_t pm4_draws_dropped = 0, pm4_disps_dropped = 0, pm4_gds_dropped = 0;
+        yotei_runtime_pm4_drop_counts(runtime, &pm4_draws_dropped, &pm4_disps_dropped, &pm4_gds_dropped);
         std::cout << "[BootWindow] Vulkan frames presented: " << swapchain.frames_presented()
                   << " (guest_blits=" << swapchain.guest_blits_presented()
                   << ", cb0_blits=" << swapchain.cb0_blits_presented()
@@ -1707,6 +1728,11 @@ int main(int argc, char** argv) {
                   << " [guest=" << swapchain.pm4_guest_dispatches_executed()
                   << ", ind_vk=" << swapchain.pm4_dispatch_indirect_vk()
                   << ", ind_miss=" << swapchain.pm4_dispatch_indirect_misses() << "]"
+                  << ", pm4_drops=(draw=" << pm4_draws_dropped
+                  << ",disp=" << pm4_disps_dropped
+                  << ",gds=" << pm4_gds_dropped << ")"
+                  << ", snap_miss=(disp=" << live.disp_snap_misses
+                  << ",draw=" << live.draw_snap_misses << ")"
                   << ", gds_vk=(fill=" << swapchain.pm4_gds_fills_vk()
                   << ", copy=" << swapchain.pm4_gds_copies_vk() << ")"
                   << ", guest_pipes=" << lifted_pipeline.guest_gfx_pipelines_compiled()
@@ -1721,7 +1747,7 @@ int main(int argc, char** argv) {
                   << ", tsharp_cache_hits=" << swapchain.pm4_tsharp_cache_hits() << ")"
                   << " | validation_msgs=" << vk.validation_message_count() << "\n";
         if (!boot_window_smoke_mode && swapchain.cb0_surfaces_cached() > 0) {
-            const std::filesystem::path cap_path = cache_dir / "phase19_cb0_capture.png";
+            const std::filesystem::path cap_path = cache_dir / "phase20_cb0_capture.png";
             std::uint64_t nz_px = 0;
             std::uint64_t tot_px = 0;
             yotei::gpu::Cb0CaptureMetrics cm{};

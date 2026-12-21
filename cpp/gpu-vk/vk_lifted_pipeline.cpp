@@ -1,7 +1,11 @@
 #include "gpu-vk/vk_lifted_pipeline.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 
 namespace yotei::gpu {
 
