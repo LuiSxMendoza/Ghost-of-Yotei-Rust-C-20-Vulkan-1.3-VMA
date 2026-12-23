@@ -2,6 +2,15 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.22] - 2026-12-23
+
+Vigésimo segundo corte: **LDS `DS_WRITE2/DS_READ2` y corrección de offsets LDS single de 16 bits (`LIFTER_ABI_VERSION=20`, `abi=0x9bb5eb20980ef911`)**, **telemetría PM4 honesta de `undrained_*_dropped` separada de expulsiones históricas**, **diagnóstico consolidado `BLK-065` de la cadena `CB_COLOR0`**, **100/100 tests Rust**, **4 puertas Debug secuenciales** y **recheck Release 120 s con `WASAPI drops=0`, `peak=0.533`, `snap_miss=(0,0)` y `validation_msgs=0`**.
+
+- `BLK-063`: `DS_WRITE2_B32`, `DS_WRITE2ST64_B32`, `DS_READ2_B32`, `DS_READ2ST64_B32`; preservación de offsets single-offset completos de 16 bits y test de regresión `fase21_ds_single_offset_16bit_is_not_truncated`.
+- `BLK-064`: `undrained_draws/dispatches/gds` medidos contra cursores de drenaje reales, `cb_blend_constants`, estado `VK_DYNAMIC_STATE_BLEND_CONSTANTS` y filtro SRT-vs-`V#`.
+- `BLK-065`: la salida `CB_COLOR0` continúa en `unique_rgb=3`; queda diferida a Fase 22 la instrumentación `CB_COLOR1..7`/`DB_Z`, el gating draw+dispatch conjunto y la convivencia segura `CB0`↔UAV previa al intercalado por `op_seq`.
+- Verificación: `100/100` tests (`spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug en exit `0` con validación activa, Release 120 s con `WASAPI drops=0`, `peak=0.533`, `underruns=914`, `guest_pipes=24/24+cs=95/95`, `848` NIDs / `771` handlers.
+
 ## [pre-v0.19] - 2026-12-20
 
 Decimonoveno corte: **`LIFTER_ABI_VERSION=7` con `OpImageFetch`/`OpImageQuerySizeLod` y `vaddr_y` NSA**, **ventana SRT de `1024 B` con alineación exacta 1:1 vía `sampled_tex_srt_dwords`**, **decodificación `BC1`/`BC3`/`BC4`/`BC5`/`BC7` + swizzle `DST_SEL` + formatos HDR GFX10.3**, **expansión `DI_PT_RECTLIST` con `VK_CULL_MODE_NONE`**, **salto en `CB0` a `unique_rgb=985` (+339.7%) y `non_dominant=16.14%` (+59.8%) con los 4 cuadrantes activos**, **audio ATRAC9/WASAPI intacto (`at9_sf_ok=4.631`, `peak=0.533`, `drops=0`)** y **`80/80` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).

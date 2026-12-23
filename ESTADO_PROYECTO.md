@@ -7,7 +7,7 @@
 ## Identidad y corte actual
 
 - **Proyecto:** `yotei-vk` — runtime híbrido **Rust + C++20 + Vulkan 1.3 + VMA** (Windows x64) para investigación de compatibilidad.
-- **Versión publicada:** `pre-v0.21` (Fase 20 publicada; Fase 21 cerrada en diagnóstico consolidado, sin corte nuevo).
+- **Versión publicada:** `pre-v0.22` (Fase 21 cerrada; Fase 22 siguiente rumbo a `v0.1`).
 - **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`.
 - **Juego de prueba (SOLO LECTURA ESTRICTA):** `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\` (`eboot.bin` = 39.327.606 B + módulos `.prx`/`.sprx` locales + 8.956 `.xpps`; nunca se modifica).
 - **Cachés y artefactos de compilación aislados:** `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`runtime\pipelines.vkcache`, `build_tmp\`, `cargo_target\`).

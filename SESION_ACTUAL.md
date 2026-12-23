@@ -1,35 +1,29 @@
-# SESION_ACTUAL — Cierre Fase 21 (diagnóstico consolidado, pendiente de commit)
+# SESION_ACTUAL — Apertura Fase 22 (base `pre-v0.22`)
 
 > Memoria viva acotada (**máx. 60 líneas**). `Compactaciones: 0/4 | Ciclo: 92`
 
-## Estado vigente
+## Punto de partida exacto
 
-- **Base y alcance:** Fase 21 sobre `pre-v0.21` (`f937dee`) con cambios locales en `shader-lifter`/PM4/FFI/`vk_swapchain`/`main` + documentos de cierre.
-- **Dictamen técnico consolidado:** `BLK-065` añadido. Se **descarta en esta fase** intercalar `draw/dispatch` por `op_seq`; primero hay que resolver convivencia estructural `CB0`↔UAV y productores faltantes (`0x5004850000` y familia).
-- **Cadena visual actual:** `phase21_cb0_capture.png` sigue en `unique_rgb=3`, `dom_rgb=(1,1,1)`, `max_rgba=(2,2,2,255)`.
+- Fase 21 cerrada localmente en `923f897`; release `pre-v0.22` preparado sobre `master`.
+- `LIFTER_ABI_VERSION=20` (`abi=0x9bb5eb20980ef911`), `100/100` tests Rust, `848` NIDs / `771` handlers, `fallbacks=0`.
+- `BLK-063`..`BLK-065` consolidados: LDS `DS_*2` + fix offset LDS single 16-bit, telemetría `undrained_drops`, y bloqueo documentado de `CB_COLOR0`.
 
-## Verificaciones ejecutadas
+## Invariantes verificados
 
-- `cargo test --workspace`: **100/100 OK**.
-- **4 puertas Debug reales (secuenciales):** Gate1 `scripts\build.cmd --run`, Gate2 `--boot-probe`, Gate3 `--boot-probe ... --target-flips 30`, Gate4 `--boot-window-smoke ... --target-flips 20`; todas `EXIT=0` y Gate4 con `Validation: ON`, `validation_msgs=0`.
-- **Release 120 s** (`--boot-window --auto-close --timeout-ms 120000`): `EXIT=0`, `validation_msgs=0`, `snap_miss=(disp=0,draw=0)`, `undrained_drops=(draw=0,disp=0,gds=0)`, `guest_pipes=24/24+cs=95/95`, `WASAPI drops=266752` (alerta abierta).
-- **Advertencia operativa confirmada:** correr dos builds/tests en paralelo provoca colisión de `spirv-val` en `build_tmp` (fallos 101); mantener validación secuencial.
+- `undrained_drops=(draw=0,disp=0,gds=0)`, `snap_miss=(disp=0,draw=0)`, `guest_pipes=24/24+cs=95/95`.
+- 4 puertas Debug secuenciales en exit `0`; Gate4 con `Validation: ON`, `validation_msgs=0`.
+- Recheck Release 120 s: `WASAPI drops=0`, `peak=0.533`, `underruns=914`, `validation_msgs=0`, `writes_rejected=0`.
+- `phase21_cb0_capture.png` permanece únicamente en la caché autorizada; no hay binarios/assets del juego rastreados.
 
-## Cambios documentales hechos en esta sesión
+## Objetivo de Fase 22 (rumbo a `v0.1`)
 
-- `BLOQUEOS_SUPERADOS.md`: índice + entrada `BLK-065` (append-only).
-- Nuevo reporte: `docs/phase21_cb0_zero_chain_and_pm4_telemetry_report.md`.
-- `ESTADO_PROYECTO.md`: fila de Fase 21 añadida.
-- `SIGUIENTE_PASO.md`: reenfocado a Fase 22 (productores reales + rediseño `CB0`↔UAV + trazas comparables).
-- Corrección Fase 21.1: fix de truncamiento LDS single-offset (16 bits completos) + test `fase21_ds_single_offset_16bit_is_not_truncated`.
+1. Instrumentar productores de `CB_COLOR1..7`/`DB_Z` y cerrar el origen de `0x5004850000` y slots hermanos.
+2. Corregir gating de traza para capturar draw+dispatch del mismo frame tardío.
+3. Resolver convivencia `CB0`↔UAV sin invalidar descriptores antes de evaluar intercalado por `op_seq`.
 
 ## Restricciones activas
 
-- No tocar `ps_8000417b00`, `ps_80003f9b00`, `ps_80003b0a00`; no forzar `grid`; no readback CPU de GDS; no tocar `b5/b6` 3D, APR split-lock ni `LibAtrac9 h=2`.
-- Solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\` + `SHA-256.txt` + `.pkg`.
-- Sin `git push`/tags.
-
-## Pendiente inmediato
-
-1. Revisar `git diff` final de docs/estado, ajustar `README.md`/`CHANGELOG.md` solo si se confirma corte de versión.
-2. Preparar `Reporte fin de Fase.MD` y commit local de cierre (sin push/tag) cuando se autorice el mensaje final de commit.
+- No tocar `ps_8000417b00`, `ps_80003f9b00`, `ps_80003b0a00` ni bindings 3D `b5/b6`.
+- No forzar `grid`; no añadir CPU readback GDS; preservar split-lock APR y `LibAtrac9 h=2`.
+- Mantener solo lectura estricta en `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, `SHA-256.txt` y `.pkg`.
+- Builds/tests siempre secuenciales; nunca modificar ni stage `AGENTS.md`; sin push/tag salvo aprobación explícita.
