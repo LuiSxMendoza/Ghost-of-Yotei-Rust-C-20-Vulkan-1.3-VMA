@@ -605,6 +605,9 @@ pub enum DecodedKind {
         vdst: Vgpr,
         addr: Vgpr,
         data0: Vgpr,
+        /// Fase 21 (ABI v20): segundo registro de datos (`w1[23:16]`) para `DS_WRITE2_B32` (`0x0e`).
+        data1: Vgpr,
+        /// Offset de direccion (`w0[7:0]` = `off0`). En operaciones de 2 elementos (`0x0e`/`0x37`) el segundo offset es `w0[15:8]` (`off1`).
         offset: u16,
     },
     /// Acceso plano a memoria global/scratch (`FLAT`, 64 bits en GFX10.3, `0b110111`).
@@ -1521,6 +1524,8 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
             let off = (w0 & 0xFFFF) as u16;
             let addr = (w1 & 0xFF) as u8;
             let data0 = ((w1 >> 8) & 0xFF) as u8;
+            // Fase 21 (ABI v20): `data1 = w1[23:16]` para `DS_WRITE2_B32` (`0x0e`).
+            let data1 = ((w1 >> 16) & 0xFF) as u8;
             let vdst = ((w1 >> 24) & 0xFF) as u8;
             DecodedInst {
                 offset,
@@ -1531,6 +1536,7 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                     vdst,
                     addr,
                     data0,
+                    data1,
                     offset: off,
                 },
             }

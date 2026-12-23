@@ -188,6 +188,9 @@ struct GuestFramePresentData {
         std::uint64_t ps_va = 0;
         std::uint64_t srt_va = 0;
         bool blend_enable = false;
+        // Fase 21: registro crudo CB_BLEND0_CONTROL y constantes RGBA f32 de blending.
+        std::uint32_t blend_control = 0;
+        float blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         std::uint8_t cull_mode = 0;
         bool front_face_cw = false;
         bool vport_y_flip = false;
@@ -398,7 +401,8 @@ private:
     // Fase 12/15/16/17 (ABI v6): recursos Vulkan 1.3 para enlazar descriptores RDNA2 por slot de draw/dispatch
     // (Set 0: binding 0 = V# SSBO RW 64 KiB, binding 1 = `sampler2D[8]` T#/S# multi-textura,
     //  binding 2 = SMEM/SRT SSBO 4 KiB, binding 3 = UAV storageImage RGBA8).
-    static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 64;
+    // Fase 21: ampliar de 64 a 256 slots/frame para evitar expulsion masiva de dispatches/draws en el mismo lote.
+    static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 256;
     static constexpr std::uint32_t kMaxSampledTexSlots = GuestFramePresentData::kMaxSampledTexSlots;
     static constexpr std::uint32_t kMaxUavImageSlots = GuestFramePresentData::kMaxUavImageSlots;
     static constexpr std::uint32_t kMaxSampledTex3DSlots = GuestFramePresentData::kMaxSampledTex3DSlots;

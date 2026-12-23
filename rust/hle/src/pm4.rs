@@ -136,6 +136,11 @@ pub const REG_DB_Z_WRITE_BASE_EXT: u32 = 0xA01C;
 pub const REG_CB_TARGET_MASK: u32 = 0xA08E;
 pub const REG_CB_SHADER_MASK: u32 = 0xA08F;
 pub const REG_CB_BLEND0_CONTROL: u32 = 0xA1E0;
+// Fase 21: constantes RGBA f32 de blending (`CB_BLEND_RED..ALPHA`, GFX10.3/RDNA2).
+pub const REG_CB_BLEND_RED: u32 = 0xA105;
+pub const REG_CB_BLEND_GREEN: u32 = 0xA106;
+pub const REG_CB_BLEND_BLUE: u32 = 0xA107;
+pub const REG_CB_BLEND_ALPHA: u32 = 0xA108;
 pub const REG_PA_SU_SC_MODE_CNTL: u32 = 0xA205;
 /// Fase 19: escala vertical del viewport 0 (`PA_CL_VPORT_YSCALE`, f32). Cuando es negativa
 /// (convencion PS5/DX), Vulkan requiere altura de viewport negativa para preservar tanto
@@ -1603,11 +1608,16 @@ pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> Dec
     if user_data.iter().all(|&w| w == 0) {
         return out;
     }
-    scan_descriptor_words(user_data, &mut out);
 
-    // Buscar hasta 2 punteros 64-bit validos a Shader Resource Tables (SRT) en pares de SGPRs.
+    // Fase 21: resolver primero los punteros 64-bit validos a Shader Resource Tables (SRT) en
+    // pares de SGPRs para evitar que el escaneo inline de `user_data` interprete un par SRT
+    // junto con los 2 SGPRs contiguos (p. ej. `ud[0..3]`) como un falso `V#` apuntando a la SRT.
     let mut seen_ptrs = [0u64; 4];
     let mut seen_count = 0usize;
+    let mut confirmed_srt_ptrs = [0u64; 2];
+    let mut confirmed_srt_slots = [usize::MAX; 2];
+    let mut confirmed_srt_count = 0usize;
+    let mut srt_chunks: Vec<Vec<u32>> = Vec::with_capacity(2);
     for i in 0..(USER_DATA_REG_COUNT - 1) {
         if out.srt_ptrs_followed >= 2 {
             break;
@@ -1666,7 +1676,12 @@ pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> Dec
             if out.primary_srt_ptr == 0 {
                 out.primary_srt_ptr = ptr;
             }
-            let mut srt_words = [0u32; SRT_DWORDS_MAX];
+            if confirmed_srt_count < 2 {
+                confirmed_srt_ptrs[confirmed_srt_count] = ptr;
+                confirmed_srt_slots[confirmed_srt_count] = i;
+                confirmed_srt_count += 1;
+            }
+            let mut srt_words = vec![0u32; srt_dwords];
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     ptr as usize as *const u32,
@@ -1675,8 +1690,20 @@ pub fn decode_user_data_resources(user_data: &[u32; USER_DATA_REG_COUNT]) -> Dec
                 );
             }
             out.srt_ptrs_followed = out.srt_ptrs_followed.saturating_add(1);
-            scan_descriptor_words(&srt_words[..srt_dwords], &mut out);
+            srt_chunks.push(srt_words);
         }
+    }
+
+    // Escanear descriptores inline en `user_data` omitiendo cualquier `V#` falso que colisione
+    // con los pares SGPR ya confirmados como punteros SRT.
+    scan_descriptor_words_filtered(
+        user_data,
+        &mut out,
+        &confirmed_srt_ptrs[..confirmed_srt_count],
+        &confirmed_srt_slots[..confirmed_srt_count],
+    );
+    for srt_words in &srt_chunks {
+        scan_descriptor_words(srt_words, &mut out);
     }
     out
 }
@@ -1999,6 +2026,16 @@ fn is_valid_guest_resource_addr(addr: u64, min_bytes: usize) -> bool {
 /// Recorre una secuencia de dwords buscando descriptores RDNA2 `T#` (8 dwords), `V#` (4 dwords)
 /// y `S#` (4 dwords), acotando el numero maximo y evitando syscalls `VirtualQuery` repetitivas.
 fn scan_descriptor_words(words: &[u32], out: &mut DecodedStageResources) {
+    scan_descriptor_words_filtered(words, out, &[], &[]);
+}
+
+/// Variante con filtro de punteros/slots SRT confirmados para evitar falsos `V#` inline en `user_data`.
+fn scan_descriptor_words_filtered(
+    words: &[u32],
+    out: &mut DecodedStageResources,
+    skip_vsharp_addrs: &[u64],
+    skip_srt_slots: &[usize],
+) {
     let mut i = 0usize;
     while i + 4 <= words.len() {
         if i + 8 <= words.len() && out.images.len() < 8 {
@@ -2022,11 +2059,18 @@ fn scan_descriptor_words(words: &[u32], out: &mut DecodedStageResources) {
         }
         let dw4 = [words[i], words[i + 1], words[i + 2], words[i + 3]];
         if out.buffers.len() < 8 {
-            if let Some(buf) = Rdna2BufferDesc::decode(dw4) {
-                if is_valid_guest_resource_addr(buf.base_addr, 16) {
-                    out.buffers.push(buf);
-                    i += 4;
-                    continue;
+            let overlaps_srt_slot = skip_srt_slots
+                .iter()
+                .any(|&s| s != usize::MAX && i < s + 2 && i + 4 > s);
+            if !overlaps_srt_slot {
+                if let Some(buf) = Rdna2BufferDesc::decode(dw4) {
+                    if !skip_vsharp_addrs.contains(&buf.base_addr)
+                        && is_valid_guest_resource_addr(buf.base_addr, 16)
+                    {
+                        out.buffers.push(buf);
+                        i += 4;
+                        continue;
+                    }
                 }
             }
         }
@@ -2146,6 +2190,8 @@ pub struct Pm4DrawEvent {
     /// culling (`PA_SU_SC_MODE_CNTL`) y bandera de clear previo por `DMA_DATA` fill sobre `cb0_base`.
     pub blend_enable: bool,
     pub cb0_blend_control: u32,
+    // Fase 21: constantes RGBA f32 de blending (`CB_BLEND_RED..ALPHA`, 0xA105..0xA108).
+    pub cb_blend_constants: [f32; 4],
     pub cb0_color_write_mask: u8,
     pub cull_mode: u8,
     /// Fase 19: `PA_SU_SC_MODE_CNTL` bit 2 (`FACE`: 1 = CW, 0 = CCW) y signo negativo de
@@ -2432,6 +2478,25 @@ impl Pm4QueueState {
             .get(&REG_CB_BLEND0_CONTROL)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Fase 21: lee las constantes RGBA f32 de blending (`CB_BLEND_RED..ALPHA`, `0xA105..0xA108`).
+    pub fn cb_blend_constants(&self) -> [f32; 4] {
+        let read_f32 = |reg: u32| -> f32 {
+            self.context_regs
+                .get(&reg)
+                .map(|&v| {
+                    let f = f32::from_bits(v);
+                    if f.is_finite() { f } else { 0.0 }
+                })
+                .unwrap_or(0.0)
+        };
+        [
+            read_f32(REG_CB_BLEND_RED),
+            read_f32(REG_CB_BLEND_GREEN),
+            read_f32(REG_CB_BLEND_BLUE),
+            read_f32(REG_CB_BLEND_ALPHA),
+        ]
     }
 
     /// Fase 15/19: indica si `CB_BLEND0_CONTROL` (`0xA1E0`, bit 30 `ENABLE`) habilita blending
@@ -2754,6 +2819,13 @@ pub struct Pm4Tracker {
     /// Fase 20: contadores de expulsiones en los ring buffers circulares de draws/dispatches (`>= PM4_SNAPSHOT_POOL_LEN`, incluye eventos ya drenados).
     pub draws_dropped: u64,
     pub dispatches_dropped: u64,
+    /// Fase 21: separacion honesta entre expulsiones historicas y eventos realmente no drenados.
+    pub undrained_draws_dropped: u64,
+    pub undrained_dispatches_dropped: u64,
+    pub undrained_gds_ops_dropped: u64,
+    pub last_drained_draw_seq: u64,
+    pub last_drained_dispatch_seq: u64,
+    pub last_drained_gds_op_seq: u64,
     /// Fase 19: pools circulares de snapshots inmutables (SRT/`V#`) capturados antes de EOP/RELEASE_MEM.
     pub draw_snaps: Option<Box<Pm4DrawSnapPool>>,
     pub dispatch_snaps: Option<Box<Pm4DispatchSnapPool>>,
@@ -3622,6 +3694,7 @@ impl Pm4Tracker {
         let primitive_type = q.primitive_type();
         let blend_enable = q.cb0_blend_enabled();
         let cb0_blend_control = q.cb0_blend_control();
+        let cb_blend_constants = q.cb_blend_constants();
         let cb0_color_write_mask = q.cb0_color_write_mask();
         let cull_mode = q.pa_cull_mode();
         let front_face_cw = q.pa_front_face_cw();
@@ -3798,8 +3871,12 @@ impl Pm4Tracker {
             self.pending_cb0_clear_addr = 0;
         }
         if self.recent_draws.len() >= PM4_SNAPSHOT_POOL_LEN {
-            self.recent_draws.remove(0);
+            let evicted = self.recent_draws.remove(0);
             self.draws_dropped = self.draws_dropped.saturating_add(1);
+            // Fase 21: solo contar como perdida real si el evento nunca fue entregado al consumidor.
+            if evicted.draw_seq > self.last_drained_draw_seq {
+                self.undrained_draws_dropped = self.undrained_draws_dropped.saturating_add(1);
+            }
         }
         let draw_srt_ptr = if ps_srt_ptr != 0 {
             ps_srt_ptr
@@ -3832,6 +3909,7 @@ impl Pm4Tracker {
             primitive_type,
             blend_enable,
             cb0_blend_control,
+            cb_blend_constants,
             cb0_color_write_mask,
             cull_mode,
             front_face_cw,
@@ -4018,8 +4096,13 @@ impl Pm4Tracker {
         }
         let op_seq = self.next_op_seq();
         if self.recent_dispatches.len() >= PM4_SNAPSHOT_POOL_LEN {
-            self.recent_dispatches.remove(0);
+            let evicted = self.recent_dispatches.remove(0);
             self.dispatches_dropped = self.dispatches_dropped.saturating_add(1);
+            // Fase 21: distinguir expulsiones historicas de dispatches realmente no drenados.
+            if evicted.dispatch_seq > self.last_drained_dispatch_seq {
+                self.undrained_dispatches_dropped =
+                    self.undrained_dispatches_dropped.saturating_add(1);
+            }
         }
         self.capture_dispatch_snapshot(
             self.dispatch_count,
@@ -4237,7 +4320,12 @@ impl Pm4Tracker {
         op.op_seq = self.next_op_seq();
         self.gds_ops_count = self.gds_ops_count.saturating_add(1);
         if self.recent_gds_ops.len() >= MAX_GDS_OPS {
-            self.recent_gds_ops.pop_front();
+            if let Some(evicted) = self.recent_gds_ops.pop_front() {
+                if evicted.op_seq > self.last_drained_gds_op_seq {
+                    self.undrained_gds_ops_dropped =
+                        self.undrained_gds_ops_dropped.saturating_add(1);
+                }
+            }
             self.gds_ops_dropped = self.gds_ops_dropped.saturating_add(1);
         }
         self.recent_gds_ops.push_back(op);

@@ -804,7 +804,7 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
     const VkDevice dev = ctx_->device();
     VmaAllocator alloc = ctx_->allocator_handle();
 
-    // 1) Pool de descriptores para los 2 frames en vuelo x 64 slots/frame:
+    // 1) Pool de descriptores para los 2 frames en vuelo x 256 slots/frame:
     //    binding 0 = V# SSBO RW (64 KiB), binding 1 = sampler2D[16] T#/S# multi-textura,
     //    binding 2 = SMEM/SRT SSBO (4 KiB), binding 3 = UAV storageImage RGBA8 (Compute),
     //    binding 4 = GDS SSBO RW (64 KiB, compartido globalmente),
@@ -2077,7 +2077,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> disp_slots{};
         std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> draw_slots{};
         const std::size_t n_disp = has_batch_dispatches
-            ? std::min(frame.pm4_dispatches_count, static_cast<std::size_t>(32u))
+            ? std::min(frame.pm4_dispatches_count, static_cast<std::size_t>(kMaxRdna2SlotsPerFrame / 2u))
             : 0u;
         const std::size_t n_draw = has_batch_draws
             ? std::min(frame.pm4_draws_count, static_cast<std::size_t>(kMaxRdna2SlotsPerFrame) - n_disp)
@@ -2192,8 +2192,17 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     if (d.uav_addrs[u] < 0x10000ULL) {
                         continue;
                     }
-                    const std::uint32_t uw = (d.uav_widths[u] >= 16u) ? std::clamp(d.uav_widths[u], 64u, 1920u) : kRdna2TexWidth;
-                    const std::uint32_t uh = (d.uav_heights[u] >= 16u) ? std::clamp(d.uav_heights[u], 64u, 1080u) : kRdna2TexHeight;
+                    // Fase 21: preservar dimensiones exactas de UAVs 2D pequeños (<16x16, p. ej. 1x1 auto-exposure)
+                    // en lugar de inflarlos al tamaño dummy 256x256.
+                    const std::uint32_t raw_uw = d.uav_widths[u];
+                    const std::uint32_t raw_uh = d.uav_heights[u];
+                    const bool small_exact = (raw_uw > 0u && raw_uh > 0u && (raw_uw < 16u || raw_uh < 16u));
+                    const std::uint32_t uw = small_exact
+                        ? std::clamp(raw_uw, 1u, 1920u)
+                        : ((raw_uw >= 16u) ? std::clamp(raw_uw, 64u, 1920u) : kRdna2TexWidth);
+                    const std::uint32_t uh = small_exact
+                        ? std::clamp(raw_uh, 1u, 1080u)
+                        : ((raw_uh >= 16u) ? std::clamp(raw_uh, 64u, 1080u) : kRdna2TexHeight);
                     auto& ext = uav_max_extents[d.uav_addrs[u]];
                     ext.first = std::max(ext.first, uw);
                     ext.second = std::max(ext.second, uh);
@@ -2820,10 +2829,12 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         continue;
                     }
                     Cb0Surface* uav = &uav_it->second;
-                    uav->gpu_written = true;
-                    ++uav->write_gen;
-                    ++pm4_uav_write_counter_;
-                    any_uav_written = true;
+                    if (dispatched_any) {
+                        uav->gpu_written = true;
+                        ++uav->write_gen;
+                        ++pm4_uav_write_counter_;
+                        any_uav_written = true;
+                    }
                     if (trace_enabled_) {
                         if (!trace_this_disp && trace_disps_dumped_ < trace_max_disps_) {
                             didx = trace_disps_dumped_++;
@@ -2870,6 +2881,16 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                 }
                                 jmeta << "]";
                             }
+                            if (u == 0 && d.vsharp_bytes != nullptr && d.vsharp_bytes_len >= 4) {
+                                const auto* vdw = reinterpret_cast<const std::uint32_t*>(d.vsharp_bytes);
+                                const std::size_t ndw = std::min<std::size_t>(d.vsharp_bytes_len / 4u, 16u);
+                                jmeta << ",\"vsh\":[";
+                                for (std::size_t k = 0; k < ndw; ++k) {
+                                    if (k > 0) jmeta << ",";
+                                    jmeta << "\"0x" << std::hex << vdw[k] << std::dec << "\"";
+                                }
+                                jmeta << "]";
+                            }
                             jmeta << ",\"slots\":[";
                             tmeta << "DISP #" << didx << " u" << u << " f=" << frame_counter_ << " seq=" << d.trace_seq
                                   << " cs=0x" << std::hex << d.cs_va << " uav=0x" << d.uav_addrs[u] << std::dec
@@ -2906,33 +2927,35 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         }
                     }
                 }
-                // Fase 19 (ABI v18): registrar escrituras en UAVs 3D.
-                for (std::uint32_t u = 0; u < kMaxUav3DImageSlots; ++u) {
-                    const std::uint64_t uva = disp_uav3d_vas[i][u];
-                    if (uva == 0) {
-                        continue;
-                    }
-                    bool dup = false;
-                    for (std::uint32_t p = 0; p < u; ++p) {
-                        if (disp_uav3d_vas[i][p] == uva) {
-                            dup = true;
-                            break;
+                // Fase 19 (ABI v18): registrar escrituras en UAVs 3D (solo si el dispatch realmente se emitio).
+                if (dispatched_any) {
+                    for (std::uint32_t u = 0; u < kMaxUav3DImageSlots; ++u) {
+                        const std::uint64_t uva = disp_uav3d_vas[i][u];
+                        if (uva == 0) {
+                            continue;
+                        }
+                        bool dup = false;
+                        for (std::uint32_t p = 0; p < u; ++p) {
+                            if (disp_uav3d_vas[i][p] == uva) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) {
+                            continue;
+                        }
+                        auto it3 = cb0_surface_cache_.find(uva);
+                        if (it3 != cb0_surface_cache_.end() && it3->second.is_3d) {
+                            it3->second.gpu_written = true;
+                            ++it3->second.write_gen;
+                            ++pm4_uav_write_counter_;
+                            any_uav_written = true;
                         }
                     }
-                    if (dup) {
-                        continue;
-                    }
-                    auto it3 = cb0_surface_cache_.find(uva);
-                    if (it3 != cb0_surface_cache_.end() && it3->second.is_3d) {
-                        it3->second.gpu_written = true;
-                        ++it3->second.write_gen;
-                        ++pm4_uav_write_counter_;
-                        any_uav_written = true;
-                    }
                 }
-                // Fase 19: barrera CS -> CS tras cada dispatch que escribe UAV o ejecuta CS invitado
+                // Fase 19: barrera CS -> CS tras cada dispatch ejecutado que escribe UAV o usa CS invitado
                 // (posibles atomicos GDS `Set 0 binding 4`) para evitar hazards RAW/WAW/WAR entre dispatches.
-                if ((any_uav_written || using_guest_cs) && i + 1u < n_disp) {
+                if (dispatched_any && (any_uav_written || using_guest_cs) && i + 1u < n_disp) {
                     VkMemoryBarrier2 cs_to_cs{};
                     cs_to_cs.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
                     cs_to_cs.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -3104,6 +3127,8 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             VkRect2D sc{{0, 0}, {draw_w, draw_h}};
             vkCmdSetViewport(cmd, 0, 1, &vp);
             vkCmdSetScissor(cmd, 0, 1, &sc);
+            // Fase 21: aplicar constantes dinamicas de blending (`CB_BLEND_RED..ALPHA`).
+            vkCmdSetBlendConstants(cmd, dc.blend_constants);
             LiftedPushConstants draw_pc{0.0f, 0.0f, 0.0f, 1.0f};
             if (dc.smem_bytes != nullptr && dc.smem_bytes_len >= 4) {
                 draw_pc = LiftedPushConstants{0.0f, 0.0f, 0.0f, 0.0f};
@@ -3180,6 +3205,9 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                       << ",\"vcnt\":" << vcnt << ",\"icnt\":" << icnt
                       << ",\"clear\":" << (need_clear ? "true" : "false")
                       << ",\"blend\":" << (dc.blend_enable ? "true" : "false")
+                      << ",\"blend_ctrl\":\"0x" << std::hex << dc.blend_control << std::dec << "\""
+                      << ",\"blend_const\":[" << dc.blend_constants[0] << "," << dc.blend_constants[1]
+                      << "," << dc.blend_constants[2] << "," << dc.blend_constants[3] << "]"
                       << ",\"cull\":" << static_cast<int>(dc.cull_mode)
                       << ",\"front_cw\":" << (dc.front_face_cw ? "true" : "false")
                       << ",\"y_flip\":" << (dc.vport_y_flip ? "true" : "false")

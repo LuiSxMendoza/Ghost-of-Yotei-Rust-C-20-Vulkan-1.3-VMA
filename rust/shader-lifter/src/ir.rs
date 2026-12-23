@@ -3958,6 +3958,7 @@ pub fn lower_decoded_to_ir_with_options(
                 vdst,
                 addr,
                 data0,
+                data1,
                 offset,
             } => {
                 // Fase 19 (ABI v13): DS_APPEND (0x3E) / DS_CONSUME (0x3D) con GDS=1 en SSBO GDS 64 KiB
@@ -3997,18 +3998,47 @@ pub fn lower_decoded_to_ir_with_options(
                     ctx.write_vgpr(*vdst, old);
                 } else if !*gds
                     && stage == ShaderStage::Compute
-                    && matches!(*raw_op, 0x00 | 0x0D | 0x36 | 0x40 | 0x4D | 0x76)
+                    && matches!(
+                        *raw_op,
+                        0x00 | 0x0D | 0x0E | 0x0F | 0x36 | 0x37 | 0x38 | 0x40 | 0x4D | 0x76
+                    )
                 {
-                    // Fase 19: emulación LDS real en `StorageClass::Workgroup` (16 KiB = 4096 dwords)
-                    // para los 6 opcodes confirmados contra LLVM `DSInstructions.td`:
-                    // 0x00 DS_ADD_U32, 0x0D DS_WRITE_B32, 0x36 DS_READ_B32,
+                    // Fase 19/21: emulación LDS real en `StorageClass::Workgroup` (16 KiB = 4096 dwords).
+                    // 0x00 DS_ADD_U32, 0x0D DS_WRITE_B32, 0x0E DS_WRITE2_B32, 0x0F DS_WRITE2ST64_B32,
+                    // 0x36 DS_READ_B32, 0x37 DS_READ2_B32, 0x38 DS_READ2ST64_B32,
                     // 0x40 DS_ADD_U64, 0x4D DS_WRITE_B64, 0x76 DS_READ_B64.
+                    // En `DS_*2_B32` (`0x0e`/`0x0f`/`0x37`/`0x38`), `offset` contiene `off0` (w0[7:0])
+                    // y `off1` (w0[15:8]), ambos en dwords; `st64` usa stride 64 dwords (256 bytes).
                     ctx.uses_lds = true;
                     let addr_val = ctx.read_vgpr(*addr, ValueType::U32);
-                    let off_lo = if *offset == 0 {
+                    let is_ds2 = matches!(*raw_op, 0x0E | 0x0F | 0x37 | 0x38);
+                    // Fase 21.1: conservar 16 bits completos en bytes para opcodes single-offset
+                    // (`DS_*_B32/B64`), y usar empaquetado off0/off1 (8+8 bits en dwords) solo en
+                    // `DS_*2_B32`.
+                    let off0_bytes = if is_ds2 {
+                        let off0_dw = (*offset & 0xFF) as u32;
+                        let stride_dw: u32 = if matches!(*raw_op, 0x0F | 0x38) { 64 } else { 1 };
+                        off0_dw.saturating_mul(stride_dw).saturating_mul(4)
+                    } else {
+                        *offset as u32
+                    };
+                    let off1_bytes = if is_ds2 {
+                        let off1_dw = ((*offset >> 8) & 0xFF) as u32;
+                        let stride_dw: u32 = if matches!(*raw_op, 0x0F | 0x38) { 64 } else { 1 };
+                        off1_dw.saturating_mul(stride_dw).saturating_mul(4)
+                    } else {
+                        0
+                    };
+                    let off_lo = if off0_bytes == 0 {
                         addr_val
                     } else {
-                        let off_c = ctx.emit(ValueType::U32, IrOp::ConstU32(*offset as u32));
+                        let off_c = ctx.emit(ValueType::U32, IrOp::ConstU32(off0_bytes));
+                        ctx.emit(ValueType::U32, IrOp::AddU32(addr_val, off_c))
+                    };
+                    let off_second = if off1_bytes == 0 {
+                        addr_val
+                    } else {
+                        let off_c = ctx.emit(ValueType::U32, IrOp::ConstU32(off1_bytes));
                         ctx.emit(ValueType::U32, IrOp::AddU32(addr_val, off_c))
                     };
                     let pred = ctx.read_exec_opt();
@@ -4035,6 +4065,27 @@ pub fn lower_decoded_to_ir_with_options(
                                 },
                             );
                         }
+                        0x0E | 0x0F => {
+                            // DS_WRITE2_B32 / DS_WRITE2ST64_B32: dos dwords en `off0` y `off1`.
+                            let val0 = ctx.read_vgpr(*data0, ValueType::U32);
+                            let val1 = ctx.read_vgpr(*data1, ValueType::U32);
+                            ctx.emit(
+                                ValueType::U32,
+                                IrOp::LdsWriteU32 {
+                                    offset_bytes: off_lo,
+                                    value: val0,
+                                    pred,
+                                },
+                            );
+                            ctx.emit(
+                                ValueType::U32,
+                                IrOp::LdsWriteU32 {
+                                    offset_bytes: off_second,
+                                    value: val1,
+                                    pred,
+                                },
+                            );
+                        }
                         0x36 => {
                             let v = ctx.emit(
                                 ValueType::U32,
@@ -4043,6 +4094,23 @@ pub fn lower_decoded_to_ir_with_options(
                                 },
                             );
                             ctx.write_vgpr(*vdst, v);
+                        }
+                        0x37 | 0x38 => {
+                            // DS_READ2_B32 / DS_READ2ST64_B32: dos dwords leídos a `vdst` y `vdst+1`.
+                            let lo = ctx.emit(
+                                ValueType::U32,
+                                IrOp::LdsReadU32 {
+                                    offset_bytes: off_lo,
+                                },
+                            );
+                            let hi = ctx.emit(
+                                ValueType::U32,
+                                IrOp::LdsReadU32 {
+                                    offset_bytes: off_second,
+                                },
+                            );
+                            ctx.write_vgpr(*vdst, lo);
+                            ctx.write_vgpr(vdst.saturating_add(1), hi);
                         }
                         0x40 => {
                             // DS_ADD_U64 sin Int64Atomics: 2x OpAtomicIAdd u32 propagando carry.

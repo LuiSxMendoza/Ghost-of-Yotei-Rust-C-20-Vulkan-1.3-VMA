@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 19);
+        assert_eq!(LIFTER_ABI_VERSION, 20);
 
         // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
         // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
@@ -1346,6 +1346,87 @@ mod tests {
         assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 224));
         assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 234));
         validate_with_spirv_val("p19_lds_barrier", &lifted.spirv_words);
+    }
+
+    #[test]
+    fn fase21_ds_write2_read2_b32_and_st64_lift_to_valid_spirv() {
+        // Codificación DS (GFX10.3): w0 = 0xD800_0000 | raw_op<<18 | gds<<17 | off1<<8 | off0.
+        // w1 = addr | data0<<8 | data1<<16 | vdst<<24.
+        let enc_ds = |raw_op: u8, off0: u8, off1: u8, addr: u8, data0: u8, data1: u8, vdst: u8| -> [u32; 2] {
+            let w0 = 0xD800_0000u32
+                | ((raw_op as u32) << 18)
+                | ((off1 as u32) << 8)
+                | (off0 as u32);
+            let w1 = (addr as u32)
+                | ((data0 as u32) << 8)
+                | ((data1 as u32) << 16)
+                | ((vdst as u32) << 24);
+            [w0, w1]
+        };
+
+        let mut bytes = Vec::new();
+        push_words_le(&mut bytes, &enc_ds(0x0E, 2, 66, 5, 11, 15, 0)); // DS_WRITE2_B32 off0=2 off1=66
+        push_words_le(&mut bytes, &enc_ds(0x0F, 2, 4, 2, 3, 3, 0));    // DS_WRITE2ST64_B32
+        push_words_le(&mut bytes, &enc_ds(0x37, 3, 4, 14, 0, 0, 5));   // DS_READ2_B32 vdst=v5
+        push_words_le(&mut bytes, &enc_ds(0x38, 2, 4, 2, 0, 0, 6));    // DS_READ2ST64_B32 vdst=v6
+        push_words_le(&mut bytes, &[0xBF81_0000]);                     // s_endpgm
+
+        let dec = rdna2_decode::decode_rdna2(&bytes);
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Ds { raw_op: 0x0E, data0: 11, data1: 15, offset: 0x4202, .. }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Ds { raw_op: 0x37, vdst: 5, offset: 0x0403, .. }
+        )));
+
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower ds2");
+        assert!(ir_mod.uses_lds, "DS_*2 debe activar uses_lds");
+        let writes = ir_mod
+            .insts
+            .iter()
+            .filter(|i| matches!(i.op, ir::IrOp::LdsWriteU32 { .. }))
+            .count();
+        let reads = ir_mod
+            .insts
+            .iter()
+            .filter(|i| matches!(i.op, ir::IrOp::LdsReadU32 { .. }))
+            .count();
+        // 2 writes por DS_WRITE2 + 2 por DS_WRITE2ST64 = 4; 2 reads por DS_READ2 + 2 por DS_READ2ST64 = 4.
+        assert_eq!(writes, 4, "DS_WRITE2_B32/ST64 deben emitir 4 escrituras LDS");
+        assert_eq!(reads, 4, "DS_READ2_B32/ST64 deben emitir 4 lecturas LDS");
+
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift ds2");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        validate_with_spirv_val("p21_ds2_lds", &lifted.spirv_words);
+    }
+
+    #[test]
+    fn fase21_ds_single_offset_16bit_is_not_truncated() {
+        // DS_WRITE_B32 con offset de 16 bits en bytes (> 0xFF): debe conservarse completo.
+        let enc_ds_lds = |raw_op: u8, off: u16, addr: u8, data0: u8, vdst: u8| -> [u32; 2] {
+            let w0 = 0xD800_0000u32 | ((raw_op as u32) << 18) | (off as u32);
+            let w1 = (addr as u32) | ((data0 as u32) << 8) | ((vdst as u32) << 24);
+            [w0, w1]
+        };
+
+        let mut bytes = Vec::new();
+        push_words_le(&mut bytes, &enc_ds_lds(0x0D, 0x0104, 0, 1, 0)); // DS_WRITE_B32 off=0x104
+        push_words_le(&mut bytes, &enc_ds_lds(0x36, 0x0104, 0, 0, 4)); // DS_READ_B32  off=0x104
+        push_words_le(&mut bytes, &[0xBF81_0000]); // s_endpgm
+
+        let dec = rdna2_decode::decode_rdna2(&bytes);
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower ds single offset");
+
+        let has_0x104 = ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::ConstU32(0x104)));
+        let has_0x04 = ir_mod.insts.iter().any(|i| matches!(i.op, ir::IrOp::ConstU32(0x04)));
+        assert!(has_0x104, "offset LDS single-offset debe conservar 16 bits completos (0x104)");
+        assert!(!has_0x04, "offset LDS single-offset no debe truncarse a 8 bits (0x04)");
+
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift ds single offset");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        validate_with_spirv_val("p21_ds_single_off16", &lifted.spirv_words);
     }
 
     #[test]

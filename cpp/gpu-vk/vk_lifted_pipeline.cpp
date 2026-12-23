@@ -656,9 +656,11 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     blend.attachmentCount = 1;
     blend.pAttachments = &blend_att;
 
-    const std::array<VkDynamicState, 2> dyn_states = {
+    // Fase 21: habilitar estado dinamico de blendConstants para soportar factores CONSTANT_COLOR/ALPHA.
+    const std::array<VkDynamicState, 3> dyn_states = {
         VK_DYNAMIC_STATE_VIEWPORT,
         VK_DYNAMIC_STATE_SCISSOR,
+        VK_DYNAMIC_STATE_BLEND_CONSTANTS,
     };
     VkPipelineDynamicStateCreateInfo dyn_ci{};
     dyn_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;

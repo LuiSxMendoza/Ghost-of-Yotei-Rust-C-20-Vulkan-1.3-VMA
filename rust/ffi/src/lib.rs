@@ -606,6 +606,8 @@ pub struct YoteiPm4DrawEvent {
     pub matched_ps_shader: bool,
     pub blend_enable: bool,
     pub cb0_blend_control: u32,
+    /// Fase 21: constantes RGBA f32 de blending (`CB_BLEND_RED..ALPHA`, 0xA105..0xA108).
+    pub cb_blend_constants: [f32; 4],
     pub cb0_color_write_mask: u8,
     pub cull_mode: u8,
     pub front_face_cw: bool,
@@ -2125,6 +2127,7 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         matched_ps_shader: ev.matched_ps_shader,
         blend_enable: ev.blend_enable,
         cb0_blend_control: ev.cb0_blend_control,
+        cb_blend_constants: ev.cb_blend_constants,
         cb0_color_write_mask: ev.cb0_color_write_mask,
         cull_mode: ev.cull_mode,
         front_face_cw: ev.front_face_cw,
@@ -2272,18 +2275,24 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_draws(
     }
     *out_count = 0;
     let runtime = &*runtime;
-    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
     let dst = std::slice::from_raw_parts_mut(out_draws, max_count as usize);
     let mut written = 0usize;
+    let mut max_seq = disp.state.agc.pm4.last_drained_draw_seq;
     for ev in &disp.state.agc.pm4.recent_draws {
         if ev.draw_seq > after_seq {
             if written >= dst.len() {
                 break;
             }
             dst[written] = map_pm4_draw_event(ev);
+            if ev.draw_seq > max_seq {
+                max_seq = ev.draw_seq;
+            }
             written += 1;
         }
     }
+    // Fase 21: registrar hasta que draw_seq fue drenado para distinguir expulsiones reales.
+    disp.state.agc.pm4.last_drained_draw_seq = max_seq;
     *out_count = written as u32;
     YoteiStatus::Ok
 }
@@ -2328,18 +2337,24 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_dispatches(
     }
     *out_count = 0;
     let runtime = &*runtime;
-    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
     let dst = std::slice::from_raw_parts_mut(out_dispatches, max_count as usize);
     let mut written = 0usize;
+    let mut max_seq = disp.state.agc.pm4.last_drained_dispatch_seq;
     for ev in &disp.state.agc.pm4.recent_dispatches {
         if ev.dispatch_seq > after_seq {
             if written >= dst.len() {
                 break;
             }
             dst[written] = map_pm4_dispatch_event(ev);
+            if ev.dispatch_seq > max_seq {
+                max_seq = ev.dispatch_seq;
+            }
             written += 1;
         }
     }
+    // Fase 21: registrar hasta que dispatch_seq fue entregado para medir perdidas reales.
+    disp.state.agc.pm4.last_drained_dispatch_seq = max_seq;
     *out_count = written as u32;
     YoteiStatus::Ok
 }
@@ -2374,16 +2389,20 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_dispatches_with_snapshots(
         *out_snap_misses = 0;
     }
     let runtime = &*runtime;
-    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
     let dst = std::slice::from_raw_parts_mut(out_dispatches, max_count as usize);
     let mut written = 0usize;
     let mut misses = 0u64;
+    let mut max_seq = disp.state.agc.pm4.last_drained_dispatch_seq;
     for ev in &disp.state.agc.pm4.recent_dispatches {
         if ev.dispatch_seq > after_seq {
             if written >= dst.len() {
                 break;
             }
             dst[written] = map_pm4_dispatch_event(ev);
+            if ev.dispatch_seq > max_seq {
+                max_seq = ev.dispatch_seq;
+            }
             let srt_slice: &mut [u8] = if !dst_srt_flat.is_null() && srt_stride > 0 {
                 std::slice::from_raw_parts_mut(dst_srt_flat.add(written * srt_stride), srt_stride)
             } else {
@@ -2427,6 +2446,8 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_dispatches_with_snapshots(
             written += 1;
         }
     }
+    // Fase 21: avanzar el cursor de drenaje bajo el mismo lock del snapshot atomico.
+    disp.state.agc.pm4.last_drained_dispatch_seq = max_seq;
     *out_count = written as u32;
     if !out_snap_misses.is_null() {
         *out_snap_misses = misses;
@@ -2463,6 +2484,35 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drop_counts(
     YoteiStatus::Ok
 }
 
+/// Fase 21: devuelve el acumulado de eventos expulsados antes de haber sido drenados por el consumidor.
+///
+/// # Safety
+/// `runtime` debe ser valido; los punteros de salida pueden ser nulos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_undrained_drop_counts(
+    runtime: *mut YoteiRuntime,
+    out_draws_dropped: *mut u64,
+    out_dispatches_dropped: *mut u64,
+    out_gds_dropped: *mut u64,
+) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let pm4 = &disp.state.agc.pm4;
+    if !out_draws_dropped.is_null() {
+        *out_draws_dropped = pm4.undrained_draws_dropped;
+    }
+    if !out_dispatches_dropped.is_null() {
+        *out_dispatches_dropped = pm4.undrained_dispatches_dropped;
+    }
+    if !out_gds_dropped.is_null() {
+        *out_gds_dropped = pm4.undrained_gds_ops_dropped;
+    }
+    YoteiStatus::Ok
+}
+
 /// Fase 19: drena en orden cronologico las ops GDS (`DMA_DATA` fill/copy) con `op_seq > after_seq`
 /// copiando solo metadatos pequenos bajo el lock de `HleDispatcher`.
 ///
@@ -2481,9 +2531,10 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_gds_ops(
     }
     *out_count = 0;
     let runtime = &*runtime;
-    let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
     let dst = std::slice::from_raw_parts_mut(out_ops, max_count as usize);
     let mut written = 0usize;
+    let mut max_seq = disp.state.agc.pm4.last_drained_gds_op_seq;
     for op in &disp.state.agc.pm4.recent_gds_ops {
         if op.op_seq > after_seq {
             if written >= dst.len() {
@@ -2500,9 +2551,14 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_gds_ops(
                 inline_len: op.inline_len,
                 inline_data: op.inline_data,
             };
+            if op.op_seq > max_seq {
+                max_seq = op.op_seq;
+            }
             written += 1;
         }
     }
+    // Fase 21: registrar hasta que op_seq GDS fue drenado para separar expulsiones reales.
+    disp.state.agc.pm4.last_drained_gds_op_seq = max_seq;
     *out_count = written as u32;
     YoteiStatus::Ok
 }

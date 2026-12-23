@@ -70,6 +70,9 @@
 | [BLK-060](#blk-060) | 2026-12-21 | Concurrencia / APR (`vfs.rs`, `sync.rs`, `kernel.rs`, `ffi`) | Retención prolongada de `Mutex<HleDispatcher>` durante `hle_apr_submit_common`; split-lock vía `PendingBlockingOp::AprExecute` y `apr_bytes_read` atómico | (Fase 20) |
 | [BLK-061](#blk-061) | 2026-12-21 | PM4/FFI/`cpp` (`dispatch_snaps`/`draw_snaps` y ring buffers) | Lock-gap entre drain de eventos y copia de snapshots eliminado (`snap_miss=(disp=0,draw=0)`), `PM4_SNAPSHOT_POOL_LEN=1024`, `MAX_GDS_OPS=2048` y diagnóstico de `ind_miss`/`pm4_drops`/`GDS` | (Fase 20) |
 | [BLK-062](#blk-062) | 2026-12-21 | Audio (`LibAtrac9` `h=2`) + Higiene warnings | Decisión final para ~`769` superframes `h=2` (`ch_cfg=7 -> 1`: silencio limpio + resync + conteo honesto en `superframes_failed_`) y limpieza de warnings MSVC/Rust | (Fase 20) |
+| [BLK-063](#blk-063) | 2026-12-22 | `shader-lifter` (`ABI v20`, LDS `DS_WRITE2`/`DS_READ2`) | Emulación LDS de `DS_WRITE2_B32`/`DS_WRITE2ST64_B32`/`DS_READ2_B32`/`DS_READ2ST64_B32` (`0x0e`/`0x0f`/`0x37`/`0x38`) con `data1` en `DecodedKind::Ds` | (Fase 21) |
+| [BLK-064](#blk-064) | 2026-12-22 | PM4/FFI/`cpp` (telemetría de drops) | Separación de `undrained_*_dropped` reales frente a expulsiones históricas del ring buffer y reducción de `uav_writes`/`chain_hits` espurios | (Fase 21) |
+| [BLK-065](#blk-065) | 2026-12-22 | PM4/Vulkan (`CB0`/UAV/`ind_miss`) | `CB_COLOR0` se mantiene en `unique_rgb=3` por productores aguas arriba en cero, `ind_miss`, slot sin productor (`0x5004850000`) y conflicto estructural `CB0`↔UAV | (Fase 21) |
 
 ---
 
@@ -818,3 +821,39 @@
 - **Solución:** formalizado en `cpp/audio/atrac9_host_decoder.cpp` emitir silencio limpio + resincronizar al siguiente superframe e incrementar de forma honesta `superframes_failed_` (sin falsear OK). Migrado `getenv` a `_dupenv_s` en `cpp/gpu-vk/vk_swapchain.cpp` y limpiados warnings en `cpp/main.cpp`, `rust/hle/src/agc.rs` y `rust/hle/src/pm4.rs`.
 - **Archivos afectados:** `cpp/audio/atrac9_host_decoder.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`, `rust/hle/src/{agc,pm4}.rs`.
 - **Verificación:** builds Debug y Release con `0` warnings (`BUILD_DBG_EXIT=0`, `BUILD_REL_EXIT=0`), `AudioOut2 nonzero=3.090`, `peak=0.533`, `at9_sf_ok=3.989`, `at9_sf_fail=769`, `WASAPI drops=0`.
+
+### [BLK-063] Emulación LDS de `DS_WRITE2`/`DS_READ2` (`0x0e`/`0x0f`/`0x37`/`0x38`) y `LIFTER_ABI_VERSION=20`
+
+- **ID:** `BLK-063`
+- **Fecha:** 2026-12-22
+- **Categoría:** `shader-lifter` (`ABI v20`, LDS)
+- **Commit:** (Fase 21, sin commitear)
+- **Síntoma:** compute shaders reales con operaciones LDS de escritura/lectura doble (`DS_WRITE2_B32` `0x0e`, `DS_WRITE2ST64_B32` `0x0f`, `DS_READ2_B32` `0x37`, `DS_READ2ST64_B32` `0x38`) no tenían emulación LDS (caían a cero o ignoraban el segundo dato), afectando a `cs_8000399500`, `cs_8000403100` y otros.
+- **Causa raíz:** `DecodedKind::Ds` no transportaba `data1` y la emulación LDS de `ir.rs` no cubría los opcodes dobles ni el stride `st64` (64 dwords / 256 B).
+- **Solución:** añadido `data1: Vgpr` a `DecodedKind::Ds` en `rust/shader-lifter/src/rdna2_decode.rs`, emulación LDS en `rust/shader-lifter/src/ir.rs` para `0x0E/0x0F/0x37/0x38` (offsets `offset0`/`offset1` en dwords ×4 B), bump `LIFTER_ABI_VERSION=20` (`ds-read2-lds`, `abi=0x9bb5eb20980ef911`) en `cache_key.rs`, y test `fase21_ds_write2_read2_b32_and_st64_lift_to_valid_spirv` en `lib.rs`.
+- **Archivos afectados:** `rust/shader-lifter/src/{rdna2_decode,ir,cache_key,lib}.rs`.
+- **Verificación:** `cargo test --workspace` `100/100` (incluye `fase21_ds_single_offset_16bit_is_not_truncated`, validado con `spirv-val.exe --target-env vulkan1.3`) y corridas Debug/Release de Fase 21 (`EXIT=0`).
+
+### [BLK-064] Telemetría real de drops PM4 (`undrained_*_dropped`) separada de expulsiones históricas
+
+- **ID:** `BLK-064`
+- **Fecha:** 2026-12-22
+- **Categoría:** PM4/FFI/`cpp` (telemetría de drops y blend)
+- **Commit:** (Fase 21, sin commitear)
+- **Síntoma:** `pm4_drops` contaba toda expulsión histórica del ring buffer (`total - 1024`), ocultando si un evento reciente se había perdido sin drenar; además faltaba estado de blend (`REG_CB_BLEND_RED..ALPHA`) y el escaneo inline de `USER_DATA_*` podía interpretar falsos `V#` al mezclar punteros SRT con palabras contiguas.
+- **Causa raíz:** los contadores `draws_dropped`/`dispatches_dropped`/`gds_ops_dropped` no distinguían entradas ya drenadas de las pendientes (`last_drained_*_seq`), y el escaneo de descriptores no filtraba explícitamente ese patrón SRT-vs-`V#`.
+- **Solución:** añadidos `REG_CB_BLEND_RED..ALPHA`, `cb_blend_constants`, contadores `undrained_*_dropped` y `last_drained_*_seq` en `rust/hle/src/pm4.rs`; propagación y API `yotei_runtime_pm4_undrained_drop_counts` en `rust/ffi/src/lib.rs`; `VK_DYNAMIC_STATE_BLEND_CONSTANTS` y `vkCmdSetBlendConstants` en `cpp/gpu-vk/{vk_lifted_pipeline.cpp,vk_swapchain.{hpp,cpp}}`; log `undrained_drops` en `cpp/main.cpp`; fix SRT-vs-`V#` con `scan_descriptor_words_filtered`; gating `write_gen`/`uav3d`/`cs_to_cs` por `dispatched_any`.
+- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/{vk_lifted_pipeline.cpp,vk_swapchain.hpp,vk_swapchain.cpp}`, `cpp/main.cpp`.
+- **Verificación:** Release 25 s sin traza (`p21_notrace3_25s.log`, caché fría): `undrained_drops=(draw=0,disp=56,gds=0)` vs `pm4_drops=(draw=1233,disp=9830,gds=0)`; Release 120 s (`p21_fix_release120.log`, caché caliente): `undrained_drops=(draw=0,disp=0,gds=0)` con `snap_miss=(disp=0,draw=0)`.
+
+### [BLK-065] Cierre Fase 21 con bloqueo documentado: cadena `CB_COLOR0` en `unique_rgb=3`
+
+- **ID:** `BLK-065`
+- **Fecha:** 2026-12-22
+- **Categoría:** PM4/Vulkan (`CB0`/UAV/`ind_miss`)
+- **Commit:** (Fase 21, sin commitear)
+- **Síntoma:** tras `BLK-063` (LDS `DS_WRITE2`/`DS_READ2`) y `BLK-064` (telemetría `undrained_*_dropped`), `phase21_cb0_capture.png` permanece en `unique_rgb=3`, `dom_rgb=(1,1,1)`, `max_rgba=(2,2,2,255)`. `cs_8000399500` (`seq=23/24`, `uav=0x5062b40000`) sigue leyendo 5 slots `STALE_UNBOUND` (`0x5052bd0000`, `0x5054bb0000`, `0x5056b90000`, `0x5002870000`, `0x5004850000`).
+- **Causa raíz:** (1) los productores tempranos de la cadena siguen en cero aun cuando existen (`0x5052bd0000` por `ps_8000417e00`); (2) rutas compute críticas llegan por `ind_miss` (`groups_x=0`) en direcciones indirectas (`0x20028ac6*`, `0x200292af*`, `0x200962af*`); (3) `0x5004850000` no presenta productor PM4 en las trazas de Fase 21; y (4) existe incompatibilidad estructural entre `ensure_cb0_surface` (retira superficies UAV al promover a RT) y `ensure_uav_surface` (devuelve `nullptr` cuando esa VA ya es CB0), por lo que un intercalado agresivo por `op_seq` en esta fase no era cambio mínimo seguro.
+- **Solución:** cierre de Fase 21 por diagnóstico consolidado (sin aplicar intercalado `draw/dispatch` por `op_seq` en esta fase), manteniendo `BLK-063`/`BLK-064` y dejando frontera explícita para la fase siguiente: instrumentar productores de `CB_COLOR1..7`/`DB_Z`, corregir gating de traza para correlación draw+dispatch del mismo frame y rediseñar `CB0`↔UAV antes de intentar reordenamiento temporal.
+- **Archivos afectados:** `docs/phase21_cb0_zero_chain_and_pm4_telemetry_report.md`, `BLOQUEOS_SUPERADOS.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md`.
+- **Verificación:** 4 puertas Debug reales (Puertas 1..4, secuenciales; Gate4 con `Validation: ON`, `validation_msgs=0`) y Release 120 s (`BOOT WINDOW OK`, `snap_miss=(disp=0,draw=0)`, `undrained_drops=(draw=0,disp=0,gds=0)`), con persistencia del bloqueo visual (`unique_rgb=3`), sin regresión en `fallbacks`/`writes_rejected` y alerta abierta de audio (`WASAPI drops>0`) para Fase 22.

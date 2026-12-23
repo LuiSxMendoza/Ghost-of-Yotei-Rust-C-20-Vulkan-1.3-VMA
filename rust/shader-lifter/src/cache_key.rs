@@ -7,11 +7,11 @@
 
 use crate::ir::{LiftOptions, ShaderStage};
 
-/// Versión numérica explícita de la ABI del shader lifter (Fase 20: precarga PushConstF32 en prólogo cfg_mode).
-pub const LIFTER_ABI_VERSION: u32 = 19;
+/// Versión numérica explícita de la ABI del shader lifter (Fase 21: DS_WRITE2_B32/DS_READ2_B32 en LDS).
+pub const LIFTER_ABI_VERSION: u32 = 20;
 
 const ABI_SIGNATURE: &[u8] =
-    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=19:pushc=16B:smem-ssbo=4KB:vsharp-rw=64KB:multitex=16:img-fetch:resinfo:nsa:srt-offsets:multi-uav=8:uav-img=b3:tex3d=4:uav3d=4:localsize-dyn:vs-out4:ps-rt0:mubuf-idx:logical-glsl450:gather4lz:exp-compr-f16x2:vop3-gfx10-fix:exec-pred:sop2-gfx10-fix:gds-b4:mbcnt:vs-smem-hi:vs-srsrc:smem-soffset:cfg-switch:cfg-pc-preload:cs-smem-base0:smem-oob-zero:ds-read-lds-zero:ps-ind-vsharp=8:vop3-cndmask-mod:vop3-clamp";
+    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=20:pushc=16B:smem-ssbo=4KB:vsharp-rw=64KB:multitex=16:img-fetch:resinfo:nsa:srt-offsets:multi-uav=8:uav-img=b3:tex3d=4:uav3d=4:localsize-dyn:vs-out4:ps-rt0:mubuf-idx:logical-glsl450:gather4lz:exp-compr-f16x2:vop3-gfx10-fix:exec-pred:sop2-gfx10-fix:gds-b4:mbcnt:vs-smem-hi:vs-srsrc:smem-soffset:cfg-switch:cfg-pc-preload:cs-smem-base0:smem-oob-zero:ds-read2-lds:ps-ind-vsharp=8:vop3-cndmask-mod:vop3-clamp";
 
 /// Hash determinista FNV-1a de 64 bits de la ABI actual del lifter.
 pub const LIFTER_ABI_HASH: u64 = fnv1a_64_const(ABI_SIGNATURE);

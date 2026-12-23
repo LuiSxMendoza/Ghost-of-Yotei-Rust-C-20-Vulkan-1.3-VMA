@@ -566,8 +566,8 @@ int main(int argc, char** argv) {
             enum : std::uint32_t {
                 kTSharpW = 256,
                 kTSharpH = 256,
-                kMaxBatchDispatches = 32,
-                kMaxBatchDraws = 32,
+                kMaxBatchDispatches = 128,
+                kMaxBatchDraws = 128,
                 kMaxBatchTex = 16,
                 kMaxBatchTex3D = 8,
                 kMaxVSharpPayload = 8192,
@@ -583,6 +583,12 @@ int main(int argc, char** argv) {
             // Fase 20: buffers planos contiguos para drenar eventos+snapshots de dispatch bajo un unico lock.
             std::vector<std::uint8_t> batch_disp_vsharp_flat;
             std::vector<std::uint8_t> batch_disp_smem_flat;
+            // Fase 21: vectores en heap para drenar lotes de 128 eventos sin presionar el stack.
+            std::vector<YoteiPm4DispatchEvent> drained_disps_buf;
+            std::vector<std::size_t> disp_srt_lens_buf;
+            std::vector<std::size_t> disp_vsharp_lens_buf;
+            std::vector<std::uint8_t> disp_snap_ok_buf;
+            std::vector<YoteiPm4DrawEvent> drained_draws_buf;
             std::uint64_t disp_snap_misses = 0;
             std::uint64_t draw_snap_misses = 0;
             std::array<std::vector<std::uint8_t>, kMaxBatchDraws> batch_draw_vsharp;
@@ -653,6 +659,11 @@ int main(int argc, char** argv) {
             static_cast<std::size_t>(LiveBridgeState::kMaxBatchDispatches) * LiveBridgeState::kMaxVSharpPayload, 0u);
         live.batch_disp_smem_flat.resize(
             static_cast<std::size_t>(LiveBridgeState::kMaxBatchDispatches) * LiveBridgeState::kMaxSmemBytes, 0u);
+        live.drained_disps_buf.resize(LiveBridgeState::kMaxBatchDispatches);
+        live.disp_srt_lens_buf.resize(LiveBridgeState::kMaxBatchDispatches, 0u);
+        live.disp_vsharp_lens_buf.resize(LiveBridgeState::kMaxBatchDispatches, 0u);
+        live.disp_snap_ok_buf.resize(LiveBridgeState::kMaxBatchDispatches, std::uint8_t{0});
+        live.drained_draws_buf.resize(LiveBridgeState::kMaxBatchDraws);
         for (auto& b : live.batch_draw_vsharp) b.resize(LiveBridgeState::kMaxVSharpPayload, 0u);
         for (auto& b : live.batch_draw_smem) b.resize(LiveBridgeState::kMaxSmemBytes, 0u);
         for (auto& b : live.batch_draw_vs_smem) b.resize(LiveBridgeState::kMaxSmemBytes / 2u, 0u);
@@ -1046,10 +1057,13 @@ int main(int argc, char** argv) {
             };
 
             if (have_pm4 && pm4.dispatch_count > st->last_pm4_dispatch_seq) {
-                std::array<YoteiPm4DispatchEvent, LiveBridgeState::kMaxBatchDispatches> drained_disps{};
-                std::array<std::size_t, LiveBridgeState::kMaxBatchDispatches> disp_srt_lens{};
-                std::array<std::size_t, LiveBridgeState::kMaxBatchDispatches> disp_vsharp_lens{};
-                std::array<std::uint8_t, LiveBridgeState::kMaxBatchDispatches> disp_snap_ok{};
+                auto& drained_disps = st->drained_disps_buf;
+                auto& disp_srt_lens = st->disp_srt_lens_buf;
+                auto& disp_vsharp_lens = st->disp_vsharp_lens_buf;
+                auto& disp_snap_ok = st->disp_snap_ok_buf;
+                std::fill(disp_srt_lens.begin(), disp_srt_lens.end(), 0u);
+                std::fill(disp_vsharp_lens.begin(), disp_vsharp_lens.end(), 0u);
+                std::fill(disp_snap_ok.begin(), disp_snap_ok.end(), std::uint8_t{0});
                 std::uint64_t batch_misses = 0;
                 std::uint32_t d_count = 0;
                 if (yotei_runtime_pm4_drain_dispatches_with_snapshots(
@@ -1179,10 +1193,28 @@ int main(int argc, char** argv) {
                             }
                             cmd_item.tex3d_slot_count = active_t3;
                         }
-                        // Fase 16/19 (ABI v10): resolver hasta 8 superficies UAV 2D (>= 16x16) en
-                        // Set 0 binding 3 (`image2D[8]`) directamente desde `ev.cs_srt_ptr` +
-                        // `cs_uav_srt_dwords[u]`, usando `ev.primary_tsharp_addr` solo como fallback
-                        // para el slot 0 si no existe SRT valida.
+                        // Fase 16/19/21 (ABI v10): resolver hasta 8 superficies UAV 2D en Set 0 binding 3 (`image2D[8]`)
+                        // directamente desde `ev.cs_srt_ptr` + `cs_uav_srt_dwords[u]`. Para UAVs pequeños (<16x16, p. ej. 1x1
+                        // auto-exposure), solo enlazarlos si la RAM del invitado en esa direccion sigue en cero.
+                        auto is_small_uav_ram_zero = [](std::uint64_t addr, std::uint32_t w, std::uint32_t h) -> bool {
+                            const std::uint64_t approx_bytes =
+                                std::min<std::uint64_t>(4096u, static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) * 4u);
+                            if (approx_bytes == 0u) {
+                                return true;
+                            }
+                            std::array<std::uint8_t, 4096> probe{};
+                            std::size_t copied = 0;
+                            if (yotei_runtime_copy_guest_buffer_bytes(addr, approx_bytes, probe.data(), probe.size(), &copied) != YoteiStatus::Ok ||
+                                copied == 0) {
+                                return true;
+                            }
+                            for (std::size_t bi = 0; bi < copied; ++bi) {
+                                if (probe[bi] != 0u) {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        };
                         if (cs_writes_uav) {
                             const std::uint32_t uav_cap = std::min<std::uint32_t>(
                                 std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(cs_uav_slots)),
@@ -1201,10 +1233,13 @@ int main(int argc, char** argv) {
                                     if (yotei_runtime_peek_srt_bytes_tsharp_ext(
                                             disp_srt_bytes, slen, cs_uav_srt_dwords[u],
                                             &exact_addr, &exact_w, &exact_h, &exact_d, &exact_type) == YoteiStatus::Ok &&
-                                        exact_addr >= 0x10000ULL && exact_w >= 16u && exact_h >= 16u) {
-                                        uaddr = exact_addr;
-                                        uw = exact_w;
-                                        uh = exact_h;
+                                        exact_addr >= 0x10000ULL && exact_w >= 1u && exact_h >= 1u) {
+                                        const bool is_small = (exact_w < 16u || exact_h < 16u);
+                                        if (!is_small || is_small_uav_ram_zero(exact_addr, exact_w, exact_h)) {
+                                            uaddr = exact_addr;
+                                            uw = exact_w;
+                                            uh = exact_h;
+                                        }
                                     }
                                 }
                                 if (uaddr >= 0x10000ULL) {
@@ -1215,20 +1250,23 @@ int main(int argc, char** argv) {
                                 }
                             }
                             if (cmd_item.uav_addrs[0] == 0 && ev.primary_tsharp_addr >= 0x10000ULL &&
-                                ev.primary_tsharp_width >= 16u && ev.primary_tsharp_height >= 16u) {
-                                bool already_bound = false;
-                                for (std::uint32_t u = 1; u < active_uav_count; ++u) {
-                                    if (cmd_item.uav_addrs[u] == ev.primary_tsharp_addr) {
-                                        already_bound = true;
-                                        break;
+                                ev.primary_tsharp_width >= 1u && ev.primary_tsharp_height >= 1u) {
+                                const bool prim_small = (ev.primary_tsharp_width < 16u || ev.primary_tsharp_height < 16u);
+                                if (!prim_small || is_small_uav_ram_zero(ev.primary_tsharp_addr, ev.primary_tsharp_width, ev.primary_tsharp_height)) {
+                                    bool already_bound = false;
+                                    for (std::uint32_t u = 1; u < active_uav_count; ++u) {
+                                        if (cmd_item.uav_addrs[u] == ev.primary_tsharp_addr) {
+                                            already_bound = true;
+                                            break;
+                                        }
                                     }
-                                }
-                                if (!already_bound) {
-                                    cmd_item.uav_addrs[0] = ev.primary_tsharp_addr;
-                                    cmd_item.uav_widths[0] = ev.primary_tsharp_width;
-                                    cmd_item.uav_heights[0] = ev.primary_tsharp_height;
-                                    if (active_uav_count == 0u) {
-                                        active_uav_count = 1u;
+                                    if (!already_bound) {
+                                        cmd_item.uav_addrs[0] = ev.primary_tsharp_addr;
+                                        cmd_item.uav_widths[0] = ev.primary_tsharp_width;
+                                        cmd_item.uav_heights[0] = ev.primary_tsharp_height;
+                                        if (active_uav_count == 0u) {
+                                            active_uav_count = 1u;
+                                        }
                                     }
                                 }
                             }
@@ -1330,7 +1368,7 @@ int main(int argc, char** argv) {
             }
 
             if (have_pm4 && pm4.draw_count > st->last_pm4_draw_seq) {
-                std::array<YoteiPm4DrawEvent, LiveBridgeState::kMaxBatchDraws> drained_draws{};
+                auto& drained_draws = st->drained_draws_buf;
                 std::uint32_t dr_count = 0;
                 if (yotei_runtime_pm4_drain_draws(
                         rt,
@@ -1350,6 +1388,8 @@ int main(int argc, char** argv) {
                         cmd_item.ps_va = ev.ps_pgm;
                         cmd_item.srt_va = (ev.ps_srt_ptr != 0) ? ev.ps_srt_ptr : ev.vs_srt_ptr;
                         cmd_item.blend_enable = ev.blend_enable;
+                        cmd_item.blend_control = ev.cb0_blend_control;
+                        std::memcpy(cmd_item.blend_constants, ev.cb_blend_constants, sizeof(cmd_item.blend_constants));
                         cmd_item.cull_mode = ev.cull_mode;
                         cmd_item.front_face_cw = ev.front_face_cw;
                         cmd_item.vport_y_flip = ev.vport_y_flip;
@@ -1717,7 +1757,10 @@ int main(int argc, char** argv) {
         const bool have_pad_rep = (yotei_runtime_pad_report(runtime, &pad_rep) == YoteiStatus::Ok);
         const bool have_cache_rep = (yotei_guest_range_cache_report(&cache_rep) == YoteiStatus::Ok);
         std::uint64_t pm4_draws_dropped = 0, pm4_disps_dropped = 0, pm4_gds_dropped = 0;
+        std::uint64_t pm4_undrained_draws = 0, pm4_undrained_disps = 0, pm4_undrained_gds = 0;
         yotei_runtime_pm4_drop_counts(runtime, &pm4_draws_dropped, &pm4_disps_dropped, &pm4_gds_dropped);
+        yotei_runtime_pm4_undrained_drop_counts(
+            runtime, &pm4_undrained_draws, &pm4_undrained_disps, &pm4_undrained_gds);
         std::cout << "[BootWindow] Vulkan frames presented: " << swapchain.frames_presented()
                   << " (guest_blits=" << swapchain.guest_blits_presented()
                   << ", cb0_blits=" << swapchain.cb0_blits_presented()
@@ -1731,6 +1774,9 @@ int main(int argc, char** argv) {
                   << ", pm4_drops=(draw=" << pm4_draws_dropped
                   << ",disp=" << pm4_disps_dropped
                   << ",gds=" << pm4_gds_dropped << ")"
+                  << ", undrained_drops=(draw=" << pm4_undrained_draws
+                  << ",disp=" << pm4_undrained_disps
+                  << ",gds=" << pm4_undrained_gds << ")"
                   << ", snap_miss=(disp=" << live.disp_snap_misses
                   << ",draw=" << live.draw_snap_misses << ")"
                   << ", gds_vk=(fill=" << swapchain.pm4_gds_fills_vk()
@@ -1747,7 +1793,7 @@ int main(int argc, char** argv) {
                   << ", tsharp_cache_hits=" << swapchain.pm4_tsharp_cache_hits() << ")"
                   << " | validation_msgs=" << vk.validation_message_count() << "\n";
         if (!boot_window_smoke_mode && swapchain.cb0_surfaces_cached() > 0) {
-            const std::filesystem::path cap_path = cache_dir / "phase20_cb0_capture.png";
+            const std::filesystem::path cap_path = cache_dir / "phase21_cb0_capture.png";
             std::uint64_t nz_px = 0;
             std::uint64_t tot_px = 0;
             yotei::gpu::Cb0CaptureMetrics cm{};
