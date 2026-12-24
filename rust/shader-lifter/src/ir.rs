@@ -400,6 +400,8 @@ pub struct IrStats {
     /// Fase 19 (ABI v16): slots `s_buffer_load*` indirectos en Fragment (`srt_dw`, `byte_offset`).
     pub ind_smem_srt_dwords: [i32; MAX_INDIRECT_SMEM_SLOTS],
     pub ind_smem_byte_offsets: [i32; MAX_INDIRECT_SMEM_SLOTS],
+    /// Fase 22 (ABI v21): mascara de salidas de color MRT (`bit k` = `Location k` presente en PS).
+    pub color_export_mask: u8,
 }
 
 /// Módulo IR completo listo para ser emitido a SPIR-V 1.6.
@@ -4301,6 +4303,28 @@ pub fn lower_decoded_to_ir_with_options(
         ind_smem_byte_offsets[idx] = byte_off;
     }
 
+    let mut color_export_mask = 0u8;
+    if stage == ShaderStage::Fragment {
+        for exp in &ctx.exports {
+            if let ExportTargetIr::Color(idx) = exp.target {
+                if idx < 8 {
+                    color_export_mask |= 1u8 << idx;
+                }
+            }
+        }
+        for inst in &ctx.insts {
+            if let IrOp::StoreOutput {
+                target: ExportTargetIr::Color(idx),
+                ..
+            } = inst.op
+            {
+                if idx < 8 {
+                    color_export_mask |= 1u8 << idx;
+                }
+            }
+        }
+    }
+
     let stats = IrStats {
         total_instructions: decoded.stats.total_instructions,
         decoded_instructions: decoded
@@ -4325,6 +4349,7 @@ pub fn lower_decoded_to_ir_with_options(
         vs_smem_sbase: ctx.vs_smem_sbase,
         ind_smem_srt_dwords,
         ind_smem_byte_offsets,
+        color_export_mask,
     };
 
     Ok(IrModule {

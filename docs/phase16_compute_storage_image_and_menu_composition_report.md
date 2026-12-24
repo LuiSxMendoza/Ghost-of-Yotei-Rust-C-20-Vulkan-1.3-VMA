@@ -1,8 +1,8 @@
 # Fase 16 — Escritura GPU en Compute (`storageImage` / SSBO RW), GPU Surface Cache Unificado y Composición Real en `CB0`
 
-**Fecha:** 2026-12-20  
-**Base:** `pre-v0.16` (commit `46f6d03`)  
-**Estado:** Completada y validada (75/75 tests Rust, 4 puertas Debug + Release 120 s con `validation_msgs=0`, `WASAPI drops=0`, salida no uniforme confirmada en `phase16_cb0_capture.png`).
+Fecha: 2026-12-20  
+Base: `pre-v0.16` (commit `46f6d03`)  
+Estado: Completada y validada (75/75 tests Rust, 4 puertas Debug + Release 120 s con `validation_msgs=0`, `WASAPI drops=0`, salida no uniforme confirmada en `phase16_cb0_capture.png`).
 
 ---
 
@@ -10,10 +10,10 @@
 
 La Fase 16 cierra el ciclo de escritura GPU en Compute Shaders RDNA2 y su encadenamiento hacia el pipeline gráfico sobre `CB0=0x5056b90000`, logrando por primera vez composición real no uniforme en el render target principal post-splash sin regresar el pipeline de audio ATRAC9/WASAPI ni la validación Vulkan 1.3:
 
-- **Escritura UAV en `rust/shader-lifter/` (`LIFTER_ABI_VERSION=5`):** soporte de `MimgOp::Store` (`IrOp::StoreImage2D` vía `Set 0` binding 3 `storageImage` `RGBA8` + `OpImageWrite`) y `MubufOp::Store*` (`IrOp::StoreSsboU32` vía `Set 0` binding 0 SSBO RW) restringidos a `ShaderStage::Compute`, ampliación de `sgpr` a 108 (`VCC_LO`/`VCC_HI`), corrección de mapeo VOP2 `32`/`33` (`FmamkF32`/`FmaakF32`) y propagación de `uses_storage_image` en `IrStats` / `YoteiLiftStats`.
-- **GPU Surface Cache unificado (`VkSwapchain` + `VkLiftedPipeline`):** `Set 0` ampliado a 4 bindings (`V#` SSBO RW 64 KiB, `T#`/`S#` sampler, `SMEM`/SRT SSBO 4 KiB y `storageImage` `RGBA8`), gestión unificada de superficies `CB0` y UAV (`cb0_surface_cache_` hasta 64 entradas, `ensure_uav_surface()` con `VK_IMAGE_USAGE_STORAGE_BIT`), barreras `vkCmdPipelineBarrier2` CS->FS y `colorWriteMask = 0` para Pixel Shaders sin exportación de color (`export_count == 0`, p. ej. `PS=0x8000413e00`).
-- **Protección de composición en `CB0=0x5056b90000`:** preservación del render target principal en `ensure_cb0_surface()` frente a pases auxiliares de menor resolución, filtrado en `record_dispatch` (`pm4.rs`) y `cpp/main.cpp` para impedir que Compute Shaders de solo lectura secuestren texturas pobladas en RAM (como `0x9000020000`) como UAV vacíos, y priorización en `pick_best_tsharp` por `(in_gpu_written_surfaces, in_ram_nonzero, area)`.
-- **Captura objetiva post-splash (`phase16_cb0_capture.png`):** `nonzero_pixels=2.073.528/2.073.600`, `non_dominant=2.053.935 (99.0516%)`, `unique_rgb=295`, `min_rgba=(0,0,0,255)`, `max_rgba=(255,255,255,255)`, `bbox=[0,0..1919,1079]`.
+- Escritura UAV en `rust/shader-lifter/` (`LIFTER_ABI_VERSION=5`): soporte de `MimgOp::Store` (`IrOp::StoreImage2D` vía `Set 0` binding 3 `storageImage` `RGBA8` + `OpImageWrite`) y `MubufOp::Store*` (`IrOp::StoreSsboU32` vía `Set 0` binding 0 SSBO RW) restringidos a `ShaderStage::Compute`, ampliación de `sgpr` a 108 (`VCC_LO`/`VCC_HI`), corrección de mapeo VOP2 `32`/`33` (`FmamkF32`/`FmaakF32`) y propagación de `uses_storage_image` en `IrStats` / `YoteiLiftStats`.
+- GPU Surface Cache unificado (`VkSwapchain` + `VkLiftedPipeline`): `Set 0` ampliado a 4 bindings (`V#` SSBO RW 64 KiB, `T#`/`S#` sampler, `SMEM`/SRT SSBO 4 KiB y `storageImage` `RGBA8`), gestión unificada de superficies `CB0` y UAV (`cb0_surface_cache_` hasta 64 entradas, `ensure_uav_surface()` con `VK_IMAGE_USAGE_STORAGE_BIT`), barreras `vkCmdPipelineBarrier2` CS->FS y `colorWriteMask = 0` para Pixel Shaders sin exportación de color (`export_count == 0`, p. ej. `PS=0x8000413e00`).
+- Protección de composición en `CB0=0x5056b90000`: preservación del render target principal en `ensure_cb0_surface()` frente a pases auxiliares de menor resolución, filtrado en `record_dispatch` (`pm4.rs`) y `cpp/main.cpp` para impedir que Compute Shaders de solo lectura secuestren texturas pobladas en RAM (como `0x9000020000`) como UAV vacíos, y priorización en `pick_best_tsharp` por `(in_gpu_written_surfaces, in_ram_nonzero, area)`.
+- Captura objetiva post-splash (`phase16_cb0_capture.png`): `nonzero_pixels=2.073.528/2.073.600`, `non_dominant=2.053.935 (99.0516%)`, `unique_rgb=295`, `min_rgba=(0,0,0,255)`, `max_rgba=(255,255,255,255)`, `bbox=[0,0..1919,1079]`.
 
 ---
 
@@ -21,10 +21,10 @@ La Fase 16 cierra el ciclo de escritura GPU en Compute Shaders RDNA2 y su encade
 
 La auditoría forense post-splash identificó cuatro bloqueos encadenados que mantenían `CB0=0x5056b90000` en negro uniforme:
 
-1. **Compute Shaders sin escritura UAV en SPIR-V:** productores reales como `CS=0x8000399500`, `CS=0x8000413c00`, `CS=0x8000255d00`, `CS=0x80003ea400` (`MimgOp::Store`) y `CS=0x2b0c3a08200` (`MubufOp::Store*`) no emitían `OpImageWrite` ni escrituras RW al SSBO. Además, `sgpr` (106 entradas) ignoraba `s106`/`s107` (`VCC_LO`/`VCC_HI`) y los opcodes VOP2 `32`/`33` estaban desalineados.
-2. **Destrucción/borrado de `CB0=0x5056b90000` entre pases auxiliares:** al recibir draws auxiliares de menor tamaño (`256x256`, `960x540`) sobre la misma dirección `0x5056b90000`, `ensure_cb0_surface()` retiraba la superficie `1920x1080` y la recreaba con `LOAD_OP_CLEAR`.
-3. **Sobrescritura en negro por Pixel Shaders sin exportación de color:** pipelines de solo profundidad/auxiliares con `fs_st.export_count == 0` (p. ej. `PS=0x8000413e00`) escribían `(0,0,0,1)` sobre `CB0` al mantener `colorWriteMask = RGBA`.
-4. **Secuestro de texturas pobladas en RAM como UAV vacíos:** `CS=0x800040ca00` referenciaba la textura `0x9000020000` (`64x64`, poblada en RAM CPU y muestreada después por `PS=0x80003f9b00`) y `record_dispatch` la registraba en `gpu_written_surfaces`, creando una imagen UAV vacía (`nz=0/4096`) en `cb0_surface_cache_` que bloqueaba su subida desde RAM.
+1. Compute Shaders sin escritura UAV en SPIR-V: productores reales como `CS=0x8000399500`, `CS=0x8000413c00`, `CS=0x8000255d00`, `CS=0x80003ea400` (`MimgOp::Store`) y `CS=0x2b0c3a08200` (`MubufOp::Store*`) no emitían `OpImageWrite` ni escrituras RW al SSBO. Además, `sgpr` (106 entradas) ignoraba `s106`/`s107` (`VCC_LO`/`VCC_HI`) y los opcodes VOP2 `32`/`33` estaban desalineados.
+2. Destrucción/borrado de `CB0=0x5056b90000` entre pases auxiliares: al recibir draws auxiliares de menor tamaño (`256x256`, `960x540`) sobre la misma dirección `0x5056b90000`, `ensure_cb0_surface()` retiraba la superficie `1920x1080` y la recreaba con `LOAD_OP_CLEAR`.
+3. Sobrescritura en negro por Pixel Shaders sin exportación de color: pipelines de solo profundidad/auxiliares con `fs_st.export_count == 0` (p. ej. `PS=0x8000413e00`) escribían `(0,0,0,1)` sobre `CB0` al mantener `colorWriteMask = RGBA`.
+4. Secuestro de texturas pobladas en RAM como UAV vacíos: `CS=0x800040ca00` referenciaba la textura `0x9000020000` (`64x64`, poblada en RAM CPU y muestreada después por `PS=0x80003f9b00`) y `record_dispatch` la registraba en `gpu_written_surfaces`, creando una imagen UAV vacía (`nz=0/4096`) en `cb0_surface_cache_` que bloqueaba su subida desde RAM.
 
 ---
 
@@ -43,7 +43,7 @@ La auditoría forense post-splash identificó cuatro bloqueos encadenados que ma
 
 ### 4.1 Tests Rust (`cargo test --workspace`)
 
-- **75/75 tests aprobados** sin warnings (`8` en `yotei-ffi`, `40` en `yotei-hle`, `16` en `yotei-loader`, `11` en `yotei-shader-lifter`, incluyendo validación `spirv-val.exe --target-env vulkan1.3` para los módulos Compute UAV y gráficos reales).
+- 75/75 tests aprobados sin warnings (`8` en `yotei-ffi`, `40` en `yotei-hle`, `16` en `yotei-loader`, `11` en `yotei-shader-lifter`, incluyendo validación `spirv-val.exe --target-env vulkan1.3` para los módulos Compute UAV y gráficos reales).
 
 ### 4.2 Cuatro puertas Debug (`VK_LOADER_LAYERS_DISABLE=~implicit~`)
 
@@ -56,8 +56,8 @@ La auditoría forense post-splash identificó cuatro bloqueos encadenados que ma
 
 ### 4.3 Corrida Release 120 s (`--boot-window --auto-close --timeout-ms 120000`)
 
-- **Salida y validación:** `EXIT_CODE=0`, `BOOT WINDOW OK`, `validation_msgs=0`, `fallbacks=0`, `writes_rejected=0`.
-- **Vulkan 1.3 y GPU Surface Cache:** `18.198` frames presentados (`guest_blits=3.060`, `cb0_blits=14.890`, `cb0_surfaces=18`, `pm4_draws_vk=14.370 [guest=14.370]`, `pm4_dispatches_vk=82.520 [guest=82.520]`, `guest_pipes=22/22+cs=95/95 hits=96.773`, `pm4_desc_binds=96.890`, `uav_writes=12.229`, `chain_hits=3.693`, `tsharp_uploads=2.880`).
-- **Captura `phase16_cb0_capture.png`:** `nonzero_pixels=2.073.528/2.073.600`, `non_dominant=2.053.935 (99.0516%)`, `unique_rgb=295`, `dom_rgb=(208,208,208)`, `min_rgba=(0,0,0,255)`, `max_rgba=(255,255,255,255)`, `bbox=[0,0..1919,1079]`.
-- **Vídeo, VFS y PM4:** `VideoOut flips=540`, `Videodec2 frames_decoded=582` (`1920x1080`, `flush=3`, `reset=2`), `VFS opens_ok=49 unique=16 bytes_read=81.877.081`, `PM4 RDNA2 total=1.228.536` (`ib_followed=36.377`), `scePthreadCreate=35`.
-- **Audio ATRAC9 / WASAPI (sin regresiones):** `AudioOut2 blocks=16.049`, `nonzero=3.067`, `peak=0.533`, `AJM at9_sf_ok=4.458`, `WASAPI pushed=4.108.544`, `played=4.108.544`, **`drops=0`**.
+- Salida y validación: `EXIT_CODE=0`, `BOOT WINDOW OK`, `validation_msgs=0`, `fallbacks=0`, `writes_rejected=0`.
+- Vulkan 1.3 y GPU Surface Cache: `18.198` frames presentados (`guest_blits=3.060`, `cb0_blits=14.890`, `cb0_surfaces=18`, `pm4_draws_vk=14.370 [guest=14.370]`, `pm4_dispatches_vk=82.520 [guest=82.520]`, `guest_pipes=22/22+cs=95/95 hits=96.773`, `pm4_desc_binds=96.890`, `uav_writes=12.229`, `chain_hits=3.693`, `tsharp_uploads=2.880`).
+- Captura `phase16_cb0_capture.png`: `nonzero_pixels=2.073.528/2.073.600`, `non_dominant=2.053.935 (99.0516%)`, `unique_rgb=295`, `dom_rgb=(208,208,208)`, `min_rgba=(0,0,0,255)`, `max_rgba=(255,255,255,255)`, `bbox=[0,0..1919,1079]`.
+- Vídeo, VFS y PM4: `VideoOut flips=540`, `Videodec2 frames_decoded=582` (`1920x1080`, `flush=3`, `reset=2`), `VFS opens_ok=49 unique=16 bytes_read=81.877.081`, `PM4 RDNA2 total=1.228.536` (`ib_followed=36.377`), `scePthreadCreate=35`.
+- Audio ATRAC9 / WASAPI (sin regresiones): `AudioOut2 blocks=16.049`, `nonzero=3.067`, `peak=0.533`, `AJM at9_sf_ok=4.458`, `WASAPI pushed=4.108.544`, `played=4.108.544`, `drops=0`.

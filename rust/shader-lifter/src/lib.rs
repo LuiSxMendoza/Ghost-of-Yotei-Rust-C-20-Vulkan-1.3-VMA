@@ -53,14 +53,30 @@ pub fn lift_rdna2_stage_with_options(
     isa_bytes: &[u8],
     opts: LiftOptions,
 ) -> Result<LiftedShader, &'static str> {
+    lift_rdna2_stage_with_mrt_mask(stage, isa_bytes, opts, 0xFF)
+}
+
+/// Fase 22 (Bloque 2): traduce ISA RDNA2 a SPIR-V 1.6 filtrando salidas de color
+/// de Fragment por `active_mrt_mask` (los bits a 0 omiten `Location k` no enlazados).
+pub fn lift_rdna2_stage_with_mrt_mask(
+    stage: ShaderStage,
+    isa_bytes: &[u8],
+    opts: LiftOptions,
+    active_mrt_mask: u8,
+) -> Result<LiftedShader, &'static str> {
     if isa_bytes.is_empty() {
         return Err("empty RDNA2 ISA input");
     }
 
     let decoded = rdna2_decode::decode_rdna2(isa_bytes);
     let ir_mod = ir::lower_decoded_to_ir_with_options(stage, &decoded, opts)?;
-    let spirv_words = spirv_emit::emit_spirv_from_ir(&ir_mod)?;
-    let shader_key = cache_key::hash_shader_key_with_options(stage, isa_bytes, opts);
+    let spirv_words = spirv_emit::emit_spirv_from_ir_with_mrt(&ir_mod, active_mrt_mask)?;
+    let shader_key = cache_key::hash_shader_key_with_options_and_mrt(
+        stage,
+        isa_bytes,
+        opts,
+        active_mrt_mask,
+    );
 
     Ok(LiftedShader {
         spirv_words,
@@ -645,7 +661,7 @@ mod tests {
 
     #[test]
     fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 20);
+        assert_eq!(LIFTER_ABI_VERSION, 21);
 
         // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
         // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
@@ -1488,5 +1504,67 @@ mod tests {
         assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 65));
         assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 234));
         validate_with_spirv_val("p20_cfg_gds_pc_s2", &lifted.spirv_words);
+    }
+
+    #[test]
+    fn fase22_ps_mrt4_declares_locations_0_to_3_and_validates() {
+        // PS sintetico RDNA2: exporta mrt0, mrt1, mrt2 y mrt3 + s_endpgm.
+        let words: [u32; 9] = [
+            0xF800_000F, 0x0000_0000, // exp mrt0 v0, v0, v0, v0
+            0xF800_001F, 0x0000_0000, // exp mrt1 v0, v0, v0, v0
+            0xF800_002F, 0x0000_0000, // exp mrt2 v0, v0, v0, v0
+            0xF800_003F, 0x0000_0000, // exp mrt3 v0, v0, v0, v0
+            0xBF81_0000,              // s_endpgm
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let lifted = lift_rdna2_stage(ShaderStage::Fragment, &bytes).expect("lift ps mrt4");
+        assert_eq!(lifted.stats.color_export_mask & 0x0F, 0x0F);
+        assert_valid_spirv_header(&lifted.spirv_words);
+        validate_with_spirv_val("p22_ps_mrt4", &lifted.spirv_words);
+
+        // Con active_mrt_mask=0x01 solo debe emitirse Output Location 0 manteniendo color_export_mask estatico.
+        let lifted_m0 = lift_rdna2_stage_with_mrt_mask(
+            ShaderStage::Fragment,
+            &bytes,
+            LiftOptions::default(),
+            0x01,
+        )
+        .expect("lift ps mrt4 masked");
+        assert_eq!(lifted_m0.stats.color_export_mask & 0x0F, 0x0F);
+        assert_valid_spirv_header(&lifted_m0.spirv_words);
+        let mut out_vars = std::collections::HashSet::new();
+        let mut out_locs = Vec::new();
+        let mut pc = SPIRV_HEADER_WORDS;
+        while pc < lifted_m0.spirv_words.len() {
+            let wc = (lifted_m0.spirv_words[pc] >> 16) as usize;
+            let op = lifted_m0.spirv_words[pc] & 0xFFFF;
+            if wc == 0 || pc + wc > lifted_m0.spirv_words.len() {
+                break;
+            }
+            // OpVariable = 59, StorageClass Output = 3
+            if op == 59 && wc >= 4 && lifted_m0.spirv_words[pc + 3] == 3 {
+                out_vars.insert(lifted_m0.spirv_words[pc + 2]);
+            }
+            pc += wc;
+        }
+        pc = SPIRV_HEADER_WORDS;
+        while pc < lifted_m0.spirv_words.len() {
+            let wc = (lifted_m0.spirv_words[pc] >> 16) as usize;
+            let op = lifted_m0.spirv_words[pc] & 0xFFFF;
+            if wc == 0 || pc + wc > lifted_m0.spirv_words.len() {
+                break;
+            }
+            // OpDecorate = 71, Decoration Location = 30
+            if op == 71
+                && wc >= 4
+                && lifted_m0.spirv_words[pc + 2] == 30
+                && out_vars.contains(&lifted_m0.spirv_words[pc + 1])
+            {
+                out_locs.push(lifted_m0.spirv_words[pc + 3]);
+            }
+            pc += wc;
+        }
+        assert_eq!(out_locs, vec![0], "active_mrt_mask=0x01 debe declarar solo Output Location 0");
+        validate_with_spirv_val("p22_ps_mrt4_m0", &lifted_m0.spirv_words);
     }
 }

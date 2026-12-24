@@ -37,7 +37,8 @@ use yotei_shader_lifter::rdna2_asm::{
 };
 use yotei_shader_lifter::rdna2_decode::{decode_rdna2, DecodedKind, InstFamily};
 use yotei_shader_lifter::{
-    lift_rdna2_stage, lift_rdna2_stage_with_options, lift_rdna2_to_spirv, LiftOptions,
+    lift_rdna2_stage, lift_rdna2_stage_with_mrt_mask, lift_rdna2_stage_with_options,
+    lift_rdna2_to_spirv, LiftOptions,
     ShaderStage, LIFTER_ABI_HASH,
 };
 
@@ -119,6 +120,8 @@ pub struct YoteiLiftStats {
     /// Fase 19 (ABI v16): slots `s_buffer_load*` indirectos de Fragment desde la SRT.
     pub ind_smem_srt_dwords: [i32; 8],
     pub ind_smem_byte_offsets: [i32; 8],
+    /// Fase 22 (ABI v21): mascara de salidas de color MRT (`bit k` = `Location k` presente en PS).
+    pub color_export_mask: u8,
     pub shader_key: u64,
 }
 
@@ -652,6 +655,8 @@ pub struct YoteiPm4DrawEvent {
     pub cb_heights: [u32; 8],
     pub cb_target_mask: u32,
     pub cb_shader_mask: u32,
+    /// Fase 22 (Bloque 2): `CB_COLOR_CONTROL` (`0xA202`, `MODE = (v >> 4) & 7`; `0` = `CB_DISABLE`).
+    pub cb_color_control: u32,
     pub db_z_read_base: u64,
     pub db_z_write_base: u64,
     pub db_htile_base: u64,
@@ -2184,6 +2189,7 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         cb_heights: ev.cb_heights,
         cb_target_mask: ev.cb_target_mask,
         cb_shader_mask: ev.cb_shader_mask,
+        cb_color_control: ev.cb_color_control,
         db_z_read_base: ev.db_z_read_base,
         db_z_write_base: ev.db_z_write_base,
         db_htile_base: ev.db_htile_base,
@@ -4478,6 +4484,7 @@ pub unsafe extern "C" fn yotei_lift_shader_stage(
                     vs_smem_sbase: lifted.stats.vs_smem_sbase,
                     ind_smem_srt_dwords: lifted.stats.ind_smem_srt_dwords,
                     ind_smem_byte_offsets: lifted.stats.ind_smem_byte_offsets,
+                    color_export_mask: lifted.stats.color_export_mask,
                     shader_key: lifted.shader_key,
                 };
             }
@@ -4508,6 +4515,23 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_shader(
     runtime: *mut YoteiRuntime,
     guest_addr: u64,
     stage: YoteiShaderStage,
+    out_blob: *mut YoteiSpirvBlob,
+    out_stats: *mut YoteiLiftStats,
+) -> YoteiStatus {
+    yotei_runtime_lift_guest_shader_with_mrt(runtime, guest_addr, stage, 0xFF, out_blob, out_stats)
+}
+
+/// Fase 22 (Bloque 2): variante que filtra salidas `Location k` de Fragment por
+/// `active_mrt_mask` (omite escrituras muertas hacia attachments no enlazados).
+///
+/// # Safety
+/// `runtime` y `out_blob` deben ser punteros validos; `out_stats` puede ser nulo.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_lift_guest_shader_with_mrt(
+    runtime: *mut YoteiRuntime,
+    guest_addr: u64,
+    stage: YoteiShaderStage,
+    active_mrt_mask: u8,
     out_blob: *mut YoteiSpirvBlob,
     out_stats: *mut YoteiLiftStats,
 ) -> YoteiStatus {
@@ -4544,8 +4568,13 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_shader(
         return YoteiStatus::NotFound;
     }
 
-        let input = std::slice::from_raw_parts(guest_addr as usize as *const u8, readable_len);
-    match lift_rdna2_stage(stage.into(), input) {
+    let input = std::slice::from_raw_parts(guest_addr as usize as *const u8, readable_len);
+    match lift_rdna2_stage_with_mrt_mask(
+        stage.into(),
+        input,
+        LiftOptions::default(),
+        active_mrt_mask,
+    ) {
         Ok(lifted) => {
             if !out_stats.is_null() {
                 *out_stats = YoteiLiftStats {
@@ -4569,6 +4598,7 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_shader(
                     vs_smem_sbase: lifted.stats.vs_smem_sbase,
                     ind_smem_srt_dwords: lifted.stats.ind_smem_srt_dwords,
                     ind_smem_byte_offsets: lifted.stats.ind_smem_byte_offsets,
+                    color_export_mask: lifted.stats.color_export_mask,
                     shader_key: lifted.shader_key,
                 };
             }
@@ -4664,6 +4694,7 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_compute_shader(
                     vs_smem_sbase: lifted.stats.vs_smem_sbase,
                     ind_smem_srt_dwords: lifted.stats.ind_smem_srt_dwords,
                     ind_smem_byte_offsets: lifted.stats.ind_smem_byte_offsets,
+                    color_export_mask: lifted.stats.color_export_mask,
                     shader_key: lifted.shader_key,
                 };
             }

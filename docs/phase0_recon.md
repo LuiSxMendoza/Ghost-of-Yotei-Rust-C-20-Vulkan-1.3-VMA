@@ -82,7 +82,7 @@
 | `fakelib/libScePsml.sprx` | 1524286 |
 | `sce_module/libc.prx` | 1882570 |
 
-**Total: 4 modulo(s).**
+Total: 4 modulo(s).
 
 ## 4. Inspeccion del binario principal (`eboot.bin`)
 

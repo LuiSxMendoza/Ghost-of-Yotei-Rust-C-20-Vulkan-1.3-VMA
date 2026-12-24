@@ -173,6 +173,7 @@ pub const fn reg_cb_color_attrib2_legacy(idx: usize) -> u32 {
 // Fase 15/19: registros de estado de blending, mascara y rasterizacion GFX10.3 / RDNA2.
 pub const REG_CB_TARGET_MASK: u32 = 0xA08E;
 pub const REG_CB_SHADER_MASK: u32 = 0xA08F;
+pub const REG_CB_COLOR_CONTROL: u32 = 0xA202;
 pub const REG_CB_BLEND0_CONTROL: u32 = 0xA1E0;
 // Fase 21: constantes RGBA f32 de blending (`CB_BLEND_RED..ALPHA`, GFX10.3/RDNA2).
 pub const REG_CB_BLEND_RED: u32 = 0xA105;
@@ -2265,6 +2266,8 @@ pub struct Pm4DrawEvent {
     /// el nibble `i` indica si el target `CBi` puede escribirse en este draw.
     pub cb_target_mask: u32,
     pub cb_shader_mask: u32,
+    /// Fase 22 (Bloque 2): `CB_COLOR_CONTROL` (`0xA202`, `MODE = (v >> 4) & 7`; `0` = `CB_DISABLE`).
+    pub cb_color_control: u32,
     pub db_z_read_base: u64,
     pub db_z_write_base: u64,
     pub db_htile_base: u64,
@@ -3897,10 +3900,18 @@ impl Pm4Tracker {
         } else {
             &self.dcb_state
         };
-        // Fase 15/19: preservar `cb0_base` y dimensiones activas solo cuando un draw consecutivo
-        // del mismo render pass no reescribe `CB_COLOR0_BASE` y las dimensiones coinciden.
-        // Si `raw_cb0_base == 0` pero llegan dimensiones distintas (p. ej. 256x256 o 960x540 sobre
-        // 3840x2160), no heredar `last_cb0_base` para evitar mezclar pases en `0x5056b90000`.
+        // Fase 15/19/22: preservar `cb0_base` y dimensiones activas solo cuando un draw consecutivo
+        // del mismo render pass no reescribe `CB_COLOR0_BASE`, las dimensiones coinciden y la
+        // mascara de color / `CB_COLOR_CONTROL` habilitan MRT0 (evita `CB0_INH` en pases depth-only).
+        let cb_target_mask = q.context_regs.get(&REG_CB_TARGET_MASK).copied().unwrap_or(0xF);
+        let cb_shader_mask = q.context_regs.get(&REG_CB_SHADER_MASK).copied().unwrap_or(0xF);
+        let cb_color_control = q
+            .context_regs
+            .get(&REG_CB_COLOR_CONTROL)
+            .copied()
+            .unwrap_or(0x00CC_0010);
+        let cb_color_enabled =
+            (cb_target_mask & 0xF) != 0 && (cb_shader_mask & 0xF) != 0 && ((cb_color_control >> 4) & 7) != 0;
         let raw_cb0_base = q.cb0_base_addr();
         let (raw_w, raw_h) = q.cb0_dimensions();
         let dims_match_last = raw_w == 0
@@ -3908,7 +3919,7 @@ impl Pm4Tracker {
             || (raw_w == self.last_cb0_width && raw_h == self.last_cb0_height);
         let cb0_base = if raw_cb0_base != 0 {
             raw_cb0_base
-        } else if dims_match_last {
+        } else if dims_match_last && cb_color_enabled {
             self.last_cb0_base
         } else {
             0
@@ -3935,12 +3946,9 @@ impl Pm4Tracker {
         let ps_ud = q.user_data_ps();
         let gs_ud = q.user_data_gs();
 
-        // Fase 22 (Bloque 1): capturar el estado crudo de los productores MRT `CB_COLOR0..7`
-        // y depth `DB_Z` tal como llegan por SET/LOAD_CONTEXT_REG (solo telemetria de traza).
-        // `IT_CLEAR_STATE` no limpia `context_regs`, por eso se guardan tambien las mascaras
-        // `CB_TARGET_MASK`/`CB_SHADER_MASK` y los `INFO` para filtrar estado residual.
-        let cb_target_mask = q.context_regs.get(&REG_CB_TARGET_MASK).copied().unwrap_or(0xF);
-        let cb_shader_mask = q.context_regs.get(&REG_CB_SHADER_MASK).copied().unwrap_or(0xF);
+        // Fase 22 (Bloque 1/2): capturar el estado crudo de los productores MRT `CB_COLOR0..7`
+        // y depth `DB_Z` tal como llegan por SET/LOAD_CONTEXT_REG. `cb_target_mask`,
+        // `cb_shader_mask` y `cb_color_control` ya se calcularon arriba para la herencia `CB0`.
         let mut cb_bases = [0u64; MAX_CB_COLOR_TARGETS];
         let mut cb_infos = [0u32; MAX_CB_COLOR_TARGETS];
         let mut cb_widths = [0u32; MAX_CB_COLOR_TARGETS];
@@ -4101,10 +4109,17 @@ impl Pm4Tracker {
         if let Some(s) = primary_ssharp {
             self.last_ssharp = Some(s);
         }
-        if cb0_base != 0 {
-            self.last_cb0_base = cb0_base;
-            if self.gpu_written_surfaces.len() < 256 {
-                self.gpu_written_surfaces.insert(cb0_base);
+        if raw_cb0_base != 0 {
+            self.last_cb0_base = raw_cb0_base;
+        }
+        if ((cb_color_control >> 4) & 7) != 0 {
+            for (i, &raw_va) in cb_bases.iter().enumerate() {
+                let va = if i == 0 && raw_va < 0x10000 { cb0_base } else { raw_va };
+                let t_on = ((cb_target_mask >> (4 * i)) & 0xF) != 0;
+                let s_on = ((cb_shader_mask >> (4 * i)) & 0xF) != 0;
+                if va >= 0x10000 && t_on && s_on && self.gpu_written_surfaces.len() < 256 {
+                    self.gpu_written_surfaces.insert(va);
+                }
             }
         }
         if cb0_w > 0 && cb0_h > 0 {
@@ -4123,9 +4138,11 @@ impl Pm4Tracker {
         if ps_srt_ptr != 0 {
             self.last_ps_srt_ptr = ps_srt_ptr;
         }
-        // Consumir la marca de clear por DMA_DATA si coincide con la superficie CB0 actual.
+        // Consumir la marca de clear por DMA_DATA solo si el draw habilita color y coincide con CB0 actual.
         let cb0_cleared_before = self.pending_cb0_clear_addr != 0
-            && (cb0_base == 0 || self.pending_cb0_clear_addr == cb0_base);
+            && cb_color_enabled
+            && cb0_base != 0
+            && self.pending_cb0_clear_addr == cb0_base;
         if cb0_cleared_before {
             self.pending_cb0_clear_addr = 0;
         }
@@ -4191,6 +4208,7 @@ impl Pm4Tracker {
             cb_heights,
             cb_target_mask,
             cb_shader_mask,
+            cb_color_control,
             db_z_read_base,
             db_z_write_base,
             db_htile_base,
@@ -5965,5 +5983,77 @@ mod tests {
         assert_eq!(ind.indirect_addr, ind_addr);
         // No debe haberse pisado RAM CPU con 0 desde gds_mem frio.
         assert_eq!(indirect_args[0], 0x55);
+    }
+
+    #[test]
+    fn fase22_cb0_not_inherited_when_target_mask_or_color_control_disabled() {
+        let mut tracker = Pm4Tracker::default();
+        let vs_addr: u64 = 0x8000_1000_00;
+        let ps_addr: u64 = 0x8000_2000_00;
+        let cb0: u64 = 0x0000_505c_b300_00;
+        fn set_ctx(reg: u32, val: u32) -> [u32; 3] {
+            [pm4_type3(IT_SET_CONTEXT_REG, 2), reg - PM4_CONTEXT_REG_BASE, val]
+        }
+        fn set_vs(addr: u64) -> [u32; 4] {
+            [
+                pm4_type3(IT_LOAD_SH_REG, 3),
+                REG_SPI_SHADER_PGM_LO_VS - PM4_SH_REG_BASE,
+                (addr >> 8) as u32,
+                (addr >> 40) as u32,
+            ]
+        }
+        fn set_ps(addr: u64) -> [u32; 4] {
+            [
+                pm4_type3(IT_LOAD_SH_REG, 3),
+                REG_SPI_SHADER_PGM_LO_PS - PM4_SH_REG_BASE,
+                (addr >> 8) as u32,
+                (addr >> 40) as u32,
+            ]
+        }
+
+        let mut dcb1: Vec<u32> = Vec::new();
+        dcb1.extend_from_slice(&set_ctx(reg_cb_color_base(0), (cb0 >> 8) as u32));
+        dcb1.extend_from_slice(&set_ctx(REG_CB_TARGET_MASK, 0xF));
+        dcb1.extend_from_slice(&set_ctx(REG_CB_SHADER_MASK, 0xF));
+        dcb1.extend_from_slice(&set_ctx(REG_CB_COLOR_CONTROL, 0x00CC_0010));
+        dcb1.extend_from_slice(&set_vs(vs_addr));
+        dcb1.extend_from_slice(&set_ps(ps_addr));
+        dcb1.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        tracker.process_words(&dcb1, false, 1, &|_| false);
+        assert_eq!(tracker.recent_draws.last().unwrap().cb0_base, cb0);
+
+        // Limpiar CB_COLOR0_BASE (0) y poner CB_TARGET_MASK=0 -> no debe heredar last_cb0_base
+        // ni consumir pending_cb0_clear_addr.
+        tracker.pending_cb0_clear_addr = cb0;
+        let mut dcb2: Vec<u32> = Vec::new();
+        dcb2.extend_from_slice(&set_ctx(reg_cb_color_base(0), 0));
+        dcb2.extend_from_slice(&set_ctx(REG_CB_TARGET_MASK, 0));
+        dcb2.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        tracker.process_words(&dcb2, false, 2, &|_| false);
+        assert_eq!(tracker.recent_draws.last().unwrap().cb0_base, 0);
+        assert!(!tracker.recent_draws.last().unwrap().cb0_cleared_before);
+        assert_eq!(tracker.pending_cb0_clear_addr, cb0);
+
+        // Con CB_TARGET_MASK=0xF pero CB_COLOR_CONTROL MODE=0 (CB_DISABLE) -> tampoco hereda ni consume clear.
+        let mut dcb3: Vec<u32> = Vec::new();
+        dcb3.extend_from_slice(&set_ctx(REG_CB_TARGET_MASK, 0xF));
+        dcb3.extend_from_slice(&set_ctx(REG_CB_COLOR_CONTROL, 0x00CC_0000));
+        dcb3.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        tracker.process_words(&dcb3, false, 3, &|_| false);
+        assert_eq!(tracker.recent_draws.last().unwrap().cb0_base, 0);
+        assert_eq!(tracker.recent_draws.last().unwrap().cb_color_control, 0x00CC_0000);
+        assert!(!tracker.recent_draws.last().unwrap().cb0_cleared_before);
+        assert_eq!(tracker.pending_cb0_clear_addr, cb0);
+
+        // Con CB_TARGET_MASK=0xF, CB_SHADER_MASK=0xF y MODE=1 -> herencia legitima activa y consume clear.
+        tracker.gpu_written_surfaces.clear();
+        let mut dcb4: Vec<u32> = Vec::new();
+        dcb4.extend_from_slice(&set_ctx(REG_CB_COLOR_CONTROL, 0x00CC_0010));
+        dcb4.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        tracker.process_words(&dcb4, false, 4, &|_| false);
+        assert_eq!(tracker.recent_draws.last().unwrap().cb0_base, cb0);
+        assert!(tracker.recent_draws.last().unwrap().cb0_cleared_before);
+        assert_eq!(tracker.pending_cb0_clear_addr, 0);
+        assert!(tracker.gpu_written_surfaces.contains(&cb0));
     }
 }

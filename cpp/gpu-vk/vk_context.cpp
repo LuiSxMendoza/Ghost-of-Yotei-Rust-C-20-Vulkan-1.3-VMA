@@ -275,6 +275,7 @@ bool VkContext::pick_physical_device() {
         // Vulkan 1.2 core (VkPhysicalDeviceVulkan12Features), promovidas a 1.3.
         const bool v13 = (major > 1) || (major == 1 && minor >= 3);
         const bool ok = v13 &&
+                        f2.features.independentBlend == VK_TRUE &&
                         f13.dynamicRendering == VK_TRUE &&
                         f13.synchronization2 == VK_TRUE &&
                         f12.bufferDeviceAddress == VK_TRUE &&
@@ -432,6 +433,7 @@ bool VkContext::create_device_and_queues() {
 
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.features.independentBlend = VK_TRUE;
     f2.pNext = &f12;
 
     VkPhysicalDeviceDescriptorBufferFeaturesEXT db_features{};

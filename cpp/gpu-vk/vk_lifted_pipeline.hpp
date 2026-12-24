@@ -82,7 +82,11 @@ public:
         std::int32_t* out_ind_smem_srt_dwords = nullptr,
         std::int32_t* out_ind_smem_byte_offsets = nullptr,
         std::uint8_t* out_sampled_tex3d_slots = nullptr,
-        std::int32_t* out_sampled_tex3d_srt_dwords = nullptr);
+        std::int32_t* out_sampled_tex3d_srt_dwords = nullptr,
+        std::uint32_t full_cb_target_mask = 0xFu,
+        std::uint8_t color_attachment_count = 1u,
+        std::uint8_t bound_mrt_mask = 0xFFu,
+        std::uint8_t* out_render_att_count = nullptr);
 
     /// Fase 14/16/17/18: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
     /// SPIR-V 1.6 via FFI inyectando el `LocalSize` real (`threads_x/y/z`) y `COMPUTE_PGM_RSRC2`.
@@ -145,14 +149,19 @@ private:
         std::uint64_t ps_addr = 0;
         bool blend_enable = false;
         std::uint32_t blend_control = 0;
-        std::uint8_t color_write_mask = 0xFu;
+        std::uint32_t cb_target_mask = 0xFu;
+        std::uint8_t color_attachment_count = 1u;
+        std::uint8_t bound_mrt_mask = 0xFFu;
         std::uint8_t cull_mode = 0;
         std::uint8_t topology_key = 0;
         bool front_face_cw = false;
         bool operator==(const GfxKey& o) const noexcept {
             return vs_addr == o.vs_addr && ps_addr == o.ps_addr &&
                    blend_enable == o.blend_enable && blend_control == o.blend_control &&
-                   color_write_mask == o.color_write_mask && cull_mode == o.cull_mode &&
+                   cb_target_mask == o.cb_target_mask &&
+                   color_attachment_count == o.color_attachment_count &&
+                   bound_mrt_mask == o.bound_mrt_mask &&
+                   cull_mode == o.cull_mode &&
                    topology_key == o.topology_key && front_face_cw == o.front_face_cw;
         }
     };
@@ -163,8 +172,10 @@ private:
                | (static_cast<std::uint64_t>(k.cull_mode) << 3)
                | (static_cast<std::uint64_t>(k.topology_key) << 6)
                | (static_cast<std::uint64_t>(k.front_face_cw ? 1u : 0u) << 9)
-               | (static_cast<std::uint64_t>(k.color_write_mask) << 10)
-               ^ (static_cast<std::uint64_t>(k.blend_control) * 0xD6E8FEB86659FD93ULL);
+               | (static_cast<std::uint64_t>(k.color_attachment_count) << 10)
+               | (static_cast<std::uint64_t>(k.bound_mrt_mask) << 14)
+               ^ (static_cast<std::uint64_t>(k.blend_control) * 0xD6E8FEB86659FD93ULL)
+               ^ (static_cast<std::uint64_t>(k.cb_target_mask) * 0xA24BAED4963EE407ULL);
             return static_cast<std::size_t>(h);
         }
     };
@@ -173,6 +184,7 @@ private:
 
     VkDevice device_ = VK_NULL_HANDLE;
     VkFormat color_format_ = VK_FORMAT_B8G8R8A8_SRGB;
+    VkFormat offscreen_color_format_ = VK_FORMAT_R8G8B8A8_UNORM;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout descriptor_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
@@ -202,6 +214,7 @@ private:
     struct CachedGfxEntry {
         VkPipeline pipeline = VK_NULL_HANDLE;
         std::uint8_t sampled_tex_slots = 0;
+        std::uint8_t render_att_count = 1u;
         /// Fase 19 (ABI v17): offset exacto de dword SRT por cada slot `sampler2D[0..15]` (`-1` si no aplica).
         std::array<std::int32_t, 16> sampled_tex_srt_dwords{
             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};

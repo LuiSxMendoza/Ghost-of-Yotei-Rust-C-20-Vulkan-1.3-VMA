@@ -1,71 +1,74 @@
-# AGENTS.md — Constitución operativa compartida (OpenCode + Antigravity)
+# AGENTS.md — Guía técnica y operativa de `yotei-vk`
 
-> **Única fuente de verdad operativa de `yotei-vk`.** Toda sesión de agente (OpenCode, Antigravity o cualquier otro) debe leer este archivo al inicio y obedecerlo por encima de cualquier hábito o instrucción puntual que lo contradiga.
+> Alcance y jerarquía: El `AGENTS.md` global gobierna la conducta de agentes, delegación a `@arquitecto`, edición nativa y el ciclo completo de control de sesión. Este archivo define únicamente la arquitectura, rutas, barandillas, continuidad documental y puertas de verificación de `yotei-vk`.
 >
-> **Proyecto:** runtime híbrido Rust + C++20 + Vulkan 1.3 + VMA (Windows x64).
-> **Versión actual:** `pre-v0.19` · **Rama:** `master` · **Remoto:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
-> **Push:** solo gobernado con aprobación explícita (§5).
-> **Juego (SOLO LECTURA ESTRICTA):** `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\` + `SHA-256.txt` + `.pkg` original.
-> **Cachés y temporales autorizados:** `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`runtime/`, `build_tmp/`, `cargo_target/`).
+> Proyecto: runtime híbrido Rust + C++20 + Vulkan 1.3 + VMA (Windows x64).
+> Versión actual: consultar `ESTADO_PROYECTO.md` y `README.md` (única fuente de verdad de versión).
+> Rama: `master` · Remoto: `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
+> Push y tags: solo gobernados con aprobación explícita (§5).
+> Juego (SOLO LECTURA ESTRICTA): `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\` + `SHA-256.txt` + `.pkg` original.
+> Cachés y temporales del proyecto: `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`runtime/`, `build_tmp/`, `cargo_target/`).
+> Logs y trazas temporales (NVMe): `C:\Users\juanl\AppData\Local\Temp\opencode\` (nunca dentro del repositorio).
 
 ---
 
-## 1. Control de compactaciones de contexto
+## 1. Archivo de trabajo (`SESION_ACTUAL.md`) y continuidad documental
 
-El marcador de control vive **únicamente en `SESION_ACTUAL.md`** (`AGENTS.md` permanece de solo lectura para este conteo):
+Solo el agente principal (`Build`) crea y actualiza los archivos de control y documentación (`@arquitecto` opera siempre en solo lectura vía Antigravity CLI).
 
-```
-Compactaciones: 0/4 | Ciclo: 1
-```
+### 1.1 Regla de `SESION_ACTUAL.md`
 
-### 1.1 Regla principal
+- Creación obligatoria al inicio: Si `SESION_ACTUAL.md` no existe en la raíz del repositorio, créalo desde el inicio antes de empezar a trabajar, respetando la Línea 1 de texto plano definida en el `AGENTS.md` global (una sola línea sin viñetas, `#`, negritas ni decoraciones).
+- Estructura obligatoria del contenido (máx. 60 líneas en total): Cuando se cree, se reconcilie o se actualice al cerrar un bloque/fase, debe vaciar de forma concisa —retirando lo ya obsoleto sin perder nada que siga vigente— exactamente estos 6 puntos:
+  1. Proceso activo: fase, bloque y tarea exacta en curso.
+  2. Pendientes: pasos concretos que faltan por ejecutar o verificar.
+  3. Información recabada: direcciones, offsets, métricas, símbolos y `archivo:línea` verificados.
+  4. Descartado: hipótesis, shaders o rutas ya descartadas para no volver a tocarlas.
+  5. Confirmado: hechos, causas raíz e invariantes probados con evidencia.
+  6. Cambios aplicados: archivos editados, estado de tests/compilación y último commit local.
 
-El contador `Compactaciones: X/4` **solo suma +1 por compactaciones reales de historial dentro de la sesión activa** (`0/4 -> 1/4 -> 2/4 -> 3/4 -> 4/4`). No se incrementa por iniciar sesión ni por relevo entre OpenCode y Antigravity: esos eventos **reinician** el contador según §1.4.
+### 1.2 Continuidad sin omisiones (relevo entre cualquier agente o modelo)
 
-El incremento se hace **en `SESION_ACTUAL.md` antes de continuar** con la tarea en curso (es lo primero que se hace tras tomar conciencia de la compactación).
+- Nunca pases por alto un bloqueo: Todo bug o bloqueo resuelto debe registrarse en `BLOQUEOS_SUPERADOS.md` (índice + entrada al final; estrictamente append-only, nunca borrar ni reescribir entradas pasadas).
+- Sincronización obligatoria: Mantén siempre actualizados `ESTADO_PROYECTO.md` (hechos permanentes, conteo real de tests, cobertura HLE, ABI y versión vigente) y `SIGUIENTE_PASO.md` (plan exacto y criterios de salida del próximo bloque/fase) para que cualquier agente o modelo retome el trabajo en frío sin perder contexto.
 
-### 1.2 Al llegar a 4/4: Reconciliación Completa obligatoria
+### 1.3 Política documental de fases y cierre
 
-Cuando la línea marque `4/4` en `SESION_ACTUAL.md`, el agente **no puede continuar** hasta ejecutar una **Reconciliación Completa**:
-
-- **a) Leer** `AGENTS.md`, `SESION_ACTUAL.md`, `ESTADO_PROYECTO.md`, `SIGUIENTE_PASO.md` y **el índice + las últimas 10 entradas** de `BLOQUEOS_SUPERADOS.md`. Para entradas más antiguas, usar **búsqueda por texto** (no volcar el archivo entero) para no saturar el contexto.
-- **b) Actualizar** `SESION_ACTUAL.md` con: lo probado, lo descartado, lo descubierto y lo pendiente.
-- **c) Registrar** en `BLOQUEOS_SUPERADOS.md` (al final, nunca reescribiendo) cualquier bloqueo nuevo resuelto que falte.
-- **d) Reiniciar** la línea en `SESION_ACTUAL.md` a `Compactaciones: 0/4` e **incrementar** `Ciclo` en `+1` (p. ej. `Ciclo: 1` -> `Ciclo: 2`).
-
-### 1.3 Formato exacto de la línea de control
-
-El marcador debe mantenerse en `SESION_ACTUAL.md` con este formato exacto (los números cambian):
-
-```
-Compactaciones: <0..4>/4 | Ciclo: <n>
-```
-
-### 1.4 Reinicio al cerrar limpio o iniciar sesión nueva
-
-Cada vez que se cierre limpiamente una sesión/fase o se inicie una sesión nueva de OpenCode o Antigravity, la línea de control en `SESION_ACTUAL.md` debe quedar reiniciada a `Compactaciones: 0/4` (sin heredar compactaciones de sesiones anteriores). El valor de `Ciclo` se conserva salvo reconciliación §1.2, que lo incrementa en `+1` al reiniciar tras `4/4`.
-
-### 1.5 Regla de Cierre de Fase y Release
-
-Antes de cerrar fase o publicar release:
-
-1. Todo hallazgo permanente se migra a `ESTADO_PROYECTO.md`, `BLOQUEOS_SUPERADOS.md` y `CHANGELOG.md`.
-2. `SESION_ACTUAL.md` se reescribe desde cero dejando solo el punto de partida de la siguiente fase.
-3. Al finalizar el cierre se genera o sobrescribe el archivo temporal local `Reporte fin de Fase.MD` (ignorado en git vía `.gitignore`) con el reporte completo del corte.
-4. La línea de control en `SESION_ACTUAL.md` queda en `Compactaciones: 0/4` (§1.4).
+- Informe de fase (`docs/phase<N>_<tema>_report.md`):
+  - Al abrir una fase nueva (p. ej. Fase 23+), crea siempre su informe `docs/phase<N>_<tema>_report.md` siguiendo la convención de fases previas.
+  - Al trabajar un sub-bloque dentro de una fase abierta, actualiza su `docs/phase<N>_<tema>_report.md` vigente.
+- Reporte temporal de corte (`Reporte fin de Fase.MD`):
+  - En cada checkpoint o cierre de fase, genera o sobrescribe `Reporte fin de Fase.MD` en la raíz (ignorado por git; verificar con `git check-ignore`) con commits, cambios, bloqueos resueltos, resultados de validación, `git ls-files` y siguiente frontera.
+- Cierre completo de fase / release:
+  1. Migrar todos los hechos permanentes a `ESTADO_PROYECTO.md`, `BLOQUEOS_SUPERADOS.md` y `CHANGELOG.md`.
+  2. Completar `docs/phase<N>_<tema>_report.md` y generar `Reporte fin de Fase.MD`.
+  3. Reescribir `SESION_ACTUAL.md` dejando limpio el punto de partida de la siguiente fase (actualizando la Línea 1 conforme al `AGENTS.md` global) y reemplazar `SIGUIENTE_PASO.md`.
 
 ---
 
-## 2. Barandillas obligatorias
+## 2. Barandillas obligatorias de `yotei-vk`
 
 Estas reglas no son negociables y prevalecen sobre cualquier atajo:
 
-- **a) Solo lectura estricta sobre los archivos del juego en `H:\PC Ports Rooms\PS5\Ghost of Yotei\`:**
-  - **PROHIBIDO** modificar, escribir, crear, borrar, renombrar o mover nada dentro de `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, ni tocar `SHA-256.txt` ni el archivo `.pkg` original. Toda inspección sobre el juego se realiza exclusivamente en modo de lectura.
-  - **Carpeta autorizada de escritura para cachés y temporales de `yotei-vk`:** únicamente `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (con subcarpetas aisladas `runtime/`, `build_tmp/` y `cargo_target/`).
-- **b) Ningún commit sin pasar las tres puertas:** `cargo test --workspace`, compilación limpia con `scripts/build.cmd` y smoke test de `yotei_vk.exe` con **código de salida 0** y **0 warnings/errores de `VK_LAYER_KHRONOS_validation`**.
-- **c) Toda sonda temporal de diagnóstico debe etiquetarse claramente** (p. ej. `// [SONDA TEMPORAL] ...`) y **limpiarse antes de cerrar la fase**. No debe quedar código de sondeo en el árbol.
-- **d) Push y tags gobernados:** ningún agente puede ejecutar `git push` ni crear tags por iniciativa propia; solo se permite tras aprobación explícita del usuario/coordinador y siguiendo el flujo de §5.
+- a) Solo lectura estricta sobre el juego en `H:\PC Ports Rooms\PS5\Ghost of Yotei\`:
+  - PROHIBIDO modificar, escribir, crear, borrar, renombrar o mover nada dentro de `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, ni tocar `SHA-256.txt` ni el `.pkg` original.
+  - Única carpeta autorizada de escritura para cachés/temporales del runtime: `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`runtime/`, `build_tmp/`, `cargo_target/`). Logs y trazas van siempre en `C:\Users\juanl\AppData\Local\Temp\opencode\`.
+- b) Ejecución estrictamente SECUENCIAL:
+  - Nunca ejecutes `cargo test`, `scripts\build.cmd` ni corridas de `yotei_vk.exe` en paralelo (evita colisiones de temporales de `spirv-val` en `build_tmp`).
+- c) Prohibido colgar corridas con ventana (`--auto-close` obligatorio):
+  - Toda ejecución automatizada de `yotei_vk.exe` con ventana (`--boot-window`, `--boot-window-smoke` o capturas de runtime) DEBE incluir siempre `--auto-close` junto con `--timeout-ms=<ms>` (o `--target-flips <n>` con timeout explícito).
+  - PROHIBIDO lanzar ventanas sin `--auto-close`: sin ese flag la ventana queda en pausa esperando `ESC` manual y bloquea al agente indefinidamente.
+- d) Validación Vulkan y ABI de shaders:
+  - Las corridas Debug de validación deben ejecutarse con `VK_LOADER_LAYERS_DISABLE=~implicit~` verificando `Validation: ON` y `0` mensajes/errores de `VK_LAYER_KHRONOS_validation`.
+  - Si se modifica la generación SPIR-V en `rust/shader-lifter/`, incrementar `LIFTER_ABI_VERSION` y validar los módulos con `spirv-val.exe --target-env vulkan1.3`.
+- e) Archivos autogenerados:
+  - `cpp/include/yotei_core.h` se regenera automáticamente por `cbindgen`: nunca lo edites a mano ni lo añadas a git.
+- f) Sondas temporales de diagnóstico:
+  - Toda sonda temporal debe marcarse explícitamente (`// [SONDA TEMPORAL] ...`) y limpiarse por completo (`RESIDUAL_HITS=0`) antes de cerrar la fase o hacer commit limpio.
+- g) Puertas mínimas antes de commitear:
+  - Checkpoint intermedio: `cargo test --workspace` (`0` fallos, `0` warnings, sin bajar del baseline vigente en `ESTADO_PROYECTO.md`), Debug `scripts\build.cmd --run` (`Validation: ON`, `SMOKE TEST OK`, exit `0`, `0` mensajes Vulkan) y `scripts\build.cmd --release` (`0` warnings, exit `0`).
+  - Cierre completo de fase: las 4 puertas Debug secuenciales (`--run`, `--boot-probe`, `--boot-probe --lle-libc --threads`, `--boot-window-smoke`), corrida Release extendida (120 s con `--auto-close`, sin regresión de `WASAPI drops=0`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)` ni `validation_msgs=0`), `RESIDUAL_HITS=0` para `[SONDA` y `git ls-files` limpio.
+- h) Push y tags gobernados: Ningún agente puede ejecutar `git push` ni crear tags por iniciativa propia; solo tras aprobación explícita del usuario y siguiendo §5.
 
 ---
 
@@ -73,53 +76,52 @@ Estas reglas no son negociables y prevalecen sobre cualquier atajo:
 
 | Archivo | Rol | Regla de mantenimiento |
 | --- | --- | --- |
-| `AGENTS.md` | Constitución operativa compartida. | Solo lectura salvo cambios explícitos de gobernanza (el contador no vive aquí; ver `SESION_ACTUAL.md` y §1). |
-| `ESTADO_PROYECTO.md` | Hechos permanentes del proyecto (arquitectura, entorno, crates, smoke test, resumen de fases, versión actual). | Se actualiza al cerrar cada fase y en cada corte de versión. |
-| `SESION_ACTUAL.md` | Memoria viva acotada de la sesión/fase actual (**máx. 60 líneas**) y único marcador `Compactaciones: X/4 | Ciclo: Y` (§1). | Se reescribe desde cero al cerrar fase (§1.5); los hechos permanentes migran a `ESTADO_PROYECTO.md`. |
-| `SIGUIENTE_PASO.md` | Plan concreto y criterios de salida del siguiente paso. | Se reemplaza cuando se completa el paso. |
-| `Reporte fin de Fase.MD` | Reporte temporal local de cierre de fase/release (ignorado por git). | Se genera o sobrescribe al cerrar (§1.5); nunca se sube a GitHub. |
-| `BLOQUEOS_SUPERADOS.md` | Historial **append-only** de bloqueos resueltos (índice + entradas). | Solo se añaden entradas al final; **nunca** se borran ni reescriben registros pasados. |
-| `CHANGELOG.md` | Historial de cambios por corte de versión (`pre-v0.01`, `pre-v0.02`, ...). | Se añade una entrada nueva al inicio en cada corte; no se borra el histórico. |
-| `docs/phase0_recon.md` | Informe de reconocimiento de Fase 0. | Evidencia histórica; no se edita salvo corrección factual documentada. |
+| `AGENTS.md` | Guía técnica y operativa de `yotei-vk`. | Solo lectura salvo cambios explícitos de gobernanza aprobados por el usuario. |
+| `SESION_ACTUAL.md` | Archivo de trabajo vivo de la sesión (máx. 60 líneas) con Línea 1 plana de control y los 6 bloques de estado (§1.1). | Se crea si no existe; se actualiza en reconciliación y en cada corte/cierre de bloque o fase. |
+| `ESTADO_PROYECTO.md` | Hechos permanentes (arquitectura, entorno, crates, cobertura HLE, tests, ABI, resumen de fases, versión actual). | Se actualiza obligatoriamente al cerrar cada fase y en cada corte de versión. |
+| `SIGUIENTE_PASO.md` | Plan concreto y criterios de salida del siguiente bloque/fase. | Se actualiza al completar cada bloque o fase para permitir relevo en frío. |
+| `BLOQUEOS_SUPERADOS.md` | Historial append-only de bloqueos resueltos (índice + entradas `BLK-XXX`). | Obligatorio registrar cada bloqueo resuelto al final; nunca borrar ni reescribir registros pasados. |
+| `docs/phase<N>_<tema>_report.md` | Informe técnico detallado de cada fase (`phase0` en adelante). | Se crea uno nuevo al abrir cada fase y se actualiza en sus sub-bloques; los de fases cerradas solo se corrigen por error factual documentado. |
+| `Reporte fin de Fase.MD` | Reporte temporal local de corte/cierre (ignorado por git). | Se genera o sobrescribe en cada checkpoint y cierre de fase; nunca se sube a GitHub. |
+| `CHANGELOG.md` | Historial de cambios por corte de versión (`pre-v0.01`, `pre-v0.02`, ...). | Nueva entrada al inicio en cada corte; nunca borrar histórico. |
 
 ---
 
 ## 4. Flujo de trabajo estándar
 
-1. **Al iniciar sesión / tras compactación:** leer `AGENTS.md` y `SESION_ACTUAL.md`, y aplicar §1 sobre el contador de `SESION_ACTUAL.md` (solo suma por compactaciones reales dentro de la sesión activa; al iniciar sesión nueva o cerrar limpio queda en `0/4` según §1.4; si toca `4/4`, Reconciliación Completa).
-2. **Leer contexto acotado:** `SESION_ACTUAL.md` y `SIGUIENTE_PASO.md`. Consultar `ESTADO_PROYECTO.md` solo para hechos permanentes y `BLOQUEOS_SUPERADOS.md` por índice/búsqueda.
-3. **Antes de tocar código:** confirmar que el paso está en `SIGUIENTE_PASO.md` o justificar el desvío; respetar la barandilla de solo lectura sobre el juego.
-4. **Antes de commitear:** ejecutar `scripts\build.cmd --run` y comprobar `cargo test --workspace` (10 tests), build limpio, `SMOKE TEST OK`, exit code 0 y 0 warnings de validación.
-5. **Al cerrar fase (cierre limpio, §1.5):** migrar hechos permanentes a `ESTADO_PROYECTO.md`/`BLOQUEOS_SUPERADOS.md`/`CHANGELOG.md`, reescribir `SESION_ACTUAL.md` desde cero, actualizar `SIGUIENTE_PASO.md`, generar `Reporte fin de Fase.MD` (ignorado) y dejar el contador de `SESION_ACTUAL.md` en `0/4`.
-6. **Nunca** ejecutar `git push` ni crear tags por iniciativa propia; solo tras aprobación explícita y según §5.
+1. Al arrancar sesión: leer `AGENTS.md`, `SESION_ACTUAL.md` (creándolo si no existe y aplicando la Línea 1 del `AGENTS.md` global) y `SIGUIENTE_PASO.md`. Consultar `ESTADO_PROYECTO.md` para invariantes permanentes y `BLOQUEOS_SUPERADOS.md` por índice + últimas 10 entradas (o búsqueda por texto).
+2. Antes de tocar código: confirmar que el cambio corresponde a `SIGUIENTE_PASO.md` (o justificar el desvío), validar si aplica delegación obligatoria a `@arquitecto` y respetar la solo lectura sobre el juego.
+3. Durante la sesión: registrar cualquier bloqueo resuelto en `BLOQUEOS_SUPERADOS.md` sin omitir ninguno; dejar la actualización de `SESION_ACTUAL.md` al protocolo del `AGENTS.md` global y al cierre de bloque/fase.
+4. Antes de commitear: correr secuencialmente las puertas de §2g (checkpoint o cierre completo según corresponda), comprobar `git status` y `git ls-files` limpios y actualizar los documentos de fase (§1.3).
+5. Nunca ejecutar `git push` ni crear tags por iniciativa propia; solo tras aprobación explícita y según §5.
 
 ---
 
 ## 5. Política de Versionado y Push Gobernado
 
-- **Versionado progresivo:** el repositorio usa versiones incrementales comenzando en `pre-v0.01` (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, etc.). No se usa SemVer estricto en esta etapa.
-- **Sin iniciativa propia:** ningún agente (OpenCode ni Antigravity) puede ejecutar `git push` ni crear tags por iniciativa propia.
-- **Flujo obligatorio para cada subida:**
-  1. **Hito terminado y reporte:** el agente termina el hito, ejecuta todas las verificaciones (`cargo test --workspace`, compilación limpia con `scripts\build.cmd` y smoke test con código 0 y 0 warnings de validación) y entrega un reporte claro de cambios, tests y bloqueos superados.
-  2. **Aprobación explícita:** solo tras aprobación explícita del usuario/coordinador se autoriza el corte de versión.
-  3. **Corte y publicación:** antes de hacer push:
-     - documentar los cambios en `CHANGELOG.md` (nueva entrada al inicio, sin borrar el histórico);
-     - actualizar la versión actual en `ESTADO_PROYECTO.md` y `README.md`;
-     - **obligatorio en cada release:** actualizar la seccion "Estado Actual y Progreso de Arranque" de `README.md` con el punto exacto de arranque y el motivo de parada vigentes antes de etiquetar y hacer push;
-     - verificar con `git ls-files` que no exista ningún archivo local ni protegido (`local_config.toml`, `build/`, `target/`, `cache/`, `cpp/include/yotei_core.h`, binarios o assets del juego);
-     - crear el tag anotado correspondiente (`git tag -a <version> -m "..."`);
-     - subir la rama actual y el tag (`git push -u origin <rama>` y `git push origin <version>`).
-- **Nunca usar `--force`:** si falla la autenticación o la rama remota no está vacía, detener el push y reportar el error exacto.
-- **Remoto oficial:** `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`.
+- Versionado progresivo: versiones incrementales (`pre-v0.01`, `pre-v0.02`, ..., rumbo a `v0.1`). No se usa SemVer estricto en esta etapa.
+- Sin iniciativa propia: ningún agente puede ejecutar `git push` ni crear tags sin aprobación explícita del usuario.
+- Flujo obligatorio para cada subida:
+  1. Hito terminado y reporte: ejecutar todas las puertas de cierre (§2g) y entregar `Reporte fin de Fase.MD` con cambios, tests y bloqueos superados.
+  2. Aprobación explícita: esperar autorización directa del usuario para cortar versión y publicar.
+  3. Corte y publicación: antes de hacer push:
+     - añadir entrada nueva al inicio de `CHANGELOG.md` (sin borrar histórico);
+     - actualizar la versión vigente en `ESTADO_PROYECTO.md` y `README.md`;
+     - obligatorio en cada release: actualizar la sección "Estado Actual y Progreso de Arranque" de `README.md` con el punto exacto de arranque y el motivo de parada vigentes antes de etiquetar;
+     - verificar con `git ls-files` que no haya archivos locales ni protegidos (`local_config.toml`, `build/`, `build-release/`, `target/`, `cache/`, `cpp/include/yotei_core.h`, `.log`, `.png`, `Reporte fin de Fase.MD`, binarios ni assets del juego);
+     - crear tag anotado (`git tag -a <version> -m "..."`);
+     - subir rama y tag (`git push -u origin master` y `git push origin <version>`).
+- Nunca usar `--force`: ante fallo de autenticación o divergencia remota, detener y reportar el error literal.
 
 ---
 
 ## 6. Arquitectura y comandos de referencia
 
-- **Capas:** frontend/GPU/ventana en C++20 + Vulkan 1.3 + VMA (`cpp/`); core FFI en Rust `staticlib` `yotei_core` + cbindgen 0.27 (`rust/ffi/`); loader (`rust/loader/`); HLE (`rust/hle/`); shader lifter (`rust/shader-lifter/`); pipeline cache (`cpp/vk-cache/`).
-- **Build unificado:** `scripts\build.cmd` (Debug por defecto), `scripts\build.cmd Release`, `scripts\build.cmd --run`.
-- **Config local:** `local_config.toml` (ignorado por git) define `game_data_dir`; el ejecutable también acepta la ruta como `argv[1]`.
-- **Rutas de herramientas en esta máquina:** `vcvars64.bat` en `H:\Archivos de Programa\Visual Studio\Productos\VC\Auxiliary\Build\vcvars64.bat`, CMake en `H:\Archivos de Programa\CMake\bin\cmake.exe`, Ninja en `H:\Archivos de Programa\Ninja\ninja.exe` (el script tiene fallbacks).
+- Capas: frontend/GPU/ventana en C++20 + Vulkan 1.3 + VMA (`cpp/`); core FFI en Rust `staticlib` `yotei_core` + cbindgen 0.27 (`rust/ffi/`); loader (`rust/loader/`); HLE (`rust/hle/`); shader lifter (`rust/shader-lifter/`); pipeline cache (`cpp/vk-cache/`).
+- Build unificado (siempre secuencial): `scripts\build.cmd` (Debug), `scripts\build.cmd --release` (Release), `scripts\build.cmd --run` (Debug + smoke test).
+- Corridas con ventana (siempre con cierre automático): incluir obligatoriamente `--auto-close --timeout-ms=<ms>` en toda ejecución de `--boot-window` / `--boot-window-smoke` (ej. `build-release\yotei_vk.exe --boot-window --auto-close --timeout-ms=45000`).
+- Config local: `local_config.toml` (ignorado por git) define `game_data_dir`; el ejecutable también acepta la ruta como `argv[1]`.
+- Rutas de herramientas en esta máquina: `vcvars64.bat` en `H:\Archivos de Programa\Visual Studio\Productos\VC\Auxiliary\Build\vcvars64.bat`, CMake en `H:\Archivos de Programa\CMake\bin\cmake.exe`, Ninja en `H:\Archivos de Programa\Ninja\ninja.exe` (el script tiene fallbacks).
 
 ---
 

@@ -1,40 +1,32 @@
-# SIGUIENTE_PASO — Fase 22 · Bloque 2: convivencia `CB0/MRT`↔UAV, profundidad/G-Buffer y sonda no-PM4
+# SIGUIENTE_PASO — Fase 23 (arranque limpio desde `pre-v0.23`)
 
-## Punto de partida exacto (Checkpoint local de Bloque 1, Fase 22 abierta)
+## Punto de partida exacto
 
-- Gating de traza corregido (`BLK-066`): ventana por frame con lote PM4, tabla de productores en RAM desde el frame 1 (`trace_producers.txt` **mantenido**, solo activo con `YOTEI_TRACE_FRAME=1`), `undrained_drops=(0,0,0)` con la traza encendida; `draw_meta` JSON válido (`BLK-067`); `CB0_INH` y `prev_shader` en hex corregidos (`BLK-068`).
-- Contador de recorte por tope añadido (`cap_drops=(disp=...,draw=...)` en el resumen `--boot-window`, `kMaxRdna2SlotsPerFrame=256` / `128` dispatches en `vk_swapchain.cpp` L2260–2273) sin mantener eventos pendientes todavía.
-- Informe truncado de Fase 21 restaurado (`docs/phase21_cb0_zero_chain_and_pm4_telemetry_report.md`, sin inventar métricas). Informe del Bloque 1: `docs/phase22_frame_trace_producers_and_cb0_uav_report.md`.
-- Sin sondas `[SONDA` en el árbol; sin push ni tags. `README.md`, `ESTADO_PROYECTO.md` y `CHANGELOG.md` quedan para el cierre completo de Fase 22.
+- Fase 22 completada y publicada como corte anotado `pre-v0.23` en `master` (`BLK-066`..`BLK-070`, informe completo en `docs/phase22_frame_trace_producers_and_cb0_uav_report.md`).
+- Estado validado en `LIFTER_ABI_VERSION=21` (`abi=0x42520ef70fb02461`):
+  - `cargo test --workspace`: `104/104` (`8+54+16+26`), 0 warnings.
+  - Debug 1–4 (`VK_LOADER_LAYERS_DISABLE=~implicit~`): `SMOKE TEST OK`, `--boot-probe` OK, `--boot-probe --lle-libc --threads` OK, `--boot-window-smoke --target-flips 20` OK (`frames=718`, `guest_pipes=24/24+cs=87/87`, `validation_msgs=0`).
+  - Release 120 s sin traza (`p22_b2_rel_notrace_120.log`): `frames=13561`, `cb0_surfaces=117/256`, `guest_pipes=26/26+cs=95/95`, `WASAPI drops=0`, `underruns=839`, `peak=0.533`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)`, `cap_drops=(0,0)`, `fallbacks=0`, `writes_rejected=0`, `validation_msgs=0`.
+  - Traza `p22_b2_meta2`: `1563` JSON (`0` inválidas), `UAV2D_BLOCKED_CB0=0`, `CB0_INH=0`, 5 `MRT1..3` materializados con `flags=1`.
+- Sin sondas en el árbol (`RESIDUAL_HITS=0` para `[SONDA` / `SONDA2A`). `Reporte fin de Fase.MD` ignorado en `.gitignore:25`.
 
-## Resultado consolidado del Bloque 1
+## Plan de Fase 23
 
-- `0x5004850000` y 7 VAs hermanas (`0x50091c0400/0800/0f00`, `0x5039a40000`, `0x50446c0000`, `0x5061360000`, `0x50633b0000`) no las escribe ningún draw (CB/MRT/DB) ni dispatch (UAV) del lote hasta el cierre de la ventana de traza (frame 1171 de 4628): descarte de la vía draw/dispatch PM4 con ese alcance (salvedades en `docs/phase22_frame_trace_producers_and_cb0_uav_report.md`, §8).
-- De las otras 11 VAs `STALE_UNBOUND`, solo 5 tienen eventos con pipeline válido (`flags` bit0: `0x5061bd0000`, `0x5061f10000`, `0x5062050000`, `0x506e8f0000`, `0x5070120000`); las 5 MRT de `ps_8000417e00` y `0x5058b70000` solo acumulan `aw=0`/`IND_MISS`.
-- Brecha de draws (`3,8..4,0 %`): filtro de aliasing de resolución de Fase 19 (`vk_swapchain.cpp` L3478–3485). `CB0_INH`: 1 draw por frame renderiza sobre `0x505cb30000` con `CB_COLOR0..7` y máscaras a cero.
+Al abrir Fase 23, crear `docs/phase23_<tema>_report.md` siguiendo la convención de fases previas.
 
-## Tres frentes priorizados para abrir Bloque 2 (con `@arquitecto` en sesión nueva)
-
-1. **Convivencia `CB0/MRT`↔UAV (§3.3 pendiente):**
-   - Destrabar los `196` eventos `UAV2D_BLOCKED_CB0` (~14/frame) resolviendo la asimetría `ensure_cb0_surface` / `ensure_uav_surface` sin invalidar descriptores ya enlazados y validando barreras/layouts (`COLOR_ATTACHMENT_OPTIMAL` ↔ `GENERAL`).
-   - Materializar los 5 slots `MRT1..3` con `flags=1` (`0x5061bd0000`, `0x5061f10000`, `0x5062050000`, `0x506e8f0000`, `0x5070120000`).
-   - Resolver el draw `CB0_INH` (`0x505cb30000` con `CB_TARGET_MASK=0`) junto con el filtro de resolución (`vk_swapchain.cpp` L3478–3485) antes de evaluar intercalado por `op_seq`.
-2. **Profundidad y G-Buffer:**
-   - Auditar por qué `DB_Z_INFO=0x0` (`zvalid=0`) en los 336 draws con `126` draws `zen=1` (`56` con `zwr=1`).
-   - Auditar por qué las 5 MRT de `ps_8000417e00` (`0x5066bf0000`, `0x5067be0000`, `0x5069bc0000`, `0x506bba0000`, `0x506cb90000`) y `0x5058b70000` solo acumulan `aw=0` / `flags` sin bit 0.
-3. **Sonda acotada no-PM4 (solo al iniciar Bloque 2, limpiar antes de cerrar fase):**
-   - Registrar destinos de `DMA_DATA` (fill/copy), `WRITE_DATA`, subidas CPU de `T#` y despacho sin lote (`execute_pm4_compute`), cruzados con las 8 VAs sin productor draw/dispatch (incluyendo el bloque compacto `0x50091c0400/0800/0f00`).
-
-*(Seguimiento secundario: revisar `ind_miss` aguas arriba en `0x20028ac6*`, `0x200292af*`, `0x200962af*` sin forzar `grid` ni CPU readback GDS; si `cap_drops` resulta >0 en Debug/compilación fría, evaluar drenaje entre frames.)*
+1. Formatos reales / HDR (`FP16`) por MRT: preservar valores lineales `< 0.5/255` sin perder detalle por cuantización de 8 bits `UNORM` (captura CB0 actual `(0,0,0)` frente a `{0,1,2}` sRGB de Bloque 1) ni reintroducir doble codificación sRGB.
+2. Intercalado draw↔dispatch por `op_seq`: con `UAV2D_BLOCKED_CB0=0` y `CB0_INH=0`, diseñar y validar el orden temporal exacto entre draws MRT y dispatches UAV dentro del mismo frame.
+3. `CB_BLEND1..7_CONTROL` por MRT: respetar configuración de blending independiente por target en lugar de reutilizar solo `CB_BLEND0_CONTROL`.
+4. Cierre de `DB_Z_INFO=0x0` (`DIAGNÓSTICO PARCIAL`): rastrear aguas arriba si existe escritura a `0xA000..0xA080` fuera de PM4 o por paquetes aún no interceptados.
+5. Higiene secundaria: evicción LRU en `cb0_surface_cache_` (`256u`), alineación de reset de slots en `render_frame()`, y revisión de `ind_miss` aguas arriba en `0x20028ac6*`, `0x200292af*`, `0x200962af*`.
 
 ## No tocar sin evidencia nueva
 
-- `ps_8000417b00`, `ps_80003f9b00`, `ps_80003b0a00`.
-- Split-lock APR, decisión `LibAtrac9 h=2`, rutas 3D `b5/b6`.
-- Cadena GDS GPU-only (sin readback CPU ni `grid` forzado).
+- `BLK-063`, `BLK-064`, `BLK-066..070`, `ps_8000417b00`, `ps_80003f9b00`, `ps_80003b0a00`, `ps_8000417e00` (`aw=0` fiel al hardware).
+- Split-lock APR, decisión `LibAtrac9 h=2`, rutas 3D `b5/b6`, `REG_CB_COLOR0_BASE_EXT`, `trace_producers.txt` y cadena GDS GPU-only.
 
-## Criterios de salida de Fase 22 completa
+## Criterios de salida de Fase 23
 
-- Origen de `0x5004850000` y familia cerrado (incluida la vía no-PM4) y diseño `CB0/MRT`↔UAV validado sin warnings de `VK_LAYER_KHRONOS_validation`.
-- `cargo test --workspace` en verde + 4 puertas Debug + Release 120 s (`EXIT=0`, `validation_msgs=0`, `snap_miss=(0,0)`, `fallbacks=0`, `writes_rejected=0`, `WASAPI drops=0`).
-- Actualizar `README.md`, `ESTADO_PROYECTO.md`, `CHANGELOG.md` y ampliar `docs/phase22_frame_trace_producers_and_cb0_uav_report.md` (al abrir Fase 23+, crear siempre su `docs/phase<N>_<tema>_report.md`).
+- Delegar diseño/causa raíz de bajo nivel a `@arquitecto` (`ask_antigravity.ps1`) antes de editar GPU/PM4/Vulkan.
+- `cargo test --workspace` en verde (`>=104` tests, 0 warnings), 4 puertas Debug secuenciales con `VK_LOADER_LAYERS_DISABLE=~implicit~` (`validation_msgs=0`), Release 120 s con `--auto-close` (`WASAPI drops=0`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)`), `RESIDUAL_HITS=0` para `[SONDA` y `git ls-files` limpio.
+- Actualizar `docs/phase23_<tema>_report.md`, `BLOQUEOS_SUPERADOS.md`, `ESTADO_PROYECTO.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md` y `Reporte fin de Fase.MD`.

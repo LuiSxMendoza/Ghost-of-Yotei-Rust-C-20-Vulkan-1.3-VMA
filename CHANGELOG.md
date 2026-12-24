@@ -1,10 +1,27 @@
 # Changelog
 
-Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa **versionado progresivo** (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
+Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa versionado progresivo (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
+
+## [pre-v0.23] - 2026-12-24
+
+Vigésimo tercer corte (cierre completo de Fase 22): traza por frame con tabla de productores `CB_COLOR0..7`/`DB_Z`, sonda no-PM4 cerrada y retirada, convivencia real `CB0/MRT`↔UAV con `LIFTER_ABI_VERSION=21` (`abi=0x42520ef70fb02461`), `UAV2D_BLOCKED_CB0` reducido de 196 a 0, `CB0_INH` reducido de 14 a 0, 5 slots `MRT1..3` materializados con `flags=1`, 104/104 tests Rust en verde, 4 puertas Debug secuenciales con validación Vulkan limpia y Release 120 s sin traza con `WASAPI drops=0`, `peak=0.533`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)`, `cap_drops=(0,0)` y `validation_msgs=0`.
+
+### Bloque 1 — Traza de productores y telemetría (`ad58dee`)
+
+- `BLK-066`: gating unificado de traza draw+dispatch por frame con lote PM4, tabla de productores en RAM desde el frame 1 (`trace_producers.txt` mantenido solo con `YOTEI_TRACE_FRAME=1`), bufferizado por frame para sostener `undrained_drops=(0,0,0)` y contador `cap_drops=(disp=...,draw=...)` sobre `kMaxRdna2SlotsPerFrame=256`.
+- `BLK-067` y `BLK-068`: corrección de JSON inválido en `draw_meta`, registro de `CB0_INH` heredado en la tabla de productores e impresión de `prev_shader` en hexadecimal.
+- Descarte acotado de la vía draw/dispatch PM4 para `0x5004850000` y 7 VAs hermanas en el alcance de la ventana de traza; restauración del informe truncado de Fase 21 (`docs/phase21_cb0_zero_chain_and_pm4_telemetry_report.md`).
+
+### Bloque 2 — Sonda `2A`, convivencia `CB0/MRT`↔UAV y contra-auditoría
+
+- Sonda `2A` (no-PM4) cerrada y retirada (`RESIDUAL_HITS=0` para `[SONDA` / `SONDA2A`): 0 hits en `DMA_DATA`/`WRITE_DATA`/`COPY_DATA`/`NOBATCH_CS` para las 8 VAs ausentes; `DB_Z_INFO=0x0` queda en `DIAGNÓSTICO PARCIAL` y `ps_8000417e00` (`aw=0`) se confirma fiel al hardware.
+- `BLK-069`: `LIFTER_ABI_VERSION=20->21` (`abi=0x42520ef70fb02461`), `color_export_mask` + `active_mrt_mask` (`emit_spirv_from_ir_with_mrt`, `lift_rdna2_stage_with_mrt_mask`, `yotei_runtime_lift_guest_shader_with_mrt`), `bound_mrt_mask`/`render_att_count` en `GfxKey`/`CachedGfxEntry`, `independentBlend = VK_TRUE`, relleno `VK_FORMAT_UNDEFINED`, barreras `COLOR_ATTACHMENT_OPTIMAL <-> GENERAL`, filtrado `tm=0` y no-herencia `CB0_INH` (`14 -> 0`). Resultado en `p22_b2_meta2`: `UAV2D_BLOCKED_CB0=0` (antes 196), 5 slots `MRT1..3` materializados con `flags=1` (`0x5061bd0000`, `0x5061f10000`, `0x5062050000`, `0x506e8f0000`, `0x5070120000`).
+- `BLK-070`: correcciones de la contra-auditoría `git diff` vía `@arquitecto`: Opción A lineal `VK_FORMAT_R8G8B8A8_UNORM` en `rt_vci.format`/`offscreen_color_format_` (sin doble codificación sRGB), `initialized=true` y `active_w/h` post-`UAV2D`, `draw_w/h` post-MRT, `return;` ante fallo de `ensure_cb0_surface`, techo `cb0_surface_cache_` de `128u` a `256u`, guarda exacta de `pending_cb0_clear_addr` y fallback `cb0_base` en `pm4.rs`, init CFG de `out_color_vars.values()`, mezcla `active_mrt_mask != 0xFF` en hash de shader, `draw_meta` `aw` checando `cb_color_control` y `need_clear` con `att_need_clear[primary_idx]`.
+- Verificación: `cargo test --workspace` `104/104` (`8+54+16+26`, 0 warnings), 4 puertas Debug secuenciales con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit `0` y `validation_msgs=0`, Release 120 s `meta-only` (`1563` JSON, 0 inválidas, `UAV2D_BLOCKED_CB0=0`, `CB0_INH=0`) y Release 120 s sin traza (`frames=13561`, `cb0_surfaces=117/256`, `guest_pipes=26/26+cs=95/95`, `WASAPI drops=0`, `underruns=839`, `peak=0.533`, `at9_sf_ok=4542`, `fallbacks=0`, `writes_rejected=0`, `validation_msgs=0`). La captura CB0 en `UNORM` lineal resulta `(0,0,0)` por cuantización de valores de Bloque 1 en `{0,1,2}` sRGB (`<= 0.000607` lineal `< 0.5/255`).
 
 ## [pre-v0.22] - 2026-12-23
 
-Vigésimo segundo corte: **LDS `DS_WRITE2/DS_READ2` y corrección de offsets LDS single de 16 bits (`LIFTER_ABI_VERSION=20`, `abi=0x9bb5eb20980ef911`)**, **telemetría PM4 honesta de `undrained_*_dropped` separada de expulsiones históricas**, **diagnóstico consolidado `BLK-065` de la cadena `CB_COLOR0`**, **100/100 tests Rust**, **4 puertas Debug secuenciales** y **recheck Release 120 s con `WASAPI drops=0`, `peak=0.533`, `snap_miss=(0,0)` y `validation_msgs=0`**.
+Vigésimo segundo corte: LDS `DS_WRITE2/DS_READ2` y corrección de offsets LDS single de 16 bits (`LIFTER_ABI_VERSION=20`, `abi=0x9bb5eb20980ef911`), telemetría PM4 honesta de `undrained_*_dropped` separada de expulsiones históricas, diagnóstico consolidado `BLK-065` de la cadena `CB_COLOR0`, 100/100 tests Rust, 4 puertas Debug secuenciales y recheck Release 120 s con `WASAPI drops=0`, `peak=0.533`, `snap_miss=(0,0)` y `validation_msgs=0`.
 
 - `BLK-063`: `DS_WRITE2_B32`, `DS_WRITE2ST64_B32`, `DS_READ2_B32`, `DS_READ2ST64_B32`; preservación de offsets single-offset completos de 16 bits y test de regresión `fase21_ds_single_offset_16bit_is_not_truncated`.
 - `BLK-064`: `undrained_draws/dispatches/gds` medidos contra cursores de drenaje reales, `cb_blend_constants`, estado `VK_DYNAMIC_STATE_BLEND_CONSTANTS` y filtro SRT-vs-`V#`.
@@ -13,7 +30,7 @@ Vigésimo segundo corte: **LDS `DS_WRITE2/DS_READ2` y corrección de offsets LDS
 
 ## [pre-v0.19] - 2026-12-20
 
-Decimonoveno corte: **`LIFTER_ABI_VERSION=7` con `OpImageFetch`/`OpImageQuerySizeLod` y `vaddr_y` NSA**, **ventana SRT de `1024 B` con alineación exacta 1:1 vía `sampled_tex_srt_dwords`**, **decodificación `BC1`/`BC3`/`BC4`/`BC5`/`BC7` + swizzle `DST_SEL` + formatos HDR GFX10.3**, **expansión `DI_PT_RECTLIST` con `VK_CULL_MODE_NONE`**, **salto en `CB0` a `unique_rgb=985` (+339.7%) y `non_dominant=16.14%` (+59.8%) con los 4 cuadrantes activos**, **audio ATRAC9/WASAPI intacto (`at9_sf_ok=4.631`, `peak=0.533`, `drops=0`)** y **`80/80` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
+Decimonoveno corte: `LIFTER_ABI_VERSION=7` con `OpImageFetch`/`OpImageQuerySizeLod` y `vaddr_y` NSA, ventana SRT de `1024 B` con alineación exacta 1:1 vía `sampled_tex_srt_dwords`, decodificación `BC1`/`BC3`/`BC4`/`BC5`/`BC7` + swizzle `DST_SEL` + formatos HDR GFX10.3, expansión `DI_PT_RECTLIST` con `VK_CULL_MODE_NONE`, salto en `CB0` a `unique_rgb=985` (+339.7%) y `non_dominant=16.14%` (+59.8%) con los 4 cuadrantes activos, audio ATRAC9/WASAPI intacto (`at9_sf_ok=4.631`, `peak=0.533`, `drops=0`) y `80/80` tests Rust en verde (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
 
 ### Shader Lifter RDNA2 -> SPIR-V 1.6 (`rust/shader-lifter/`, `LIFTER_ABI_VERSION=7`)
 
@@ -29,12 +46,12 @@ Decimonoveno corte: **`LIFTER_ABI_VERSION=7` con `OpImageFetch`/`OpImageQuerySiz
 
 ### Bloqueos superados, documentación y verificación (`docs/phase18_image_fetch_rectlist_bcn_swizzle_and_srt_report.md`)
 
-- **Bloqueos superados:** `BLK-047`, `BLK-048` y `BLK-049` en `BLOQUEOS_SUPERADOS.md`.
-- **Verificación:** `80/80` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`17.650` frames Vulkan, `cb0_blits=14.819`, `cb0_surfaces=54`, `pm4_draws_vk=15.051 [guest=15.051]`, `pm4_dispatches_vk=86.650 [guest=86.650]`, `guest_pipes=22/22+cs=95/95`, `uav_writes=55.265`, `chain_hits=65.873`, `tsharp_uploads=5.584`, `tsharp_cache_hits=47.182`, `phase18_cb0_capture.png`: `unique_rgb=985` [+339.7%], `non_dominant=16.14%` [+59.8%], `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.631`, `WASAPI drops=0`, `libScePad reads=566`).
+- Bloqueos superados: `BLK-047`, `BLK-048` y `BLK-049` en `BLOQUEOS_SUPERADOS.md`.
+- Verificación: `80/80` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`17.650` frames Vulkan, `cb0_blits=14.819`, `cb0_surfaces=54`, `pm4_draws_vk=15.051 [guest=15.051]`, `pm4_dispatches_vk=86.650 [guest=86.650]`, `guest_pipes=22/22+cs=95/95`, `uav_writes=55.265`, `chain_hits=65.873`, `tsharp_uploads=5.584`, `tsharp_cache_hits=47.182`, `phase18_cb0_capture.png`: `unique_rgb=985` [+339.7%], `non_dominant=16.14%` [+59.8%], `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.631`, `WASAPI drops=0`, `libScePad reads=566`).
 
 ## [pre-v0.18] - 2026-12-20
 
-Decimoctavo corte: **multi-textura real `T#`/`S#` indexada por SRT/SGPR (`LIFTER_ABI_VERSION=6`, `sampler2D[8]` en `Set 0` binding 1)**, **`LocalSize` dinámico desde `compute_num_threads` + `COMPUTE_PGM_RSRC2` (`LocalInvocationId`/`WorkgroupId`)**, **índice `reserved` O(log N) en `GuestRangeCache` preservando `BLK-040`**, **salto de `uav_writes` a `52.235` (+327%) y `chain_hits` a `60.000` (+1525%)**, **eliminación del *blue-noise* `0x9000020000` y los flashes rojo/amarillo iniciales**, **audio ATRAC9/WASAPI intacto (`drops=0`, `peak=0.533`, `at9_sf_ok=4.464`)** y **`78/78` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
+Decimoctavo corte: multi-textura real `T#`/`S#` indexada por SRT/SGPR (`LIFTER_ABI_VERSION=6`, `sampler2D[8]` en `Set 0` binding 1), `LocalSize` dinámico desde `compute_num_threads` + `COMPUTE_PGM_RSRC2` (`LocalInvocationId`/`WorkgroupId`), índice `reserved` O(log N) en `GuestRangeCache` preservando `BLK-040`, salto de `uav_writes` a `52.235` (+327%) y `chain_hits` a `60.000` (+1525%), eliminación del blue-noise `0x9000020000` y los flashes rojo/amarillo iniciales, audio ATRAC9/WASAPI intacto (`drops=0`, `peak=0.533`, `at9_sf_ok=4.464`) y `78/78` tests Rust en verde (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
 
 ### Shader Lifter RDNA2 -> SPIR-V 1.6 (`rust/shader-lifter/`, `LIFTER_ABI_VERSION=6`)
 
@@ -50,12 +67,12 @@ Decimoctavo corte: **multi-textura real `T#`/`S#` indexada por SRT/SGPR (`LIFTER
 
 ### Bloqueos superados, documentación y verificación (`docs/phase17_multitex_localsize_and_intermediate_cb0_report.md`)
 
-- **Bloqueos superados:** `BLK-044`, `BLK-045` y `BLK-046` en `BLOQUEOS_SUPERADOS.md`.
-- **Verificación:** `78/78` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`17.928` frames Vulkan, `cb0_blits=14.890`, `cb0_surfaces=58`, `pm4_draws_vk=14.449 [guest=14.449]`, `pm4_dispatches_vk=82.954 [guest=82.954]`, `guest_pipes=22/22+cs=95/95`, `uav_writes=52.235`, `chain_hits=60.000`, `tsharp_uploads=3.559`, `tsharp_cache_hits=56.420`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.464`, `WASAPI drops=0`).
+- Bloqueos superados: `BLK-044`, `BLK-045` y `BLK-046` en `BLOQUEOS_SUPERADOS.md`.
+- Verificación: `78/78` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`17.928` frames Vulkan, `cb0_blits=14.890`, `cb0_surfaces=58`, `pm4_draws_vk=14.449 [guest=14.449]`, `pm4_dispatches_vk=82.954 [guest=82.954]`, `guest_pipes=22/22+cs=95/95`, `uav_writes=52.235`, `chain_hits=60.000`, `tsharp_uploads=3.559`, `tsharp_cache_hits=56.420`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.464`, `WASAPI drops=0`).
 
 ## [pre-v0.17] - 2026-12-20
 
-Decimoséptimo corte: **escritura GPU UAV en Compute Shaders (`LIFTER_ABI_VERSION=5`, `MimgOp::Store` vía `storageImage` `RGBA8` + `OpImageWrite` y `MubufOp::Store*` vía SSBO RW)**, **cobertura del 100% en pipelines invitados (`guest_pipes=22/22+cs=95/95` validados con `spirv-val.exe`)**, **GPU Surface Cache unificado de 64 entradas (`uav_writes=12.229`, `chain_hits=3.693`)**, **primera salida real no uniforme en `CB0=0x5056b90000` (`phase16_cb0_capture.png`: `unique_rgb=295`, `non_dominant=99.0516%`)**, **audio ATRAC9/WASAPI intacto (`drops=0`, `peak=0.533`, `at9_sf_ok=4.458`)** y **`75/75` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
+Decimoséptimo corte: escritura GPU UAV en Compute Shaders (`LIFTER_ABI_VERSION=5`, `MimgOp::Store` vía `storageImage` `RGBA8` + `OpImageWrite` y `MubufOp::Store*` vía SSBO RW), cobertura del 100% en pipelines invitados (`guest_pipes=22/22+cs=95/95` validados con `spirv-val.exe`), GPU Surface Cache unificado de 64 entradas (`uav_writes=12.229`, `chain_hits=3.693`), primera salida real no uniforme en `CB0=0x5056b90000` (`phase16_cb0_capture.png`: `unique_rgb=295`, `non_dominant=99.0516%`), audio ATRAC9/WASAPI intacto (`drops=0`, `peak=0.533`, `at9_sf_ok=4.458`) y `75/75` tests Rust en verde (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
 
 ### Shader Lifter RDNA2 -> SPIR-V 1.6 (`rust/shader-lifter/`, `LIFTER_ABI_VERSION=5`)
 
@@ -69,12 +86,12 @@ Decimoséptimo corte: **escritura GPU UAV en Compute Shaders (`LIFTER_ABI_VERSIO
 
 ### Bloqueos superados, documentación y verificación (`docs/phase16_compute_storage_image_and_menu_composition_report.md`)
 
-- **Bloqueos superados:** `BLK-041`, `BLK-042` y `BLK-043` en `BLOQUEOS_SUPERADOS.md`.
-- **Verificación:** `75/75` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`18.198` frames Vulkan, `cb0_blits=14.890`, `cb0_surfaces=18`, `pm4_draws_vk=14.370 [guest=14.370]`, `pm4_dispatches_vk=82.520 [guest=82.520]`, `guest_pipes=22/22+cs=95/95`, `uav_writes=12.229`, `chain_hits=3.693`, `tsharp_uploads=2.880`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.458`, `WASAPI drops=0`, `phase16_cb0_capture.png`: `nonzero=2.073.528/2.073.600`, `non_dominant=99.0516%`, `unique_rgb=295`).
+- Bloqueos superados: `BLK-041`, `BLK-042` y `BLK-043` en `BLOQUEOS_SUPERADOS.md`.
+- Verificación: `75/75` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`18.198` frames Vulkan, `cb0_blits=14.890`, `cb0_surfaces=18`, `pm4_draws_vk=14.370 [guest=14.370]`, `pm4_dispatches_vk=82.520 [guest=82.520]`, `guest_pipes=22/22+cs=95/95`, `uav_writes=12.229`, `chain_hits=3.693`, `tsharp_uploads=2.880`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.458`, `WASAPI drops=0`, `phase16_cb0_capture.png`: `nonzero=2.073.528/2.073.600`, `non_dominant=99.0516%`, `unique_rgb=295`).
 
 ## [pre-v0.16] - 2026-12-20
 
-Decimosexto corte: **constantes `SMEM`/SRT completas en `Set 0` binding 2 (`4 KiB`) + SSBO `V#` de `64 KiB` (`LIFTER_ABI_VERSION=4`)**, **eliminación de `117` errores SPIR-V y salto de `guest_pipes` de `1/4` a `22/95`**, **acumulación `LOAD_OP_LOAD` en `Cb0Surface` + retiro diferido `RetiredCb0Surface` sin `DEVICE_LOST`**, **colas cronológicas PM4 de `256` draws/dispatches (`12.364` draws y `70.436` dispatches invitados en 120 s Release)**, **audio ATRAC9/WASAPI sin regresiones (`drops=0`, `peak=0.533`, `at9_sf_ok=4.085`)** y **`73/73` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
+Decimosexto corte: constantes `SMEM`/SRT completas en `Set 0` binding 2 (`4 KiB`) + SSBO `V#` de `64 KiB` (`LIFTER_ABI_VERSION=4`), eliminación de `117` errores SPIR-V y salto de `guest_pipes` de `1/4` a `22/95`, acumulación `LOAD_OP_LOAD` en `Cb0Surface` + retiro diferido `RetiredCb0Surface` sin `DEVICE_LOST`, colas cronológicas PM4 de `256` draws/dispatches (`12.364` draws y `70.436` dispatches invitados en 120 s Release), audio ATRAC9/WASAPI sin regresiones (`drops=0`, `peak=0.533`, `at9_sf_ok=4.085`) y `73/73` tests Rust en verde (`848` NIDs / `771` handlers, `0` fallbacks, `validation_msgs=0`).
 
 ### Shader Lifter RDNA2 -> SPIR-V 1.6 (`rust/shader-lifter/`, `LIFTER_ABI_VERSION=4`)
 
@@ -88,17 +105,17 @@ Decimosexto corte: **constantes `SMEM`/SRT completas en `Set 0` binding 2 (`4 Ki
 
 ### Bloqueos superados, documentación y verificación (`docs/phase15_smem_srt_cb0_accumulation_and_menu_ui_report.md`)
 
-- **Bloqueos superados:** `BLK-038`, `BLK-039` y `BLK-040` en `BLOQUEOS_SUPERADOS.md`.
-- **Verificación:** `73/73` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`13.649` frames Vulkan, `cb0_blits=10.642`, `pm4_draws_vk=12.364 [guest=12.364]`, `pm4_dispatches_vk=70.436 [guest=70.436]`, `guest_pipes=22/95 hits=82.683`, `pm4_desc_binds=82.800`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.085`, `WASAPI drops=0`).
+- Bloqueos superados: `BLK-038`, `BLK-039` y `BLK-040` en `BLOQUEOS_SUPERADOS.md`.
+- Verificación: `73/73` tests Rust (incl. `spirv-val.exe --target-env vulkan1.3`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`13.649` frames Vulkan, `cb0_blits=10.642`, `pm4_draws_vk=12.364 [guest=12.364]`, `pm4_dispatches_vk=70.436 [guest=70.436]`, `guest_pipes=22/95 hits=82.683`, `pm4_desc_binds=82.800`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.085`, `WASAPI drops=0`).
 
 ## [pre-v0.15] - 2026-12-19
 
-Decimoquinto corte: **audio ATRAC9 real, limpio y continuo en WASAPI (`drops=0`, `peak=0.533`, `AudioOut2 nonzero=3.067`)**, **lifting RDNA2 -> SPIR-V 1.6 validado formalmente con `spirv-val.exe` sobre los shaders reales `VS=0x8000416a00` y `PS=0x80003f9b00`**, **caché de pipelines invitados (`VkLiftedPipeline`) y GPU Surface Cache `CB0` (`Cb0Surface`, `cb0_blits=14.109`, `pm4_draws_vk=533 [guest=533]`, `validation_msgs=0`)** y **`70/70` tests Rust en verde** (`848` NIDs / `771` handlers, `0` fallbacks).
+Decimoquinto corte: audio ATRAC9 real, limpio y continuo en WASAPI (`drops=0`, `peak=0.533`, `AudioOut2 nonzero=3.067`), lifting RDNA2 -> SPIR-V 1.6 validado formalmente con `spirv-val.exe` sobre los shaders reales `VS=0x8000416a00` y `PS=0x80003f9b00`, caché de pipelines invitados (`VkLiftedPipeline`) y GPU Surface Cache `CB0` (`Cb0Surface`, `cb0_blits=14.109`, `pm4_draws_vk=533 [guest=533]`, `validation_msgs=0`) y `70/70` tests Rust en verde (`848` NIDs / `771` handlers, `0` fallbacks).
 
 ### Audio ATRAC9 audible real y eliminación de micro-cortes WASAPI (`cpp/audio/`, `rust/hle/src/{ajm,atrac9,audio_out2}.rs`)
 
 - Soporte completo en `Atrac9HostDecoderManager` y `atrac9.rs` para cabecera extendida PS5 `0x30` (`30 72 c0 fe`, 12 canales en `multi_mono_mode` con `Atrac9Handle` independiente por canal y salto de relleno `0x01` previo a `Decode` en `f > 0`, logrando 48/48 bloques por superframe), remapeo seguro `ch_cfg=7 -> 1` evitando OOB en `ChannelConfigs[6]`, y detección rápida del patrón de silencio PS5 (`08 00 00 00 00 01 55 00`) (`BLK-035`).
-- Añadido acumulador `RunSplit` (`pending_in` de 64 KiB) en `rust/hle/src/ajm.rs` fuera de `Mutex<HleDispatcher>` y corregida la decodificación de `SceAudioOut2DataFormat` PS5 SDK 9.04 (`0x880`/`0x800` = 8 ch Float32, `0x100` = 1 ch Float32) junto con restricción `attr_id == 0` en `sceAudioOut2PortSetAttributes`, eliminando el *zero-stuffing* 4x (`BLK-035`).
+- Añadido acumulador `RunSplit` (`pending_in` de 64 KiB) en `rust/hle/src/ajm.rs` fuera de `Mutex<HleDispatcher>` y corregida la decodificación de `SceAudioOut2DataFormat` PS5 SDK 9.04 (`0x880`/`0x800` = 8 ch Float32, `0x100` = 1 ch Float32) junto con restricción `attr_id == 0` en `sceAudioOut2PortSetAttributes`, eliminando el zero-stuffing 4x (`BLK-035`).
 - Eliminados los micro-cortes audibles en `WasapiAudioOut`: ring de `600 ms` (`28.800` frames), pre-buffering inicial de `64 ms` (`3.072`), re-buffering suave de `21 ms` (`1.024`), prioridad `THREAD_PRIORITY_HIGHEST` en el hilo de reproducción y colchón de 12 granos en `AudioOut2Context::consumed_grains` (`BLK-036`).
 
 ### Shaders RDNA2 reales y GPU Surface Cache `CB0` (`rust/hle/src/{pm4,agc}.rs`, `rust/shader-lifter/`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/`, `cpp/main.cpp`)
@@ -109,12 +126,12 @@ Decimoquinto corte: **audio ATRAC9 real, limpio y continuo en WASAPI (`drops=0`,
 
 ### Bloqueos superados, documentación y verificación (`docs/phase14_atrac9_real_audio_and_live_menu_shaders_report.md`)
 
-- **Bloqueos superados:** `BLK-035`, `BLK-036` y `BLK-037` en `BLOQUEOS_SUPERADOS.md`.
-- **Verificación:** `70/70` tests Rust (incl. `spirv-val.exe`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`17.239` frames Vulkan, `cb0_blits=14.109`, `pm4_draws_vk=533 [guest=533]`, `pm4_dispatches_vk=1.298 [guest=1.298]`, `guest_pipes=1/4`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `drops=0`, `at9_sf_ok=4.333`, `libScePad reads=534`).
+- Bloqueos superados: `BLK-035`, `BLK-036` y `BLK-037` en `BLOQUEOS_SUPERADOS.md`.
+- Verificación: `70/70` tests Rust (incl. `spirv-val.exe`), 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y Release 120 s (`17.239` frames Vulkan, `cb0_blits=14.109`, `pm4_draws_vk=533 [guest=533]`, `pm4_dispatches_vk=1.298 [guest=1.298]`, `guest_pipes=1/4`, `AudioOut2 nonzero=3.067`, `peak=0.533`, `drops=0`, `at9_sf_ok=4.333`, `libScePad reads=534`).
 
 ## [pre-v0.14] - 2026-12-18
 
-Decimocuarto corte: **integración de `LibAtrac9` (MIT) fuera de lock en `libSceAjm`**, **mezcla por grano en `AudioOut2` y ring WASAPI de 400 ms con pre-buffering de 48 ms**, **`GuestRangeCache` (`>3.5M` hits en 120 s Release)**, **detiling Morton 8x8 + subida VMA con caché de `T#`/`V#` y transición post-splash automática**, y **entrada `libScePad` con XInput/Steam Input + teclado Win32** (`848` NIDs / `771` handlers, `66/66` tests Rust, `validation_msgs=0`).
+Decimocuarto corte: integración de `LibAtrac9` (MIT) fuera de lock en `libSceAjm`, mezcla por grano en `AudioOut2` y ring WASAPI de 400 ms con pre-buffering de 48 ms, `GuestRangeCache` (`>3.5M` hits en 120 s Release), detiling Morton 8x8 + subida VMA con caché de `T#`/`V#` y transición post-splash automática, y entrada `libScePad` con XInput/Steam Input + teclado Win32 (`848` NIDs / `771` handlers, `66/66` tests Rust, `validation_msgs=0`).
 
 ### Audio ATRAC9 (`LibAtrac9` MIT), mezcla por grano y `WasapiAudioOut` (`CMakeLists.txt`, `cpp/audio/`, `rust/hle/src/{ajm,audio_out2}.rs`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/phase4_probes.cpp`)
 
@@ -131,12 +148,12 @@ Decimocuarto corte: **integración de `LibAtrac9` (MIT) fuera de lock en `libSce
 ### Entrada `libScePad` y verificación (`cpp/input/pad_input.{hpp,cpp}`, `rust/hle/src/subsystems.rs`, `docs/phase13_atrac9_live_menu_perf_and_pad_report.md`)
 
 - Implementado puente lock-free `PadSharedState` + `PadInputPoller` con carga dinámica de `xinput1_4`/`xinput1_3`/`xinput9_1_0` (XInput/Steam Input) y teclado Win32 conectado a `scePadReadState` (`555` lecturas en 120 s Release).
-- **Bloqueos superados:** `BLK-033` y `BLK-034` en `BLOQUEOS_SUPERADOS.md`.
-- **Verificación:** `66/66` tests Rust en verde, 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y corrida Release de 120 s (`15.154.232` despachos, `flips=554`, `frames_decoded=582/582`, `18.281` frames Vulkan, `0` fallos, `0` fallbacks).
+- Bloqueos superados: `BLK-033` y `BLK-034` en `BLOQUEOS_SUPERADOS.md`.
+- Verificación: `66/66` tests Rust en verde, 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`, y corrida Release de 120 s (`15.154.232` despachos, `flips=554`, `frames_decoded=582/582`, `18.281` frames Vulkan, `0` fallos, `0` fallbacks).
 
 ## [pre-v0.13] - 2026-12-18
 
-Decimotercer corte: **salida de audio nativa Windows WASAPI** conectada a `libSceAudioOut2` fuera de lock, **decodificación y enlazado en Vulkan 1.3 de descriptores RDNA2 (`V#`/`T#`/`S#` y SRTs)** con `validation_msgs=0`, **soporte de compilación `--release` aislado** (`build-release/`) y **cruce completo de `/app0/movies/cutscene/v_splash_america.bsf` (582 cuadros)** abriendo los primeros recursos post-splash/UI (`/app0/cache_ps5/load_menu_catalog.log` y `/app0/sounds/scream/_streams/music/silence_5sec.at9`).
+Decimotercer corte: salida de audio nativa Windows WASAPI conectada a `libSceAudioOut2` fuera de lock, decodificación y enlazado en Vulkan 1.3 de descriptores RDNA2 (`V#`/`T#`/`S#` y SRTs) con `validation_msgs=0`, soporte de compilación `--release` aislado (`build-release/`) y cruce completo de `/app0/movies/cutscene/v_splash_america.bsf` (582 cuadros) abriendo los primeros recursos post-splash/UI (`/app0/cache_ps5/load_menu_catalog.log` y `/app0/sounds/scream/_streams/music/silence_5sec.at9`).
 
 ### Audio nativo WASAPI y puente `libSceAudioOut2` / `libSceAjm` (`cpp/audio/wasapi_audio_out.{hpp,cpp}`, `rust/hle/src/{audio_out2,ajm,sync}.rs`, `cpp/main.cpp`)
 
@@ -153,12 +170,12 @@ Decimotercer corte: **salida de audio nativa Windows WASAPI** conectada a `libSc
 
 - Añadido soporte `--release` / `Release` en directorio aislado `build-release/` (ignorado en `.gitignore`) sin sobrescribir `build/` Debug.
 - Corrida Release extendida (160 s): cruce completo de `v_splash_america.bsf` (`frames_decoded=582`, `flush=3`, `reset=2`, `flips=109`, `buffers=12`, `16` archivos `/app0/` / `77.915.737 B`, `V#=32.777`, `T#=13.149`, `S#=45.286`, `SRTs=15.717`, `35` hilos con `fallos=0`, `fallbacks=0`).
-- **Bloqueos superados:** `BLK-032` en `BLOQUEOS_SUPERADOS.md`.
-- **Verificación:** `60/60` tests de Rust en verde (`cargo test --workspace`) y las 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`.
+- Bloqueos superados: `BLK-032` en `BLOQUEOS_SUPERADOS.md`.
+- Verificación: `60/60` tests de Rust en verde (`cargo test --workspace`) y las 4 puertas Debug con `VK_LOADER_LAYERS_DISABLE=~implicit~` en exit code `0` y `validation_msgs=0`.
 
 ## [pre-v0.12] - 2026-12-18
 
-Duodécimo corte: **reproducción animada continua de `/app0/movies/cutscene/v_splash_america.bsf`** superando el techo de 10 cuadros (`26` cuadros H.264 `1920x1080` en 15 s Debug y >120 continuos en corrida extendida), **auditoría completa de 19 opcodes PM4 RDNA2/Oberon** (`20.668` paquetes con **`261` `DRAWS`** y **`1.396` `DISPATCHES`** al 100% de emparejamiento de shaders sobre `CB0=0x5056b90000`), **ejecución inicial PM4 -> Vulkan 1.3** (`pm4_draws_vk=8`, `pm4_dispatches_vk=32`, `validation_msgs=0`) y **847 NIDs registrados / 770 handlers implementados (`fallbacks=0`)**.
+Duodécimo corte: reproducción animada continua de `/app0/movies/cutscene/v_splash_america.bsf` superando el techo de 10 cuadros (`26` cuadros H.264 `1920x1080` en 15 s Debug y >120 continuos en corrida extendida), auditoría completa de 19 opcodes PM4 RDNA2/Oberon (`20.668` paquetes con `261` `DRAWS` y `1.396` `DISPATCHES` al 100% de emparejamiento de shaders sobre `CB0=0x5056b90000`), ejecución inicial PM4 -> Vulkan 1.3 (`pm4_draws_vk=8`, `pm4_dispatches_vk=32`, `validation_msgs=0`) y 847 NIDs registrados / 770 handlers implementados (`fallbacks=0`).
 
 ### Reproducción continua de `v_splash_america.bsf` (`cpp/media/mft_video_decoder.cpp`, `rust/hle/src/videodec2.rs`)
 
@@ -166,8 +183,8 @@ Duodécimo corte: **reproducción animada continua de `/app0/movies/cutscene/v_s
 
 ### Auditoría PM4 Oberon completa y puente Vulkan 1.3 (`rust/hle/src/pm4.rs`, `agc.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/`)
 
-- Decodificados **19 opcodes PM4 únicos** (`20.668` paquetes) incorporando offsets PS5 Oberon prioritarios (`CB0=0xA04B`, `SCISSOR_BR=0xA02F`), corrección del intercambio `0x63` (`LOAD_SH_REG_INDEX`) / `0x64` (`LOAD_UCONFIG_REG_INDEX`) / `0x9F` (`LOAD_CONTEXT_REG_INDEX`) y expansión SysV fuera de lock vía `PendingBlockingOp::AgcExpandAndEmit`.
-- Capturados **`261` `DRAWS` (`sh_match=261`, `VS=0x80003f9b00`, `PS=0x8000416a00`)** y **`1.396` `DISPATCHES` (`sh_match=1.396`, `CS=0x142c7acad00`)** sobre `CB0=0x5056b90000` (`3840x2160`).
+- Decodificados 19 opcodes PM4 únicos (`20.668` paquetes) incorporando offsets PS5 Oberon prioritarios (`CB0=0xA04B`, `SCISSOR_BR=0xA02F`), corrección del intercambio `0x63` (`LOAD_SH_REG_INDEX`) / `0x64` (`LOAD_UCONFIG_REG_INDEX`) / `0x9F` (`LOAD_CONTEXT_REG_INDEX`) y expansión SysV fuera de lock vía `PendingBlockingOp::AgcExpandAndEmit`.
+- Capturados `261` `DRAWS` (`sh_match=261`, `VS=0x80003f9b00`, `PS=0x8000416a00`) y `1.396` `DISPATCHES` (`sh_match=1.396`, `CS=0x142c7acad00`) sobre `CB0=0x5056b90000` (`3840x2160`).
 - Añadidos `yotei_runtime_pm4_last_draw`/`yotei_runtime_pm4_last_dispatch` en FFI, `VkLiftedPipeline::initialize_compute_from_rdna2` y despacho inicial en `VkSwapchain::render_guest_frame` (`--boot-window-smoke`: `1.647` frames Vulkan, `guest_blits=209`, `pm4_draws_vk=8`, `pm4_dispatches_vk=32`, `validation_msgs=0`).
 
 ### Audio, AIO, APR y rendimiento multihilo (`rust/hle/src/{ajm,audio_out2,kernel,ampr,sync,dispatcher}.rs`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/`)
@@ -179,12 +196,12 @@ Duodécimo corte: **reproducción animada continua de `/app0/movies/cutscene/v_s
 
 ### Bloqueos superados, limpieza y verificación (`docs/phase11_splash_playback_and_pm4_draws_report.md`)
 
-- **Bloqueos superados:** `BLK-026`, `BLK-027`, `BLK-028`, `BLK-029`, `BLK-030` y `BLK-031` en `BLOQUEOS_SUPERADOS.md`; retiradas todas las sondas temporales (`[MP-PROBE]`, `[VD2-PROBE]`, `[AIO-PROBE]`, `[AJM-PROBE]`, `[PM4-PROBE]`/`[PM4-DRAW]`).
-- **Verificación:** `58/58` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 (`scripts\build.cmd --run`) y `--boot-window-smoke` (`1.647` frames, `209` blits, `8` draws VK, `32` dispatches VK) con `0` warnings de `VK_LAYER_KHRONOS_validation` y exit code `0`.
+- Bloqueos superados: `BLK-026`, `BLK-027`, `BLK-028`, `BLK-029`, `BLK-030` y `BLK-031` en `BLOQUEOS_SUPERADOS.md`; retiradas todas las sondas temporales (`[MP-PROBE]`, `[VD2-PROBE]`, `[AIO-PROBE]`, `[AJM-PROBE]`, `[PM4-PROBE]`/`[PM4-DRAW]`).
+- Verificación: `58/58` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 (`scripts\build.cmd --run`) y `--boot-window-smoke` (`1.647` frames, `209` blits, `8` draws VK, `32` dispatches VK) con `0` warnings de `VK_LAYER_KHRONOS_validation` y exit code `0`.
 
 ## [pre-v0.11] - 2026-12-17
 
-Undécimo corte: **primeros visuales reales del juego en Vulkan 1.3** mediante `libSceVideodec2` (9/9 NIDs) + Windows Media Foundation MFT nativo decodificando `/app0/movies/cutscene/v_splash_america.bsf` (10 cuadros reales H.264 `1920x1080`, `1.797` blits `[VIDEO]` en `--boot-window-smoke` con `0` warnings de validación), cierre total de fallbacks del arranque (**847 NIDs / 759 handlers, `fallbacks=0`**) y avance multi-flip hasta `20` flips estables (`37` flips / `33.958` paquetes PM4 en sonda extendida).
+Undécimo corte: primeros visuales reales del juego en Vulkan 1.3 mediante `libSceVideodec2` (9/9 NIDs) + Windows Media Foundation MFT nativo decodificando `/app0/movies/cutscene/v_splash_america.bsf` (10 cuadros reales H.264 `1920x1080`, `1.797` blits `[VIDEO]` en `--boot-window-smoke` con `0` warnings de validación), cierre total de fallbacks del arranque (847 NIDs / 759 handlers, `fallbacks=0`) y avance multi-flip hasta `20` flips estables (`37` flips / `33.958` paquetes PM4 en sonda extendida).
 
 ### Primeros visuales reales en Vulkan 1.3 (`docs/phase10_videodec2_first_visuals_report.md`)
 
@@ -206,12 +223,12 @@ Undécimo corte: **primeros visuales reales del juego en Vulkan 1.3** mediante `
 
 ### Bloqueos superados y verificación
 
-- **Bloqueos superados:** `BLK-023`, `BLK-024` y `BLK-025` en `BLOQUEOS_SUPERADOS.md`.
-- **Verificación:** `55/55` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 (`scripts\build.cmd --run`) y `--boot-window-smoke` (`2.642` frames, `1.797` blits `[VIDEO]`) en exit code `0` con `0` warnings de `VK_LAYER_KHRONOS_validation`.
+- Bloqueos superados: `BLK-023`, `BLK-024` y `BLK-025` en `BLOQUEOS_SUPERADOS.md`.
+- Verificación: `55/55` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 (`scripts\build.cmd --run`) y `--boot-window-smoke` (`2.642` frames, `1.797` blits `[VIDEO]`) en exit code `0` con `0` warnings de `VK_LAYER_KHRONOS_validation`.
 
 ## [pre-v0.10] - 2026-12-17
 
-Décimo corte: decodificador PM4 Type-3 y máquina de estados RDNA2 (`24+` opcodes), 25 emisores/parcheadores PM4 reales de `libSceAgc` sobre puente SysV de 12 argumentos (`0` `stub0` activos), desbloqueo multi-flip determinista (`5` flips estables / `11` flips y `10.154` PM4 en ráfaga extendida), auditoría de `256/256` shaders reales del juego levantados a SPIR-V 1.6 (`94.3%` ISA RDNA2) y **puente gráfico vivo `--boot-window`** conectado a `libSceVideoOut` + Vulkan 1.3 (`838` frames presentados y `0` warnings de `VK_LAYER_KHRONOS_validation`).
+Décimo corte: decodificador PM4 Type-3 y máquina de estados RDNA2 (`24+` opcodes), 25 emisores/parcheadores PM4 reales de `libSceAgc` sobre puente SysV de 12 argumentos (`0` `stub0` activos), desbloqueo multi-flip determinista (`5` flips estables / `11` flips y `10.154` PM4 en ráfaga extendida), auditoría de `256/256` shaders reales del juego levantados a SPIR-V 1.6 (`94.3%` ISA RDNA2) y puente gráfico vivo `--boot-window` conectado a `libSceVideoOut` + Vulkan 1.3 (`838` frames presentados y `0` warnings de `VK_LAYER_KHRONOS_validation`).
 
 ### Decodificador PM4 Type-3 y máquina de estados RDNA2 (`rust/hle/src/pm4.rs`, `agc_driver.rs`)
 
@@ -220,13 +237,13 @@ Décimo corte: decodificador PM4 Type-3 y máquina de estados RDNA2 (`24+` opcod
 
 ### Emisores PM4 completos, desbloqueo multi-flip y `libSceSaveData_native` (`rust/hle/src/{agc,sync,kernel,subsystems,dispatcher}.rs`, `cpp/abi-sys/phase4_probes.cpp`)
 
-- Ampliado `jmprel_slot_bridge` a **12 argumentos SysV** (`6` registros + `6` slots de pila) e implementados los **25 emisores/parcheadores PM4 reales** de `libSceAgc` (eliminando el `100%` de los `stub0` activos del módulo).
-- Migrado `GuestEqueue` a contador acumulado `pending_triggers: u64` (evitando colapso de ráfagas EOP en `ProxySetSync`), corregida la convención `rc == 0` en `PendingBlockingOp::ThreadJoin` y `hle_pthread_create` (`joined_hle=1`), añadidos los `14` NIDs de `libSceSaveData_native` (subiendo a **836 NIDs registrados / 747 handlers implementados**) e incorporada la parada cooperativa `--target-flips`.
+- Ampliado `jmprel_slot_bridge` a 12 argumentos SysV (`6` registros + `6` slots de pila) e implementados los 25 emisores/parcheadores PM4 reales de `libSceAgc` (eliminando el `100%` de los `stub0` activos del módulo).
+- Migrado `GuestEqueue` a contador acumulado `pending_triggers: u64` (evitando colapso de ráfagas EOP en `ProxySetSync`), corregida la convención `rc == 0` en `PendingBlockingOp::ThreadJoin` y `hle_pthread_create` (`joined_hle=1`), añadidos los `14` NIDs de `libSceSaveData_native` (subiendo a 836 NIDs registrados / 747 handlers implementados) e incorporada la parada cooperativa `--target-flips`.
 
 ### Inspección de framebuffers 4K y auditoría real de shaders (`rust/hle/src/{video_out,guest_heap}.rs`, `rust/ffi/src/lib.rs`)
 
 - Añadido `ensure_guest_range_readable_commit_rw` para comprometer páginas `MEM_RESERVE` privadas y validar en vivo framebuffers `3840x2160` (`VideoOutFramebufferSnapshot`, `copy_last_frame_to_rgba8`, `readable=si`).
-- Añadidas APIs FFI Fase 9 (`yotei_runtime_pm4_report`, `yotei_runtime_pm4_opcode_entry`, `yotei_runtime_video_out_snapshot`, `yotei_runtime_copy_last_frame_rgba8`, `yotei_runtime_audit_captured_shaders`): auditoría de **`256/256` shaders reales** levantados a SPIR-V 1.6 con **`94.3%` de cobertura ISA RDNA2** (`155.169/164.487` instrucciones decodificadas).
+- Añadidas APIs FFI Fase 9 (`yotei_runtime_pm4_report`, `yotei_runtime_pm4_opcode_entry`, `yotei_runtime_video_out_snapshot`, `yotei_runtime_copy_last_frame_rgba8`, `yotei_runtime_audit_captured_shaders`): auditoría de `256/256` shaders reales levantados a SPIR-V 1.6 con `94.3%` de cobertura ISA RDNA2 (`155.169/164.487` instrucciones decodificadas).
 
 ### Puente gráfico vivo `--boot-window` (`cpp/gpu-vk/{vk_swapchain,win32_window}`, `cpp/abi-sys/phase4_probes`, `cpp/main.cpp`)
 
@@ -235,18 +252,18 @@ Décimo corte: decodificador PM4 Type-3 y máquina de estados RDNA2 (`24+` opcod
 
 ### Frontera extendida, bloqueos y verificación
 
-- **Frontera extendida (`docs/phase9_pm4_vulkan_bridge_report.md`):** `11` flips y `10.154` paquetes PM4 en ráfaga `--target-flips 12`, alcanzando `libSceVideodec2` (`CNNRoRYd8XI`, `RnDibcGCPKw`, `eD+X2SmxUt4`, `qqMCwlULR+E`) y `libSceSystemService::3RQ5aQfnstU` en la entrada al vídeo de intro.
-- **Bloqueos superados:** `BLK-020`, `BLK-021` y `BLK-022` en `BLOQUEOS_SUPERADOS.md`.
-- **Verificación:** `53/53` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 (`scripts\build.cmd --run`) y `--boot-window-smoke` (`838` frames, `5` flips) con `0` warnings de `VK_LAYER_KHRONOS_validation` y exit code `0`.
+- Frontera extendida (`docs/phase9_pm4_vulkan_bridge_report.md`): `11` flips y `10.154` paquetes PM4 en ráfaga `--target-flips 12`, alcanzando `libSceVideodec2` (`CNNRoRYd8XI`, `RnDibcGCPKw`, `eD+X2SmxUt4`, `qqMCwlULR+E`) y `libSceSystemService::3RQ5aQfnstU` en la entrada al vídeo de intro.
+- Bloqueos superados: `BLK-020`, `BLK-021` y `BLK-022` en `BLOQUEOS_SUPERADOS.md`.
+- Verificación: `53/53` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 (`scripts\build.cmd --run`) y `--boot-window-smoke` (`838` frames, `5` flips) con `0` warnings de `VK_LAYER_KHRONOS_validation` y exit code `0`.
 
 ## [pre-v0.09] - 2026-12-16
 
-Noveno corte: resolución de `offset=0x16c2884` y construcción real de AGC/PM4 (`51` hashes reales, `sce::Agc::Shader` de `512 B` con cabecera `"1234"`, emisión `RELEASE_MEM`/`INDIRECT_BUFFER`/`NOP` y recorrido recursivo en `SubmitDcb`/`SubmitAcb`), subsistemas PS5 con estado real (`823` NIDs / `709` handlers, `0` fallbacks genéricos), pila principal invitada de `4 MiB` + blindaje de `VehGuard`, y consecución del **primer frame GPU completo y primer flip 4K (`3840x2160`)** en `--boot-probe --lle-libc --threads` (`606` paquetes PM4, `34` hilos con `0` fallos, `31.330` despachos hasta parada cooperativa limpia en `offset=0xe245b2`).
+Noveno corte: resolución de `offset=0x16c2884` y construcción real de AGC/PM4 (`51` hashes reales, `sce::Agc::Shader` de `512 B` con cabecera `"1234"`, emisión `RELEASE_MEM`/`INDIRECT_BUFFER`/`NOP` y recorrido recursivo en `SubmitDcb`/`SubmitAcb`), subsistemas PS5 con estado real (`823` NIDs / `709` handlers, `0` fallbacks genéricos), pila principal invitada de `4 MiB` + blindaje de `VehGuard`, y consecución del primer frame GPU completo y primer flip 4K (`3840x2160`) en `--boot-probe --lle-libc --threads` (`606` paquetes PM4, `34` hilos con `0` fallos, `31.330` despachos hasta parada cooperativa limpia en `offset=0xe245b2`).
 
 ### Resolución de `offset=0x16c2884` y AGC/PM4 real (`rust/hle/src/agc.rs`, `agc_driver.rs`)
 
-- Poblados los **51 hashes reales** (`AGC_CONFIG_HASHES`) y bloques de `8`/`16`/`32`/`136 B` en `libSceAgc::2JtWUUiYBXs`, eliminando los centinelas `-1` (`0xffffffff`) en `StateBuffer::setState` (`0x16c2884`).
-- Ampliado `sce::Agc::Shader` (`f3dg2CSgRKY`) a **512 B** con sub-bloques `m_specials`/`m_stage_info`/`m_specials_meta=0xff` y validación de cabecera real `"1234"` (`m_codeSize` y `m_stage`), junto con constructores seguros de `sce::Agc::Register` (`dbOlWdppb4o`, `D9sr1xGUriE`).
+- Poblados los 51 hashes reales (`AGC_CONFIG_HASHES`) y bloques de `8`/`16`/`32`/`136 B` en `libSceAgc::2JtWUUiYBXs`, eliminando los centinelas `-1` (`0xffffffff`) en `StateBuffer::setState` (`0x16c2884`).
+- Ampliado `sce::Agc::Shader` (`f3dg2CSgRKY`) a 512 B con sub-bloques `m_specials`/`m_stage_info`/`m_specials_meta=0xff` y validación de cabecera real `"1234"` (`m_codeSize` y `m_stage`), junto con constructores seguros de `sce::Agc::Register` (`dbOlWdppb4o`, `D9sr1xGUriE`).
 - Implementada emisión real de paquetes PM4 Type-3 sobre `CommandBuffer`: `RELEASE_MEM` (`0x49` en `eZ4+17OQz4Q`/`wr23dPKyWc0`/`i1jyy49AjXU`), `INDIRECT_BUFFER` (`0x3F` en `e1DFTg+Sd8U`/`xSAR0LTcRKM` con `VEGu4dixjUg = 16 B`) y `NOP` (`0x10`).
 - Recorrido recursivo anti-ciclos de `INDIRECT_BUFFER` (profundidad hasta `128`) en `libSceAgcDriver::SubmitDcb`/`SubmitAcb`, completando GPU labels (32 y 64 bits) y señalando `EVFILT_GRAPHICS_CORE` (`-14`) fuera de lock; `sce::Agc::Core::setFlip` (`YUeqkyT7mEQ`) conectado a `VideoOutState::record_flip` disparando `EVFILT_DISPLAY` (`-15`).
 
@@ -258,15 +275,15 @@ Noveno corte: resolución de `offset=0x16c2884` y construcción real de AGC/PM4 
 
 ### Estabilidad ABI/VEH y telemetría (`cpp/abi-sys/`, `rust/ffi/`)
 
-- Pila principal invitada ampliada de `256 KiB` a **4 MiB** (`kGuestStackPages=1024`) para soportar el marco de `384 KiB` en `offset=0xb50714`.
+- Pila principal invitada ampliada de `256 KiB` a 4 MiB (`kGuestStackPages=1024`) para soportar el marco de `384 KiB` en `offset=0xb50714`.
 - Blindaje `is_range_readable(ctx->Rip)` en `VehGuard::try_emulate_fs_instruction` y captura de `RBP` / `Caller [RBP+8]`.
 - Telemetría FFI y CLI extendida (`YoteiBootProbeReport` + `--boot-probe`) con métricas de `VideoOut`, `AGC/AgcDriver`, `AudioOut2` y rutas únicas etiquetadas en `/app0/`.
 
 ### Hito de arranque, bloqueos y verificación
 
-- **Hito (`docs/phase8_videoout_subsystems_report.md`):** en `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000`, `34` hilos reales (`0` fallos), `31.330` despachos (`0` fallbacks genéricos), `8` framebuffers `3840x2160` en `libSceVideoOut`, `1 DCB + 2 ACB` (`606` paquetes PM4), `1.er` flip completado (`flips=1`), `26.906.034 B` leídos en solo lectura (`writes_rejected=0`) y parada cooperativa limpia en `offset=0xe245b2` (`caller_offset=0xec76fa`).
-- **Bloqueos superados:** `BLK-016`, `BLK-017`, `BLK-018` y `BLK-019` en `BLOQUEOS_SUPERADOS.md`.
-- **Verificación:** `47/47` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 con `0` warnings/errores de `VK_LAYER_KHRONOS_validation` (`scripts\build.cmd --run`), y sondas `--boot-probe` / `--boot-probe --lle-libc --threads` en exit code `0`.
+- Hito (`docs/phase8_videoout_subsystems_report.md`): en `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000`, `34` hilos reales (`0` fallos), `31.330` despachos (`0` fallbacks genéricos), `8` framebuffers `3840x2160` en `libSceVideoOut`, `1 DCB + 2 ACB` (`606` paquetes PM4), `1.er` flip completado (`flips=1`), `26.906.034 B` leídos en solo lectura (`writes_rejected=0`) y parada cooperativa limpia en `offset=0xe245b2` (`caller_offset=0xec76fa`).
+- Bloqueos superados: `BLK-016`, `BLK-017`, `BLK-018` y `BLK-019` en `BLOQUEOS_SUPERADOS.md`.
+- Verificación: `47/47` tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 con `0` warnings/errores de `VK_LAYER_KHRONOS_validation` (`scripts\build.cmd --run`), y sondas `--boot-probe` / `--boot-probe --lle-libc --threads` en exit code `0`.
 
 ## [pre-v0.08] - 2026-12-16
 
@@ -280,18 +297,18 @@ Octavo corte: multihilo real Win32 para `scePthreadCreate` con `TlsContext`/DTV/
 
 ### Concurrencia y sincronización real (`rust/hle/src/sync.rs`, `rust/ffi/`)
 
-- `YoteiRuntime` thread-safe con `Mutex<HleDispatcher>` + `Arc<SyncEngine>` y patrón `PendingBlockingOp` ejecutado **fuera** del lock global en rebanadas cooperativas de `5 ms` (`stop_requested` + deadline `--timeout-ms`).
+- `YoteiRuntime` thread-safe con `Mutex<HleDispatcher>` + `Arc<SyncEngine>` y patrón `PendingBlockingOp` ejecutado fuera del lock global en rebanadas cooperativas de `5 ms` (`stop_requested` + deadline `--timeout-ms`).
 - Primitivas reales del SO por dirección/handle invitado: `GuestMutex` (Normal, Recursive, ErrorCheck y `Adaptive` devolviendo `SCE_KERNEL_ERROR_EDEADLK` inmediato en auto-relock), `GuestCond`, `GuestRwLock`, `GuestEventFlag`, `GuestSema`, `GuestEqueue` (`sceKernelWaitEqueue`/`TriggerUserEvent`) y `sleep_cooperative`.
 
 ### Lectura SSD nativa PS5 APR y `libSceAmpr` (`rust/hle/src/ampr.rs`, `kernel.rs`, `vfs.rs`, `guest_heap.rs`)
 
-- Cobertura ampliada a **727 NIDs registrados / 577 handlers implementados en 26 módulos**: `14` NIDs `sceKernelApr*` en `libkernel` y nuevo módulo `libSceAmpr` (`10` NIDs resueltos por SHA-1) sobre `ReadOnlyVfs` estrictamente solo lectura (`/app0/`, `writes_rejected=0`).
-- Puente SysV de **8 argumentos** en `cpp/abi-sys/phase4_probes.cpp` (`RDI..R9` + `[guest_rsp+8]`/`[guest_rsp+16]`) capturando el 7.º parámetro `file_offset` de `sceAmprAprCommandBufferReadFile`.
+- Cobertura ampliada a 727 NIDs registrados / 577 handlers implementados en 26 módulos: `14` NIDs `sceKernelApr*` en `libkernel` y nuevo módulo `libSceAmpr` (`10` NIDs resueltos por SHA-1) sobre `ReadOnlyVfs` estrictamente solo lectura (`/app0/`, `writes_rejected=0`).
+- Puente SysV de 8 argumentos en `cpp/abi-sys/phase4_probes.cpp` (`RDI..R9` + `[guest_rsp+8]`/`[guest_rsp+16]`) capturando el 7.º parámetro `file_offset` de `sceAmprAprCommandBufferReadFile`.
 - Soporte de subrangos de `16 KiB` sobre bloques `64 KiB` en `GuestAllocator::map_fixed_region` vía `VirtualQuery` (`sceKernelBatchMap`) y blindaje `ensure_guest_range_writable` para evitar AVs bajo `Mutex<HleDispatcher>`.
 
 ### Avance real de arranque (`docs/phase7_multithread_report.md`)
 
-- En `--boot-probe --lle-libc --threads --max-hle-calls 16384 --timeout-ms 3000`: **`33` hilos Win32 reales creados (`0` fallos, `34` hilos activos)**, **`12.014` despachos**, **`1.482` shaders AGC**, **`14` archivos / `26.905.706 B` (~25,7 MiB) leídos** en solo lectura (`all_shaders.xpps`, `all_shaders.texmeshman`, `lang_english_audio.xpps`, `pulse.sprig.*`, `/app0/sounds/scream/_generated/buss_config.bus`), **`841` accesos `FS:`**, **`1.368` `demand_commits`** y nueva frontera limpia en `offset=0x16c2884` (`R9=0xffffffff`) tras contactar `libSceVideoOut`, `libSceAudioOut2`, `libSceNet`, `libSceRtc` y `libSceGameUpdate`.
+- En `--boot-probe --lle-libc --threads --max-hle-calls 16384 --timeout-ms 3000`: `33` hilos Win32 reales creados (`0` fallos, `34` hilos activos), `12.014` despachos, `1.482` shaders AGC, `14` archivos / `26.905.706 B` (~25,7 MiB) leídos en solo lectura (`all_shaders.xpps`, `all_shaders.texmeshman`, `lang_english_audio.xpps`, `pulse.sprig.*`, `/app0/sounds/scream/_generated/buss_config.bus`), `841` accesos `FS:`, `1.368` `demand_commits` y nueva frontera limpia en `offset=0x16c2884` (`R9=0xffffffff`) tras contactar `libSceVideoOut`, `libSceAudioOut2`, `libSceNet`, `libSceRtc` y `libSceGameUpdate`.
 
 ### Bloqueos superados (`BLOQUEOS_SUPERADOS.md`)
 
@@ -300,7 +317,7 @@ Octavo corte: multihilo real Win32 para `scePthreadCreate` con `TlsContext`/DTV/
 
 ### Verificación
 
-- **43/43 tests de Rust en verde** (`cargo test --workspace`, 0 warnings), autotest multihilo C++ OK (`400/400`), smoke test Vulkan 1.3 con **0 warnings** de `VK_LAYER_KHRONOS_validation` (`SMOKE TEST OK`, exit code 0) y sondas `--boot-probe` / `--boot-probe --lle-libc` (`--threads` y `--no-threads`) en exit code 0.
+- 43/43 tests de Rust en verde (`cargo test --workspace`, 0 warnings), autotest multihilo C++ OK (`400/400`), smoke test Vulkan 1.3 con 0 warnings de `VK_LAYER_KHRONOS_validation` (`SMOKE TEST OK`, exit code 0) y sondas `--boot-probe` / `--boot-probe --lle-libc` (`--threads` y `--no-threads`) en exit code 0.
 
 ## [pre-v0.07] - 2026-12-16
 
@@ -308,8 +325,8 @@ Séptimo corte: telemetría forense circular de 64 entradas, resolución de las 
 
 ### Telemetría forense circular (`rust/hle/`, `rust/ffi/`, `cpp/abi-sys/`)
 
-- Conversión de `slot_trace_detailed` a `VecDeque` circular de **64 entradas** (`DEFAULT_RING_TRACE_CAPACITY`) con secuencia global `call_seq`, resumen de fallbacks/stubs (`unimplemented_summary()`) e histograma global (`nid_histogram()`).
-- Captura de **`pre_rip_bytes[32]`** (`[RIP-32..RIP)`) en `VehFaultReport` y métricas de VFS `/app0/` y `scePthreadCreate` expuestas en `YoteiBootProbeReport`.
+- Conversión de `slot_trace_detailed` a `VecDeque` circular de 64 entradas (`DEFAULT_RING_TRACE_CAPACITY`) con secuencia global `call_seq`, resumen de fallbacks/stubs (`unimplemented_summary()`) e histograma global (`nid_histogram()`).
+- Captura de `pre_rip_bytes[32]` (`[RIP-32..RIP)`) en `VehFaultReport` y métricas de VFS `/app0/` y `scePthreadCreate` expuestas en `YoteiBootProbeReport`.
 
 ### Resolución de fronteras AGC (`rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`)
 
@@ -321,7 +338,7 @@ Séptimo corte: telemetría forense circular de 64 entradas, resolución de las 
 
 - Mapeo `/app0/...` -> `game_root_dir` bloqueando escapes `..` (`ENOENT`) y rechazando cualquier intento o flag de escritura con `EROFS` (`30` / `0x8002001E`).
 - Integración completa con `stdio` (`fopen`/`fclose`/`fread`/`fwrite`/`fseek`/`ftell`/`feof`, además de `snprintf`/`sprintf`) y `libkernel` (`sceKernelOpen`/`Close`/`Read`/`Write`/`Lseek`/`Stat`/`Fstat` y variantes POSIX `_open`/`_read`/`_close`/`_write`/`lseek`).
-- Lectura real verificada de **`5.736.808` bytes** (`cache_ps5/playgo.pgm` y `ui/vshell/content_ps5/save_icon.png`) con `writes_rejected=0`.
+- Lectura real verificada de `5.736.808` bytes (`cache_ps5/playgo.pgm` y `ui/vshell/content_ps5/save_icon.png`) con `writes_rejected=0`.
 
 ### Subsistemas `libSce*` y `libkernel` (698 NIDs / 531 handlers en 25 módulos)
 
@@ -331,7 +348,7 @@ Séptimo corte: telemetría forense circular de 64 entradas, resolución de las 
 
 ### Hito de arranque (`docs/phase6_init_main_report.md`)
 
-- Fin de `.init_array`, entrada real a `main()`, **577 shaders AGC registrados**, **209 accesos `FS:` emulados**, **0 fallbacks genéricos** y espera cooperativa sin crashes en `sceKernelUsleep(1000)` (`offset 0x109c3ba`) bajo `--boot-probe --lle-libc --max-hle-calls 16384`.
+- Fin de `.init_array`, entrada real a `main()`, 577 shaders AGC registrados, 209 accesos `FS:` emulados, 0 fallbacks genéricos y espera cooperativa sin crashes en `sceKernelUsleep(1000)` (`offset 0x109c3ba`) bajo `--boot-probe --lle-libc --max-hle-calls 16384`.
 
 ### Bloqueos superados (`BLOQUEOS_SUPERADOS.md`)
 
@@ -340,7 +357,7 @@ Séptimo corte: telemetría forense circular de 64 entradas, resolución de las 
 
 ### Verificación
 
-- **40/40 tests de Rust en verde** (`cargo test --workspace`), smoke test Vulkan 1.3 con **0 warnings** de `VK_LAYER_KHRONOS_validation` (`SMOKE TEST OK`, exit code 0) y sondas `--boot-probe` / `--boot-probe --lle-libc` (normal y `16384`) en exit code 0.
+- 40/40 tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 con 0 warnings de `VK_LAYER_KHRONOS_validation` (`SMOKE TEST OK`, exit code 0) y sondas `--boot-probe` / `--boot-probe --lle-libc` (normal y `16384`) en exit code 0.
 
 ## [pre-v0.06] - 2026-12-16
 
@@ -348,25 +365,25 @@ Sexto corte: cobertura HLE al 100% de los imports de `libc.prx` con `GuestAlloca
 
 ### Cobertura HLE ampliada y `GuestAllocator` (`rust/hle/`)
 
-- Ampliación a **641 NIDs registrados** y **442 handlers implementados** en 8 módulos (`libSceAgc`, `libSceAgcDriver`, `libScePsml`, `libSceVideoOut`, `libkernel`, `libSceSysmodule`, `libc`/`libSceLibcInternal`, `libSceLibcInternalExt`), cubriendo el **100% de los imports de `libc.prx` (`116/116`)**.
+- Ampliación a 641 NIDs registrados y 442 handlers implementados en 8 módulos (`libSceAgc`, `libSceAgcDriver`, `libScePsml`, `libSceVideoOut`, `libkernel`, `libSceSysmodule`, `libc`/`libSceLibcInternal`, `libSceLibcInternalExt`), cubriendo el 100% de los imports de `libc.prx` (`116/116`).
 - Nuevo `GuestAllocator` respaldado por `VirtualAlloc` con arenas de 4 MiB, `map_fixed_region` (`sceKernelBatchMap`), página de globals (`errno`, `SceProcParam`, `_sceLibcParam`, `stdio`) y bloques reales de 128 B alineados a 16 para objetos `pthread`.
 
 ### Loader multimódulo y LLE real de `sce_module/libc.prx` (`rust/loader/`, `rust/ffi/`)
 
 - Soporte `module_id` (`eboot.bin=1`, `libc.prx=2`), relocalizaciones `R_X86_64_DTPMOD64` (`3/3`) y `R_X86_64_DTPOFF64`.
-- Índice de **2.949 exports** en `DT_SYMTAB` de `libc.prx`, enlace directo de **134 entradas GOT `JMPREL`** y **123 relocalizaciones de datos** de `eboot.bin` hacia `libc.prx` nativo.
-- Segundo `AbiTrampolinePool` W^X dedicado para los **114/114** slots `JMPREL` propios de `libc.prx`.
+- Índice de 2.949 exports en `DT_SYMTAB` de `libc.prx`, enlace directo de 134 entradas GOT `JMPREL` y 123 relocalizaciones de datos de `eboot.bin` hacia `libc.prx` nativo.
+- Segundo `AbiTrampolinePool` W^X dedicado para los 114/114 slots `JMPREL` propios de `libc.prx`.
 
 ### DTV multimódulo, `sysvec` y `demand_commit` (`cpp/abi-sys/`)
 
 - DTV multimódulo en `fs:[0x08]` con capacidad para hasta 31 módulos (`eboot.bin` 392 B + `libc.prx` 1.128 B) sincronizado con `__tls_get_addr`.
-- Despachador `sysvec` PS5/FreeBSD con **9 syscalls** (`getpid`, `munmap`, `mprotect`, `sysarch`, `clock_gettime`, `issetugid`, `sigprocmask`, `thr_self`, `mmap`) sobre **36+4 trampas `0F 05`** restaurables en `VehGuard`.
+- Despachador `sysvec` PS5/FreeBSD con 9 syscalls (`getpid`, `munmap`, `mprotect`, `sysarch`, `clock_gettime`, `issetugid`, `sigprocmask`, `thr_self`, `mmap`) sobre 36+4 trampas `0F 05` restaurables en `VehGuard`.
 - Paginado bajo demanda `demand_commit` en `VehGuard` y nuevas flags CLI `--lle-libc` y `--max-hle-calls`.
 
 ### Avance real de arranque (`docs/phase5_lle_boot_report.md`)
 
-- Cruce de la frontera previa `rip_offset=0x167348c` tanto en modo HLE (`--boot-probe`) como en modo LLE (`--boot-probe --lle-libc`), completando **1.024 llamadas limpias** por defecto (`BOOT PROBE OK`, exit code 0).
-- En sonda profunda (`--max-hle-calls 8192`), ambos modos emulan **8 accesos `FS:`** y convergen en la nueva frontera **`rip_offset=0x16cbf19`** (`mov ecx, [rax+0x38]` con `RAX=0x0`, `addr=0x38`).
+- Cruce de la frontera previa `rip_offset=0x167348c` tanto en modo HLE (`--boot-probe`) como en modo LLE (`--boot-probe --lle-libc`), completando 1.024 llamadas limpias por defecto (`BOOT PROBE OK`, exit code 0).
+- En sonda profunda (`--max-hle-calls 8192`), ambos modos emulan 8 accesos `FS:` y convergen en la nueva frontera `rip_offset=0x16cbf19` (`mov ecx, [rax+0x38]` con `RAX=0x0`, `addr=0x38`).
 
 ### Bloqueos superados (`BLOQUEOS_SUPERADOS.md`)
 
@@ -375,7 +392,7 @@ Sexto corte: cobertura HLE al 100% de los imports de `libc.prx` con `GuestAlloca
 
 ### Verificación
 
-- **37/37 tests de Rust en verde** (`cargo test --workspace`), smoke test Vulkan 1.3 con **0 warnings** de `VK_LAYER_KHRONOS_validation` (`SMOKE TEST OK`, exit code 0) y `--boot-probe` / `--boot-probe --lle-libc` en exit code 0.
+- 37/37 tests de Rust en verde (`cargo test --workspace`), smoke test Vulkan 1.3 con 0 warnings de `VK_LAYER_KHRONOS_validation` (`SMOKE TEST OK`, exit code 0) y `--boot-probe` / `--boot-probe --lle-libc` en exit code 0.
 
 ## [pre-v0.05] - 2026-12-15
 
@@ -387,7 +404,7 @@ Quinto corte: almacenamiento en disco `H:`, capa ABI SysV AMD64 <-> Win64 + TLS 
 
 ### Capa ABI SysV AMD64 <-> Win64, TLS y VEH (`0d0f93e`, `9d0e8c8`)
 
-- `AbiTrampolinePool` con thunks W^X Win64 <-> SysV AMD64 (preserva `RDI`/`RSI`/`XMM6..15`, despachador común con *shadow space* y `call_sysv_on_stack` sobre pila invitada dedicada).
+- `AbiTrampolinePool` con thunks W^X Win64 <-> SysV AMD64 (preserva `RDI`/`RSI`/`XMM6..15`, despachador común con shadow space y `call_sysv_on_stack` sobre pila invitada dedicada).
 - `TlsContext` Variante II desde `PT_TLS` real de `eboot.bin` (`filesz=92`, `memsz=392`, `fs:[0x28]=0x594F5445495F474F`) con validación de offsets `FS:` con signo (`[tls_start .. tcb+512)`).
 - `VehGuard` con emulación `FS:` con signo (offsets positivos TCB y negativos `PT_TLS`), detección determinista de `syscall` `0F 05` vía trampa `INT3` (en Windows x64 no genera excepción), parada controlada por límite HLE y recuperación sin crash vía `RtlRestoreContext`.
 
@@ -412,7 +429,7 @@ Quinto corte: almacenamiento en disco `H:`, capa ABI SysV AMD64 <-> Win64 + TLS 
 
 ### Verificación
 
-- **32/32 tests de Rust en verde**, autotests ABI/TLS/VEH deterministas OK, **3 frames Vulkan 1.3** con **0 warnings** de validación (`SMOKE TEST OK`, exit code `0`) y `--boot-probe` con `BOOT PROBE OK` (exit code `0`, `41` llamadas HLE, parada controlada en `0x167348c`).
+- 32/32 tests de Rust en verde, autotests ABI/TLS/VEH deterministas OK, 3 frames Vulkan 1.3 con 0 warnings de validación (`SMOKE TEST OK`, exit code `0`) y `--boot-probe` con `BOOT PROBE OK` (exit code `0`, `41` llamadas HLE, parada controlada en `0x167348c`).
 
 ## [pre-v0.04] - 2026-12-15
 
@@ -449,7 +466,7 @@ Cuarto corte: traductor real RDNA2 (GFX10.3) -> IR SSA -> SPIR-V 1.6, caché de 
 
 ### Verificación
 
-- **30/30 tests de Rust en verde** (`cargo test --workspace`) y ejecución limpia en NVIDIA GeForce RTX 3070 Ti tanto en smoke test (`SMOKE TEST OK`, exit code 0) como en `--window` (2.160 frames, 0 warnings/errores de validación).
+- 30/30 tests de Rust en verde (`cargo test --workspace`) y ejecución limpia en NVIDIA GeForce RTX 3070 Ti tanto en smoke test (`SMOKE TEST OK`, exit code 0) como en `--window` (2.160 frames, 0 warnings/errores de validación).
 
 ## [pre-v0.03] - 2026-12-14
 
@@ -476,7 +493,7 @@ Tercer corte: despacho dinámico Vulkan con `volk`, ventana Win32 + swapchain Vu
 
 ### Verificación
 
-- **23 tests de Rust en verde** (`cargo test --workspace`), compilación limpia y **3 frames presentados** en NVIDIA GeForce RTX 3070 Ti con `VK_LAYER_KHRONOS_validation` **ON** y **0 warnings/errores** (`SMOKE TEST OK`, exit code 0).
+- 23 tests de Rust en verde (`cargo test --workspace`), compilación limpia y 3 frames presentados en NVIDIA GeForce RTX 3070 Ti con `VK_LAYER_KHRONOS_validation` ON y 0 warnings/errores (`SMOKE TEST OK`, exit code 0).
 
 ## [pre-v0.02] - 2026-12-14
 
@@ -489,7 +506,7 @@ Segundo corte: loader SELF/ELF64 completo + tabla dinámica SCE/NID, corrección
 
 ### Tabla dinámica SCE y NIDs
 
-- 239 entradas `PT_DYNAMIC`, 50 módulos requeridos (`DT_NEEDED`), 50 import libs, **721 símbolos indefinidos**, **209.790 RELA** y **715 JMPREL**, con atribución por sufijo base64 `#X#Y` (Top: libc 138, libkernel 109, libSceAgc 71, libSceAmpr 60).
+- 239 entradas `PT_DYNAMIC`, 50 módulos requeridos (`DT_NEEDED`), 50 import libs, 721 símbolos indefinidos, 209.790 RELA y 715 JMPREL, con atribución por sufijo base64 `#X#Y` (Top: libc 138, libkernel 109, libSceAgc 71, libSceAmpr 60).
 
 ### FFI y HLE
 
@@ -505,7 +522,7 @@ Segundo corte: loader SELF/ELF64 completo + tabla dinámica SCE/NID, corrección
 
 ### Verificación
 
-- **20+ tests de Rust en verde** (`cargo test --workspace`) y smoke test en RTX 3070 Ti con `VK_LAYER_KHRONOS_validation` ON y **0 warnings** (`SMOKE TEST OK`, exit code 0, `sdk_version=0x09040001`).
+- 20+ tests de Rust en verde (`cargo test --workspace`) y smoke test en RTX 3070 Ti con `VK_LAYER_KHRONOS_validation` ON y 0 warnings (`SMOKE TEST OK`, exit code 0, `sdk_version=0x09040001`).
 
 ## [pre-v0.01] - 2026-12-14
 
@@ -513,10 +530,10 @@ Primer corte público del bootstrap híbrido y del reconocimiento de Fase 0.
 
 ### Arquitectura y Runtime
 
-- Bootstrap híbrido **C++20 + Rust `staticlib`** (`yotei_core`) con puente FFI C plano y generación de cabecera vía **cbindgen 0.27**; propiedad estricta de memoria (Rust asigna y libera todo lo que cruza la frontera).
-- Backend **Vulkan 1.3 + VMA 3.1.0**: instancia con `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` en Debug, selección de GPU con `dynamicRendering`, `synchronization2`, `bufferDeviceAddress`, `descriptorIndexing` y `timelineSemaphore`.
+- Bootstrap híbrido C++20 + Rust `staticlib` (`yotei_core`) con puente FFI C plano y generación de cabecera vía cbindgen 0.27; propiedad estricta de memoria (Rust asigna y libera todo lo que cruza la frontera).
+- Backend Vulkan 1.3 + VMA 3.1.0: instancia con `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils` en Debug, selección de GPU con `dynamicRendering`, `synchronization2`, `bufferDeviceAddress`, `descriptorIndexing` y `timelineSemaphore`.
 - Detección y habilitación dinámica de `VK_EXT_descriptor_buffer` y `VK_EXT_memory_budget` (presupuesto real de VRAM con fallback del 85%).
-- Colas dedicadas **Graphics / Async Compute / Transfer DMA** con fallback a graphics cuando no existen colas dedicadas.
+- Colas dedicadas Graphics / Async Compute / Transfer DMA con fallback a graphics cuando no existen colas dedicadas.
 - `PipelineCacheManager` en disco (`cache/pipelines.vkcache`) con 3 etapas de compilación: `ColdPrecompile`, `LoadingScreen`, `AsyncBackground`.
 - Crates del workspace: `yotei-ffi` (staticlib + cbindgen), `yotei-loader` (sondeo de solo lectura), `yotei-hle` (contexto y stubs de los 60 módulos `libSce*`), `yotei-shader-lifter` (stub SPIR-V 1.6 válido).
 
@@ -525,8 +542,8 @@ Primer corte público del bootstrap híbrido y del reconocimiento de Fase 0.
 - Informe completo en [`docs/phase0_recon.md`](docs/phase0_recon.md), generado sin escribir nada dentro de `H:/PC Ports Rooms/PS5/Ghost of Yotei/`.
 - Árbol de datos: 95.391 archivos / 197.767.112.917 bytes (184,18 GB); dominantes `cache_ps5/bitmaps/` (`.sps`), `cache_ps5/loc/` (`.larc`), `cache_ps5/meshes/` (`.xmesh`), `.xpps`, `sounds/` y `movies/` (`.bsf`).
 - 4 módulos PRX/SPRX localizados: `fakelib/libSceAgc.sprx`, `fakelib/libSceAgcDriver.sprx`, `fakelib/libScePsml.sprx` y `sce_module/libc.prx`.
-- `eboot.bin` (39.327.606 B): contenedor **SELF** (`4F 15 3D 1D`), 12 entradas SELF, **ELF64** embebido en `0x1A0`, `ET_SCE_EXEC` x86-64, 14 program headers (5× `PT_LOAD`, `PT_TLS`, `PT_SCE_PROC_PARAM`, `PT_DYNAMIC` SCE de 239 entradas con NIDs SHA1, sin section headers).
-- Superficie de **60 módulos `libSce*` principales** (+ `libkernel`/`libc`); prioridad HLE: Agc/AgcDriver, Psml/Psr, VideoOut, Pad, AudioOut2 y Net.
+- `eboot.bin` (39.327.606 B): contenedor SELF (`4F 15 3D 1D`), 12 entradas SELF, ELF64 embebido en `0x1A0`, `ET_SCE_EXEC` x86-64, 14 program headers (5× `PT_LOAD`, `PT_TLS`, `PT_SCE_PROC_PARAM`, `PT_DYNAMIC` SCE de 239 entradas con NIDs SHA1, sin section headers).
+- Superficie de 60 módulos `libSce*` principales (+ `libkernel`/`libc`); prioridad HLE: Agc/AgcDriver, Psml/Psr, VideoOut, Pad, AudioOut2 y Net.
 
 ### Correcciones y bloqueos superados
 
@@ -535,7 +552,7 @@ Primer corte público del bootstrap híbrido y del reconocimiento de Fase 0.
 
 ### Gobernanza y documentación
 
-- `AGENTS.md`: constitución compartida OpenCode + Antigravity, regla de compactaciones `0/4` a `4/4` con Reconciliación Completa, barandillas y **Política de Versionado y Push Gobernado**.
+- `AGENTS.md`: constitución compartida OpenCode + Antigravity, regla de compactaciones `0/4` a `4/4` con Reconciliación Completa, barandillas y Política de Versionado y Push Gobernado.
 - `.agent/rules/agents.md`: puntero mínimo para Antigravity hacia `AGENTS.md`.
 - `SESION_ACTUAL.md`, `BLOQUEOS_SUPERADOS.md` (append-only), `SIGUIENTE_PASO.md`, `ESTADO_PROYECTO.md`, `README.md` y `CHANGELOG.md` (este archivo).
 - `LICENSE`: Licencia Personal Source-Available (Todos los Derechos Reservados — Uso Personal y de Investigación).
@@ -543,6 +560,6 @@ Primer corte público del bootstrap híbrido y del reconocimiento de Fase 0.
 
 ### Verificación
 
-- **10 tests unitarios de Rust en verde** (`cargo test --workspace`: 3 en `yotei-ffi`, 2 en `yotei-loader`, 3 en `yotei-hle`, 2 en `yotei-shader-lifter`).
-- Smoke test `yotei_vk.exe` validado en **NVIDIA GeForce RTX 3070 Ti** con `VK_LAYER_KHRONOS_validation` **ON**, `SMOKE TEST OK`, exit code 0 y **0 warnings** de validación.
+- 10 tests unitarios de Rust en verde (`cargo test --workspace`: 3 en `yotei-ffi`, 2 en `yotei-loader`, 3 en `yotei-hle`, 2 en `yotei-shader-lifter`).
+- Smoke test `yotei_vk.exe` validado en NVIDIA GeForce RTX 3070 Ti con `VK_LAYER_KHRONOS_validation` ON, `SMOKE TEST OK`, exit code 0 y 0 warnings de validación.
 - Compilación limpia con `scripts\build.cmd --run` (MSVC 19.52, CMake 4.5.1, Ninja 1.13.2, Vulkan SDK 1.4.363).

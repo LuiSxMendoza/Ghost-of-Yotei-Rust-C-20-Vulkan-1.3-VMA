@@ -203,6 +203,8 @@ struct GuestFramePresentData {
         std::array<std::uint32_t, 8> cb_heights{};
         std::uint32_t cb_target_mask = 0xF;
         std::uint32_t cb_shader_mask = 0xF;
+        std::uint32_t cb_color_control = 0x00CC0010u;
+        std::uint8_t color_attachment_count = 1u;
         std::uint64_t db_z_read_base = 0;
         std::uint64_t db_z_write_base = 0;
         std::uint64_t db_htile_base = 0;
@@ -355,9 +357,15 @@ private:
     struct Cb0Surface {
         VkImage image = VK_NULL_HANDLE;
         VmaAllocation alloc = nullptr;
+        /// Vista RT (`R8G8B8A8_SRGB`, sin `STORAGE_BIT`).
         VkImageView view = VK_NULL_HANDLE;
+        /// Vista UAV (`R8G8B8A8_UNORM`, con `STORAGE_BIT`, layout `GENERAL`).
+        VkImageView uav_view = VK_NULL_HANDLE;
         std::uint32_t width = 0;
         std::uint32_t height = 0;
+        /// Fase 22 (Bloque 2): sub-rectangulo activo escrito por el ultimo draw con VA explicita.
+        std::uint32_t active_w = 0;
+        std::uint32_t active_h = 0;
         std::uint32_t depth = 1;
         VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         /// Fase 15: `false` solo antes del primer clear inicial; luego preserva contenido con LOAD_OP_LOAD.
@@ -471,6 +479,7 @@ private:
     VkImageView rdna2_uav3d_view_ = VK_NULL_HANDLE;
     bool rdna2_3d_format_ok_ = false;
     std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_3d_{};
+    std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_uav2d_{};
     VkSampler rdna2_sampler_ = VK_NULL_HANDLE;
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_tex_staging_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_tex_staging_allocs_{};

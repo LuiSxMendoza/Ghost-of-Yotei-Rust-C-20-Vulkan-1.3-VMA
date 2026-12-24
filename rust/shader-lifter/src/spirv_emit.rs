@@ -464,6 +464,15 @@ impl SpirvEmitter {
 
 /// Emite un módulo SPIR-V 1.6 válido a partir de un [`IrModule`] SSA.
 pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
+    emit_spirv_from_ir_with_mrt(ir, 0xFF)
+}
+
+/// Emite un módulo SPIR-V 1.6 válido filtrando las salidas de color de fragmento
+/// según `active_mrt_mask` (evita emitir escrituras muertas hacia attachments no enlazados).
+pub fn emit_spirv_from_ir_with_mrt(
+    ir: &IrModule,
+    active_mrt_mask: u8,
+) -> Result<Vec<u32>, &'static str> {
     let mut e = SpirvEmitter::new();
     let main_fn_id = e.alloc_id();
 
@@ -959,17 +968,41 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
             }
         }
     } else if ir.stage == ShaderStage::Fragment {
-        // El pase Dynamic Rendering sobre CB0 es single-RT (colorAttachmentCount=1); declarar
-        // unicamente Location 0 evita warnings de validacion por escrituras MRT1+ sin attachment.
+        // Fase 22 (ABI v21): declarar Location 0 siempre y Location k para cada
+        // ExportTargetIr::Color(k) presente en `ir.exports` o `StoreOutput` (0..=7).
+        let mut color_mask: u8 = 0x01;
+        for exp in &ir.exports {
+            if let ExportTargetIr::Color(idx) = exp.target {
+                if idx < 8 {
+                    color_mask |= 1u8 << idx;
+                }
+            }
+        }
+        for inst in &ir.insts {
+            if let IrOp::StoreOutput {
+                target: ExportTargetIr::Color(idx),
+                ..
+            } = inst.op
+            {
+                if idx < 8 {
+                    color_mask |= 1u8 << idx;
+                }
+            }
+        }
+        color_mask &= active_mrt_mask;
         let ptr = e.ptr_out_vec4f32();
-        let cv = e.declare_global_var(ptr, spv::STORAGE_OUTPUT);
-        push_inst(
-            &mut e.annotations,
-            spv::OP_DECORATE,
-            &[cv, spv::DEC_LOCATION, 0],
-        );
-        out_color_vars.insert(0, cv);
-        interface_vars.push(cv);
+        for idx in 0u8..8u8 {
+            if (color_mask & (1u8 << idx)) != 0 {
+                let cv = e.declare_global_var(ptr, spv::STORAGE_OUTPUT);
+                push_inst(
+                    &mut e.annotations,
+                    spv::OP_DECORATE,
+                    &[cv, spv::DEC_LOCATION, u32::from(idx)],
+                );
+                out_color_vars.insert(idx, cv);
+                interface_vars.push(cv);
+            }
+        }
     }
 
     // Constantes por defecto por si algún export enmascara componentes.
@@ -1164,14 +1197,14 @@ pub fn emit_spirv_from_ir(ir: &IrModule) -> Result<Vec<u32>, &'static str> {
                 push_inst(&mut e.functions, spv::OP_STORE, &[pv, vec_id]);
             }
         } else if ir.stage == ShaderStage::Fragment {
-            if let Some(&col0_var) = out_color_vars.get(&0) {
+            for &col_var in out_color_vars.values() {
                 let vec_id = e.alloc_id();
                 push_inst(
                     &mut e.functions,
                     spv::OP_COMPOSITE_CONSTRUCT,
                     &[e.ty_vec4f32, vec_id, c_f32_zero, c_f32_zero, c_f32_zero, c_f32_one],
                 );
-                push_inst(&mut e.functions, spv::OP_STORE, &[col0_var, vec_id]);
+                push_inst(&mut e.functions, spv::OP_STORE, &[col_var, vec_id]);
             }
         }
 

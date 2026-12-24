@@ -7,11 +7,11 @@
 
 use crate::ir::{LiftOptions, ShaderStage};
 
-/// Versión numérica explícita de la ABI del shader lifter (Fase 21: DS_WRITE2_B32/DS_READ2_B32 en LDS).
-pub const LIFTER_ABI_VERSION: u32 = 20;
+/// Versión numérica explícita de la ABI del shader lifter (Fase 22: salidas PS MRT0..7 y color_export_mask).
+pub const LIFTER_ABI_VERSION: u32 = 21;
 
 const ABI_SIGNATURE: &[u8] =
-    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=20:pushc=16B:smem-ssbo=4KB:vsharp-rw=64KB:multitex=16:img-fetch:resinfo:nsa:srt-offsets:multi-uav=8:uav-img=b3:tex3d=4:uav3d=4:localsize-dyn:vs-out4:ps-rt0:mubuf-idx:logical-glsl450:gather4lz:exp-compr-f16x2:vop3-gfx10-fix:exec-pred:sop2-gfx10-fix:gds-b4:mbcnt:vs-smem-hi:vs-srsrc:smem-soffset:cfg-switch:cfg-pc-preload:cs-smem-base0:smem-oob-zero:ds-read2-lds:ps-ind-vsharp=8:vop3-cndmask-mod:vop3-clamp";
+    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=21:pushc=16B:smem-ssbo=4KB:vsharp-rw=64KB:multitex=16:img-fetch:resinfo:nsa:srt-offsets:multi-uav=8:uav-img=b3:tex3d=4:uav3d=4:localsize-dyn:vs-out4:ps-mrt8:mubuf-idx:logical-glsl450:gather4lz:exp-compr-f16x2:vop3-gfx10-fix:exec-pred:sop2-gfx10-fix:gds-b4:mbcnt:vs-smem-hi:vs-srsrc:smem-soffset:cfg-switch:cfg-pc-preload:cs-smem-base0:smem-oob-zero:ds-read2-lds:ps-ind-vsharp=8:vop3-cndmask-mod:vop3-clamp";
 
 /// Hash determinista FNV-1a de 64 bits de la ABI actual del lifter.
 pub const LIFTER_ABI_HASH: u64 = fnv1a_64_const(ABI_SIGNATURE);
@@ -67,6 +67,23 @@ pub fn hash_shader_key_with_options(stage: ShaderStage, isa_bytes: &[u8], opts: 
             h ^= b as u64;
             h = h.wrapping_mul(PRIME);
         }
+    }
+    h
+}
+
+/// Fase 22 (Bloque 2): igual que `hash_shader_key_with_options`, mezclando además
+/// `active_mrt_mask` cuando difiere de `0xFF` para evitar colisiones entre variantes SPIR-V.
+pub fn hash_shader_key_with_options_and_mrt(
+    stage: ShaderStage,
+    isa_bytes: &[u8],
+    opts: LiftOptions,
+    active_mrt_mask: u8,
+) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01B3;
+    let mut h = hash_shader_key_with_options(stage, isa_bytes, opts);
+    if active_mrt_mask != 0xFF {
+        h ^= active_mrt_mask as u64;
+        h = h.wrapping_mul(PRIME);
     }
     h
 }

@@ -1399,18 +1399,52 @@ int main(int argc, char** argv) {
                         const bool dims_match_last_cb0 =
                             (ev.cb0_width < 16u || ev.cb0_height < 16u) ||
                             (ev.cb0_width == pm4.last_cb0_width && ev.cb0_height == pm4.last_cb0_height);
+                        const bool cb0_color_enabled =
+                            ((ev.cb_target_mask & 0xFu) != 0u) &&
+                            ((ev.cb_shader_mask & 0xFu) != 0u) &&
+                            (((ev.cb_color_control >> 4u) & 7u) != 0u);
                         cmd_item.cb0_addr = (ev.cb0_base != 0)
                             ? ev.cb0_base
-                            : (dims_match_last_cb0 ? pm4.last_cb0_base : 0);
+                            : ((dims_match_last_cb0 && cb0_color_enabled) ? pm4.last_cb0_base : 0);
                         cmd_item.cb0_width = (ev.cb0_width >= 16u) ? ev.cb0_width : pm4.last_cb0_width;
                         cmd_item.cb0_height = (ev.cb0_height >= 16u) ? ev.cb0_height : pm4.last_cb0_height;
-                        // Fase 22 (Bloque 1): estado crudo MRT `CB_COLOR0..7` / `DB_Z` (solo traza).
+                        // Fase 22 (Bloque 1/2): estado MRT `CB_COLOR0..7` / `DB_Z` y `CB_COLOR_CONTROL`.
                         std::memcpy(cmd_item.cb_bases.data(), ev.cb_bases, sizeof(cmd_item.cb_bases));
                         std::memcpy(cmd_item.cb_infos.data(), ev.cb_infos, sizeof(cmd_item.cb_infos));
                         std::memcpy(cmd_item.cb_widths.data(), ev.cb_widths, sizeof(cmd_item.cb_widths));
                         std::memcpy(cmd_item.cb_heights.data(), ev.cb_heights, sizeof(cmd_item.cb_heights));
                         cmd_item.cb_target_mask = ev.cb_target_mask;
                         cmd_item.cb_shader_mask = ev.cb_shader_mask;
+                        cmd_item.cb_color_control = ev.cb_color_control;
+                        std::uint8_t att_count = 1u;
+                        std::uint8_t bound_mrt_mask = 0u;
+                        if (((ev.cb_color_control >> 4u) & 7u) != 0u) {
+                            std::array<std::uint64_t, 8> bound_vas{};
+                            for (std::uint8_t t = 0u; t < 8u; ++t) {
+                                const bool t_on = ((ev.cb_target_mask >> (4u * t)) & 0xFu) != 0u;
+                                const bool s_on = ((ev.cb_shader_mask >> (4u * t)) & 0xFu) != 0u;
+                                const std::uint64_t va = (t == 0u)
+                                    ? ((ev.cb_bases[0] >= 0x10000ULL) ? ev.cb_bases[0] : cmd_item.cb0_addr)
+                                    : ev.cb_bases[t];
+                                if (!t_on || !s_on || va < 0x10000ULL) {
+                                    continue;
+                                }
+                                bool dup_va = false;
+                                for (std::uint8_t prev = 0u; prev < t; ++prev) {
+                                    if (bound_vas[prev] == va) {
+                                        dup_va = true;
+                                        break;
+                                    }
+                                }
+                                if (dup_va) {
+                                    continue;
+                                }
+                                bound_vas[t] = va;
+                                bound_mrt_mask = static_cast<std::uint8_t>(bound_mrt_mask | (1u << t));
+                                att_count = static_cast<std::uint8_t>(t + 1u);
+                            }
+                        }
+                        cmd_item.color_attachment_count = att_count;
                         cmd_item.db_z_read_base = ev.db_z_read_base;
                         cmd_item.db_z_write_base = ev.db_z_write_base;
                         cmd_item.db_htile_base = ev.db_htile_base;
@@ -1428,6 +1462,7 @@ int main(int argc, char** argv) {
                         std::array<std::int32_t, 8> gfx_ind_smem_byte_offsets{0, 0, 0, 0, 0, 0, 0, 0};
                         std::uint8_t gfx_sampled3d_slots = 0;
                         std::array<std::int32_t, 4> gfx_srt3d_dwords{-1, -1, -1, -1};
+                        std::uint8_t render_att_count = att_count;
                         if (st->overlay != nullptr && ev.vs_pgm != 0 && ev.ps_pgm != 0) {
                             cmd_item.pipeline = st->overlay->get_or_compile_guest_graphics(
                                 rt,
@@ -1446,7 +1481,12 @@ int main(int argc, char** argv) {
                                 gfx_ind_smem_srt_dwords.data(),
                                 gfx_ind_smem_byte_offsets.data(),
                                 &gfx_sampled3d_slots,
-                                gfx_srt3d_dwords.data());
+                                gfx_srt3d_dwords.data(),
+                                ev.cb_target_mask,
+                                att_count,
+                                bound_mrt_mask,
+                                &render_att_count);
+                            cmd_item.color_attachment_count = std::max(att_count, render_att_count);
                         }
                         // Fase 19 (ABI v14/v19): seleccionar el V# exacto indicado por `srsrc`/`sbase` del VS
                         // y copiar el snapshot inmutable de SRT/V#/vs_smem capturado en `record_draw`.

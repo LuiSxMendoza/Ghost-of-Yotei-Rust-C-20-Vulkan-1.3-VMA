@@ -1,8 +1,8 @@
 # BLOQUEOS_SUPERADOS — historial acumulativo (append-only)
 
-> **Regla de oro:** este archivo es **estrictamente acumulativo**. Solo se **añaden entradas al final**. **Nunca** se borra nada ni se reescriben registros pasados. Si una entrada antigua necesita aclaración, se añade una entrada nueva que la referencie.
+> Regla de oro: este archivo es estrictamente acumulativo. Solo se añaden entradas al final. Nunca se borra nada ni se reescriben registros pasados. Si una entrada antigua necesita aclaración, se añade una entrada nueva que la referencie.
 >
-> Para entradas antiguas, usar **búsqueda por texto** (p. ej. `[BLK-00N]`, `futex`, `NID`) en lugar de volcar el archivo entero, para no saturar el contexto.
+> Para entradas antiguas, usar búsqueda por texto (p. ej. `[BLK-00N]`, `futex`, `NID`) en lugar de volcar el archivo entero, para no saturar el contexto.
 
 ## Índice resumido
 
@@ -51,7 +51,7 @@
 | [BLK-041](#blk-041) | 2026-12-20 | `shader-lifter` (`ABI v5`) + RDNA2 Compute UAV | Ausencia de `OpImageWrite`/`StoreSsboU32`, `sgpr` sin `VCC_LO`/`VCC_HI` y mapeo VOP2 `32`/`33` en Compute Shaders reales | (Fase 16) |
 | [BLK-042](#blk-042) | 2026-12-20 | Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline` | Retiro y `LOAD_OP_CLEAR` de `CB0=0x5056b90000` en pases auxiliares y sobrescritura en negro por PS con `export_count == 0` | (Fase 16) |
 | [BLK-043](#blk-043) | 2026-12-20 | PM4 `record_dispatch` + GPU Surface Cache (`cb0_surface_cache_`) | Secuestro de textura RAM poblada (`0x9000020000`) como UAV vacía por Compute Shaders sin `OpImageWrite` | (Fase 16) |
-| [BLK-044](#blk-044) | 2026-12-20 | `shader-lifter` (`ABI v6`) + PM4 SRT + Vulkan 1.3 | Colapso de multi-textura sobre *blue-noise* `0x9000020000` en `Set 0` binding 1 y `LocalSize(1,1,1)` fijo en Compute Shaders | (Fase 17) |
+| [BLK-044](#blk-044) | 2026-12-20 | `shader-lifter` (`ABI v6`) + PM4 SRT + Vulkan 1.3 | Colapso de multi-textura sobre blue-noise `0x9000020000` en `Set 0` binding 1 y `LocalSize(1,1,1)` fijo en Compute Shaders | (Fase 17) |
 | [BLK-045](#blk-045) | 2026-12-20 | Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline` | Flashes rojo/amarillo iniciales por secuestro de `last_cb0_rendered_va_` y blits GPU-to-GPU redundantes sin deduplicación `write_gen` | (Fase 17) |
 | [BLK-046](#blk-046) | 2026-12-20 | `GuestRangeCache` (`guest_heap.rs`) + PM4 SRT `256 B` (`pm4.rs`) | Falsos positivos `T#` y `CB0` intermedios vacíos (`0x506fca0000`, `0x506e8f0000`) por `VirtualQuery` sobre `MEM_RESERVE` | (Fase 17) |
 | [BLK-047](#blk-047) | 2026-12-20 | `shader-lifter` (`ABI v7`, `MIMG` `Load`/`GetResInfo`/NSA) | `MimgOp::Load` emitido como muestreo normalizado, `0x0E` confundido con `Store` y `vaddr_y` NSA omitido | (Fase 18) |
@@ -76,6 +76,8 @@
 | [BLK-066](#blk-066) | 2026-12-23 | Traza `YOTEI_TRACE_FRAME` (`vk_swapchain.cpp`) + PM4 (`pm4.rs`) | Traza encendida provocaba `undrained_drops=(0,528,0)` y ventana no comparable draw+dispatch; tabla de productores solo en ventana y UAVs filtrados | (Fase 22) |
 | [BLK-067](#blk-067) | 2026-12-23 | Traza JSONL (`draw_meta` en `vk_swapchain.cpp`) | Líneas `draw_meta` JSON inválido por llave sobrante y `info` en hex sin comillas; validador estricto obligatorio | (Fase 22) |
 | [BLK-068](#blk-068) | 2026-12-23 | Traza de productores (`vk_swapchain.cpp`) | Tabla de productores incompleta: no registraba los draws sobre `CB_COLOR0` heredado (`CB0_INH`); columna `prev_shader` del TSV impresa en decimal | (Fase 22) |
+| [BLK-069](#blk-069) | 2026-12-24 | Vulkan 1.3 / `shader-lifter` (`ABI v21`) / PM4 | Convivencia `CB0/MRT`↔UAV (`UAV2D_BLOCKED_CB0: 196→0`), `MRT1..8` con `independentBlend`/`active_mrt_mask` y no-herencia `CB0_INH` (`14→0`) | (Fase 22 B2) |
+| [BLK-070](#blk-070) | 2026-12-24 | Vulkan 1.3 (`UNORM` Opción A) / PM4 / `shader-lifter` | Doble codificación sRGB en blits RT→RT y `present`, `UAV2D` sin `initialized`/`active_w,h`, techo `128→256` en `cb0_surface_cache_` y consumo prematuro de `pending_cb0_clear_addr` | (Fase 22 B2) |
 
 ---
 
@@ -83,816 +85,840 @@
 
 ### [BLK-001] Símbolos futex `__imp_WaitOnAddress` sin resolver al enlazar `yotei_core.lib`
 
-- **ID:** `BLK-001`
-- **Fecha:** 2026-12-14
-- **Categoría:** Build/Link (Windows SDK 10.0.26100 + Rust std)
-- **Commit:** `2e38b15`
-- **Síntoma:** símbolos externos sin resolver `__imp_WaitOnAddress`, `__imp_WakeByAddressSingle` y `__imp_WakeByAddressAll` al enlazar `yotei_core.lib` con MSVC.
-- **Causa raíz:** Windows SDK 10.0.26100 no expone esos símbolos en `kernel32.lib`/`ntdll.lib` de la forma esperada por Rust std.
-- **Solución:** agregado `cpp/futex_shim.cpp` delegando a `RtlWaitOnAddress`, `RtlWakeAddressSingle` y `RtlWakeAddressAll` de `ntdll`.
-- **Archivos afectados:** `cpp/futex_shim.cpp`, `CMakeLists.txt` (enlace de `ntdll` al final).
-- **Verificación:** `scripts\build.cmd --run` enlaza y el smoke test termina con `SMOKE TEST OK` y código 0.
+- ID: `BLK-001`
+- Fecha: 2026-12-14
+- Categoría: Build/Link (Windows SDK 10.0.26100 + Rust std)
+- Commit: `2e38b15`
+- Síntoma: símbolos externos sin resolver `__imp_WaitOnAddress`, `__imp_WakeByAddressSingle` y `__imp_WakeByAddressAll` al enlazar `yotei_core.lib` con MSVC.
+- Causa raíz: Windows SDK 10.0.26100 no expone esos símbolos en `kernel32.lib`/`ntdll.lib` de la forma esperada por Rust std.
+- Solución: agregado `cpp/futex_shim.cpp` delegando a `RtlWaitOnAddress`, `RtlWakeAddressSingle` y `RtlWakeAddressAll` de `ntdll`.
+- Archivos afectados: `cpp/futex_shim.cpp`, `CMakeLists.txt` (enlace de `ntdll` al final).
+- Verificación: `scripts\build.cmd --run` enlaza y el smoke test termina con `SMOKE TEST OK` y código 0.
 
 ### [BLK-002] Ruta raíz truncada al ejecutar `scripts\build.cmd --run`
 
-- **ID:** `BLK-002`
-- **Fecha:** 2026-12-14
-- **Categoría:** Build/Script (`cmd.exe` `shift` + `%~dp0`)
-- **Commit:** `917a705`
-- **Síntoma:** al ejecutar `scripts\build.cmd --run`, CMake recibía la ruta fuente truncada en el primer espacio (`"C:/Desarrollo con IA"`) y fallaba con `does not appear to contain CMakeLists.txt`.
-- **Causa raíz:** en `cmd.exe`, `shift` también desplaza `%0`; el script calculaba `ROOT` con `%~dp0` después de parsear argumentos, por lo que con `--run` `%0` ya no apuntaba al script.
-- **Solución:** capturar `ROOT` con `%~dp0..` antes de iniciar el parseo de argumentos (y antes de cualquier `shift`); `scripts/build.cmd` se guarda con CRLF.
-- **Archivos afectados:** `scripts/build.cmd`.
-- **Verificación:** `scripts\build.cmd --run` con compilación limpia desde cero, 10 tests en verde, `SMOKE TEST OK`, exit code 0 y 0 warnings de validación.
+- ID: `BLK-002`
+- Fecha: 2026-12-14
+- Categoría: Build/Script (`cmd.exe` `shift` + `%~dp0`)
+- Commit: `917a705`
+- Síntoma: al ejecutar `scripts\build.cmd --run`, CMake recibía la ruta fuente truncada en el primer espacio (`"C:/Desarrollo con IA"`) y fallaba con `does not appear to contain CMakeLists.txt`.
+- Causa raíz: en `cmd.exe`, `shift` también desplaza `%0`; el script calculaba `ROOT` con `%~dp0` después de parsear argumentos, por lo que con `--run` `%0` ya no apuntaba al script.
+- Solución: capturar `ROOT` con `%~dp0..` antes de iniciar el parseo de argumentos (y antes de cualquier `shift`); `scripts/build.cmd` se guarda con CRLF.
+- Archivos afectados: `scripts/build.cmd`.
+- Verificación: `scripts\build.cmd --run` con compilación limpia desde cero, 10 tests en verde, `SMOKE TEST OK`, exit code 0 y 0 warnings de validación.
 
 ### [BLK-003] SDK version leída como `0x05000000` en vez de `5` (endianness del campo)
 
-- **ID:** `BLK-003`
-- **Fecha:** 2026-12-14
-- **Categoría:** Loader/ELF (PT_SCE_PROC_PARAM)
-- **Commit:** (Fase 1, pendiente de commit local)
-- **Síntoma:** el test de integración condicional esperaba `sdk_version == 0x05000000` porque la inspección Python inicial mostraba el u32 como `0x05000000` (leído en BE por error de formato), pero el parser Rust devolvía `5` y la aserción fallaba.
-- **Causa raíz:** los bytes reales del campo son `05 00 00 00` (LE) → u32 = `5`. La lectura inicial en Python con formato incorrecto invirtió el orden.
-- **Solución:** corregir la aserción y el test sintético a `5` (`0x00000005`), documentando que el SDK real de `eboot.bin` es 5 (en `param.json` venía 0) y el de los PRX es 3.
-- **Archivos afectados:** `rust/loader/src/lib.rs`, `rust/loader/src/elf64.rs`.
-- **Verificación:** `cargo test --workspace` en verde (20 tests) y smoke test con `sdk_version (PT_SCE_PROC_PARAM): 0x5`, exit 0, 0 warnings VK_LAYER.
+- ID: `BLK-003`
+- Fecha: 2026-12-14
+- Categoría: Loader/ELF (PT_SCE_PROC_PARAM)
+- Commit: (Fase 1, pendiente de commit local)
+- Síntoma: el test de integración condicional esperaba `sdk_version == 0x05000000` porque la inspección Python inicial mostraba el u32 como `0x05000000` (leído en BE por error de formato), pero el parser Rust devolvía `5` y la aserción fallaba.
+- Causa raíz: los bytes reales del campo son `05 00 00 00` (LE) → u32 = `5`. La lectura inicial en Python con formato incorrecto invirtió el orden.
+- Solución: corregir la aserción y el test sintético a `5` (`0x00000005`), documentando que el SDK real de `eboot.bin` es 5 (en `param.json` venía 0) y el de los PRX es 3.
+- Archivos afectados: `rust/loader/src/lib.rs`, `rust/loader/src/elf64.rs`.
+- Verificación: `cargo test --workspace` en verde (20 tests) y smoke test con `sdk_version (PT_SCE_PROC_PARAM): 0x5`, exit 0, 0 warnings VK_LAYER.
 
 ### [BLK-004] `+0x0C` de `PT_SCE_PROC_PARAM` es `entry_count`, no `sdk_version` (SDK real en `+0x10`)
 
-- **ID:** `BLK-004`
-- **Fecha:** 2026-12-14
-- **Categoría:** Loader/ELF (`PT_SCE_PROC_PARAM`, layout SceProcessParam)
-- **Commit:** corte `pre-v0.02`
-- **Síntoma:** el parser exponía `sdk_version=5` (leía el u32 de `+0x0C`), cuando ese campo es `entry_count`; el SDK real (`0x09040001`, SDK 9.04) está en `+0x10`.
-- **Causa raíz:** lectura inicial del layout sin contrastar los bytes completos `+0x08..+0x14`: `+0x08` magic `"ORBI"`, `+0x0C` entry_count (`5` en eboot, `3` en PRX), `+0x10` sdk_version (`0x09040001` en ambos).
-- **Solución:** `SceProcParam` expone ahora `entry_count` (`+0x0C`) y `sdk_version` (`+0x10`); `ImageSummaryFlat`/`YoteiImageSummary` añaden `proc_param_entry_count`; tests sintético e integración corregidos a `entry_count=5`, `sdk_version=0x09040001`.
-- **Archivos afectados:** `rust/loader/src/elf64.rs`, `rust/loader/src/lib.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `docs/phase1_loader_report.md`, `ESTADO_PROYECTO.md`.
-- **Verificación:** `cargo test --workspace` en verde (20 tests) y smoke test con `PT_SCE_PROC_PARAM: entry_count=5 sdk_version=0x9040001`, exit 0, 0 warnings VK_LAYER. Corrige y sustituye la interpretación de `[BLK-003]`.
+- ID: `BLK-004`
+- Fecha: 2026-12-14
+- Categoría: Loader/ELF (`PT_SCE_PROC_PARAM`, layout SceProcessParam)
+- Commit: corte `pre-v0.02`
+- Síntoma: el parser exponía `sdk_version=5` (leía el u32 de `+0x0C`), cuando ese campo es `entry_count`; el SDK real (`0x09040001`, SDK 9.04) está en `+0x10`.
+- Causa raíz: lectura inicial del layout sin contrastar los bytes completos `+0x08..+0x14`: `+0x08` magic `"ORBI"`, `+0x0C` entry_count (`5` en eboot, `3` en PRX), `+0x10` sdk_version (`0x09040001` en ambos).
+- Solución: `SceProcParam` expone ahora `entry_count` (`+0x0C`) y `sdk_version` (`+0x10`); `ImageSummaryFlat`/`YoteiImageSummary` añaden `proc_param_entry_count`; tests sintético e integración corregidos a `entry_count=5`, `sdk_version=0x09040001`.
+- Archivos afectados: `rust/loader/src/elf64.rs`, `rust/loader/src/lib.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `docs/phase1_loader_report.md`, `ESTADO_PROYECTO.md`.
+- Verificación: `cargo test --workspace` en verde (20 tests) y smoke test con `PT_SCE_PROC_PARAM: entry_count=5 sdk_version=0x9040001`, exit 0, 0 warnings VK_LAYER. Corrige y sustituye la interpretación de `[BLK-003]`.
 
 ### [BLK-005] Semáforo `render_finished` reutilizado por frame-in-flight y orden de destrucción `VkSurfaceKHR` vs `HWND`
 
-- **ID:** `BLK-005`
-- **Fecha:** 2026-12-15
-- **Categoría:** Vulkan WSI / Swapchain (`volk` + Dynamic Rendering)
-- **Commit:** (Fase 2)
-- **Síntoma:** indexar `render_finished_semaphores` por `frame_in_flight` (2) con 3 imágenes en swapchain permite reutilizar un semáforo aún retenido por el motor de presentación; además, destruir `HWND` dentro de `WM_CLOSE` antes de `vkDestroySurfaceKHR` invalida la superficie antes de destruirla.
-- **Causa raíz:** desacoplamiento entre el número de frames en vuelo (2) y el número de imágenes del swapchain (3), más destrucción inmediata de ventana en `WM_CLOSE`.
-- **Solución:** dimensionar `render_finished_semaphores_` al número de imágenes del swapchain (indexado por `image_index`) y diferir `DestroyWindow` a `Win32Window::destroy()` tras `VkSwapchain::shutdown()`.
-- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/gpu-vk/win32_window.cpp`.
-- **Verificación:** `scripts\build.cmd --run` presenta 3 frames con `VK_FORMAT_B8G8R8A8_SRGB` y `MAILBOX` con **0 warnings/errores de `VK_LAYER_KHRONOS_validation`**, exit code 0.
+- ID: `BLK-005`
+- Fecha: 2026-12-15
+- Categoría: Vulkan WSI / Swapchain (`volk` + Dynamic Rendering)
+- Commit: (Fase 2)
+- Síntoma: indexar `render_finished_semaphores` por `frame_in_flight` (2) con 3 imágenes en swapchain permite reutilizar un semáforo aún retenido por el motor de presentación; además, destruir `HWND` dentro de `WM_CLOSE` antes de `vkDestroySurfaceKHR` invalida la superficie antes de destruirla.
+- Causa raíz: desacoplamiento entre el número de frames en vuelo (2) y el número de imágenes del swapchain (3), más destrucción inmediata de ventana en `WM_CLOSE`.
+- Solución: dimensionar `render_finished_semaphores_` al número de imágenes del swapchain (indexado por `image_index`) y diferir `DestroyWindow` a `Win32Window::destroy()` tras `VkSwapchain::shutdown()`.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/gpu-vk/win32_window.cpp`.
+- Verificación: `scripts\build.cmd --run` presenta 3 frames con `VK_FORMAT_B8G8R8A8_SRGB` y `MAILBOX` con 0 warnings/errores de `VK_LAYER_KHRONOS_validation`, exit code 0.
 
 ### [BLK-006] Capa implícita externa `VK_LAYER_RTSS` inyecta `VK_IMAGE_USAGE_STORAGE_BIT` sobre swapchain `B8G8R8A8_SRGB`
 
-- **ID:** `BLK-006`
-- **Fecha:** 2026-12-15
-- **Categoría:** Vulkan WSI / Capas implícitas (`VK_LAYER_RTSS`)
-- **Commit:** (Fase 3)
-- **Síntoma:** al ejecutar `build\yotei_vk.exe` con `VK_LAYER_KHRONOS_validation`, aparecen errores `VUID-VkSwapchainCreateInfoKHR-imageFormat-01778` y `VUID-VkImageViewCreateInfo-usage-02275` indicando que `VK_FORMAT_B8G8R8A8_SRGB` no soporta `VK_IMAGE_USAGE_STORAGE_BIT`, pese a que `VkSwapchain` solo solicita `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`.
-- **Causa raíz:** la capa implícita global de RivaTuner Statistics Server (`VK_LAYER_RTSS`, `RTSSVkLayer64.dll`, registrada en `HKLM\SOFTWARE\Khronos\Vulkan\ImplicitLayers`) intercepta `vkCreateSwapchainKHR` y añade `VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT` al `imageUsage`, combinación no soportada por `VK_FORMAT_B8G8R8A8_SRGB` en NVIDIA.
-- **Solución:** aislado el origen mediante `VK_LOADER_DEBUG=layer` y `VK_LOADER_LAYERS_DISABLE`; se conserva `VK_FORMAT_B8G8R8A8_SRGB` limpio sin hacks ni bypass en código y se documenta el diagnóstico en `docs/phase3_shader_report.md`.
-- **Archivos afectados:** `docs/phase3_shader_report.md` (análisis de entorno).
-- **Verificación:** con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`, tanto `scripts\build.cmd --run` (3 frames smoke) como `yotei_vk.exe --window` (2,160 frames) pasan con exit code 0, `SMOKE TEST OK` y **0 warnings/errores de `VK_LAYER_KHRONOS_validation`**.
+- ID: `BLK-006`
+- Fecha: 2026-12-15
+- Categoría: Vulkan WSI / Capas implícitas (`VK_LAYER_RTSS`)
+- Commit: (Fase 3)
+- Síntoma: al ejecutar `build\yotei_vk.exe` con `VK_LAYER_KHRONOS_validation`, aparecen errores `VUID-VkSwapchainCreateInfoKHR-imageFormat-01778` y `VUID-VkImageViewCreateInfo-usage-02275` indicando que `VK_FORMAT_B8G8R8A8_SRGB` no soporta `VK_IMAGE_USAGE_STORAGE_BIT`, pese a que `VkSwapchain` solo solicita `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`.
+- Causa raíz: la capa implícita global de RivaTuner Statistics Server (`VK_LAYER_RTSS`, `RTSSVkLayer64.dll`, registrada en `HKLM\SOFTWARE\Khronos\Vulkan\ImplicitLayers`) intercepta `vkCreateSwapchainKHR` y añade `VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT` al `imageUsage`, combinación no soportada por `VK_FORMAT_B8G8R8A8_SRGB` en NVIDIA.
+- Solución: aislado el origen mediante `VK_LOADER_DEBUG=layer` y `VK_LOADER_LAYERS_DISABLE`; se conserva `VK_FORMAT_B8G8R8A8_SRGB` limpio sin hacks ni bypass en código y se documenta el diagnóstico en `docs/phase3_shader_report.md`.
+- Archivos afectados: `docs/phase3_shader_report.md` (análisis de entorno).
+- Verificación: con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`, tanto `scripts\build.cmd --run` (3 frames smoke) como `yotei_vk.exe --window` (2,160 frames) pasan con exit code 0, `SMOKE TEST OK` y 0 warnings/errores de `VK_LAYER_KHRONOS_validation`.
 
 ### [BLK-007] Colisión de macro `exception_code` en Windows SDK y aislamiento de cachés en disco `H:`
 
-- **ID:** `BLK-007`
-- **Fecha:** 2026-12-15
-- **Categoría:** ABI/VEH & Build (`<excpt.h>` macro + `CARGO_TARGET_DIR`)
-- **Commit:** (Fase 4)
-- **Síntoma:** al incluir `<windows.h>` en `veh_guard.cpp` y `phase4_probes.cpp`, `<excpt.h>` define `#define exception_code _exception_code`, provocando error C2039 sobre el campo `VehFaultReport::exception_code`; adicionalmente, el cambio de `CARGO_TARGET_DIR` hacia `H:\...\_yotei_vk_cache\cargo_target` requería invalidar la caché de CMake cuando cambiaba la ruta.
-- **Causa raíz:** expansión de macro del preprocesador de Windows SDK sobre nombres de miembro en structs C++ y persistencia del directorio Cargo en `build/`.
-- **Solución:** renombrado el campo a `VehFaultReport::fault_code` y añadido registro `build\.cargo_target_dir` en `scripts/build.cmd` más resolución `resolve_cache_dir()` (`YOTEI_CACHE_DIR` > `cache_dir` en `local_config.toml`) en `cpp/main.cpp`.
-- **Archivos afectados:** `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`, `scripts/build.cmd`, `CMakeLists.txt`, `cpp/main.cpp`.
-- **Verificación:** `cargo test --workspace` (32 tests), `scripts\build.cmd --run` y `build\yotei_vk.exe --boot-probe` completan con exit code 0 y 0 warnings de validación.
+- ID: `BLK-007`
+- Fecha: 2026-12-15
+- Categoría: ABI/VEH & Build (`<excpt.h>` macro + `CARGO_TARGET_DIR`)
+- Commit: (Fase 4)
+- Síntoma: al incluir `<windows.h>` en `veh_guard.cpp` y `phase4_probes.cpp`, `<excpt.h>` define `#define exception_code _exception_code`, provocando error C2039 sobre el campo `VehFaultReport::exception_code`; adicionalmente, el cambio de `CARGO_TARGET_DIR` hacia `H:\...\_yotei_vk_cache\cargo_target` requería invalidar la caché de CMake cuando cambiaba la ruta.
+- Causa raíz: expansión de macro del preprocesador de Windows SDK sobre nombres de miembro en structs C++ y persistencia del directorio Cargo en `build/`.
+- Solución: renombrado el campo a `VehFaultReport::fault_code` y añadido registro `build\.cargo_target_dir` en `scripts/build.cmd` más resolución `resolve_cache_dir()` (`YOTEI_CACHE_DIR` > `cache_dir` en `local_config.toml`) en `cpp/main.cpp`.
+- Archivos afectados: `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`, `scripts/build.cmd`, `CMakeLists.txt`, `cpp/main.cpp`.
+- Verificación: `cargo test --workspace` (32 tests), `scripts\build.cmd --run` y `build\yotei_vk.exe --boot-probe` completan con exit code 0 y 0 warnings de validación.
 
 ### [BLK-008] `syscall` (`0F 05`) en Windows x64 no genera excepcion y `PT_LOAD[8]` degradaba pagina compartida de `PT_LOAD[7]`
 
-- **ID:** `BLK-008`
-- **Fecha:** 2026-12-15
-- **Categoria:** VEH / Windows x64 + Mapeador de segmentos (`VirtualProtect`)
-- **Commit:** (Fase 4)
-- **Sintoma:** (a) El autotest de `syscall` (`0F 05`) fallaba porque `execute_guarded` retornaba normal (`reason=4`, `is_syscall=0`): en Windows x64 el opcode `0F 05` es valido en user-mode y no lanza `ILLEGAL_INSTRUCTION`/`PRIV_INSTRUCTION`. (b) Tras corregirlo, el salto real a `e_entry` se detenia con AV falso en `offset 0x16b0b18` (`direccion fallida 0x6fc8b00`, dentro de `PT_LOAD[7]` RW).
-- **Causa raiz:** (a) `0F 05` ejecuta una llamada real al kernel de Windows sin excepcion. (b) `PT_LOAD[7]` (`vaddr=0x1dec000`, RW) y `PT_LOAD[8]` (`vaddr=0x6fc8d50`, flags `R0W0X0`) comparten la pagina `0x6fc8000`; el `VirtualProtect` de `PT_LOAD[8]` degradaba toda la pagina a `PAGE_READONLY` y rompia la escritura de `PT_LOAD[7]`.
-- **Solucion:** (a) `VehGuard::arm_syscall_trap` sobreescribe el byte `0x0F` con `0xCC` (`INT3`) y el VEH clasifica `EXCEPTION_BREAKPOINT` en direccion registrada como `VehStopReason::Syscall` publicando los bytes originales `0F 05`; el autotest arma la trampa antes de `execute_guarded`. (b) `memory_map.rs` combina los flags de todos los `PT_LOAD` que comparten pagina (OR) antes de aplicar `VirtualProtect` por rangos contiguos.
-- **Archivos afectados:** `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`, `rust/loader/src/memory_map.rs`, `rust/ffi/src/lib.rs`.
-- **Verificacion:** `scripts\build.cmd --run` (autotest `VEH: syscall 0F 05 detectado y recuperado OK`, 3 frames, 0 warnings, `SMOKE TEST OK`, exit 0) y `build\yotei_vk.exe --boot-probe` (`41` llamadas HLE, parada real en `offset 0x167348c`, `BOOT PROBE OK`, exit 0).
+- ID: `BLK-008`
+- Fecha: 2026-12-15
+- Categoria: VEH / Windows x64 + Mapeador de segmentos (`VirtualProtect`)
+- Commit: (Fase 4)
+- Sintoma: (a) El autotest de `syscall` (`0F 05`) fallaba porque `execute_guarded` retornaba normal (`reason=4`, `is_syscall=0`): en Windows x64 el opcode `0F 05` es valido en user-mode y no lanza `ILLEGAL_INSTRUCTION`/`PRIV_INSTRUCTION`. (b) Tras corregirlo, el salto real a `e_entry` se detenia con AV falso en `offset 0x16b0b18` (`direccion fallida 0x6fc8b00`, dentro de `PT_LOAD[7]` RW).
+- Causa raiz: (a) `0F 05` ejecuta una llamada real al kernel de Windows sin excepcion. (b) `PT_LOAD[7]` (`vaddr=0x1dec000`, RW) y `PT_LOAD[8]` (`vaddr=0x6fc8d50`, flags `R0W0X0`) comparten la pagina `0x6fc8000`; el `VirtualProtect` de `PT_LOAD[8]` degradaba toda la pagina a `PAGE_READONLY` y rompia la escritura de `PT_LOAD[7]`.
+- Solucion: (a) `VehGuard::arm_syscall_trap` sobreescribe el byte `0x0F` con `0xCC` (`INT3`) y el VEH clasifica `EXCEPTION_BREAKPOINT` en direccion registrada como `VehStopReason::Syscall` publicando los bytes originales `0F 05`; el autotest arma la trampa antes de `execute_guarded`. (b) `memory_map.rs` combina los flags de todos los `PT_LOAD` que comparten pagina (OR) antes de aplicar `VirtualProtect` por rangos contiguos.
+- Archivos afectados: `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`, `rust/loader/src/memory_map.rs`, `rust/ffi/src/lib.rs`.
+- Verificacion: `scripts\build.cmd --run` (autotest `VEH: syscall 0F 05 detectado y recuperado OK`, 3 frames, 0 warnings, `SMOKE TEST OK`, exit 0) y `build\yotei_vk.exe --boot-probe` (`41` llamadas HLE, parada real en `offset 0x167348c`, `BOOT PROBE OK`, exit 0).
 
 ### [BLK-009] `{49, 0xB8}` decimal en el despachador comun SysV->Win64 corrompia el stream (`xor` en vez de `REX.WB`)
 
-- **ID:** `BLK-009`
-- **Fecha:** 2026-12-15
-- **Categoria:** ABI Trampolines (`abi_trampoline.cpp`)
-- **Commit:** (Fase 4)
-- **Sintoma:** al invocar el thunk de un slot `JMPREL` se producia `EXCEPTION_ACCESS_VIOLATION` (`0xC0000005`).
-- **Causa raiz:** el literal `{49, 0xB8}` usaba 49 decimal (`0x31`, opcode `xor`) en lugar de `0x49` (`REX.WB`), corrompiendo la emision de `mov r8, imm64` del despachador comun.
-- **Solucion:** corregido a `{0x49, 0xB8}` en `emit_common_sysv_to_win64_dispatcher`.
-- **Archivos afectados:** `cpp/abi-sys/abi_trampoline.cpp`.
-- **Verificacion:** autotest `ABI: Win64<->SysV OK (sum8=36, slot_thunk=... -> 3000210, RDI/RSI/XMM6..15 preservados)` y `--boot-probe` con despacho HLE vivo por slot.
+- ID: `BLK-009`
+- Fecha: 2026-12-15
+- Categoria: ABI Trampolines (`abi_trampoline.cpp`)
+- Commit: (Fase 4)
+- Sintoma: al invocar el thunk de un slot `JMPREL` se producia `EXCEPTION_ACCESS_VIOLATION` (`0xC0000005`).
+- Causa raiz: el literal `{49, 0xB8}` usaba 49 decimal (`0x31`, opcode `xor`) en lugar de `0x49` (`REX.WB`), corrompiendo la emision de `mov r8, imm64` del despachador comun.
+- Solucion: corregido a `{0x49, 0xB8}` en `emit_common_sysv_to_win64_dispatcher`.
+- Archivos afectados: `cpp/abi-sys/abi_trampoline.cpp`.
+- Verificacion: autotest `ABI: Win64<->SysV OK (sum8=36, slot_thunk=... -> 3000210, RDI/RSI/XMM6..15 preservados)` y `--boot-probe` con despacho HLE vivo por slot.
 
 ### [BLK-010] Falso positivo de detector de bucles sobre `sceLibcMspaceMemalign` y commit del mspace LLE en `0x10_0000_0000`
 
-- **ID:** `BLK-010`
-- **Fecha:** 2026-12-16
-- **Categoría:** HLE / `GuestAllocator` + `VehGuard` (`--boot-probe` y `--lle-libc`)
-- **Commit:** (Fase 5)
-- **Síntoma:** (a) En `--boot-probe`, la sonda cortaba por `loop_detected` tras 64 llamadas consecutivas a `sceLibcMspaceMemalign(1, 0x10)` aunque cada llamada devolvía un puntero nuevo válido del heap. (b) En `--boot-probe --lle-libc`, `libc.prx` fallaba con AV en `0x1000000020` y luego en `0x1026bfffa8` (~620 MiB) al inicializar su `mspace` sobre la región mapeada por `sceKernelBatchMap` (`libkernel::2SKEx6bSq-4`).
-- **Causa raíz:** (a) La firma del detector de bucles solo comparaba `(slot_index, rdi, rsi)` sin incluir `rdx` ni el valor de retorno, confundiendo asignaciones sucesivas de tablas con un bucle sin progreso. (b) `sceKernelBatchMap` estaba como stub `return 0` y, al mapear regiones >64 MiB con `MEM_RESERVE`, las páginas del pie del mspace quedaban sin `MEM_COMMIT`.
-- **Solución:** (a) Extendida la firma del detector a `(slot_index, rdi, rsi, rdx, outcome.value)` en `rust/hle/src/dispatcher.rs`. (b) Implementado `hle_batch_map` + `GuestAllocator::map_fixed_region` (commit perezoso hasta 1 GiB) y paginado bajo demanda (`demand_commits`) en `VehGuard` para regiones `MEM_RESERVE` privadas `PAGE_READWRITE`.
-- **Archivos afectados:** `rust/hle/src/dispatcher.rs`, `rust/hle/src/guest_heap.rs`, `rust/hle/src/kernel.rs`, `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`.
-- **Verificación:** `--boot-probe` alcanza las 1.024 llamadas sin bucle (`offset 0x169062e`) y `--boot-probe --lle-libc` inicializa el mspace nativo de `libc.prx` en `0x10_0000_0000` sin AV.
+- ID: `BLK-010`
+- Fecha: 2026-12-16
+- Categoría: HLE / `GuestAllocator` + `VehGuard` (`--boot-probe` y `--lle-libc`)
+- Commit: (Fase 5)
+- Síntoma: (a) En `--boot-probe`, la sonda cortaba por `loop_detected` tras 64 llamadas consecutivas a `sceLibcMspaceMemalign(1, 0x10)` aunque cada llamada devolvía un puntero nuevo válido del heap. (b) En `--boot-probe --lle-libc`, `libc.prx` fallaba con AV en `0x1000000020` y luego en `0x1026bfffa8` (~620 MiB) al inicializar su `mspace` sobre la región mapeada por `sceKernelBatchMap` (`libkernel::2SKEx6bSq-4`).
+- Causa raíz: (a) La firma del detector de bucles solo comparaba `(slot_index, rdi, rsi)` sin incluir `rdx` ni el valor de retorno, confundiendo asignaciones sucesivas de tablas con un bucle sin progreso. (b) `sceKernelBatchMap` estaba como stub `return 0` y, al mapear regiones >64 MiB con `MEM_RESERVE`, las páginas del pie del mspace quedaban sin `MEM_COMMIT`.
+- Solución: (a) Extendida la firma del detector a `(slot_index, rdi, rsi, rdx, outcome.value)` en `rust/hle/src/dispatcher.rs`. (b) Implementado `hle_batch_map` + `GuestAllocator::map_fixed_region` (commit perezoso hasta 1 GiB) y paginado bajo demanda (`demand_commits`) en `VehGuard` para regiones `MEM_RESERVE` privadas `PAGE_READWRITE`.
+- Archivos afectados: `rust/hle/src/dispatcher.rs`, `rust/hle/src/guest_heap.rs`, `rust/hle/src/kernel.rs`, `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`.
+- Verificación: `--boot-probe` alcanza las 1.024 llamadas sin bucle (`offset 0x169062e`) y `--boot-probe --lle-libc` inicializa el mspace nativo de `libc.prx` en `0x10_0000_0000` sin AV.
 
 ### [BLK-011] `ScePthreadMutex*` devolvía handle entero (`0x1`) y `libc.prx` LLE desreferenciaba `[mutex + 0x20]`
 
-- **ID:** `BLK-011`
-- **Fecha:** 2026-12-16
-- **Categoría:** HLE `libkernel` + ABI `libc.prx` LLE
-- **Commit:** (Fase 5)
-- **Síntoma:** en `--boot-probe --lle-libc`, tras `scePthreadMutexInit`, `libc.prx` se detenía en `offset_libc=0xc75e` ejecutando `81 48 20 00 01 00 00` (`or dword ptr [rax+0x20], 0x100`) con `RAX=0x1` (`addr=0x21`).
-- **Causa raíz:** en el ABI FreeBSD/PS5, `ScePthreadMutex`, `ScePthreadRwlock`, `ScePthreadCond` y sus `*attr` son punteros a estructuras en memoria; los handlers HLE anteriores escribían un entero secuencial (`1, 2, ...`) en `*out`.
-- **Solución:** añadida `hle_alloc_opaque_sync_obj` en `rust/hle/src/kernel.rs` que respalda cada objeto de sincronización y atributo con un bloque de 128 bytes alineado a 16 en `GuestAllocator`, liberándolo en los `*Destroy`.
-- **Archivos afectados:** `rust/hle/src/kernel.rs`.
-- **Verificación:** `--boot-probe --lle-libc` completa limpiamente 1.024 llamadas (`BOOT PROBE OK`, exit code 0) y con `--max-hle-calls 8192` converge con el modo HLE en la frontera `rip_offset=0x16cbf19`.
+- ID: `BLK-011`
+- Fecha: 2026-12-16
+- Categoría: HLE `libkernel` + ABI `libc.prx` LLE
+- Commit: (Fase 5)
+- Síntoma: en `--boot-probe --lle-libc`, tras `scePthreadMutexInit`, `libc.prx` se detenía en `offset_libc=0xc75e` ejecutando `81 48 20 00 01 00 00` (`or dword ptr [rax+0x20], 0x100`) con `RAX=0x1` (`addr=0x21`).
+- Causa raíz: en el ABI FreeBSD/PS5, `ScePthreadMutex`, `ScePthreadRwlock`, `ScePthreadCond` y sus `*attr` son punteros a estructuras en memoria; los handlers HLE anteriores escribían un entero secuencial (`1, 2, ...`) en `*out`.
+- Solución: añadida `hle_alloc_opaque_sync_obj` en `rust/hle/src/kernel.rs` que respalda cada objeto de sincronización y atributo con un bloque de 128 bytes alineado a 16 en `GuestAllocator`, liberándolo en los `*Destroy`.
+- Archivos afectados: `rust/hle/src/kernel.rs`.
+- Verificación: `--boot-probe --lle-libc` completa limpiamente 1.024 llamadas (`BOOT PROBE OK`, exit code 0) y con `--max-hle-calls 8192` converge con el modo HLE en la frontera `rip_offset=0x16cbf19`.
 
 ### [BLK-012] Traza HLE cortada en `1.024` entradas y AV convergente en `rip_offset=0x16cbf19` (`libSceAgc::2JtWUUiYBXs`)
 
-- **ID:** `BLK-012`
-- **Fecha:** 2026-12-16
-- **Categoría:** Forense HLE + `libSceAgc`
-- **Commit:** (Fase 6)
-- **Síntoma:** al superar `1.024` llamadas HLE/LLE con `--max-hle-calls 8192`, ambos modos fallaban en `rip_offset=0x16cbf19` (`mov ecx, [rax+0x38]`, `RAX=0x0`, `addr=0x38`) mientras `slot_trace_detailed` dejaba de grabar tras la entrada `#1024`, ocultando qué llamada previa había retornado `NULL`.
-- **Causa raíz:** `slot_trace_detailed` era un `Vec` lineal acotado al inicio en lugar de un búfer circular, y el NID `libSceAgc::2JtWUUiYBXs` operaba como stub `return 0` en lugar de devolver una tabla de propiedades AGC válida en memoria invitada.
-- **Solución:** convertido `slot_trace_detailed` a `VecDeque` circular (capacidad `64`) con `call_seq`, histograma global y resumen de fallbacks/stubs + volcado `[RIP-32..RIP)` en `VehGuard`; implementado `hle_agc_get_property_table` (`2JtWUUiYBXs`) en `rust/hle/src/agc.rs` alojando la tabla de propiedades (`+0x00..+0x18` subtablas válidas, `+0x30` array, `+0x38` contador `0`) en `GuestAllocator`.
-- **Archivos afectados:** `rust/hle/src/dispatcher.rs`, `rust/hle/src/agc.rs`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`.
-- **Verificación:** `--boot-probe` y `--boot-probe --lle-libc` superan `0x16cbf19`, completan `.init_array` y entran en `main()`.
+- ID: `BLK-012`
+- Fecha: 2026-12-16
+- Categoría: Forense HLE + `libSceAgc`
+- Commit: (Fase 6)
+- Síntoma: al superar `1.024` llamadas HLE/LLE con `--max-hle-calls 8192`, ambos modos fallaban en `rip_offset=0x16cbf19` (`mov ecx, [rax+0x38]`, `RAX=0x0`, `addr=0x38`) mientras `slot_trace_detailed` dejaba de grabar tras la entrada `#1024`, ocultando qué llamada previa había retornado `NULL`.
+- Causa raíz: `slot_trace_detailed` era un `Vec` lineal acotado al inicio en lugar de un búfer circular, y el NID `libSceAgc::2JtWUUiYBXs` operaba como stub `return 0` en lugar de devolver una tabla de propiedades AGC válida en memoria invitada.
+- Solución: convertido `slot_trace_detailed` a `VecDeque` circular (capacidad `64`) con `call_seq`, histograma global y resumen de fallbacks/stubs + volcado `[RIP-32..RIP)` en `VehGuard`; implementado `hle_agc_get_property_table` (`2JtWUUiYBXs`) en `rust/hle/src/agc.rs` alojando la tabla de propiedades (`+0x00..+0x18` subtablas válidas, `+0x30` array, `+0x38` contador `0`) en `GuestAllocator`.
+- Archivos afectados: `rust/hle/src/dispatcher.rs`, `rust/hle/src/agc.rs`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`.
+- Verificación: `--boot-probe` y `--boot-probe --lle-libc` superan `0x16cbf19`, completan `.init_array` y entran en `main()`.
 
 ### [BLK-013] AV convergente en `rip_offset=0x16b4e19` (`libSceAgc::f3dg2CSgRKY`) y E/S inicial en `/app0/`
 
-- **ID:** `BLK-013`
-- **Fecha:** 2026-12-16
-- **Categoría:** `libSceAgc` + VFS `/app0/` + Subsistemas `libSce*`
-- **Commit:** (Fase 6)
-- **Síntoma:** tras entrar a `main()` con `--max-hle-calls 16384`, ambos modos se detenían en `rip_offset=0x16b4e19` (`mov rdx, [rax+0x10]; mov ecx, [rax+0x44]` con `RAX=0x0`) durante la inicialización de shaders de `Agc::Toolkit`, además de intentar abrir `/app0/cache_ps5/playgo.pgm` e invocar `libSceCoredump`, `libSceSaveData_native`, `libSceShare`, `libSceNpTrophy2`, `libSceNpUniversalDataSystem` y `libSceNpGameIntent`.
-- **Causa raíz:** `libSceAgc::f3dg2CSgRKY` (`sce::Agc::createShader`) no escribía el puntero `Shader*` en `*rdi`, dejando `[0x6fc8b48]=NULL`, y faltaba una capa VFS de solo lectura para `/app0/` junto con los stubs coherentes de los subsistemas `libSce*` iniciales.
-- **Solución:** implementado `hle_agc_create_shader` en `rust/hle/src/agc.rs` (alojando `Shader` de `256 B` en `GuestAllocator` con `header` en `+0x00`, `code` en `+0x10` y tamaño `256` en `+0x44`), `sceAgcDriverRegisterOwner`, el VFS estrictamente solo lectura `rust/hle/src/vfs.rs` (conectado a `libc` y `libkernel`, rechazando escrituras con `EROFS`), `snprintf`/`sprintf`, `libSceSysmodule` con tabla real `loaded_sysmodules`, y `13` módulos en `rust/hle/src/subsystems.rs`.
-- **Archivos afectados:** `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`, `rust/hle/src/vfs.rs`, `rust/hle/src/libc.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/sysmodule.rs`, `rust/hle/src/subsystems.rs`, `rust/hle/src/lib.rs`, `rust/ffi/src/lib.rs`.
-- **Verificación:** `cargo test --workspace` (`40/40`), `0` fallbacks genéricos en ambos modos, `577` shaders AGC creados, `5.736.808 B` leídos de `/app0/` en modo HLE (`writes_rejected=0`) y `--boot-probe --lle-libc --max-hle-calls 16384` alcanza parada limpia por bucle `sceKernelUsleep` en `offset 0x109c3ba` sin crashes (`24` `scePthreadCreate`, `209` `FS:` emulados).
+- ID: `BLK-013`
+- Fecha: 2026-12-16
+- Categoría: `libSceAgc` + VFS `/app0/` + Subsistemas `libSce*`
+- Commit: (Fase 6)
+- Síntoma: tras entrar a `main()` con `--max-hle-calls 16384`, ambos modos se detenían en `rip_offset=0x16b4e19` (`mov rdx, [rax+0x10]; mov ecx, [rax+0x44]` con `RAX=0x0`) durante la inicialización de shaders de `Agc::Toolkit`, además de intentar abrir `/app0/cache_ps5/playgo.pgm` e invocar `libSceCoredump`, `libSceSaveData_native`, `libSceShare`, `libSceNpTrophy2`, `libSceNpUniversalDataSystem` y `libSceNpGameIntent`.
+- Causa raíz: `libSceAgc::f3dg2CSgRKY` (`sce::Agc::createShader`) no escribía el puntero `Shader*` en `*rdi`, dejando `[0x6fc8b48]=NULL`, y faltaba una capa VFS de solo lectura para `/app0/` junto con los stubs coherentes de los subsistemas `libSce*` iniciales.
+- Solución: implementado `hle_agc_create_shader` en `rust/hle/src/agc.rs` (alojando `Shader` de `256 B` en `GuestAllocator` con `header` en `+0x00`, `code` en `+0x10` y tamaño `256` en `+0x44`), `sceAgcDriverRegisterOwner`, el VFS estrictamente solo lectura `rust/hle/src/vfs.rs` (conectado a `libc` y `libkernel`, rechazando escrituras con `EROFS`), `snprintf`/`sprintf`, `libSceSysmodule` con tabla real `loaded_sysmodules`, y `13` módulos en `rust/hle/src/subsystems.rs`.
+- Archivos afectados: `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`, `rust/hle/src/vfs.rs`, `rust/hle/src/libc.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/sysmodule.rs`, `rust/hle/src/subsystems.rs`, `rust/hle/src/lib.rs`, `rust/ffi/src/lib.rs`.
+- Verificación: `cargo test --workspace` (`40/40`), `0` fallbacks genéricos en ambos modos, `577` shaders AGC creados, `5.736.808 B` leídos de `/app0/` en modo HLE (`writes_rejected=0`) y `--boot-probe --lle-libc --max-hle-calls 16384` alcanza parada limpia por bucle `sceKernelUsleep` en `offset 0x109c3ba` sin crashes (`24` `scePthreadCreate`, `209` `FS:` emulados).
 
 ### [BLK-014] Bucle sin espera en `Equeue`, auto-deadlock en `MutexKind::Adaptive` y spinlock puro bajo `--timeout-ms`
 
-- **ID:** `BLK-014`
-- **Fecha:** 2026-12-16
-- **Categoría:** Multihilo Win32 + `SyncEngine` + `VehGuard`
-- **Commit:** (Fase 7, en curso)
-- **Síntoma:** al activar los 24 hilos Win32 reales en `--boot-probe --lle-libc --threads`, dos trabajadores (`tid 0x17/0x18`) consumían 11.427 despachos en `sceKernelWaitEqueue` sin bloquearse; tras respaldar `Equeue`, el hilo principal se auto-bloqueaba en un `MutexKind::Adaptive` (`0x16818d3`); y tras corregir `Adaptive`, el proceso quedaba al 100% de CPU en un bucle de `libc.prx` (`offset_libc=0x3a8d4`) sin volver a entrar a HLE ni respetar `--timeout-ms`.
-- **Causa raíz:** (1) `sceKernelWaitEqueue` devolvía inmediatamente en vez de esperar en el SO; (2) el motor usa un contador propio de reentrada sobre `MutexKind::Adaptive` (`raw_type=4`) esperando `SCE_KERNEL_ERROR_EDEADLK` inmediato ante auto-relock del mismo hilo; (3) el `--timeout-ms` solo se evaluaba al entrar en HLE, por lo que un bucle puro en código invitado (`libc.prx+0x3a8d4`, provocado tras un fallo de stubs `sceKernelApr*`) no se interrumpía.
-- **Solución:** implementado `GuestEqueue` bloqueante real en `rust/hle/src/sync.rs` (espera fuera de `Mutex<HleDispatcher>` con rebanadas de 5 ms), tratado `MutexKind::Adaptive` con `EDEADLK` inmediato en auto-relock del mismo hilo, y añadido un watchdog cooperativo Win32 en `VehGuard` (`try_force_cooperative_stop_thread`) que solo redirige el contexto de un hilo si su `RIP` cae dentro de rangos registrados de código invitado puro.
-- **Archivos afectados:** `rust/hle/src/sync.rs`, `rust/hle/src/kernel.rs`, `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/guest_threads.cpp`, `cpp/abi-sys/phase4_probes.cpp`.
-- **Verificación:** `--boot-probe --lle-libc --max-hle-calls 16384 --timeout-ms 2000` lanza los 24 hilos Win32 reales (`fallos=0`), `FaWorkerIo1` despierta y supera `sceKernelUsleep(1000)` (`0x109c3ba`) en 1 solo sleep (`5.199` despachos, 100 NIDs únicos), y el watchdog captura con precisión `libc.prx+0x3a8d4` permitiendo identificar los stubs faltantes `sceKernelApr*`.
+- ID: `BLK-014`
+- Fecha: 2026-12-16
+- Categoría: Multihilo Win32 + `SyncEngine` + `VehGuard`
+- Commit: (Fase 7, en curso)
+- Síntoma: al activar los 24 hilos Win32 reales en `--boot-probe --lle-libc --threads`, dos trabajadores (`tid 0x17/0x18`) consumían 11.427 despachos en `sceKernelWaitEqueue` sin bloquearse; tras respaldar `Equeue`, el hilo principal se auto-bloqueaba en un `MutexKind::Adaptive` (`0x16818d3`); y tras corregir `Adaptive`, el proceso quedaba al 100% de CPU en un bucle de `libc.prx` (`offset_libc=0x3a8d4`) sin volver a entrar a HLE ni respetar `--timeout-ms`.
+- Causa raíz: (1) `sceKernelWaitEqueue` devolvía inmediatamente en vez de esperar en el SO; (2) el motor usa un contador propio de reentrada sobre `MutexKind::Adaptive` (`raw_type=4`) esperando `SCE_KERNEL_ERROR_EDEADLK` inmediato ante auto-relock del mismo hilo; (3) el `--timeout-ms` solo se evaluaba al entrar en HLE, por lo que un bucle puro en código invitado (`libc.prx+0x3a8d4`, provocado tras un fallo de stubs `sceKernelApr*`) no se interrumpía.
+- Solución: implementado `GuestEqueue` bloqueante real en `rust/hle/src/sync.rs` (espera fuera de `Mutex<HleDispatcher>` con rebanadas de 5 ms), tratado `MutexKind::Adaptive` con `EDEADLK` inmediato en auto-relock del mismo hilo, y añadido un watchdog cooperativo Win32 en `VehGuard` (`try_force_cooperative_stop_thread`) que solo redirige el contexto de un hilo si su `RIP` cae dentro de rangos registrados de código invitado puro.
+- Archivos afectados: `rust/hle/src/sync.rs`, `rust/hle/src/kernel.rs`, `cpp/abi-sys/veh_guard.hpp`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/guest_threads.cpp`, `cpp/abi-sys/phase4_probes.cpp`.
+- Verificación: `--boot-probe --lle-libc --max-hle-calls 16384 --timeout-ms 2000` lanza los 24 hilos Win32 reales (`fallos=0`), `FaWorkerIo1` despierta y supera `sceKernelUsleep(1000)` (`0x109c3ba`) en 1 solo sleep (`5.199` despachos, 100 NIDs únicos), y el watchdog captura con precisión `libc.prx+0x3a8d4` permitiendo identificar los stubs faltantes `sceKernelApr*`.
 
 ### [BLK-015] Deadlock por AV bajo `Mutex<HleDispatcher>` en `sceKernelAprWaitCommandBuffer` y subrangos de `16 KiB` en `sceKernelBatchMap`
 
-- **ID:** `BLK-015`
-- **Fecha:** 2026-12-16
-- **Categoría:** HLE APR / `libSceAmpr` + `GuestAllocator` + `VehGuard`
-- **Commit:** (Fase 7)
-- **Síntoma:** (a) Tras registrar los 14 NIDs de `sceKernelApr*`, la sonda se congelaba permanentemente en el despacho `#5164..#5165` ignorando `--timeout-ms`. (b) Tras resolver `libSceAmpr` y habilitar lecturas reales solo lectura desde `/app0/`, el motor avanzó leyendo `25,3 MB` pero volvió a congelarse entre `#8975` y `#8990` justo después de `sceKernelBatchMap` (`#8943`, 20 entradas).
-- **Causa raíz:** (a) `hle_apr_wait_command_buffer` escribía en `args[1]` (`RSI` basura) pese a que `sceKernelAprWaitCommandBuffer(SceAprSubmitId id)` solo recibe 1 argumento; el Access Violation dentro de Rust ocurría manteniendo `Mutex<HleDispatcher>`, y `VehGuard::restore_to_host` saltaba sin ejecutar `Drop` del lock, dejando el mutex permanentemente bloqueado. (b) `GuestAllocator::map_fixed_region` intentaba `VirtualAlloc(MEM_RESERVE | MEM_COMMIT)` sobre bloques de `64 KiB` ya reservados al recibir entradas de `16 KiB` en `sceKernelBatchMap`, fallando y provocando que `apr_cmdbuf_execute` escribiera en memoria sin commitear bajo `Mutex<HleDispatcher>`.
-- **Solución:** (a) `hle_apr_wait_command_buffer` deja de desreferenciar `args[1]`. (b) `GuestAllocator::map_fixed_region` usa `VirtualQuery` por subrango (`MEM_COMMIT` reutilizado, `MEM_RESERVE` comprometido, `MEM_FREE` reservado+comprometido) y se añade `ensure_guest_range_writable` para validar/comprometer el rango destino antes de cualquier escritura en `apr_cmdbuf_execute` y salidas `sceKernelAprSubmitCommandBuffer*`.
-- **Archivos afectados:** `rust/hle/src/kernel.rs`, `rust/hle/src/vfs.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/guest_heap.rs`, `cpp/abi-sys/phase4_probes.cpp`.
-- **Verificación:** `cargo test --workspace` (`43/43`, 0 warnings) y `--boot-probe --lle-libc --threads --max-hle-calls 16384 --timeout-ms 3000` completan sin bloqueos (`12.014` despachos, `33` hilos Win32 reales con `fallos=0`, `14` archivos / `26.905.706 B` leídos en modo solo lectura hasta `/app0/sounds/scream/_generated/buss_config.bus`, `1.482` shaders AGC, nueva frontera limpia `offset=0x16c2884`, `BOOT PROBE OK`).
+- ID: `BLK-015`
+- Fecha: 2026-12-16
+- Categoría: HLE APR / `libSceAmpr` + `GuestAllocator` + `VehGuard`
+- Commit: (Fase 7)
+- Síntoma: (a) Tras registrar los 14 NIDs de `sceKernelApr*`, la sonda se congelaba permanentemente en el despacho `#5164..#5165` ignorando `--timeout-ms`. (b) Tras resolver `libSceAmpr` y habilitar lecturas reales solo lectura desde `/app0/`, el motor avanzó leyendo `25,3 MB` pero volvió a congelarse entre `#8975` y `#8990` justo después de `sceKernelBatchMap` (`#8943`, 20 entradas).
+- Causa raíz: (a) `hle_apr_wait_command_buffer` escribía en `args[1]` (`RSI` basura) pese a que `sceKernelAprWaitCommandBuffer(SceAprSubmitId id)` solo recibe 1 argumento; el Access Violation dentro de Rust ocurría manteniendo `Mutex<HleDispatcher>`, y `VehGuard::restore_to_host` saltaba sin ejecutar `Drop` del lock, dejando el mutex permanentemente bloqueado. (b) `GuestAllocator::map_fixed_region` intentaba `VirtualAlloc(MEM_RESERVE | MEM_COMMIT)` sobre bloques de `64 KiB` ya reservados al recibir entradas de `16 KiB` en `sceKernelBatchMap`, fallando y provocando que `apr_cmdbuf_execute` escribiera en memoria sin commitear bajo `Mutex<HleDispatcher>`.
+- Solución: (a) `hle_apr_wait_command_buffer` deja de desreferenciar `args[1]`. (b) `GuestAllocator::map_fixed_region` usa `VirtualQuery` por subrango (`MEM_COMMIT` reutilizado, `MEM_RESERVE` comprometido, `MEM_FREE` reservado+comprometido) y se añade `ensure_guest_range_writable` para validar/comprometer el rango destino antes de cualquier escritura en `apr_cmdbuf_execute` y salidas `sceKernelAprSubmitCommandBuffer*`.
+- Archivos afectados: `rust/hle/src/kernel.rs`, `rust/hle/src/vfs.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/guest_heap.rs`, `cpp/abi-sys/phase4_probes.cpp`.
+- Verificación: `cargo test --workspace` (`43/43`, 0 warnings) y `--boot-probe --lle-libc --threads --max-hle-calls 16384 --timeout-ms 3000` completan sin bloqueos (`12.014` despachos, `33` hilos Win32 reales con `fallos=0`, `14` archivos / `26.905.706 B` leídos en modo solo lectura hasta `/app0/sounds/scream/_generated/buss_config.bus`, `1.482` shaders AGC, nueva frontera limpia `offset=0x16c2884`, `BOOT PROBE OK`).
 
 ### [BLK-016] `R9=0xffffffff` en `0x16c2884` por tabla `2JtWUUiYBXs` vacía y AVs en `0x16c9c63`/`0x16bd0a6` por `sce::Agc::Shader` incompleto
 
-- **ID:** `BLK-016`
-- **Fecha:** 2026-12-16
-- **Categoría:** `libSceAgc` (ConfigTable + `sce::Agc::Shader`)
-- **Commit:** (Fase 8)
-- **Síntoma:** (a) En `offset=0x16c2884`, `StateBuffer::setState` leía `RDI+R9*4` con `R9=0xffffffff`. (b) Tras resolverlo, aparecieron AVs en `0x16c9c63` (`m_specials`/`m_stage_info` nulos) y `0x16bd0a6` (offsets `u16` en `m_specials_meta` leídos como `0` en vez de centinela ausente `0xffff`).
-- **Causa raíz:** (a) La tabla `libSceAgc::2JtWUUiYBXs` exponía `entry_count=0`, provocando que el buscador de hashes devolviera centinelas `-1` (`0xffffffff`) como índice de registro. (b) `hle_agc_create_shader` alojaba solo 256 B sin sub-bloques válidos en `+0x08` (`m_specials`), `+0x28` (`m_stage_info`) ni `+0x180..+0x1c0` (`m_specials_meta` rellenado con `0xff`).
-- **Solución:** poblados los 51 hashes y bloques (`8B`/`16B`/`32B`/`136B`) de `2JtWUUiYBXs` con `m_offset` en `1..=60` y `m_data=0` en `rust/hle/src/agc.rs`, y ampliado `sce::Agc::Shader` a 512 B con sub-bloques válidos y `m_specials_meta` a `0xff`.
-- **Archivos afectados:** `rust/hle/src/agc.rs`.
-- **Verificación:** `--boot-probe --lle-libc --threads` supera `0x16c2884`, `0x16c9c63` y `0x16bd0a6`, registrando `ports=1`, `reg_calls=4`, `buffers=8` (`3840x2160`) en `libSceVideoOut` y `1.482` shaders AGC sin fallos.
+- ID: `BLK-016`
+- Fecha: 2026-12-16
+- Categoría: `libSceAgc` (ConfigTable + `sce::Agc::Shader`)
+- Commit: (Fase 8)
+- Síntoma: (a) En `offset=0x16c2884`, `StateBuffer::setState` leía `RDI+R9*4` con `R9=0xffffffff`. (b) Tras resolverlo, aparecieron AVs en `0x16c9c63` (`m_specials`/`m_stage_info` nulos) y `0x16bd0a6` (offsets `u16` en `m_specials_meta` leídos como `0` en vez de centinela ausente `0xffff`).
+- Causa raíz: (a) La tabla `libSceAgc::2JtWUUiYBXs` exponía `entry_count=0`, provocando que el buscador de hashes devolviera centinelas `-1` (`0xffffffff`) como índice de registro. (b) `hle_agc_create_shader` alojaba solo 256 B sin sub-bloques válidos en `+0x08` (`m_specials`), `+0x28` (`m_stage_info`) ni `+0x180..+0x1c0` (`m_specials_meta` rellenado con `0xff`).
+- Solución: poblados los 51 hashes y bloques (`8B`/`16B`/`32B`/`136B`) de `2JtWUUiYBXs` con `m_offset` en `1..=60` y `m_data=0` en `rust/hle/src/agc.rs`, y ampliado `sce::Agc::Shader` a 512 B con sub-bloques válidos y `m_specials_meta` a `0xff`.
+- Archivos afectados: `rust/hle/src/agc.rs`.
+- Verificación: `--boot-probe --lle-libc --threads` supera `0x16c2884`, `0x16c9c63` y `0x16bd0a6`, registrando `ports=1`, `reg_calls=4`, `buffers=8` (`3840x2160`) en `libSceVideoOut` y `1.482` shaders AGC sin fallos.
 
 ### [BLK-017] Polling infinito en `sceAudioOut2PortGetState` (`0x344bcc`) y spin-wait GPU label (`0x15ca51e`/`0x15cad12`) por paquetes PM4 omitidos
 
-- **ID:** `BLK-017`
-- **Fecha:** 2026-12-16
-- **Categoría:** `libSceAudioOut2` + `libSceAgc`/`libSceAgcDriver` (PM4)
-- **Commit:** (Fase 8)
-- **Síntoma:** (a) Un hilo de audio hacía polling infinito sobre `sceAudioOut2PortGetState` en `0x344bcc`. (b) Los workers `JobWorker7`/`JobWorker8` quedaban en spin-wait `rdtsc` esperando un GPU label de 64 bits en `[r14]` (`0x15ca51e`, `0x15cad12`) mientras el motor nunca alcanzaba `SubmitDcb`/`SubmitAcb` (`submits=0`).
-- **Causa raíz:** (a) `SceAudioOut2PortState` no rellenaba `+0x00 u16 output=1`, `+0x02 u8 channel=2`, `+0x04 i16 volume=100`, `+0x06 u16 flag=0`. (b) Los constructores PM4 de `libSceAgc` (`eZ4+17OQz4Q`, `wr23dPKyWc0`, `e1DFTg+Sd8U`, `cFazmnXpJOE`, `KT-hTp-Ch14`) eran no-op y no avanzaban `curr_ptr` (`[cmdbuf+0x10]`), por lo que el motor veía tamaño `0` y omitía `SubmitAcb`/`SubmitDcb`, dejando los GPU labels en `0`.
-- **Solución:** implementado el layout real de `SceAudioOut2PortState` en `rust/hle/src/audio_out2.rs`, emisión real de paquetes PM4 Type-3 (`RELEASE_MEM` `0x49`, `INDIRECT_BUFFER` `0x3F`, `NOP` `0x10`) sobre `CommandBuffer` en `rust/hle/src/agc.rs`, y recorrido recursivo de `INDIRECT_BUFFER` + escritura de labels `RELEASE_MEM` en `rust/hle/src/agc_driver.rs`.
-- **Archivos afectados:** `rust/hle/src/audio_out2.rs`, `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`.
-- **Verificación:** `ScreamWorker` sale del polling de `AudioOut2` (`contexts=1`, `ports=1`), el motor emite el primer Async Compute Buffer real (`acb_submits=1`, `cmd_bytes=136`, `pm4_pkts=16`) y desbloquea `JobWorker8`.
+- ID: `BLK-017`
+- Fecha: 2026-12-16
+- Categoría: `libSceAudioOut2` + `libSceAgc`/`libSceAgcDriver` (PM4)
+- Commit: (Fase 8)
+- Síntoma: (a) Un hilo de audio hacía polling infinito sobre `sceAudioOut2PortGetState` en `0x344bcc`. (b) Los workers `JobWorker7`/`JobWorker8` quedaban en spin-wait `rdtsc` esperando un GPU label de 64 bits en `[r14]` (`0x15ca51e`, `0x15cad12`) mientras el motor nunca alcanzaba `SubmitDcb`/`SubmitAcb` (`submits=0`).
+- Causa raíz: (a) `SceAudioOut2PortState` no rellenaba `+0x00 u16 output=1`, `+0x02 u8 channel=2`, `+0x04 i16 volume=100`, `+0x06 u16 flag=0`. (b) Los constructores PM4 de `libSceAgc` (`eZ4+17OQz4Q`, `wr23dPKyWc0`, `e1DFTg+Sd8U`, `cFazmnXpJOE`, `KT-hTp-Ch14`) eran no-op y no avanzaban `curr_ptr` (`[cmdbuf+0x10]`), por lo que el motor veía tamaño `0` y omitía `SubmitAcb`/`SubmitDcb`, dejando los GPU labels en `0`.
+- Solución: implementado el layout real de `SceAudioOut2PortState` en `rust/hle/src/audio_out2.rs`, emisión real de paquetes PM4 Type-3 (`RELEASE_MEM` `0x49`, `INDIRECT_BUFFER` `0x3F`, `NOP` `0x10`) sobre `CommandBuffer` en `rust/hle/src/agc.rs`, y recorrido recursivo de `INDIRECT_BUFFER` + escritura de labels `RELEASE_MEM` en `rust/hle/src/agc_driver.rs`.
+- Archivos afectados: `rust/hle/src/audio_out2.rs`, `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`.
+- Verificación: `ScreamWorker` sale del polling de `AudioOut2` (`contexts=1`, `ports=1`), el motor emite el primer Async Compute Buffer real (`acb_submits=1`, `cmd_bytes=136`, `pm4_pkts=16`) y desbloquea `JobWorker8`.
 
 ### [BLK-018] AVs por `m_stage` ausente (`0xa74fd4`), `sce::Agc::Register` sin inicializar, handles u64 de `AudioOut2` y pila principal en `0xb50714`
 
-- **ID:** `BLK-018`
-- **Fecha:** 2026-12-16
-- **Categoría:** `libSceAgc` (`Shader`/`Register`) + `libSceAudioOut2` + Pila 4 MiB / `VehGuard`
-- **Commit:** (Fase 8)
-- **Síntoma:** (a) AV en `StateBuffer::setState` (`0x16c2884`, `R9=0x60d707a0`) por registros en pila sin inicializar. (b) AV en `caller_offset=0xa74fd4` porque todos los shaders se marcaban con `m_stage=0`. (c) Fallbacks/handles inválidos en `libSceAudioOut2`, `libSceAcm` y `libSceAjm`. (d) Desbordamiento silencioso de la pila principal (`256 KiB`) en `offset=0xb50714` (`RBP - RSP = 0x5fb20`, ~384 KiB), produciendo `0xC0000005` en `RSP-8` y excepciones anidadas si `VehGuard` decodificaba `ctx->Rip` ilegible.
-- **Causa raíz:** (a) `libSceAgc::dbOlWdppb4o` y `D9sr1xGUriE` no inicializaban los arrays `sce::Agc::Register` (`{ u32 m_offset, u32 m_data }`). (b) `hle_agc_create_shader` no copiaba `m_stage` (`+0x5a`) ni `m_codeSize` (`+0x44`) desde la cabecera AGC real (`"1234"`). (c) En PS5 `sceAudioOut2ContextCreate` escribe un handle `u64` en `args[3]` (`RCX`), `UserCreate` en `args[1]` y `PortCreate` en `args[2]`, y `sceAudioOut2ContextGetQueueLevel` (`R7d0F1g2qsU`) requiere `*rsi=0`, `*rdx=1`. (d) `kGuestStackPages=64` (`256 KiB`) era insuficiente para marcos >384 KiB de `eboot.bin`.
-- **Solución:** implementados constructores seguros de registros en `dbOlWdppb4o`/`D9sr1xGUriE`, copia validada de `m_stage` y `m_codeSize` con `ensure_guest_range_readable` en `hle_agc_create_shader`, firmas PS5 exactas de `libSceAudioOut2` + tablas de `libSceAcm` (5 NIDs) y `libSceAjm` (17 NIDs), blindaje `is_range_readable(ctx->Rip)` en `cpp/abi-sys/veh_guard.cpp`, y ampliación de la pila principal dedicada a `4 MiB` (`kGuestStackPages=1024`) en `cpp/abi-sys/phase4_probes.cpp`.
-- **Archivos afectados:** `rust/hle/src/agc.rs`, `rust/hle/src/audio_out2.rs`, `rust/hle/src/subsystems.rs`, `rust/hle/src/guest_heap.rs`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`.
-- **Verificación:** `eboot.bin` supera `0xa74fd4` y `0xb50714` con `0` fallos en los 33 hilos trabajadores Win32 y alcanza el ciclo de dibujo principal (`SubmitDcb`).
+- ID: `BLK-018`
+- Fecha: 2026-12-16
+- Categoría: `libSceAgc` (`Shader`/`Register`) + `libSceAudioOut2` + Pila 4 MiB / `VehGuard`
+- Commit: (Fase 8)
+- Síntoma: (a) AV en `StateBuffer::setState` (`0x16c2884`, `R9=0x60d707a0`) por registros en pila sin inicializar. (b) AV en `caller_offset=0xa74fd4` porque todos los shaders se marcaban con `m_stage=0`. (c) Fallbacks/handles inválidos en `libSceAudioOut2`, `libSceAcm` y `libSceAjm`. (d) Desbordamiento silencioso de la pila principal (`256 KiB`) en `offset=0xb50714` (`RBP - RSP = 0x5fb20`, ~384 KiB), produciendo `0xC0000005` en `RSP-8` y excepciones anidadas si `VehGuard` decodificaba `ctx->Rip` ilegible.
+- Causa raíz: (a) `libSceAgc::dbOlWdppb4o` y `D9sr1xGUriE` no inicializaban los arrays `sce::Agc::Register` (`{ u32 m_offset, u32 m_data }`). (b) `hle_agc_create_shader` no copiaba `m_stage` (`+0x5a`) ni `m_codeSize` (`+0x44`) desde la cabecera AGC real (`"1234"`). (c) En PS5 `sceAudioOut2ContextCreate` escribe un handle `u64` en `args[3]` (`RCX`), `UserCreate` en `args[1]` y `PortCreate` en `args[2]`, y `sceAudioOut2ContextGetQueueLevel` (`R7d0F1g2qsU`) requiere `*rsi=0`, `*rdx=1`. (d) `kGuestStackPages=64` (`256 KiB`) era insuficiente para marcos >384 KiB de `eboot.bin`.
+- Solución: implementados constructores seguros de registros en `dbOlWdppb4o`/`D9sr1xGUriE`, copia validada de `m_stage` y `m_codeSize` con `ensure_guest_range_readable` en `hle_agc_create_shader`, firmas PS5 exactas de `libSceAudioOut2` + tablas de `libSceAcm` (5 NIDs) y `libSceAjm` (17 NIDs), blindaje `is_range_readable(ctx->Rip)` en `cpp/abi-sys/veh_guard.cpp`, y ampliación de la pila principal dedicada a `4 MiB` (`kGuestStackPages=1024`) en `cpp/abi-sys/phase4_probes.cpp`.
+- Archivos afectados: `rust/hle/src/agc.rs`, `rust/hle/src/audio_out2.rs`, `rust/hle/src/subsystems.rs`, `rust/hle/src/guest_heap.rs`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/phase4_probes.cpp`.
+- Verificación: `eboot.bin` supera `0xa74fd4` y `0xb50714` con `0` fallos en los 33 hilos trabajadores Win32 y alcanza el ciclo de dibujo principal (`SubmitDcb`).
 
 ### [BLK-019] Spin-wait de GPU label en `0x15cad12` y `0xd62b02` por encadenado DCB PM4 y `setFlip` sin implementar
 
-- **ID:** `BLK-019`
-- **Fecha:** 2026-12-16
-- **Categoría:** `libSceAgc` / `libSceAgcDriver` (Encadenado DCB PM4 + Flip)
-- **Commit:** (Fase 8)
-- **Síntoma:** (a) Un `JobWorker` quedaba en spin-wait `rdtsc` en `0x15cad12` tras el primer `SubmitAcb` cuando `0xb32d60` reseteaba el `CommandBuffer`. (b) Tras alcanzar el primer `SubmitDcb` real (`0xd6252c`), el hilo principal quedaba esperando el GPU label final del frame en `0xd62b02` mientras el DCB solo contenía 32 bytes.
-- **Causa raíz:** (a) Tras el reset del `CommandBuffer` en `0xb32d60`, el emisor `wr23dPKyWc0`/`eZ4+17OQz4Q` encontraba el buffer sin chunk asignado y no completaba el GPU label. (b) El motor encadena los chunks del Draw Command Buffer mediante `VEGu4dixjUg` (`getChainPacketSize = 16 B`) y `xSAR0LTcRKM` (`INDIRECT_BUFFER` `0x3F`), emite el `RELEASE_MEM` del DCB vía `i1jyy49AjXU` (`0x16c4a48`/`0x16c4ab2`) y programa el flip mediante `YUeqkyT7mEQ` (`sce::Agc::Core::setFlip`, `0xd61b59`), que estaban como `stub0`.
-- **Solución:** añadido respaldo de escritura segura del GPU label cuando `emit_pm4_dwords` detecta `CommandBuffer` sin chunk, implementados `VEGu4dixjUg` (`16`), `xSAR0LTcRKM` (`INDIRECT_BUFFER` `0x3F`), `i1jyy49AjXU` (`RELEASE_MEM` `0x49`), `57labkp+rSQ`/`aJf+j5yntiU` (`NOP` `0x10`) y `YUeqkyT7mEQ` (acoplado a `VideoOutState::record_flip` y `EVFILT_DISPLAY`), y ampliado el recorrido anti-ciclos de `INDIRECT_BUFFER` en `rust/hle/src/agc_driver.rs` hasta profundidad `128`.
-- **Archivos afectados:** `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`.
-- **Verificación:** `cargo test --workspace` (`47/47`) y `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000` completan el primer frame GPU (`dcb_submits=1`, `acb_submits=2`, `pm4_pkts=606`), registran el primer flip real (`VideoOut: flips=1`, `3840x2160`, `8` buffers), desbloquean los `33` workers (`fallos=0`) y avanzan hasta `caller_offset=0xec76fa` con `BOOT PROBE OK` y exit code `0`.
+- ID: `BLK-019`
+- Fecha: 2026-12-16
+- Categoría: `libSceAgc` / `libSceAgcDriver` (Encadenado DCB PM4 + Flip)
+- Commit: (Fase 8)
+- Síntoma: (a) Un `JobWorker` quedaba en spin-wait `rdtsc` en `0x15cad12` tras el primer `SubmitAcb` cuando `0xb32d60` reseteaba el `CommandBuffer`. (b) Tras alcanzar el primer `SubmitDcb` real (`0xd6252c`), el hilo principal quedaba esperando el GPU label final del frame en `0xd62b02` mientras el DCB solo contenía 32 bytes.
+- Causa raíz: (a) Tras el reset del `CommandBuffer` en `0xb32d60`, el emisor `wr23dPKyWc0`/`eZ4+17OQz4Q` encontraba el buffer sin chunk asignado y no completaba el GPU label. (b) El motor encadena los chunks del Draw Command Buffer mediante `VEGu4dixjUg` (`getChainPacketSize = 16 B`) y `xSAR0LTcRKM` (`INDIRECT_BUFFER` `0x3F`), emite el `RELEASE_MEM` del DCB vía `i1jyy49AjXU` (`0x16c4a48`/`0x16c4ab2`) y programa el flip mediante `YUeqkyT7mEQ` (`sce::Agc::Core::setFlip`, `0xd61b59`), que estaban como `stub0`.
+- Solución: añadido respaldo de escritura segura del GPU label cuando `emit_pm4_dwords` detecta `CommandBuffer` sin chunk, implementados `VEGu4dixjUg` (`16`), `xSAR0LTcRKM` (`INDIRECT_BUFFER` `0x3F`), `i1jyy49AjXU` (`RELEASE_MEM` `0x49`), `57labkp+rSQ`/`aJf+j5yntiU` (`NOP` `0x10`) y `YUeqkyT7mEQ` (acoplado a `VideoOutState::record_flip` y `EVFILT_DISPLAY`), y ampliado el recorrido anti-ciclos de `INDIRECT_BUFFER` en `rust/hle/src/agc_driver.rs` hasta profundidad `128`.
+- Archivos afectados: `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`.
+- Verificación: `cargo test --workspace` (`47/47`) y `--boot-probe --lle-libc --threads --max-hle-calls 32768 --timeout-ms 5000` completan el primer frame GPU (`dcb_submits=1`, `acb_submits=2`, `pm4_pkts=606`), registran el primer flip real (`VideoOut: flips=1`, `3840x2160`, `8` buffers), desbloquean los `33` workers (`fallos=0`) y avanzan hasta `caller_offset=0xec76fa` con `BOOT PROBE OK` y exit code `0`.
 
 ### [BLK-020] Bloqueo tras flip #2 por colapso booleano de `EVFILT_GRAPHICS_CORE`, EOP espurios y convención `rc == 0` en `ThreadJoin`/`spawn`
 
-- **ID:** `BLK-020`
-- **Fecha:** 2026-12-17
-- **Categoría:** `SyncEngine` (`GuestEqueue` + `ThreadJoin`) / `libSceAgcDriver`
-- **Commit:** (Fase 9)
-- **Síntoma:** al pedir `--target-flips 5`, el motor se quedaba detenido tras `flips=2` con el hilo `ProxySetSync` dormido indefinidamente en `sceKernelWaitEqueue(0x40000005)` y `joined_hle=0`.
-- **Causa raíz:** (1) `GuestEqueue` modelaba los eventos pendientes como un booleano en lugar de un contador, colapsando múltiples señales `EVFILT_GRAPHICS_CORE` en una sola; (2) `SetFlip` disparaba EOP de gráficos indebidamente y `SubmitDcb`/`SubmitAcb` no contabilizaban los `RELEASE_MEM` con `int_sel != 0`; (3) `PendingBlockingOp::ThreadJoin` y `hle_pthread_create` comprobaban `rc != 0` en lugar de `rc == 0` respecto a la convención C de `GuestThreadManager`.
-- **Solución:** se migró `GuestEqueue` a `pending_triggers: u64`, se propagó `int_sel`/`int_ctxid` en `libSceAgc::wr23dPKyWc0` para que `agc_driver.rs` dispare `EVFILT_GRAPHICS_CORE` exactamente según `Pm4SubmitSummary.eop_interrupts` (sin EOP en `SetFlip`), y se corrigió la comprobación `rc == 0` en `sync.rs` y `kernel.rs`.
-- **Archivos afectados:** `rust/hle/src/sync.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`, `rust/hle/src/pm4.rs`.
-- **Verificación:** `cargo test --workspace` (`53/53`) y `--boot-probe --lle-libc --threads --target-flips 5` completan determinísticamente `flips=5` (`3.782` paquetes PM4, `joined_hle=1`, `fallos=0`) y hasta `flips=11` (`10.154` PM4) en ráfaga `--target-flips 12`.
+- ID: `BLK-020`
+- Fecha: 2026-12-17
+- Categoría: `SyncEngine` (`GuestEqueue` + `ThreadJoin`) / `libSceAgcDriver`
+- Commit: (Fase 9)
+- Síntoma: al pedir `--target-flips 5`, el motor se quedaba detenido tras `flips=2` con el hilo `ProxySetSync` dormido indefinidamente en `sceKernelWaitEqueue(0x40000005)` y `joined_hle=0`.
+- Causa raíz: (1) `GuestEqueue` modelaba los eventos pendientes como un booleano en lugar de un contador, colapsando múltiples señales `EVFILT_GRAPHICS_CORE` en una sola; (2) `SetFlip` disparaba EOP de gráficos indebidamente y `SubmitDcb`/`SubmitAcb` no contabilizaban los `RELEASE_MEM` con `int_sel != 0`; (3) `PendingBlockingOp::ThreadJoin` y `hle_pthread_create` comprobaban `rc != 0` en lugar de `rc == 0` respecto a la convención C de `GuestThreadManager`.
+- Solución: se migró `GuestEqueue` a `pending_triggers: u64`, se propagó `int_sel`/`int_ctxid` en `libSceAgc::wr23dPKyWc0` para que `agc_driver.rs` dispare `EVFILT_GRAPHICS_CORE` exactamente según `Pm4SubmitSummary.eop_interrupts` (sin EOP en `SetFlip`), y se corrigió la comprobación `rc == 0` en `sync.rs` y `kernel.rs`.
+- Archivos afectados: `rust/hle/src/sync.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/agc.rs`, `rust/hle/src/agc_driver.rs`, `rust/hle/src/pm4.rs`.
+- Verificación: `cargo test --workspace` (`53/53`) y `--boot-probe --lle-libc --threads --target-flips 5` completan determinísticamente `flips=5` (`3.782` paquetes PM4, `joined_hle=1`, `fallos=0`) y hasta `flips=11` (`10.154` PM4) en ráfaga `--target-flips 12`.
 
 ### [BLK-021] Framebuffers `MEM_RESERVE` ilegibles en `libSceVideoOut` y truncado a 6 argumentos SysV en emisores PM4 de `libSceAgc`
 
-- **ID:** `BLK-021`
-- **Fecha:** 2026-12-17
-- **Categoría:** `GuestAllocator` + ABI `jmprel_slot_bridge` + `libSceAgc`
-- **Commit:** (Fase 9)
-- **Síntoma:** los buffers registrados en `libSceVideoOut` (`0x5005160000`, `3840x2160`) fallaban la comprobación de lectura directa por estar en páginas `MEM_RESERVE` aún no tocadas por CPU; además, emisores de `libSceAgc` con >6 argumentos SysV (`wr23dPKyWc0`, `DMA_DATA`, `LOAD_*_REG_INDEX`) perdían los parámetros de pila.
-- **Causa raíz:** `ensure_guest_range_readable` solo comprobaba páginas ya comprometidas sin realizar `VirtualAlloc(..., MEM_COMMIT, PAGE_READWRITE)` sobre reservas privadas de `GuestAllocator`, y `jmprel_slot_bridge` solo copiaba los 6 registros `rdi..r9`.
-- **Solución:** se añadió `ensure_guest_range_readable_commit_rw` en `rust/hle/src/guest_heap.rs` (usado por `inspect_guest_framebuffer` y `copy_last_frame_to_rgba8`), se amplió `jmprel_slot_bridge` en `cpp/abi-sys/phase4_probes.cpp` a `12` argumentos (`args6` + 6 slots de pila SysV) y se implementaron los 25 emisores/parcheadores PM4 de `libSceAgc`.
-- **Archivos afectados:** `rust/hle/src/guest_heap.rs`, `rust/hle/src/video_out.rs`, `rust/hle/src/agc.rs`, `cpp/abi-sys/phase4_probes.cpp`.
-- **Verificación:** `VideoOut FB snapshot` reporta `readable=si` en `0x5005160000` (`3840x2160`), `0` stubs activos de `libSceAgc` y `13` opcodes PM4 decodificados en `--target-flips 5`.
+- ID: `BLK-021`
+- Fecha: 2026-12-17
+- Categoría: `GuestAllocator` + ABI `jmprel_slot_bridge` + `libSceAgc`
+- Commit: (Fase 9)
+- Síntoma: los buffers registrados en `libSceVideoOut` (`0x5005160000`, `3840x2160`) fallaban la comprobación de lectura directa por estar en páginas `MEM_RESERVE` aún no tocadas por CPU; además, emisores de `libSceAgc` con >6 argumentos SysV (`wr23dPKyWc0`, `DMA_DATA`, `LOAD_*_REG_INDEX`) perdían los parámetros de pila.
+- Causa raíz: `ensure_guest_range_readable` solo comprobaba páginas ya comprometidas sin realizar `VirtualAlloc(..., MEM_COMMIT, PAGE_READWRITE)` sobre reservas privadas de `GuestAllocator`, y `jmprel_slot_bridge` solo copiaba los 6 registros `rdi..r9`.
+- Solución: se añadió `ensure_guest_range_readable_commit_rw` en `rust/hle/src/guest_heap.rs` (usado por `inspect_guest_framebuffer` y `copy_last_frame_to_rgba8`), se amplió `jmprel_slot_bridge` en `cpp/abi-sys/phase4_probes.cpp` a `12` argumentos (`args6` + 6 slots de pila SysV) y se implementaron los 25 emisores/parcheadores PM4 de `libSceAgc`.
+- Archivos afectados: `rust/hle/src/guest_heap.rs`, `rust/hle/src/video_out.rs`, `rust/hle/src/agc.rs`, `cpp/abi-sys/phase4_probes.cpp`.
+- Verificación: `VideoOut FB snapshot` reporta `readable=si` en `0x5005160000` (`3840x2160`), `0` stubs activos de `libSceAgc` y `13` opcodes PM4 decodificados en `--target-flips 5`.
 
 ### [BLK-022] Validación Vulkan 1.3 (`VUID-VkSwapchainCreateInfoKHR-imageFormat-01778` y `nonCoherentAtomSize`) al añadir `TRANSFER_DST` + staging RGBA8 en `--boot-window`
 
-- **ID:** `BLK-022`
-- **Fecha:** 2026-12-17
-- **Categoría:** Vulkan 1.3 WSI (`VkSwapchain` + VMA + `--boot-window`)
-- **Commit:** (Fase 9)
-- **Síntoma:** al solicitar `VK_IMAGE_USAGE_TRANSFER_DST_BIT` en el swapchain `VK_FORMAT_B8G8R8A8_SRGB` para el puente gráfico `--boot-window`, la validación Vulkan podía disparar `VUID-VkSwapchainCreateInfoKHR-imageFormat-01778` en combinación con capas implícitas externas (`VK_LAYER_RTSS`) o formatos sin soporte blit.
-- **Causa raíz:** faltaba comprobar explícitamente `VK_FORMAT_FEATURE_BLIT_SRC_BIT`/`SAMPLED_IMAGE_FILTER_LINEAR_BIT`/`BLIT_DST_BIT` antes de habilitar `TRANSFER_DST_BIT`, usar `VK_WHOLE_SIZE` en `vmaFlushAllocation` y acotar la solicitud de `TRANSFER_DST_BIT` al modo `--boot-window`.
-- **Solución:** se incorporó la comprobación de propiedades de formato blit en `VkSwapchain::create_swapchain_resources`, se acotó `TRANSFER_DST_BIT` mediante `VkSwapchainConfig::enable_transfer_dst` (solo activo en `--boot-window`), y se usó `VK_WHOLE_SIZE` en `vmaFlushAllocation` para evitar warnings de alineación.
-- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`.
-- **Verificación:** con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`, tanto `scripts\build.cmd --run` (`SMOKE TEST OK`) como `build\yotei_vk.exe --boot-window-smoke` (`BOOT WINDOW OK`, `838` frames Vulkan presentados) finalizan con exit code `0` y `0` warnings/errores de `VK_LAYER_KHRONOS_validation`.
+- ID: `BLK-022`
+- Fecha: 2026-12-17
+- Categoría: Vulkan 1.3 WSI (`VkSwapchain` + VMA + `--boot-window`)
+- Commit: (Fase 9)
+- Síntoma: al solicitar `VK_IMAGE_USAGE_TRANSFER_DST_BIT` en el swapchain `VK_FORMAT_B8G8R8A8_SRGB` para el puente gráfico `--boot-window`, la validación Vulkan podía disparar `VUID-VkSwapchainCreateInfoKHR-imageFormat-01778` en combinación con capas implícitas externas (`VK_LAYER_RTSS`) o formatos sin soporte blit.
+- Causa raíz: faltaba comprobar explícitamente `VK_FORMAT_FEATURE_BLIT_SRC_BIT`/`SAMPLED_IMAGE_FILTER_LINEAR_BIT`/`BLIT_DST_BIT` antes de habilitar `TRANSFER_DST_BIT`, usar `VK_WHOLE_SIZE` en `vmaFlushAllocation` y acotar la solicitud de `TRANSFER_DST_BIT` al modo `--boot-window`.
+- Solución: se incorporó la comprobación de propiedades de formato blit en `VkSwapchain::create_swapchain_resources`, se acotó `TRANSFER_DST_BIT` mediante `VkSwapchainConfig::enable_transfer_dst` (solo activo en `--boot-window`), y se usó `VK_WHOLE_SIZE` en `vmaFlushAllocation` para evitar warnings de alineación.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`.
+- Verificación: con `VK_LOADER_LAYERS_DISABLE=VK_LAYER_RTSS`, tanto `scripts\build.cmd --run` (`SMOKE TEST OK`) como `build\yotei_vk.exe --boot-window-smoke` (`BOOT WINDOW OK`, `838` frames Vulkan presentados) finalizan con exit code `0` y `0` warnings/errores de `VK_LAYER_KHRONOS_validation`.
 
 ### [BLK-023] Excepción `0xc0000094` (`div r15d`) en `MovieDecoder` por `maxFrameBufferSize = 0` e inversión de `3RQ5aQfnstU`
 
-- **ID:** `BLK-023`
-- **Fecha:** 2026-12-17
-- **Categoría:** `libSceVideodec2` + `MovieDecoder` (`eboot.bin`)
-- **Commit:** (Fase 10)
-- **Síntoma:** al superar `flip #11`, (a) escribir `1` en `libSceSystemService::3RQ5aQfnstU` provocaba `inc esi` en `0x14757c2..0x1475884` saltándose la carga de `v_splash_america.bsf`; (b) con el vídeo activo, el hilo `MovieDecoder` sufría división por cero (`0xc0000094`, `div r15d` en `0xeb242a`) al repartir el pool de framebuffers NV12.
-- **Causa raíz:** `3RQ5aQfnstU` devuelve `bool *out_skip_splash` (`0` para reproducir intro), y `sceVideodec2QueryDecoderMemoryInfo` (`qqMCwlULR+E`) no rellenaba `+0x38 maxFrameBufferSize` ni `+0x40 frameBufferAlignment` en `SceVideodec2DecoderMemoryInfo` (`thisSize = 0x48`).
-- **Solución:** corregido `hle_sysservice_query_splash_status` en `rust/hle/src/subsystems.rs` para escribir `0u8`, e implementado `rust/hle/src/videodec2.rs` con los 9/9 NIDs verificados por SHA-1, cálculo alineado a 64 KiB de `maxFrameBufferSize` y ejecución de decodificación fuera de `Mutex<HleDispatcher>` mediante `PendingBlockingOp::Videodec2Decode`.
-- **Archivos afectados:** `rust/hle/src/subsystems.rs`, `rust/hle/src/videodec2.rs`, `rust/hle/src/sync.rs`, `rust/hle/src/dispatcher.rs`.
-- **Verificación:** `MovieDecoder` abre `/app0/movies/cutscene/v_splash_america.bsf` y ejecuta llamadas `sceVideodec2Decode` con `0` fallos en los `34` hilos Win32.
+- ID: `BLK-023`
+- Fecha: 2026-12-17
+- Categoría: `libSceVideodec2` + `MovieDecoder` (`eboot.bin`)
+- Commit: (Fase 10)
+- Síntoma: al superar `flip #11`, (a) escribir `1` en `libSceSystemService::3RQ5aQfnstU` provocaba `inc esi` en `0x14757c2..0x1475884` saltándose la carga de `v_splash_america.bsf`; (b) con el vídeo activo, el hilo `MovieDecoder` sufría división por cero (`0xc0000094`, `div r15d` en `0xeb242a`) al repartir el pool de framebuffers NV12.
+- Causa raíz: `3RQ5aQfnstU` devuelve `bool *out_skip_splash` (`0` para reproducir intro), y `sceVideodec2QueryDecoderMemoryInfo` (`qqMCwlULR+E`) no rellenaba `+0x38 maxFrameBufferSize` ni `+0x40 frameBufferAlignment` en `SceVideodec2DecoderMemoryInfo` (`thisSize = 0x48`).
+- Solución: corregido `hle_sysservice_query_splash_status` en `rust/hle/src/subsystems.rs` para escribir `0u8`, e implementado `rust/hle/src/videodec2.rs` con los 9/9 NIDs verificados por SHA-1, cálculo alineado a 64 KiB de `maxFrameBufferSize` y ejecución de decodificación fuera de `Mutex<HleDispatcher>` mediante `PendingBlockingOp::Videodec2Decode`.
+- Archivos afectados: `rust/hle/src/subsystems.rs`, `rust/hle/src/videodec2.rs`, `rust/hle/src/sync.rs`, `rust/hle/src/dispatcher.rs`.
+- Verificación: `MovieDecoder` abre `/app0/movies/cutscene/v_splash_america.bsf` y ejecuta llamadas `sceVideodec2Decode` con `0` fallos en los `34` hilos Win32.
 
 ### [BLK-024] `codec=HEVC` y `frames_decoded=0` por mapeo invertido de `SCE_VIDEODEC2_TYPE_AVC = 1` y carga dinámica MFT sin `mfuuid.dll`
 
-- **ID:** `BLK-024`
-- **Fecha:** 2026-12-17
-- **Categoría:** `libSceVideodec2` + Windows MFT (`mft_video_decoder.cpp`)
-- **Commit:** (Fase 10)
-- **Síntoma:** en la primera corrida con MFT activo, `MovieDecoder` envió `582` Access Units de `v_splash_america.bsf` (H.264 Annex-B High@L4.2) pero `Videodec2` reportó `codec=HEVC` y `frames_decoded=0`. Además, `mfuuid.dll` no existe como DLL en `System32` en Windows 11.
-- **Causa raíz:** `parse_decoder_config` mapeaba `codec_raw == 1` a `VIDEODEC2_CODEC_HEVC`, cuando en el SDK PS4/PS5 `SCE_VIDEODEC2_TYPE_AVC == 1` y HEVC usa `2`/`0x100`. En el lado C++, enlazar `mfuuid` dinámicamente fallaba sin definir los GUIDs estáticamente.
-- **Solución:** corregido `parse_decoder_config` en `rust/hle/src/videodec2.rs` (`codec_raw == 2 || 0x100` -> `HEVC`, `1` -> `AVC`), implementados GUIDs estáticos verificados contra Windows SDK `10.0.26100` con carga dinámica de `mfplat.dll`/`ole32.dll` en `cpp/media/mft_video_decoder.{hpp,cpp}`, y compactado NV12 respetando `MF_MT_MINIMUM_DISPLAY_APERTURE`.
-- **Archivos afectados:** `rust/hle/src/videodec2.rs`, `cpp/media/mft_video_decoder.hpp`, `cpp/media/mft_video_decoder.cpp`, `CMakeLists.txt`.
-- **Verificación:** `--boot-probe --lle-libc --threads --target-flips 20` y `--boot-window-smoke` decodifican **`10` cuadros reales H.264 a `1920x1080`** (`MFT=activo, codec=H.264, fnv64=0x982e13d2d03903ed`) y presentan **`1.797` blits `[VIDEO]`** en Vulkan 1.3 con `validation_msgs=0`.
+- ID: `BLK-024`
+- Fecha: 2026-12-17
+- Categoría: `libSceVideodec2` + Windows MFT (`mft_video_decoder.cpp`)
+- Commit: (Fase 10)
+- Síntoma: en la primera corrida con MFT activo, `MovieDecoder` envió `582` Access Units de `v_splash_america.bsf` (H.264 Annex-B High@L4.2) pero `Videodec2` reportó `codec=HEVC` y `frames_decoded=0`. Además, `mfuuid.dll` no existe como DLL en `System32` en Windows 11.
+- Causa raíz: `parse_decoder_config` mapeaba `codec_raw == 1` a `VIDEODEC2_CODEC_HEVC`, cuando en el SDK PS4/PS5 `SCE_VIDEODEC2_TYPE_AVC == 1` y HEVC usa `2`/`0x100`. En el lado C++, enlazar `mfuuid` dinámicamente fallaba sin definir los GUIDs estáticamente.
+- Solución: corregido `parse_decoder_config` en `rust/hle/src/videodec2.rs` (`codec_raw == 2 || 0x100` -> `HEVC`, `1` -> `AVC`), implementados GUIDs estáticos verificados contra Windows SDK `10.0.26100` con carga dinámica de `mfplat.dll`/`ole32.dll` en `cpp/media/mft_video_decoder.{hpp,cpp}`, y compactado NV12 respetando `MF_MT_MINIMUM_DISPLAY_APERTURE`.
+- Archivos afectados: `rust/hle/src/videodec2.rs`, `cpp/media/mft_video_decoder.hpp`, `cpp/media/mft_video_decoder.cpp`, `CMakeLists.txt`.
+- Verificación: `--boot-probe --lle-libc --threads --target-flips 20` y `--boot-window-smoke` decodifican `10` cuadros reales H.264 a `1920x1080` (`MFT=activo, codec=H.264, fnv64=0x982e13d2d03903ed`) y presentan `1.797` blits `[VIDEO]` en Vulkan 1.3 con `validation_msgs=0`.
 
 ### [BLK-025] Fallbacks `libkernel::tU5e3f9gSiU` (`sceKernelIsTrinityMode`) y `libSceAmpr::j0+3uJMxYJY` tras activar `MovieDecoder`
 
-- **ID:** `BLK-025`
-- **Fecha:** 2026-12-17
-- **Categoría:** HLE `libkernel` / `libSceAmpr` + Capas Vulkan implícitas
-- **Commit:** (Fase 10)
-- **Síntoma:** al superar `flip #11` y abrir `v_splash_america.bsf` + `noloc.larc`, la auditoría de fallbacks registró `libkernel::tU5e3f9gSiU x2 [stub0]` y `libSceAmpr::j0+3uJMxYJY x64 [fallback]`.
-- **Causa raíz:** `tU5e3f9gSiU` (resuelto por SHA-1 a `sceKernelIsTrinityMode`, invocado desde `0x8f46a7`) seguía como `stub_entry`, y `libSceAmpr::j0+3uJMxYJY` (invocado en los wrappers `0xf2940`/`0xf29e0`) no estaba registrado en `rust/hle/src/ampr.rs`.
-- **Solución:** promovido `libkernel::tU5e3f9gSiU` a handler implementado `sceKernelIsTrinityMode` (`0` = PS5 base) en `rust/hle/src/kernel.rs` y añadido `libSceAmpr::j0+3uJMxYJY` en `rust/hle/src/ampr.rs`, cubiertos por tests unitarios en `rust/hle/src/lib.rs`.
-- **Archivos afectados:** `rust/hle/src/kernel.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/lib.rs`.
-- **Verificación:** `cargo test --workspace` (`55/55`), `--boot-probe --target-flips 20` y `--boot-window-smoke` finalizan con **`Fallbacks/stubs no implementados invocados: 0`** y exit code `0`.
+- ID: `BLK-025`
+- Fecha: 2026-12-17
+- Categoría: HLE `libkernel` / `libSceAmpr` + Capas Vulkan implícitas
+- Commit: (Fase 10)
+- Síntoma: al superar `flip #11` y abrir `v_splash_america.bsf` + `noloc.larc`, la auditoría de fallbacks registró `libkernel::tU5e3f9gSiU x2 [stub0]` y `libSceAmpr::j0+3uJMxYJY x64 [fallback]`.
+- Causa raíz: `tU5e3f9gSiU` (resuelto por SHA-1 a `sceKernelIsTrinityMode`, invocado desde `0x8f46a7`) seguía como `stub_entry`, y `libSceAmpr::j0+3uJMxYJY` (invocado en los wrappers `0xf2940`/`0xf29e0`) no estaba registrado en `rust/hle/src/ampr.rs`.
+- Solución: promovido `libkernel::tU5e3f9gSiU` a handler implementado `sceKernelIsTrinityMode` (`0` = PS5 base) en `rust/hle/src/kernel.rs` y añadido `libSceAmpr::j0+3uJMxYJY` en `rust/hle/src/ampr.rs`, cubiertos por tests unitarios en `rust/hle/src/lib.rs`.
+- Archivos afectados: `rust/hle/src/kernel.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/lib.rs`.
+- Verificación: `cargo test --workspace` (`55/55`), `--boot-probe --target-flips 20` y `--boot-window-smoke` finalizan con `Fallbacks/stubs no implementados invocados: 0` y exit code `0`.
 
 ### [BLK-026] Techo de 10 cuadros en `MovieDecoder` por corrupción de pila en `AudioOut2` y alineación `< 2 MiB` en `MapNamedDirectMemory`
 
-- **ID:** `BLK-026`
-- **Fecha:** 2026-12-17
-- **Categoría:** `libSceAudioOut2` + `libkernel` (`DirectMemory`) + `MovieDecoder`
-- **Commit:** (Fase 11)
-- **Síntoma:** tras decodificar los 10 primeros cuadros de `/app0/movies/cutscene/v_splash_america.bsf`, `MovieDecoder` quedaba esperando indefinidamente en `scePthreadCondWait` mientras `AudioOut2` reportaba `pushes=0, advances=0` y `NCA::PumpThread` nunca arrancaba.
-- **Causa raíz:** (1) `hle_audio2_context_query_memory` escribía 16 bytes en `args[1]` (`u64 *outSize`), sobrescribiendo `SceAudioOut2ContextParam` contiguo en la pila del llamador (`[rbp-70h]`); (2) `hle_map_direct_memory` solo alineaba a 64 KiB ignorando `maxPageSize = 2 MiB` (`0x20_0000`) pedido por el motor de audio; (3) `libSceAcm::ZIXln2K3XMk` y `8fe55ktlNVo` estaban sin implementación con estado.
-- **Solución:** corregido `hle_audio2_context_query_memory` en `rust/hle/src/audio_out2.rs` para escribir exactamente 8 bytes (`64 * 1024`), añadida alineación de hasta 2 MiB en `hle_map_direct_memory` (`rust/hle/src/kernel.rs`) e implementados `hle_acm_context_create`/`hle_acm_submit_job` en `rust/hle/src/subsystems.rs`.
-- **Archivos afectados:** `rust/hle/src/audio_out2.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/subsystems.rs`.
-- **Verificación:** `NCA::PumpThread` (`entry_off=0x348380`) arranca en `--boot-probe --lle-libc --threads`, `AudioOut2` sube a `contexts=2 ports=43 pushes=201 advances=201`, `VFS` alcanza `14` archivos (`noloc.larc`) y `Videodec2` supera el techo de 10 cuadros (`frames_decoded=11`).
+- ID: `BLK-026`
+- Fecha: 2026-12-17
+- Categoría: `libSceAudioOut2` + `libkernel` (`DirectMemory`) + `MovieDecoder`
+- Commit: (Fase 11)
+- Síntoma: tras decodificar los 10 primeros cuadros de `/app0/movies/cutscene/v_splash_america.bsf`, `MovieDecoder` quedaba esperando indefinidamente en `scePthreadCondWait` mientras `AudioOut2` reportaba `pushes=0, advances=0` y `NCA::PumpThread` nunca arrancaba.
+- Causa raíz: (1) `hle_audio2_context_query_memory` escribía 16 bytes en `args[1]` (`u64 *outSize`), sobrescribiendo `SceAudioOut2ContextParam` contiguo en la pila del llamador (`[rbp-70h]`); (2) `hle_map_direct_memory` solo alineaba a 64 KiB ignorando `maxPageSize = 2 MiB` (`0x20_0000`) pedido por el motor de audio; (3) `libSceAcm::ZIXln2K3XMk` y `8fe55ktlNVo` estaban sin implementación con estado.
+- Solución: corregido `hle_audio2_context_query_memory` en `rust/hle/src/audio_out2.rs` para escribir exactamente 8 bytes (`64 * 1024`), añadida alineación de hasta 2 MiB en `hle_map_direct_memory` (`rust/hle/src/kernel.rs`) e implementados `hle_acm_context_create`/`hle_acm_submit_job` en `rust/hle/src/subsystems.rs`.
+- Archivos afectados: `rust/hle/src/audio_out2.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/subsystems.rs`.
+- Verificación: `NCA::PumpThread` (`entry_off=0x348380`) arranca en `--boot-probe --lle-libc --threads`, `AudioOut2` sube a `contexts=2 ports=43 pushes=201 advances=201`, `VFS` alcanza `14` archivos (`noloc.larc`) y `Videodec2` supera el techo de 10 cuadros (`frames_decoded=11`).
 
 ### [BLK-027] `DRAWS=0`/`DISPATCHES=0`, `SET_UCONFIG uniq=0` y `VS=0x6600`/`PS=0x0` por `CommandBuffer` sin expandir e intercambio de opcodes `0x63`/`0x64`/`0x9F`
 
-- **ID:** `BLK-027`
-- **Fecha:** 2026-12-18
-- **Categoría:** `libSceAgc` + PM4 RDNA2 (`pm4.rs`, `agc.rs`, `guest_threads.cpp`)
-- **Commit:** (Fase 11)
-- **Síntoma:** tras `37` flips y `33.958` paquetes PM4, los command buffers reportaban `DRAWS=0` y `DISPATCHES=0`; y al activar la expansión SysV aparecían `DRAWS=457 (sh_match=0)`, `SET_UCONFIG uniq=0`, `VS=0x6600` y `PS=0x0`.
-- **Causa raíz:** (1) los emisores de `libSceAgc` no invocaban el callback `outOfSpace` SysV de `CommandBuffer` al llenarse el chunk, descartando los paquetes `DRAW_*`/`DISPATCH_*` reales; (2) `pm4.rs` y `agc.rs` tenían intercambiados los opcodes RDNA2 `0x63` (`IT_LOAD_SH_REG_INDEX`) y `0x9F` (`IT_LOAD_CONTEXT_REG_INDEX`), y faltaban los parcheadores `6lNcCp+fxi4`/`vRoArM9zaIk` para `0x64` (`IT_LOAD_UCONFIG_REG_INDEX`).
-- **Solución:** añadida expansión SysV fuera de `Mutex<HleDispatcher>` mediante `PendingBlockingOp::AgcExpandAndEmit` (`SyncEngine::call_sysv` -> `GuestThreadManager::ffi_call_sysv_callback`), corregidos los opcodes `0x63`/`0x64`/`0x9F` en `rust/hle/src/pm4.rs` y `rust/hle/src/agc.rs`, e implementados los parcheadores `6lNcCp+fxi4`/`vRoArM9zaIk`.
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/agc.rs`, `rust/hle/src/dispatcher.rs`, `rust/hle/src/sync.rs`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/guest_threads.{hpp,cpp}`, `cpp/abi-sys/phase4_probes.cpp`.
-- **Verificación:** `cargo test --workspace` (`55/55`) y sonda real de 25 s (`probe_pm4fix.out`) alcanzan **`DRAWS=413 (sh_match=413)`**, **`DISPATCHES=2114 (sh_match=2114)`**, **`SET_UCONFIG=429 (uniq=4)`**, `VS=0x80003f9b00`, `PS=0x8000416a00` y `CS=0x2098d80ad00`.
+- ID: `BLK-027`
+- Fecha: 2026-12-18
+- Categoría: `libSceAgc` + PM4 RDNA2 (`pm4.rs`, `agc.rs`, `guest_threads.cpp`)
+- Commit: (Fase 11)
+- Síntoma: tras `37` flips y `33.958` paquetes PM4, los command buffers reportaban `DRAWS=0` y `DISPATCHES=0`; y al activar la expansión SysV aparecían `DRAWS=457 (sh_match=0)`, `SET_UCONFIG uniq=0`, `VS=0x6600` y `PS=0x0`.
+- Causa raíz: (1) los emisores de `libSceAgc` no invocaban el callback `outOfSpace` SysV de `CommandBuffer` al llenarse el chunk, descartando los paquetes `DRAW_*`/`DISPATCH_*` reales; (2) `pm4.rs` y `agc.rs` tenían intercambiados los opcodes RDNA2 `0x63` (`IT_LOAD_SH_REG_INDEX`) y `0x9F` (`IT_LOAD_CONTEXT_REG_INDEX`), y faltaban los parcheadores `6lNcCp+fxi4`/`vRoArM9zaIk` para `0x64` (`IT_LOAD_UCONFIG_REG_INDEX`).
+- Solución: añadida expansión SysV fuera de `Mutex<HleDispatcher>` mediante `PendingBlockingOp::AgcExpandAndEmit` (`SyncEngine::call_sysv` -> `GuestThreadManager::ffi_call_sysv_callback`), corregidos los opcodes `0x63`/`0x64`/`0x9F` en `rust/hle/src/pm4.rs` y `rust/hle/src/agc.rs`, e implementados los parcheadores `6lNcCp+fxi4`/`vRoArM9zaIk`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/hle/src/agc.rs`, `rust/hle/src/dispatcher.rs`, `rust/hle/src/sync.rs`, `rust/ffi/src/lib.rs`, `cpp/abi-sys/guest_threads.{hpp,cpp}`, `cpp/abi-sys/phase4_probes.cpp`.
+- Verificación: `cargo test --workspace` (`55/55`) y sonda real de 25 s (`probe_pm4fix.out`) alcanzan `DRAWS=413 (sh_match=413)`, `DISPATCHES=2114 (sh_match=2114)`, `SET_UCONFIG=429 (uniq=4)`, `VS=0x80003f9b00`, `PS=0x8000416a00` y `CS=0x2098d80ad00`.
 
 ### [BLK-028] `CB0=0x0`, deadlock en `SuspendThread`/UAF al cerrar hilos, DPB de 38 AUs en MFT y contención global en `Mutex<HleDispatcher>`
 
-- **ID:** `BLK-028`
-- **Fecha:** 2026-12-18
-- **Categoría:** PM4 Oberon + MT Win32 (`veh_guard.cpp`, `guest_threads.cpp`) + MFT + HLE Lock-Free
-- **Commit:** (Fase 11)
-- **Síntoma:** (1) `CB0` aparecía en `0x0` pese a `DRAWS > 0`; (2) cierres multihilo podían bloquearse en `SuspendThread` o sufrir UAF si algún worker no completaba `WaitForSingleObject`; (3) Windows MFT retenía 38 AUs en su DPB antes de entregar el primer cuadro; (4) `Mutex<HleDispatcher>` serializaba operaciones de sincronización de alta frecuencia (`ScreamWorker1/2` y `AudioOut2`).
-- **Causa raíz:** (1) `pm4.rs` solo mapeaba offsets GFX10.3 (`CB_COLOR0_BASE=0xA318`) y no los offsets PS5 Oberon (`0xA04B` con stride `0xF`); (2) `try_force_cooperative_stop_thread` consultaba contenedores compartidos tras `SuspendThread` y `shutdown_and_join_all` liberaba pilas/TLS de hilos no unidos; (3) faltaba `CODECAPI_AVLowLatencyMode` y mapeo de `NO_PTS` en MFT; (4) todos los despachos HLE tomaban el `Mutex<HleDispatcher>` global.
-- **Solución:** añadidos offsets Oberon prioritarios en `rust/hle/src/pm4.rs`, copiado en pila previo a `SuspendThread` y comprobación `WAIT_OBJECT_0` en `cpp/abi-sys/veh_guard.cpp`, liberación condicional `joined[i]` en `cpp/abi-sys/guest_threads.cpp`, activado `CODECAPI_AVLowLatencyMode` + reloj sintético `NO_PTS` en `cpp/media/mft_video_decoder.cpp`, y añadido `mutexes: RwLock` + fast-path lock-free `HleDispatcher::try_fast_path_concurrent` (`sync.rs`, `dispatcher.rs`, `rust/ffi/src/lib.rs`).
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/guest_threads.cpp`, `cpp/media/mft_video_decoder.cpp`, `rust/hle/src/sync.rs`, `rust/hle/src/dispatcher.rs`, `rust/ffi/src/lib.rs`.
-- **Verificación:** sonda Release de 50 flips (`probe_p11_rel75.out`, `EXIT=0`, `fallbacks=0`) alcanza `flips=50`, `DRAWS=1201 (sh_match=1201)`, `DISPATCHES=5535 (sh_match=5535)`, **`CB0=0x5056b90000 (3840x2160)`**, MFT reduce DPB de 38 a **2 AUs**, y `35` hilos cierran con `fallos=0`.
+- ID: `BLK-028`
+- Fecha: 2026-12-18
+- Categoría: PM4 Oberon + MT Win32 (`veh_guard.cpp`, `guest_threads.cpp`) + MFT + HLE Lock-Free
+- Commit: (Fase 11)
+- Síntoma: (1) `CB0` aparecía en `0x0` pese a `DRAWS > 0`; (2) cierres multihilo podían bloquearse en `SuspendThread` o sufrir UAF si algún worker no completaba `WaitForSingleObject`; (3) Windows MFT retenía 38 AUs en su DPB antes de entregar el primer cuadro; (4) `Mutex<HleDispatcher>` serializaba operaciones de sincronización de alta frecuencia (`ScreamWorker1/2` y `AudioOut2`).
+- Causa raíz: (1) `pm4.rs` solo mapeaba offsets GFX10.3 (`CB_COLOR0_BASE=0xA318`) y no los offsets PS5 Oberon (`0xA04B` con stride `0xF`); (2) `try_force_cooperative_stop_thread` consultaba contenedores compartidos tras `SuspendThread` y `shutdown_and_join_all` liberaba pilas/TLS de hilos no unidos; (3) faltaba `CODECAPI_AVLowLatencyMode` y mapeo de `NO_PTS` en MFT; (4) todos los despachos HLE tomaban el `Mutex<HleDispatcher>` global.
+- Solución: añadidos offsets Oberon prioritarios en `rust/hle/src/pm4.rs`, copiado en pila previo a `SuspendThread` y comprobación `WAIT_OBJECT_0` en `cpp/abi-sys/veh_guard.cpp`, liberación condicional `joined[i]` en `cpp/abi-sys/guest_threads.cpp`, activado `CODECAPI_AVLowLatencyMode` + reloj sintético `NO_PTS` en `cpp/media/mft_video_decoder.cpp`, y añadido `mutexes: RwLock` + fast-path lock-free `HleDispatcher::try_fast_path_concurrent` (`sync.rs`, `dispatcher.rs`, `rust/ffi/src/lib.rs`).
+- Archivos afectados: `rust/hle/src/pm4.rs`, `cpp/abi-sys/veh_guard.cpp`, `cpp/abi-sys/guest_threads.cpp`, `cpp/media/mft_video_decoder.cpp`, `rust/hle/src/sync.rs`, `rust/hle/src/dispatcher.rs`, `rust/ffi/src/lib.rs`.
+- Verificación: sonda Release de 50 flips (`probe_p11_rel75.out`, `EXIT=0`, `fallbacks=0`) alcanza `flips=50`, `DRAWS=1201 (sh_match=1201)`, `DISPATCHES=5535 (sh_match=5535)`, `CB0=0x5056b90000 (3840x2160)`, MFT reduce DPB de 38 a 2 AUs, y `35` hilos cierran con `fallos=0`.
 
 ### [BLK-029] `libSceAjm` con 17 NIDs en `stub_return_zero` y `AxoDrINp4J8` devolviendo handle en `RAX` en vez de escribir `*pInstance`
 
-- **ID:** `BLK-029`
-- **Fecha:** 2026-12-18
-- **Categoría:** HLE `libSceAjm` (`ajm.rs`, `subsystems.rs`, `dispatcher.rs`)
-- **Commit:** (Fase 11)
-- **Síntoma:** los 17 NIDs de `libSceAjm` importados por `eboot.bin` (instancias, parser ATRAC9, `BatchInitialize`, `BatchJobControl`, `BatchJobRunSplit`, `BatchStart`, `BatchWait`) estaban en `stub_return_zero` dentro de `subsystems.rs`; en particular `sceAjmInstanceCreate` (`AxoDrINp4J8`) devolvía el handle en `RAX` en vez de escribir `*pInstance` y retornar `0`, y `ScreamWorker2`/`ScreamWorker1` invocaban `sceAjmBatchInitialize`, `sceAjmBatchJobStatistics`, `sceAcmBatchWait` y `sceAcmSubmitJob_hle` sin obtener estado real del lado HLE.
-- **Causa raíz:** `libSceAjm` no tenía módulo dedicado ni estado (`AjmState`/`AjmInstance`); los stubs no implementaban el parser ATRAC9 ni el drenaje PCM S16LE hacia el buffer de salida, y la firma convencional de `AxoDrINp4J8` se interpretó como retorno por valor.
-- **Solución:** creado módulo dedicado `rust/hle/src/ajm.rs` con los 17 handlers reales (instancias, parser ATRAC9, `BatchInitialize`, `BatchJobControl`, `BatchJobRunSplit` con sideband y silencio PCM S16LE, `BatchStart`, `BatchWait`), corregido `sceAjmInstanceCreate` para escribir `*pInstance` y devolver `0`, registrado el módulo en `rust/hle/src/lib.rs` y `rust/hle/src/dispatcher.rs` y retirado de `subsystems.rs`.
-- **Archivos afectados:** `rust/hle/src/ajm.rs`, `rust/hle/src/lib.rs`, `rust/hle/src/dispatcher.rs`, `rust/hle/src/subsystems.rs`.
-- **Verificación:** `cargo test --workspace` (`8+23+16+8` tests) y sonda Release (`probe_ajm3.out`, `EXIT=0`) con llamadas HLE reales a `libSceAjm`/`libSceAcm` (`sceAjmBatchInitialize`, `sceAjmBatchJobStatistics`, `sceAcmBatchWait`, `sceAcmSubmitJob_hle`).
+- ID: `BLK-029`
+- Fecha: 2026-12-18
+- Categoría: HLE `libSceAjm` (`ajm.rs`, `subsystems.rs`, `dispatcher.rs`)
+- Commit: (Fase 11)
+- Síntoma: los 17 NIDs de `libSceAjm` importados por `eboot.bin` (instancias, parser ATRAC9, `BatchInitialize`, `BatchJobControl`, `BatchJobRunSplit`, `BatchStart`, `BatchWait`) estaban en `stub_return_zero` dentro de `subsystems.rs`; en particular `sceAjmInstanceCreate` (`AxoDrINp4J8`) devolvía el handle en `RAX` en vez de escribir `*pInstance` y retornar `0`, y `ScreamWorker2`/`ScreamWorker1` invocaban `sceAjmBatchInitialize`, `sceAjmBatchJobStatistics`, `sceAcmBatchWait` y `sceAcmSubmitJob_hle` sin obtener estado real del lado HLE.
+- Causa raíz: `libSceAjm` no tenía módulo dedicado ni estado (`AjmState`/`AjmInstance`); los stubs no implementaban el parser ATRAC9 ni el drenaje PCM S16LE hacia el buffer de salida, y la firma convencional de `AxoDrINp4J8` se interpretó como retorno por valor.
+- Solución: creado módulo dedicado `rust/hle/src/ajm.rs` con los 17 handlers reales (instancias, parser ATRAC9, `BatchInitialize`, `BatchJobControl`, `BatchJobRunSplit` con sideband y silencio PCM S16LE, `BatchStart`, `BatchWait`), corregido `sceAjmInstanceCreate` para escribir `*pInstance` y devolver `0`, registrado el módulo en `rust/hle/src/lib.rs` y `rust/hle/src/dispatcher.rs` y retirado de `subsystems.rs`.
+- Archivos afectados: `rust/hle/src/ajm.rs`, `rust/hle/src/lib.rs`, `rust/hle/src/dispatcher.rs`, `rust/hle/src/subsystems.rs`.
+- Verificación: `cargo test --workspace` (`8+23+16+8` tests) y sonda Release (`probe_ajm3.out`, `EXIT=0`) con llamadas HLE reales a `libSceAjm`/`libSceAcm` (`sceAjmBatchInitialize`, `sceAjmBatchJobStatistics`, `sceAcmBatchWait`, `sceAcmSubmitJob_hle`).
 
 ### [BLK-030] Anillo APR de SCREAM bloqueado (`vidx=-1`, `play_t=0`) por AIO en stub y falta de `sceAmprCommandBufferWriteAddress_04_00` ordenado
 
-- **ID:** `BLK-030`
-- **Fecha:** 2026-12-18
-- **Categoría:** HLE `libkernel` AIO + `libSceAmpr` (`vfs.rs`, `ampr.rs`, `kernel.rs`, `dispatcher.rs`)
-- **Commit:** (Fase 11)
-- **Síntoma:** tras implementar `libSceAjm`, el reloj de SCREAM seguía congelado (`play_t=0`, `audio_t=0`, `vidx=-1`) porque el anillo de lectura asíncrona de `stream[0/1]` nunca recibía los marcadores de finalización de lectura.
-- **Causa raíz:** (1) `libkernel` AIO (`HgX7+AORI58` `sceKernelAioSubmitReadCommands`, `2pOuoWoCxdk` `sceKernelAioPollRequest`, `5TgME6AYty4` `sceKernelAioDeleteRequest`) devolvían `0` sin leer ni completar peticiones; (2) `libSceAmpr::j0+3uJMxYJY` (`sceAmprCommandBufferWriteAddress_04_00`) no encolaba escrituras de marcadores de 64 bits en orden con las lecturas APR.
-- **Solución:** implementados los 3 NIDs de `libkernel` AIO sobre `ReadOnlyVfs::pread` con `KernelAioState` en `dispatcher.rs`, y reemplazada la cola `reads` de `AprCommandBufferState` por `Vec<AprCmd>` (`Read` + `WriteU64`) en `rust/hle/src/vfs.rs` + `rust/hle/src/ampr.rs` para ejecutar lecturas y escrituras atómicas `Release` de 64 bits en orden estricto.
-- **Archivos afectados:** `rust/hle/src/vfs.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/dispatcher.rs`.
-- **Verificación:** en `probe_ampr1.out` (`EXIT=0`), el anillo APR de SCREAM se drena completamente (`flags[c=0,d=2]`, `sslot[0..3]` con `q0=0..3` y `0x100000000..3`) y SCREAM asigna voces activas (`vidx=0`, `vidx=1`).
+- ID: `BLK-030`
+- Fecha: 2026-12-18
+- Categoría: HLE `libkernel` AIO + `libSceAmpr` (`vfs.rs`, `ampr.rs`, `kernel.rs`, `dispatcher.rs`)
+- Commit: (Fase 11)
+- Síntoma: tras implementar `libSceAjm`, el reloj de SCREAM seguía congelado (`play_t=0`, `audio_t=0`, `vidx=-1`) porque el anillo de lectura asíncrona de `stream[0/1]` nunca recibía los marcadores de finalización de lectura.
+- Causa raíz: (1) `libkernel` AIO (`HgX7+AORI58` `sceKernelAioSubmitReadCommands`, `2pOuoWoCxdk` `sceKernelAioPollRequest`, `5TgME6AYty4` `sceKernelAioDeleteRequest`) devolvían `0` sin leer ni completar peticiones; (2) `libSceAmpr::j0+3uJMxYJY` (`sceAmprCommandBufferWriteAddress_04_00`) no encolaba escrituras de marcadores de 64 bits en orden con las lecturas APR.
+- Solución: implementados los 3 NIDs de `libkernel` AIO sobre `ReadOnlyVfs::pread` con `KernelAioState` en `dispatcher.rs`, y reemplazada la cola `reads` de `AprCommandBufferState` por `Vec<AprCmd>` (`Read` + `WriteU64`) en `rust/hle/src/vfs.rs` + `rust/hle/src/ampr.rs` para ejecutar lecturas y escrituras atómicas `Release` de 64 bits en orden estricto.
+- Archivos afectados: `rust/hle/src/vfs.rs`, `rust/hle/src/ampr.rs`, `rust/hle/src/kernel.rs`, `rust/hle/src/dispatcher.rs`.
+- Verificación: en `probe_ampr1.out` (`EXIT=0`), el anillo APR de SCREAM se drena completamente (`flags[c=0,d=2]`, `sslot[0..3]` con `q0=0..3` y `0x100000000..3`) y SCREAM asigna voces activas (`vidx=0`, `vidx=1`).
 
 ### [BLK-031] Falsos positivos `0F 05` corrompiendo `call 0x313550` (`#UD` en `ScreamWorker1`) y `numChannels`/alineación en `libSceAjm::RunSplit` (`AV` en `ScreamWorker2`)
 
-- **ID:** `BLK-031`
-- **Fecha:** 2026-12-18
-- **Categoría:** Escáner `syscall` (`rust/ffi/src/lib.rs`) + `libSceAjm` (`ajm.rs`)
-- **Commit:** (Fase 11)
-- **Síntoma:** al activarse las voces de SCREAM, `ScreamWorker1` fallaba con `STATUS_ILLEGAL_INSTRUCTION` (`0xc000001d`) en `eboot+0xbcf250` (`caller=0x2b439d`), y al corregir ese fallo `ScreamWorker2` sufría un AV `0xc0000005` (`rsi=0`) en `eboot+0x342381` (`0x351280`).
-- **Causa raíz:** (1) `yotei_runtime_collect_syscall_sites` escaneaba cualquier par de bytes `0F 05` en `.text` y parcheaba a `CC 90` 36 falsos positivos dentro de operandos, corrompiendo `call 0x313550` (`e8 84 0f 05 00`) en `0x2c25c7` hacia `call 0xbcf250` (mitad de una instrucción `je`); (2) `eboot+0x34fee1..0x34fefc` codifica `numChannels` en `flags & 0x7F` (`12` canales para `inst=1`, `2` para `inst=2`), pero `ajm.rs` fijaba `channels=2`, produciendo `iSizeProduced` desalineado respecto a `24 B/muestra` y fragmentando el ring buffer PCM de 64 B hasta agotar la lista libre.
-- **Solución:** restringido `yotei_runtime_collect_syscall_sites` en `rust/ffi/src/lib.rs` al patrón canónico PS5/FreeBSD `mov r10, rcx; syscall` (`49 89 CA 0F 05` / `4C 8B D1 0F 05`), y actualizado `rust/hle/src/ajm.rs` para leer `numChannels = flags & 0x7F` y alinear `samples_out` a múltiplos de 32 muestras (garantizando `iSizeProduced` múltiplo de 64 B).
-- **Archivos afectados:** `rust/ffi/src/lib.rs`, `rust/hle/src/ajm.rs`.
-- **Verificación:** en `probe_ampr5.out` (`EXIT=0`, `0` fallos en `ScreamWorker1/2`), SCREAM avanza en tiempo real (`audio_t=1.91s`), **`Videodec2` desbloquea la reproducción continua (`frames_decoded=20`, `cur_frame=19`, `aus=22`)**, `DRAWS=237 (sh_match=237)`, `DISPATCHES=1291 (sh_match=1291)` y `CB0=0x5056b90000 3840x2160`.
+- ID: `BLK-031`
+- Fecha: 2026-12-18
+- Categoría: Escáner `syscall` (`rust/ffi/src/lib.rs`) + `libSceAjm` (`ajm.rs`)
+- Commit: (Fase 11)
+- Síntoma: al activarse las voces de SCREAM, `ScreamWorker1` fallaba con `STATUS_ILLEGAL_INSTRUCTION` (`0xc000001d`) en `eboot+0xbcf250` (`caller=0x2b439d`), y al corregir ese fallo `ScreamWorker2` sufría un AV `0xc0000005` (`rsi=0`) en `eboot+0x342381` (`0x351280`).
+- Causa raíz: (1) `yotei_runtime_collect_syscall_sites` escaneaba cualquier par de bytes `0F 05` en `.text` y parcheaba a `CC 90` 36 falsos positivos dentro de operandos, corrompiendo `call 0x313550` (`e8 84 0f 05 00`) en `0x2c25c7` hacia `call 0xbcf250` (mitad de una instrucción `je`); (2) `eboot+0x34fee1..0x34fefc` codifica `numChannels` en `flags & 0x7F` (`12` canales para `inst=1`, `2` para `inst=2`), pero `ajm.rs` fijaba `channels=2`, produciendo `iSizeProduced` desalineado respecto a `24 B/muestra` y fragmentando el ring buffer PCM de 64 B hasta agotar la lista libre.
+- Solución: restringido `yotei_runtime_collect_syscall_sites` en `rust/ffi/src/lib.rs` al patrón canónico PS5/FreeBSD `mov r10, rcx; syscall` (`49 89 CA 0F 05` / `4C 8B D1 0F 05`), y actualizado `rust/hle/src/ajm.rs` para leer `numChannels = flags & 0x7F` y alinear `samples_out` a múltiplos de 32 muestras (garantizando `iSizeProduced` múltiplo de 64 B).
+- Archivos afectados: `rust/ffi/src/lib.rs`, `rust/hle/src/ajm.rs`.
+- Verificación: en `probe_ampr5.out` (`EXIT=0`, `0` fallos en `ScreamWorker1/2`), SCREAM avanza en tiempo real (`audio_t=1.91s`), `Videodec2` desbloquea la reproducción continua (`frames_decoded=20`, `cur_frame=19`, `aus=22`), `DRAWS=237 (sh_match=237)`, `DISPATCHES=1291 (sh_match=1291)` y `CB0=0x5056b90000 3840x2160`.
 
 ### [BLK-032] Overhead de `VirtualQuery` en decodificación RDNA2 (`pm4.rs`) y captura PCM vacía (`blocks=0`) en `libSceAudioOut2`
 
-- **ID:** `BLK-032`
-- **Fecha:** 2026-12-18
-- **Categoría:** PM4 Descriptores RDNA2 (`pm4.rs`) + `libSceAudioOut2` (`audio_out2.rs`)
-- **Commit:** (Fase 12)
-- **Síntoma:** (1) Al activar `decode_user_data_resources` en cada `DRAW_*`/`DISPATCH_*`, la primera sonda excedió el timeout por el coste acumulado de miles de llamadas a `VirtualQuery`; (2) `AudioOut2` reportaba `pushes=281, advances=281` pero `pcm_blocks_received=0` porque SCREAM pasa `rsi=0` en `ContextPush` y entrega el puntero PCM indirecto (8 B / 16 B) a través de `sceAudioOut2PortSetAttributes` y `SceAudioOut2Data` (16 B) en `ContextAdvance`.
-- **Causa raíz:** (1) `scan_descriptor_words` invocaba `ensure_guest_range_readable` (`VirtualQuery`) para cada candidato `T#`/`V#` dentro de cada tabla SRT; (2) `hle_audio2_port_set_attributes` exigía `val_size >= 256` directo y `hle_audio2_context_advance` asumía entradas de 24 bytes en lugar de `SceAudioOut2Data` de 16 bytes.
-- **Solución:** (1) acotado el recorrido SRT a 2 tablas de 32 dwords con un único `VirtualQuery` por SRT y por primer `T#`/`V#` válido (usando `looks_like_guest_resource_addr` para el resto) en `rust/hle/src/pm4.rs`; (2) soporte de atributos indirectos de 8 y 16 bytes en `hle_audio2_port_set_attributes` y layout `SceAudioOut2Data` (16 B) en `hle_audio2_context_advance` dentro de `rust/hle/src/audio_out2.rs`.
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/audio_out2.rs`.
-- **Verificación:** corrida Release extendida (160 s) completa sin latencia anómala con **`V#=32.777, T#=13.149, S#=45.286, SRTs=15.717`**, **`AudioOut2 blocks=32.776 (48000Hz/2ch/f32, 2048 B)`**, cruce de `v_splash_america.bsf` (`frames_decoded=582`) y `60/60` tests Rust en verde.
+- ID: `BLK-032`
+- Fecha: 2026-12-18
+- Categoría: PM4 Descriptores RDNA2 (`pm4.rs`) + `libSceAudioOut2` (`audio_out2.rs`)
+- Commit: (Fase 12)
+- Síntoma: (1) Al activar `decode_user_data_resources` en cada `DRAW_*`/`DISPATCH_*`, la primera sonda excedió el timeout por el coste acumulado de miles de llamadas a `VirtualQuery`; (2) `AudioOut2` reportaba `pushes=281, advances=281` pero `pcm_blocks_received=0` porque SCREAM pasa `rsi=0` en `ContextPush` y entrega el puntero PCM indirecto (8 B / 16 B) a través de `sceAudioOut2PortSetAttributes` y `SceAudioOut2Data` (16 B) en `ContextAdvance`.
+- Causa raíz: (1) `scan_descriptor_words` invocaba `ensure_guest_range_readable` (`VirtualQuery`) para cada candidato `T#`/`V#` dentro de cada tabla SRT; (2) `hle_audio2_port_set_attributes` exigía `val_size >= 256` directo y `hle_audio2_context_advance` asumía entradas de 24 bytes en lugar de `SceAudioOut2Data` de 16 bytes.
+- Solución: (1) acotado el recorrido SRT a 2 tablas de 32 dwords con un único `VirtualQuery` por SRT y por primer `T#`/`V#` válido (usando `looks_like_guest_resource_addr` para el resto) en `rust/hle/src/pm4.rs`; (2) soporte de atributos indirectos de 8 y 16 bytes en `hle_audio2_port_set_attributes` y layout `SceAudioOut2Data` (16 B) en `hle_audio2_context_advance` dentro de `rust/hle/src/audio_out2.rs`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/hle/src/audio_out2.rs`.
+- Verificación: corrida Release extendida (160 s) completa sin latencia anómala con `V#=32.777, T#=13.149, S#=45.286, SRTs=15.717`, `AudioOut2 blocks=32.776 (48000Hz/2ch/f32, 2048 B)`, cruce de `v_splash_america.bsf` (`frames_decoded=582`) y `60/60` tests Rust en verde.
 
 ### [BLK-033] Estática ATRAC9 (`peak=1.0`), `ChannelConfigIndex=7` OOB en `LibAtrac9`, atasco en `frame 13` y `2.192` underruns WASAPI
 
-- **ID:** `BLK-033`
-- **Fecha:** 2026-12-18
-- **Categoría:** `libSceAjm` (`LibAtrac9`) + `WasapiAudioOut`
-- **Commit:** (Fase 13)
-- **Síntoma:** (1) el parser ATRAC9 aproximado generaba ruido fuerte (`peak=1.0`) y `2.192` underruns WASAPI en 45 s; (2) al conectar `LibAtrac9` (MIT), `eboot.bin` envió `configData` con `ChannelConfigIndex=7` (`fe 7e 03 f0`, fuera de las 6 entradas de `tables.c`) y buffers parciales menores a `sf_bytes` (`30 72 c0 fe`), devolviendo `(0, 0)` y frenando el reloj audiovisual de SCREAM en `frame 13`.
-- **Causa raíz:** falta de decodificador ATRAC9 estándar con tablas Huffman reales, ausencia de validación `ch_cfg_idx < 6` previa a `InitDecoder`, retorno `(0, 0)` sin consumir superframes ante `configData` no estándar/paquetes parciales, y anillo WASAPI corto (150 ms) sin pre-buffering.
-- **Solución:** integrado `Thealexbarney/LibAtrac9` (MIT) vía `FetchContent` (`libatrac9_static`) y wrapper thread-safe `Atrac9HostDecoderManager` con hooks FFI `YoteiAjmAt9Hooks` fuera de `Mutex<HleDispatcher>` + validación `ch_cfg_idx < 6` + avance en silencio PCM limpio ante `configData` propietario o paquetes parciales; ampliado `WasapiAudioOut` a ring de 400 ms con pre-buffering de 48 ms, re-prebuffering automático y rampa fade-in de 32 muestras, más mezcla por grano en `AudioOut2State`.
-- **Archivos afectados:** `CMakeLists.txt`, `cpp/audio/atrac9_host_decoder.{hpp,cpp}`, `cpp/audio/wasapi_audio_out.{hpp,cpp}`, `cpp/abi-sys/phase4_probes.cpp`, `rust/hle/src/ajm.rs`, `rust/hle/src/audio_out2.rs`, `rust/ffi/src/lib.rs`.
-- **Verificación:** corrida Release de 90 s cruza `v_splash_america.bsf` completo (`582/582` frames, `flips=381`) sin estática ni bloqueos, reduciendo underruns de `2.192` (en 45 s) a `324` (en 90 s), con `66/66` tests Rust en verde.
+- ID: `BLK-033`
+- Fecha: 2026-12-18
+- Categoría: `libSceAjm` (`LibAtrac9`) + `WasapiAudioOut`
+- Commit: (Fase 13)
+- Síntoma: (1) el parser ATRAC9 aproximado generaba ruido fuerte (`peak=1.0`) y `2.192` underruns WASAPI en 45 s; (2) al conectar `LibAtrac9` (MIT), `eboot.bin` envió `configData` con `ChannelConfigIndex=7` (`fe 7e 03 f0`, fuera de las 6 entradas de `tables.c`) y buffers parciales menores a `sf_bytes` (`30 72 c0 fe`), devolviendo `(0, 0)` y frenando el reloj audiovisual de SCREAM en `frame 13`.
+- Causa raíz: falta de decodificador ATRAC9 estándar con tablas Huffman reales, ausencia de validación `ch_cfg_idx < 6` previa a `InitDecoder`, retorno `(0, 0)` sin consumir superframes ante `configData` no estándar/paquetes parciales, y anillo WASAPI corto (150 ms) sin pre-buffering.
+- Solución: integrado `Thealexbarney/LibAtrac9` (MIT) vía `FetchContent` (`libatrac9_static`) y wrapper thread-safe `Atrac9HostDecoderManager` con hooks FFI `YoteiAjmAt9Hooks` fuera de `Mutex<HleDispatcher>` + validación `ch_cfg_idx < 6` + avance en silencio PCM limpio ante `configData` propietario o paquetes parciales; ampliado `WasapiAudioOut` a ring de 400 ms con pre-buffering de 48 ms, re-prebuffering automático y rampa fade-in de 32 muestras, más mezcla por grano en `AudioOut2State`.
+- Archivos afectados: `CMakeLists.txt`, `cpp/audio/atrac9_host_decoder.{hpp,cpp}`, `cpp/audio/wasapi_audio_out.{hpp,cpp}`, `cpp/abi-sys/phase4_probes.cpp`, `rust/hle/src/ajm.rs`, `rust/hle/src/audio_out2.rs`, `rust/ffi/src/lib.rs`.
+- Verificación: corrida Release de 90 s cruza `v_splash_america.bsf` completo (`582/582` frames, `flips=381`) sin estática ni bloqueos, reduciendo underruns de `2.192` (en 45 s) a `324` (en 90 s), con `66/66` tests Rust en verde.
 
 ### [BLK-034] Último cuadro negro de `Videodec2` retenido indefinidamente tras `flush > 0`
 
-- **ID:** `BLK-034`
-- **Fecha:** 2026-12-18
-- **Categoría:** Puente visual `--boot-window` (`cpp/main.cpp`) + `libSceVideodec2`
-- **Commit:** (Fase 13)
-- **Síntoma:** al finalizar `v_splash_america.bsf` (`frames_decoded=582`, `flush=3`), la ventana permanecía en negro indefinidamente aunque el juego ya había abierto `load_menu_catalog.log` y emitido `831` subidas `T#`.
-- **Causa raíz:** `has_valid_video_rgba` nunca se limpiaba tras concluir el stream de vídeo, manteniendo el último cuadro negro de `Videodec2` por encima de `[LIVE-T#]` y `[CLEAR]`.
-- **Solución:** añadido seguimiento temporal `last_video_frame_tick_ms` en `cpp/main.cpp`; cuando `vd2.flush_calls > 0` y transcurren `>= 1.5 s` sin nuevos cuadros, se desactiva `has_valid_video_rgba` para ceder el paso a `[LIVE-T#]`/`[CLEAR]`.
-- **Archivos afectados:** `cpp/main.cpp`.
-- **Verificación:** compilación Debug/Release limpia, `--boot-window-smoke` (`validation_msgs=0`) y transición verificada al finalizar el vídeo del splash en `--boot-window`.
+- ID: `BLK-034`
+- Fecha: 2026-12-18
+- Categoría: Puente visual `--boot-window` (`cpp/main.cpp`) + `libSceVideodec2`
+- Commit: (Fase 13)
+- Síntoma: al finalizar `v_splash_america.bsf` (`frames_decoded=582`, `flush=3`), la ventana permanecía en negro indefinidamente aunque el juego ya había abierto `load_menu_catalog.log` y emitido `831` subidas `T#`.
+- Causa raíz: `has_valid_video_rgba` nunca se limpiaba tras concluir el stream de vídeo, manteniendo el último cuadro negro de `Videodec2` por encima de `[LIVE-T#]` y `[CLEAR]`.
+- Solución: añadido seguimiento temporal `last_video_frame_tick_ms` en `cpp/main.cpp`; cuando `vd2.flush_calls > 0` y transcurren `>= 1.5 s` sin nuevos cuadros, se desactiva `has_valid_video_rgba` para ceder el paso a `[LIVE-T#]`/`[CLEAR]`.
+- Archivos afectados: `cpp/main.cpp`.
+- Verificación: compilación Debug/Release limpia, `--boot-window-smoke` (`validation_msgs=0`) y transición verificada al finalizar el vídeo del splash en `--boot-window`.
 
 ### [BLK-035] Audio ATRAC9 silencioso o con aliasing 4x por layout PS5 `0x30` / `ch_cfg=7` y `SceAudioOut2DataFormat`
 
-- **ID:** `BLK-035`
-- **Fecha:** 2026-12-19
-- **Categoría:** `libSceAjm` (`LibAtrac9`) + `libSceAudioOut2`
-- **Commit:** (Fase 14)
-- **Síntoma:** (1) `inst=1` (`30 72 c0 fe`, 12 ch) e `inst=2` (`fe 7e 03 f0`, `ch_cfg=7`) fallaban al decodificar o emitían silencio parcial cuando `RunSplit` entregaba superframes partidos o bytes de relleno `0x01`; (2) al salir audio real por `AudioOut2`, se percibía interferencia/aliasing severo (*zero-stuffing* 4x) al leer bloques de 8192 B (8 ch Float32) como estéreo.
-- **Causa raíz:** (1) falta de decodificador multicanal con `Atrac9Handle` independiente por canal (`mono_handles`) para la cabecera PS5 `0x30`, corrupción de `BandParams` al pasar relleno `0x01` a `Decode` en `f > 0`, ausencia de remapeo seguro de `ch_cfg=7` a `ch_cfg=1` y falta de acumulador `pending_in` en `RunSplit`; (2) `decode_audio_out2_format` no contemplaba los formatos PS5 SDK 9.04 (`0x880`/`0x800` = 8 ch Float32, `0x100` = 1 ch Float32) y `PortSetAttributes` aceptaba punteros indirectos de 8 B fuera de `attr_id == 0`.
-- **Solución:** añadido soporte completo `0x30` + `mono_handles` + salto de `0x01` previo a `Decode` + remapeo `ch_cfg=7 -> 1` y detector de silencio PS5 en `cpp/audio/atrac9_host_decoder.{hpp,cpp}` y `rust/hle/src/atrac9.rs`; acumulador `pending_in` (64 KiB) en `rust/hle/src/ajm.rs`; decodificación real de `SceAudioOut2DataFormat` y restricción `attr_id == 0` en `rust/hle/src/audio_out2.rs`.
-- **Archivos afectados:** `cpp/audio/atrac9_host_decoder.{hpp,cpp}`, `rust/hle/src/atrac9.rs`, `rust/hle/src/ajm.rs`, `rust/hle/src/audio_out2.rs`.
-- **Verificación:** `inst=1` decodifica 48/48 bloques (`pos=3072/3072`), volcado PCM limpio (`jumps@256=0`, `zero_runs=0`, `adj_corr_L=0.9904`, `adj_corr_R=0.9937`), Release 120 s con `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.333` y confirmación auditiva directa del usuario.
+- ID: `BLK-035`
+- Fecha: 2026-12-19
+- Categoría: `libSceAjm` (`LibAtrac9`) + `libSceAudioOut2`
+- Commit: (Fase 14)
+- Síntoma: (1) `inst=1` (`30 72 c0 fe`, 12 ch) e `inst=2` (`fe 7e 03 f0`, `ch_cfg=7`) fallaban al decodificar o emitían silencio parcial cuando `RunSplit` entregaba superframes partidos o bytes de relleno `0x01`; (2) al salir audio real por `AudioOut2`, se percibía interferencia/aliasing severo (zero-stuffing 4x) al leer bloques de 8192 B (8 ch Float32) como estéreo.
+- Causa raíz: (1) falta de decodificador multicanal con `Atrac9Handle` independiente por canal (`mono_handles`) para la cabecera PS5 `0x30`, corrupción de `BandParams` al pasar relleno `0x01` a `Decode` en `f > 0`, ausencia de remapeo seguro de `ch_cfg=7` a `ch_cfg=1` y falta de acumulador `pending_in` en `RunSplit`; (2) `decode_audio_out2_format` no contemplaba los formatos PS5 SDK 9.04 (`0x880`/`0x800` = 8 ch Float32, `0x100` = 1 ch Float32) y `PortSetAttributes` aceptaba punteros indirectos de 8 B fuera de `attr_id == 0`.
+- Solución: añadido soporte completo `0x30` + `mono_handles` + salto de `0x01` previo a `Decode` + remapeo `ch_cfg=7 -> 1` y detector de silencio PS5 en `cpp/audio/atrac9_host_decoder.{hpp,cpp}` y `rust/hle/src/atrac9.rs`; acumulador `pending_in` (64 KiB) en `rust/hle/src/ajm.rs`; decodificación real de `SceAudioOut2DataFormat` y restricción `attr_id == 0` en `rust/hle/src/audio_out2.rs`.
+- Archivos afectados: `cpp/audio/atrac9_host_decoder.{hpp,cpp}`, `rust/hle/src/atrac9.rs`, `rust/hle/src/ajm.rs`, `rust/hle/src/audio_out2.rs`.
+- Verificación: `inst=1` decodifica 48/48 bloques (`pos=3072/3072`), volcado PCM limpio (`jumps@256=0`, `zero_runs=0`, `adj_corr_L=0.9904`, `adj_corr_R=0.9937`), Release 120 s con `AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.333` y confirmación auditiva directa del usuario.
 
 ### [BLK-036] Micro-cortes audibles en `WasapiAudioOut` por re-prebuffering largo y pacing de granos
 
-- **ID:** `BLK-036`
-- **Fecha:** 2026-12-19
-- **Categoría:** `WasapiAudioOut` + `libSceAudioOut2`
-- **Commit:** (Fase 14)
-- **Síntoma:** tras lograr audio ATRAC9 limpio, el usuario percibía micro-trabas de milésimas de segundo durante la reproducción en tiempo real.
-- **Causa raíz:** tras cada vaciado momentáneo, `WasapiAudioOut` pausaba la salida esperando rellenar 80 ms completos (`kPrebufferFrames=3840`) y `AudioOut2Context::consumed_grains()` solo adelantaba 1 grano (5.3 ms), dejando sin colchón a `NCA::PumpThread` frente al jitter de compilación/planificación.
-- **Solución:** separado el pre-buffering inicial (`kPrebufferFrames=3072`, 64 ms) del re-buffering corto tras vaciado (`kRebufferFrames=1024`, 21 ms) en `cpp/audio/wasapi_audio_out.{hpp,cpp}`, elevada la prioridad del hilo de reproducción a `THREAD_PRIORITY_HIGHEST`, y aplicado un colchón de 12 granos (~64 ms) en `AudioOut2Context::consumed_grains()` una vez activo (`advances > 0`) preservando `1` al crearse.
-- **Archivos afectados:** `cpp/audio/wasapi_audio_out.{hpp,cpp}`, `rust/hle/src/audio_out2.rs`.
-- **Verificación:** compilación Release + `cargo test --workspace` (`70/70`) y confirmación del usuario (*"Chuladaaaa, audio perfecto!"*).
+- ID: `BLK-036`
+- Fecha: 2026-12-19
+- Categoría: `WasapiAudioOut` + `libSceAudioOut2`
+- Commit: (Fase 14)
+- Síntoma: tras lograr audio ATRAC9 limpio, el usuario percibía micro-trabas de milésimas de segundo durante la reproducción en tiempo real.
+- Causa raíz: tras cada vaciado momentáneo, `WasapiAudioOut` pausaba la salida esperando rellenar 80 ms completos (`kPrebufferFrames=3840`) y `AudioOut2Context::consumed_grains()` solo adelantaba 1 grano (5.3 ms), dejando sin colchón a `NCA::PumpThread` frente al jitter de compilación/planificación.
+- Solución: separado el pre-buffering inicial (`kPrebufferFrames=3072`, 64 ms) del re-buffering corto tras vaciado (`kRebufferFrames=1024`, 21 ms) en `cpp/audio/wasapi_audio_out.{hpp,cpp}`, elevada la prioridad del hilo de reproducción a `THREAD_PRIORITY_HIGHEST`, y aplicado un colchón de 12 granos (~64 ms) en `AudioOut2Context::consumed_grains()` una vez activo (`advances > 0`) preservando `1` al crearse.
+- Archivos afectados: `cpp/audio/wasapi_audio_out.{hpp,cpp}`, `rust/hle/src/audio_out2.rs`.
+- Verificación: compilación Release + `cargo test --workspace` (`70/70`) y confirmación del usuario ("Chuladaaaa, audio perfecto!").
 
 ### [BLK-037] Intercambio SH `PS`/`VS` en PM4, opcodes RDNA2 reales y ejecución de pipelines invitados sobre `CB0`
 
-- **ID:** `BLK-037`
-- **Fecha:** 2026-12-19
-- **Categoría:** PM4 RDNA2 + `shader-lifter` + Vulkan 1.3 `CB0`
-- **Commit:** (Fase 14)
-- **Síntoma:** `pm4.rs` intercambiaba las direcciones de shader `PS` y `VS/NGG`, los shaders reales post-splash (`0x8000416a00` VS y `0x80003f9b00` PS) contenían `MUBUF`/`MIMG`/`VINTRP`/`EXP compr` sin soporte completo en `shader-lifter`, y los draws PM4 no ejecutaban pipelines invitados sobre un render target `CB0` dedicado.
-- **Causa raíz:** registros SH invertidos (`0x2C08` vs `0x2CC8`), falta de lowering IR/SPIR-V para muestreo/SSBO/interpolación y `Pos(0).w`, y ausencia de caché de pipelines invitados y `Cb0Surface` en `VkLiftedPipeline`/`VkSwapchain`.
-- **Solución:** corregidos los registros SH `PS` (`0x2C08`/`0x2C0C`) y `VS/NGG` (`0x2CC8`/`0x2CCC`) más prioridad `vs_res` para `primary_vsharp` en `rust/hle/src/pm4.rs` y `rust/hle/src/agc.rs`; ampliado `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit}.rs` con validación `spirv-val.exe`; añadidos `yotei_runtime_lift_guest_shader`, `VkLiftedPipeline::get_or_compile_guest_{graphics,compute}` y `Cb0Surface` + `capture_last_cb0_to_png` en `cpp/gpu-vk/` y `cpp/main.cpp`.
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/agc.rs`, `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
-- **Verificación:** `spirv-val.exe --target-env vulkan1.3` valida `0x8000416a00` (VS) y `0x80003f9b00` (PS) en `cargo test --workspace` (`70/70`); Release 120 s ejecuta `pm4_draws_vk=533 [guest=533]`, `pm4_dispatches_vk=1.298 [guest=1.298]`, `guest_pipes=1/4`, `cb0_blits=14.109` con `validation_msgs=0`.
+- ID: `BLK-037`
+- Fecha: 2026-12-19
+- Categoría: PM4 RDNA2 + `shader-lifter` + Vulkan 1.3 `CB0`
+- Commit: (Fase 14)
+- Síntoma: `pm4.rs` intercambiaba las direcciones de shader `PS` y `VS/NGG`, los shaders reales post-splash (`0x8000416a00` VS y `0x80003f9b00` PS) contenían `MUBUF`/`MIMG`/`VINTRP`/`EXP compr` sin soporte completo en `shader-lifter`, y los draws PM4 no ejecutaban pipelines invitados sobre un render target `CB0` dedicado.
+- Causa raíz: registros SH invertidos (`0x2C08` vs `0x2CC8`), falta de lowering IR/SPIR-V para muestreo/SSBO/interpolación y `Pos(0).w`, y ausencia de caché de pipelines invitados y `Cb0Surface` en `VkLiftedPipeline`/`VkSwapchain`.
+- Solución: corregidos los registros SH `PS` (`0x2C08`/`0x2C0C`) y `VS/NGG` (`0x2CC8`/`0x2CCC`) más prioridad `vs_res` para `primary_vsharp` en `rust/hle/src/pm4.rs` y `rust/hle/src/agc.rs`; ampliado `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit}.rs` con validación `spirv-val.exe`; añadidos `yotei_runtime_lift_guest_shader`, `VkLiftedPipeline::get_or_compile_guest_{graphics,compute}` y `Cb0Surface` + `capture_last_cb0_to_png` en `cpp/gpu-vk/` y `cpp/main.cpp`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/hle/src/agc.rs`, `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificación: `spirv-val.exe --target-env vulkan1.3` valida `0x8000416a00` (VS) y `0x80003f9b00` (PS) en `cargo test --workspace` (`70/70`); Release 120 s ejecuta `pm4_draws_vk=533 [guest=533]`, `pm4_dispatches_vk=1.298 [guest=1.298]`, `guest_pipes=1/4`, `cb0_blits=14.109` con `validation_msgs=0`.
 
 ### [BLK-038] `117` errores de validación SPIR-V (`VUID-08743`/MRT1+), pérdida de `VertexIndex` en multi-`MUBUF` y constantes `SMEM`/SRT truncadas a 16 B
 
-- **ID:** `BLK-038`
-- **Fecha:** 2026-12-20
-- **Categoría:** `shader-lifter` + Vulkan 1.3 (`VUID-RuntimeSpirv-OpEntryPoint-08743` / `SMEM` / `MUBUF`)
-- **Commit:** (Fase 15)
-- **Síntoma:** al compilar y enlazar los `22` pipelines gráficos y `95` compute post-splash, `VK_LAYER_KHRONOS_validation` reportaba `117` errores por desajuste de `Location` entre VS y PS (`VUID-RuntimeSpirv-OpEntryPoint-08743`) y salidas MRT1+ sin attachment; además `PS=0x80003f9b00` y `PS=0x80003b0a00` recibían `0.0` en `s_load_dword*` con `offset >= 16 B` y los VS multi-`MUBUF` sobreescribían `vaddr` tras el primer load.
-- **Causa raíz:** PushConstants limitados a 16 B sin SSBO `SMEM`, falta de opcodes `MimgOp::SampleExt(33..=63)` y `SmemOp::BufferLoadDwordx2/x8/x16`, escalado destructivo de `VertexIndex` en `vaddr`, y emisión condicional de `Output Location` en VS/PS.
-- **Solución:** añadido `Set 0` binding 2 (`SMEM`/SRT SSBO de 4 KiB, `IrOp::LoadSmemU32`), ampliado `V#` SSBO a 64 KiB, preservado `VertexIndex` sin escalar en `vaddr` multiplicando por stride `4` al indexar el SSBO, garantizada interfaz `Output Location 0..=3` en VS + single-RT `Color(0)` en PS, e incrementado `LIFTER_ABI_VERSION` a `4`.
-- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`.
-- **Verificación:** `73/73` tests Rust aprobados con `spirv-val.exe --target-env vulkan1.3`, 4 puertas Debug con `validation_msgs=0` y Release 120 s con `guest_pipes=22/95`, `pm4_desc_binds=82.800` y `validation_msgs=0`.
+- ID: `BLK-038`
+- Fecha: 2026-12-20
+- Categoría: `shader-lifter` + Vulkan 1.3 (`VUID-RuntimeSpirv-OpEntryPoint-08743` / `SMEM` / `MUBUF`)
+- Commit: (Fase 15)
+- Síntoma: al compilar y enlazar los `22` pipelines gráficos y `95` compute post-splash, `VK_LAYER_KHRONOS_validation` reportaba `117` errores por desajuste de `Location` entre VS y PS (`VUID-RuntimeSpirv-OpEntryPoint-08743`) y salidas MRT1+ sin attachment; además `PS=0x80003f9b00` y `PS=0x80003b0a00` recibían `0.0` en `s_load_dword*` con `offset >= 16 B` y los VS multi-`MUBUF` sobreescribían `vaddr` tras el primer load.
+- Causa raíz: PushConstants limitados a 16 B sin SSBO `SMEM`, falta de opcodes `MimgOp::SampleExt(33..=63)` y `SmemOp::BufferLoadDwordx2/x8/x16`, escalado destructivo de `VertexIndex` en `vaddr`, y emisión condicional de `Output Location` en VS/PS.
+- Solución: añadido `Set 0` binding 2 (`SMEM`/SRT SSBO de 4 KiB, `IrOp::LoadSmemU32`), ampliado `V#` SSBO a 64 KiB, preservado `VertexIndex` sin escalar en `vaddr` multiplicando por stride `4` al indexar el SSBO, garantizada interfaz `Output Location 0..=3` en VS + single-RT `Color(0)` en PS, e incrementado `LIFTER_ABI_VERSION` a `4`.
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`.
+- Verificación: `73/73` tests Rust aprobados con `spirv-val.exe --target-env vulkan1.3`, 4 puertas Debug con `validation_msgs=0` y Release 120 s con `guest_pipes=22/95`, `pm4_desc_binds=82.800` y `validation_msgs=0`.
 
 ### [BLK-039] `DEVICE_LOST` al redimensionar `Cb0Surface` en vuelo, parpadeo entre `CB0` y borrado intermedio por `LOAD_OP_CLEAR`
 
-- **ID:** `BLK-039`
-- **Fecha:** 2026-12-20
-- **Categoría:** Vulkan 1.3 `VkSwapchain` (`Cb0Surface` + `LOAD_OP_LOAD`)
-- **Commit:** (Fase 15)
-- **Síntoma:** al drenar múltiples draws por frame sobre distintas superficies `CB0` (`3840x2160` y `960x540`), la destrucción inmediata de una `Cb0Surface` redimensionada disparaba `VK_ERROR_DEVICE_LOST`, la pantalla parpadeaba al alternar `last_cb0_rendered_va_` entre resoluciones y cada draw borraba el anterior con `LOAD_OP_CLEAR`.
-- **Causa raíz:** destrucción síncrona de recursos Vulkan aún en uso por frames en vuelo, ausencia de persistencia `LOAD_OP_LOAD` en los render passes de `CB0`, y cambio de superficie principal en cada draw auxiliar.
-- **Solución:** introducido retiro diferido (`RetiredCb0Surface`), acumulación sobre `Cb0Surface` con `VK_ATTACHMENT_LOAD_OP_LOAD`/`STORE_OP_STORE` (`LOAD_OP_CLEAR` solo si `!initialized || draw.clear_before`), fijación de `last_cb0_rendered_va_` en la superficie de máxima resolución y drenaje cronológico con `48` slots por frame (`16` dispatches + `32` draws).
-- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`.
-- **Verificación:** `--boot-window-smoke` y Release 120 s completan `13.649` frames (`cb0_blits=10.642`, `pm4_draws_vk=12.364`, `pm4_dispatches_vk=70.436`) sin `DEVICE_LOST`, sin parpadeo y con `validation_msgs=0`.
+- ID: `BLK-039`
+- Fecha: 2026-12-20
+- Categoría: Vulkan 1.3 `VkSwapchain` (`Cb0Surface` + `LOAD_OP_LOAD`)
+- Commit: (Fase 15)
+- Síntoma: al drenar múltiples draws por frame sobre distintas superficies `CB0` (`3840x2160` y `960x540`), la destrucción inmediata de una `Cb0Surface` redimensionada disparaba `VK_ERROR_DEVICE_LOST`, la pantalla parpadeaba al alternar `last_cb0_rendered_va_` entre resoluciones y cada draw borraba el anterior con `LOAD_OP_CLEAR`.
+- Causa raíz: destrucción síncrona de recursos Vulkan aún en uso por frames en vuelo, ausencia de persistencia `LOAD_OP_LOAD` en los render passes de `CB0`, y cambio de superficie principal en cada draw auxiliar.
+- Solución: introducido retiro diferido (`RetiredCb0Surface`), acumulación sobre `Cb0Surface` con `VK_ATTACHMENT_LOAD_OP_LOAD`/`STORE_OP_STORE` (`LOAD_OP_CLEAR` solo si `!initialized || draw.clear_before`), fijación de `last_cb0_rendered_va_` en la superficie de máxima resolución y drenaje cronológico con `48` slots por frame (`16` dispatches + `32` draws).
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`.
+- Verificación: `--boot-window-smoke` y Release 120 s completan `13.649` frames (`cb0_blits=10.642`, `pm4_draws_vk=12.364`, `pm4_dispatches_vk=70.436`) sin `DEVICE_LOST`, sin parpadeo y con `validation_msgs=0`.
 
 ### [BLK-040] Textura auxiliar `1x1` (`0x50091c0800`) tiñendo `CB0` en gris `(166,166,166)` y desbordamiento WASAPI por cacheo `MEM_COMMIT`
 
-- **ID:** `BLK-040`
-- **Fecha:** 2026-12-20
-- **Categoría:** PM4 `T#`/SRT + `GuestRangeCache` + `WasapiAudioOut`
-- **Commit:** (Fase 15)
-- **Síntoma:** (1) `phase15_cb0_capture.png` mostraba un gris uniforme `(166,166,166,255)` en lugar de negro/contenido real; (2) un experimento de cacheo automático de regiones `MEM_COMMIT` privadas en `guest_heap.rs` aceleró ~4x el ritmo del juego y disparó `WASAPI drops=762.720`.
-- **Causa raíz:** (1) la textura auxiliar `1x1` (`0x50091c0800`) ganaba la selección de `primary_tsharp` y pisaba `rdna2_tex_image_` en el respaldo global, haciendo que `PS=0x80003f9b00` aplicara su curva sRGB de `SMEM`/SRT a un único texel; (2) el cacheo `MEM_COMMIT` rompió el pacing de `AudioOut2` y saturó el ring WASAPI.
-- **Solución:** (1) priorizadas en `pick_best_tsharp` (`rust/hle/src/pm4.rs`) las texturas 2D `>= 16x16` y filtradas en `cpp/main.cpp` todas las texturas `< 16x16` o con `!has_nonzero_pixels` (incluyendo el respaldo global), más encadenamiento GPU-to-GPU `cb0_surface_cache_ -> rdna2_tex_image_`; (2) revertido el cacheo automático `MEM_COMMIT` en `rust/hle/src/guest_heap.rs` y mantenida la lectura SRT bajo lock acotada a 32 dwords.
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/hle/src/guest_heap.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`.
-- **Verificación:** en Release 120 s el audio ATRAC9 se mantiene limpio (`AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.085`, `WASAPI drops=0`) y `phase15_cb0_capture.png` deja de quedar contaminada por `0x50091c0800`, aislando la causa pendiente en la escritura GPU (`storageImage` / `MimgOp::Store`) de los render targets intermedios.
+- ID: `BLK-040`
+- Fecha: 2026-12-20
+- Categoría: PM4 `T#`/SRT + `GuestRangeCache` + `WasapiAudioOut`
+- Commit: (Fase 15)
+- Síntoma: (1) `phase15_cb0_capture.png` mostraba un gris uniforme `(166,166,166,255)` en lugar de negro/contenido real; (2) un experimento de cacheo automático de regiones `MEM_COMMIT` privadas en `guest_heap.rs` aceleró ~4x el ritmo del juego y disparó `WASAPI drops=762.720`.
+- Causa raíz: (1) la textura auxiliar `1x1` (`0x50091c0800`) ganaba la selección de `primary_tsharp` y pisaba `rdna2_tex_image_` en el respaldo global, haciendo que `PS=0x80003f9b00` aplicara su curva sRGB de `SMEM`/SRT a un único texel; (2) el cacheo `MEM_COMMIT` rompió el pacing de `AudioOut2` y saturó el ring WASAPI.
+- Solución: (1) priorizadas en `pick_best_tsharp` (`rust/hle/src/pm4.rs`) las texturas 2D `>= 16x16` y filtradas en `cpp/main.cpp` todas las texturas `< 16x16` o con `!has_nonzero_pixels` (incluyendo el respaldo global), más encadenamiento GPU-to-GPU `cb0_surface_cache_ -> rdna2_tex_image_`; (2) revertido el cacheo automático `MEM_COMMIT` en `rust/hle/src/guest_heap.rs` y mantenida la lectura SRT bajo lock acotada a 32 dwords.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/hle/src/guest_heap.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`.
+- Verificación: en Release 120 s el audio ATRAC9 se mantiene limpio (`AudioOut2 nonzero=3.067`, `peak=0.533`, `at9_sf_ok=4.085`, `WASAPI drops=0`) y `phase15_cb0_capture.png` deja de quedar contaminada por `0x50091c0800`, aislando la causa pendiente en la escritura GPU (`storageImage` / `MimgOp::Store`) de los render targets intermedios.
 
 ### [BLK-041] Ausencia de escritura UAV (`OpImageWrite`/`StoreSsboU32`), `VCC_LO`/`VCC_HI` y mapeo VOP2 `32`/`33` en `shader-lifter`
 
-- **ID:** `BLK-041`
-- **Fecha:** 2026-12-20
-- **Categoría:** `shader-lifter` (`ABI v5`) + RDNA2 Compute UAV
-- **Commit:** (Fase 16)
-- **Síntoma:** los Compute Shaders productores post-splash (`CS=0x8000399500`, `0x8000413c00`, `0x8000255d00`, `0x80003ea400`, `0x2b0c3a08200`) no escribían ningún píxel/dato en GPU; además se truncaban accesos a `s106`/`s107` (`VCC_LO`/`VCC_HI`) y los opcodes VOP2 `32`/`33` (`v_fmamk_f32`/`v_fmaak_f32`) se decodificaban con mapeo erróneo.
-- **Causa raíz:** `shader-lifter` no emitía `OpImageWrite` ni `StoreSsboU32` para `MimgOp::Store`/`MubufOp::Store*`, el banco `sgpr` tenía solo 106 entradas y la tabla VOP2 de `rdna2_decode.rs` desalineaba los opcodes `32`/`33`.
-- **Solución:** añadido `IrOp::StoreImage2D` (`Set 0` binding 3 `storageImage` `RGBA8` + `OpImageWrite`) e `IrOp::StoreSsboU32` (binding 0 SSBO RW) exclusivos de `ShaderStage::Compute`, ampliado `sgpr` a 108 entradas, corregido VOP2 `32 | 44 => FmamkF32` y `33 | 34 | 45 => FmaakF32`, incrementado `LIFTER_ABI_VERSION` a `5` y propagado `uses_storage_image` a `IrStats`/`YoteiLiftStats`.
-- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/ffi/src/lib.rs`.
-- **Verificación:** `fase16_compute_uav_storage_image_and_rw_ssbo_validate` pasa `spirv-val.exe --target-env vulkan1.3` dentro de `cargo test --workspace` (`75/75`) y Release 120 s registra `uav_writes=12.229` con `validation_msgs=0`.
+- ID: `BLK-041`
+- Fecha: 2026-12-20
+- Categoría: `shader-lifter` (`ABI v5`) + RDNA2 Compute UAV
+- Commit: (Fase 16)
+- Síntoma: los Compute Shaders productores post-splash (`CS=0x8000399500`, `0x8000413c00`, `0x8000255d00`, `0x80003ea400`, `0x2b0c3a08200`) no escribían ningún píxel/dato en GPU; además se truncaban accesos a `s106`/`s107` (`VCC_LO`/`VCC_HI`) y los opcodes VOP2 `32`/`33` (`v_fmamk_f32`/`v_fmaak_f32`) se decodificaban con mapeo erróneo.
+- Causa raíz: `shader-lifter` no emitía `OpImageWrite` ni `StoreSsboU32` para `MimgOp::Store`/`MubufOp::Store*`, el banco `sgpr` tenía solo 106 entradas y la tabla VOP2 de `rdna2_decode.rs` desalineaba los opcodes `32`/`33`.
+- Solución: añadido `IrOp::StoreImage2D` (`Set 0` binding 3 `storageImage` `RGBA8` + `OpImageWrite`) e `IrOp::StoreSsboU32` (binding 0 SSBO RW) exclusivos de `ShaderStage::Compute`, ampliado `sgpr` a 108 entradas, corregido VOP2 `32 | 44 => FmamkF32` y `33 | 34 | 45 => FmaakF32`, incrementado `LIFTER_ABI_VERSION` a `5` y propagado `uses_storage_image` a `IrStats`/`YoteiLiftStats`.
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/ffi/src/lib.rs`.
+- Verificación: `fase16_compute_uav_storage_image_and_rw_ssbo_validate` pasa `spirv-val.exe --target-env vulkan1.3` dentro de `cargo test --workspace` (`75/75`) y Release 120 s registra `uav_writes=12.229` con `validation_msgs=0`.
 
 ### [BLK-042] Retiro y borrado de `CB0=0x5056b90000` en pases auxiliares y sobrescritura en negro por PS sin exportación de color
 
-- **ID:** `BLK-042`
-- **Fecha:** 2026-12-20
-- **Categoría:** Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline`
-- **Commit:** (Fase 16)
-- **Síntoma:** `CB0=0x5056b90000` perdía el contenido acumulado entre draws del mismo frame y quedaba sobrescrito a negro sólido `(0,0,0,255)`.
-- **Causa raíz:** (1) `ensure_cb0_surface()` retiraba y recreaba la superficie `CB0` con `LOAD_OP_CLEAR` cada vez que un pase auxiliar tenía menor resolución (`256x256`, `960x540`); (2) los Pixel Shaders sin exportación de color (`fs_st.export_count == 0`, como `PS=0x8000413e00`) compilaban con `colorWriteMask = RGBA`, escribiendo negro `(0,0,0,1)` sobre `CB0`.
-- **Solución:** preservada la superficie `CB0` existente en `ensure_cb0_surface()` cuando `!is_storage_uav && width >= req_w && height >= req_h` (acotando `renderArea`/`viewport`/`scissor` a `min(req, cb0)`), y configurado `colorWriteMask = 0` en `VkLiftedPipeline::get_or_compile_guest_graphics` cuando `fs_st.export_count == 0`.
-- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/gpu-vk/vk_lifted_pipeline.cpp`.
-- **Verificación:** `CB0=0x5056b90000` conserva la acumulación `LOAD_OP_LOAD` durante toda la corrida Release 120 s (`cb0_blits=14.890`, `validation_msgs=0`).
+- ID: `BLK-042`
+- Fecha: 2026-12-20
+- Categoría: Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline`
+- Commit: (Fase 16)
+- Síntoma: `CB0=0x5056b90000` perdía el contenido acumulado entre draws del mismo frame y quedaba sobrescrito a negro sólido `(0,0,0,255)`.
+- Causa raíz: (1) `ensure_cb0_surface()` retiraba y recreaba la superficie `CB0` con `LOAD_OP_CLEAR` cada vez que un pase auxiliar tenía menor resolución (`256x256`, `960x540`); (2) los Pixel Shaders sin exportación de color (`fs_st.export_count == 0`, como `PS=0x8000413e00`) compilaban con `colorWriteMask = RGBA`, escribiendo negro `(0,0,0,1)` sobre `CB0`.
+- Solución: preservada la superficie `CB0` existente en `ensure_cb0_surface()` cuando `!is_storage_uav && width >= req_w && height >= req_h` (acotando `renderArea`/`viewport`/`scissor` a `min(req, cb0)`), y configurado `colorWriteMask = 0` en `VkLiftedPipeline::get_or_compile_guest_graphics` cuando `fs_st.export_count == 0`.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/gpu-vk/vk_lifted_pipeline.cpp`.
+- Verificación: `CB0=0x5056b90000` conserva la acumulación `LOAD_OP_LOAD` durante toda la corrida Release 120 s (`cb0_blits=14.890`, `validation_msgs=0`).
 
 ### [BLK-043] Secuestro de textura RAM poblada (`0x9000020000`) como UAV vacía por Compute Shaders sin `OpImageWrite`
 
-- **ID:** `BLK-043`
-- **Fecha:** 2026-12-20
-- **Categoría:** PM4 `record_dispatch` + GPU Surface Cache (`cb0_surface_cache_`)
-- **Commit:** (Fase 16)
-- **Síntoma:** `phase16_cb0_capture.png` seguía saliendo en negro uniforme (`nz=0/2.073.600`) pese a que `uav_writes > 12.000` y `CB0` auxiliares (`0x5067be0000`, `0x506e8f0000`) tenían píxeles no nulos.
-- **Causa raíz:** `record_dispatch` (`pm4.rs`) marcaba el `primary_tsharp` de cualquier Compute Shader en `gpu_written_surfaces` y `cpp/main.cpp` lo enlazaba como `uav_addr`; en particular, `CS=0x800040ca00` secuestraba la textura `0x9000020000` (`64x64`, poblada en RAM y muestreada por `PS=0x80003f9b00`) como superficie UAV vacía (`nz=0/4096`) en `cb0_surface_cache_`, impidiendo su carga desde RAM.
-- **Solución:** filtrado `record_dispatch` en `rust/hle/src/pm4.rs` para excluir de `primary_tsharp`/`gpu_written_surfaces` toda textura que ya contenga datos no nulos en RAM CPU, y condicionado el enlace `uav_addr` en `cpp/main.cpp` a `cs_writes_uav == true` reportado por `VkLiftedPipeline::get_or_compile_guest_compute`.
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp`.
-- **Verificación:** en Release 120 s, `phase16_cb0_capture.png` captura salida no uniforme real (`nonzero_pixels=2.073.528/2.073.600`, `non_dominant=99.0516%`, `unique_rgb=295`, `bbox=[0,0..1919,1079]`) con `uav_writes=12.229`, `chain_hits=3.693`, `tsharp_uploads=2.880`, `WASAPI drops=0` y `validation_msgs=0`.
+- ID: `BLK-043`
+- Fecha: 2026-12-20
+- Categoría: PM4 `record_dispatch` + GPU Surface Cache (`cb0_surface_cache_`)
+- Commit: (Fase 16)
+- Síntoma: `phase16_cb0_capture.png` seguía saliendo en negro uniforme (`nz=0/2.073.600`) pese a que `uav_writes > 12.000` y `CB0` auxiliares (`0x5067be0000`, `0x506e8f0000`) tenían píxeles no nulos.
+- Causa raíz: `record_dispatch` (`pm4.rs`) marcaba el `primary_tsharp` de cualquier Compute Shader en `gpu_written_surfaces` y `cpp/main.cpp` lo enlazaba como `uav_addr`; en particular, `CS=0x800040ca00` secuestraba la textura `0x9000020000` (`64x64`, poblada en RAM y muestreada por `PS=0x80003f9b00`) como superficie UAV vacía (`nz=0/4096`) en `cb0_surface_cache_`, impidiendo su carga desde RAM.
+- Solución: filtrado `record_dispatch` en `rust/hle/src/pm4.rs` para excluir de `primary_tsharp`/`gpu_written_surfaces` toda textura que ya contenga datos no nulos en RAM CPU, y condicionado el enlace `uav_addr` en `cpp/main.cpp` a `cs_writes_uav == true` reportado por `VkLiftedPipeline::get_or_compile_guest_compute`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificación: en Release 120 s, `phase16_cb0_capture.png` captura salida no uniforme real (`nonzero_pixels=2.073.528/2.073.600`, `non_dominant=99.0516%`, `unique_rgb=295`, `bbox=[0,0..1919,1079]`) con `uav_writes=12.229`, `chain_hits=3.693`, `tsharp_uploads=2.880`, `WASAPI drops=0` y `validation_msgs=0`.
 
-### [BLK-044] Colapso de multi-textura sobre *blue-noise* `0x9000020000` en `Set 0` binding 1 y `LocalSize(1,1,1)` fijo en Compute Shaders
+### [BLK-044] Colapso de multi-textura sobre blue-noise `0x9000020000` en `Set 0` binding 1 y `LocalSize(1,1,1)` fijo en Compute Shaders
 
-- **ID:** `BLK-044`
-- **Fecha:** 2026-12-20
-- **Categoría:** `shader-lifter` (`ABI v6`) + PM4 SRT + Vulkan 1.3
-- **Commit:** (Fase 17)
-- **Síntoma:** `CB0=0x5056b90000` mostraba únicamente el patrón de *blue-noise* `64x64` (`0x9000020000`) repetido en toda la pantalla y los Compute Shaders productores cubrían solo un subconjunto mínimo de los UAV al ejecutarse con `LocalSize(1,1,1)`.
-- **Causa raíz:** `ABI v5` exponía un único `sampler2D` en `Set 0` binding 1 (colapsando múltiples `T#` de `PS=0x80003f9b00` y otros PS sobre un solo slot) y no propagaba `compute_num_threads` ni `COMPUTE_PGM_RSRC2` (`0x2E13`) hacia `EXEC_MODE_LOCAL_SIZE` ni `WorkgroupId`/`LocalInvocationId`.
-- **Solución:** migrado `rust/shader-lifter` a `LIFTER_ABI_VERSION=6` con arreglo `sampler2D[8]` en `Set 0` binding 1 indexado por origen `SMEM`/SRT de `srsrc` (`SampleTex2DComp { slot }`) y `LiftOptions` (`workgroup_size`, `compute_pgm_rsrc2`) con `LocalInvocationId`/`WorkgroupId`; ampliado escaneo SRT a `256 B` (`tsharps[8]`) en `pm4.rs`, banco `rdna2_tex_images_[8]` en `VkSwapchain` y `CsKey` en `VkLiftedPipeline`.
-- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,ir,spirv_emit,lib}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
-- **Verificación:** `fase17_multitex_sampler_array_and_dynamic_localsize_validate` pasa `spirv-val.exe --target-env vulkan1.3`; en Release 120 s desaparece el *blue-noise* repetido, `uav_writes` sube a `52.235` y `chain_hits` a `60.000` con `validation_msgs=0`.
+- ID: `BLK-044`
+- Fecha: 2026-12-20
+- Categoría: `shader-lifter` (`ABI v6`) + PM4 SRT + Vulkan 1.3
+- Commit: (Fase 17)
+- Síntoma: `CB0=0x5056b90000` mostraba únicamente el patrón de blue-noise `64x64` (`0x9000020000`) repetido en toda la pantalla y los Compute Shaders productores cubrían solo un subconjunto mínimo de los UAV al ejecutarse con `LocalSize(1,1,1)`.
+- Causa raíz: `ABI v5` exponía un único `sampler2D` en `Set 0` binding 1 (colapsando múltiples `T#` de `PS=0x80003f9b00` y otros PS sobre un solo slot) y no propagaba `compute_num_threads` ni `COMPUTE_PGM_RSRC2` (`0x2E13`) hacia `EXEC_MODE_LOCAL_SIZE` ni `WorkgroupId`/`LocalInvocationId`.
+- Solución: migrado `rust/shader-lifter` a `LIFTER_ABI_VERSION=6` con arreglo `sampler2D[8]` en `Set 0` binding 1 indexado por origen `SMEM`/SRT de `srsrc` (`SampleTex2DComp { slot }`) y `LiftOptions` (`workgroup_size`, `compute_pgm_rsrc2`) con `LocalInvocationId`/`WorkgroupId`; ampliado escaneo SRT a `256 B` (`tsharps[8]`) en `pm4.rs`, banco `rdna2_tex_images_[8]` en `VkSwapchain` y `CsKey` en `VkLiftedPipeline`.
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,ir,spirv_emit,lib}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificación: `fase17_multitex_sampler_array_and_dynamic_localsize_validate` pasa `spirv-val.exe --target-env vulkan1.3`; en Release 120 s desaparece el blue-noise repetido, `uav_writes` sube a `52.235` y `chain_hits` a `60.000` con `validation_msgs=0`.
 
 ### [BLK-045] Flashes rojo/amarillo iniciales por secuestro de `last_cb0_rendered_va_` y blits GPU-to-GPU redundantes
 
-- **ID:** `BLK-045`
-- **Fecha:** 2026-12-20
-- **Categoría:** Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline`
-- **Commit:** (Fase 17)
-- **Síntoma:** al cruzar el splash aparecían flashes rojo/amarillo en la ventana y el puente de presentación acumulaba miles de copias redundantes de texturas GPU-to-GPU que ralentizaban el bucle en Debug.
-- **Causa raíz:** (1) pases auxiliares de 1 draw/frame (como `0x5067be0000`) sobrescribían `last_cb0_rendered_va_`; (2) `bind_sampled_tex_slots` enlazaba todos los slots `T#` sin filtrar por `sampled_tex_slots` del shader y re-ejecutaba blits GPU-to-GPU aunque `Cb0Surface::write_gen` no hubiera cambiado.
-- **Solución:** añadida propagación de `sampled_tex_slots` en `VkLiftedPipeline`, deduplicación por `write_gen` (`rdna2_tex_cached_gens_`) en `VkSwapchain::bind_sampled_tex_slots` y selección estable del `CB0` presentable por `(resolución, draw_count)`.
-- **Archivos afectados:** `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
-- **Verificación:** desaparecen los flashes iniciales y Release 120 s alcanza `tsharp_cache_hits=56.420`, `17.928` frames Vulkan y `WASAPI drops=0`.
+- ID: `BLK-045`
+- Fecha: 2026-12-20
+- Categoría: Vulkan 1.3 `VkSwapchain` + `VkLiftedPipeline`
+- Commit: (Fase 17)
+- Síntoma: al cruzar el splash aparecían flashes rojo/amarillo en la ventana y el puente de presentación acumulaba miles de copias redundantes de texturas GPU-to-GPU que ralentizaban el bucle en Debug.
+- Causa raíz: (1) pases auxiliares de 1 draw/frame (como `0x5067be0000`) sobrescribían `last_cb0_rendered_va_`; (2) `bind_sampled_tex_slots` enlazaba todos los slots `T#` sin filtrar por `sampled_tex_slots` del shader y re-ejecutaba blits GPU-to-GPU aunque `Cb0Surface::write_gen` no hubiera cambiado.
+- Solución: añadida propagación de `sampled_tex_slots` en `VkLiftedPipeline`, deduplicación por `write_gen` (`rdna2_tex_cached_gens_`) en `VkSwapchain::bind_sampled_tex_slots` y selección estable del `CB0` presentable por `(resolución, draw_count)`.
+- Archivos afectados: `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificación: desaparecen los flashes iniciales y Release 120 s alcanza `tsharp_cache_hits=56.420`, `17.928` frames Vulkan y `WASAPI drops=0`.
 
 ### [BLK-046] Falsos positivos `T#` y `CB0` intermedios vacíos (`0x506fca0000`, `0x506e8f0000`) por `VirtualQuery` sobre `MEM_RESERVE`
 
-- **ID:** `BLK-046`
-- **Fecha:** 2026-12-20
-- **Categoría:** `GuestRangeCache` (`guest_heap.rs`) + PM4 SRT `256 B` (`pm4.rs`)
-- **Commit:** (Fase 17)
-- **Síntoma:** al ampliar el escaneo SRT a `256 B`, `GuestRangeCache` acumulaba >1.5M misses con direcciones basura (`0x5b3e87ad8200`, `0xbd64378000`) mientras los `CB0` intermedios `0x506fca0000` y `0x506e8f0000` quedaban con `slots=0/0`.
-- **Causa raíz:** `pm4.rs` validaba punteros `T#` con `is_guest_readable_cached` / `VirtualQuery`, que rechazaba superficies GPU residentes en rangos `MEM_RESERVE` (>1 GiB DirectMemory) y fallaba al filtrar enteros no mapeados sin cachear `MEM_COMMIT` (prohibido por `BLK-040`).
-- **Solución:** añadido índice `reserved: Vec<(u64, u64)>` separado en `GuestRangeCache` (`register_guest_reserved_range`, `is_guest_mapped_address`, `has_registered_guest_ranges`) y función `is_valid_guest_resource_addr` en `pm4.rs` con búsqueda binaria O(log N) sin `VirtualQuery` ni cacheo automático de `MEM_COMMIT`.
-- **Archivos afectados:** `rust/hle/src/guest_heap.rs`, `rust/hle/src/pm4.rs`.
-- **Verificación:** test `fase17_guest_range_cache_reserved_index` pasando (`78/78` total); las 57-58 superficies en `cb0_surface_cache_` pertenecen íntegramente a rangos DirectMemory `0x50xxxxxxxx` y `0x506fca0000`/`0x506e8f0000` recuperan `slots=2/3..6/6`.
+- ID: `BLK-046`
+- Fecha: 2026-12-20
+- Categoría: `GuestRangeCache` (`guest_heap.rs`) + PM4 SRT `256 B` (`pm4.rs`)
+- Commit: (Fase 17)
+- Síntoma: al ampliar el escaneo SRT a `256 B`, `GuestRangeCache` acumulaba >1.5M misses con direcciones basura (`0x5b3e87ad8200`, `0xbd64378000`) mientras los `CB0` intermedios `0x506fca0000` y `0x506e8f0000` quedaban con `slots=0/0`.
+- Causa raíz: `pm4.rs` validaba punteros `T#` con `is_guest_readable_cached` / `VirtualQuery`, que rechazaba superficies GPU residentes en rangos `MEM_RESERVE` (>1 GiB DirectMemory) y fallaba al filtrar enteros no mapeados sin cachear `MEM_COMMIT` (prohibido por `BLK-040`).
+- Solución: añadido índice `reserved: Vec<(u64, u64)>` separado en `GuestRangeCache` (`register_guest_reserved_range`, `is_guest_mapped_address`, `has_registered_guest_ranges`) y función `is_valid_guest_resource_addr` en `pm4.rs` con búsqueda binaria O(log N) sin `VirtualQuery` ni cacheo automático de `MEM_COMMIT`.
+- Archivos afectados: `rust/hle/src/guest_heap.rs`, `rust/hle/src/pm4.rs`.
+- Verificación: test `fase17_guest_range_cache_reserved_index` pasando (`78/78` total); las 57-58 superficies en `cb0_surface_cache_` pertenecen íntegramente a rangos DirectMemory `0x50xxxxxxxx` y `0x506fca0000`/`0x506e8f0000` recuperan `slots=2/3..6/6`.
 
 ### [BLK-047] `MimgOp::Load` emitido como muestreo normalizado, `0x0E` (`GetResInfo`) confundido con `Store` y `vaddr_y` NSA omitido
 
-- **ID:** `BLK-047`
-- **Fecha:** 2026-12-20
-- **Categoría:** `shader-lifter` (`ABI v7`, `MIMG` `Load`/`GetResInfo`/NSA)
-- **Commit:** (Fase 18)
-- **Síntoma:** los shaders RDNA2 que leen texels por coordenadas enteras (`image_load`) o consultan dimensiones (`image_get_resinfo`, `op=0x0E`) muestreaban con coordenadas normalizadas erróneas o disparaban falsas escrituras UAV, produciendo patrones geométricos planos sobre `CB0=0x5056b90000`.
-- **Causa raíz:** `rdna2_decode.rs` agrupaba `raw_op == 14` (`0x0E`) dentro de `MimgOp::Store` y no decodificaba `vaddr_y` cuando `nsa > 0`; `ir.rs` y `spirv_emit.rs` emitían `OpImageSampleExplicitLod` para `MimgOp::Load` y carecían de `OpImageFetch` / `OpImageQuerySizeLod`.
-- **Solución:** separado `raw_op == 14` como `MimgOp::GetResInfo` (restringiendo `Store` a `8..=13`), decodificado `vaddr_y` NSA desde `offset+8`, añadidos `IrOp::FetchTex2DComp -> OpImageFetch` (`ivec2`, `Lod=0`) e `IrOp::QueryImageSizeComp -> OpImageQuerySizeLod` (`Capability ImageQuery`) sobre `OpImage(sampler2D[slot])`, e incrementado `LIFTER_ABI_VERSION` de `6` a `7`.
-- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`.
-- **Verificación:** `fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate` pasa `spirv-val.exe --target-env vulkan1.3` dentro de `cargo test --workspace` (`80/80`) y las 4 puertas Debug terminan con `validation_msgs=0`.
+- ID: `BLK-047`
+- Fecha: 2026-12-20
+- Categoría: `shader-lifter` (`ABI v7`, `MIMG` `Load`/`GetResInfo`/NSA)
+- Commit: (Fase 18)
+- Síntoma: los shaders RDNA2 que leen texels por coordenadas enteras (`image_load`) o consultan dimensiones (`image_get_resinfo`, `op=0x0E`) muestreaban con coordenadas normalizadas erróneas o disparaban falsas escrituras UAV, produciendo patrones geométricos planos sobre `CB0=0x5056b90000`.
+- Causa raíz: `rdna2_decode.rs` agrupaba `raw_op == 14` (`0x0E`) dentro de `MimgOp::Store` y no decodificaba `vaddr_y` cuando `nsa > 0`; `ir.rs` y `spirv_emit.rs` emitían `OpImageSampleExplicitLod` para `MimgOp::Load` y carecían de `OpImageFetch` / `OpImageQuerySizeLod`.
+- Solución: separado `raw_op == 14` como `MimgOp::GetResInfo` (restringiendo `Store` a `8..=13`), decodificado `vaddr_y` NSA desde `offset+8`, añadidos `IrOp::FetchTex2DComp -> OpImageFetch` (`ivec2`, `Lod=0`) e `IrOp::QueryImageSizeComp -> OpImageQuerySizeLod` (`Capability ImageQuery`) sobre `OpImage(sampler2D[slot])`, e incrementado `LIFTER_ABI_VERSION` de `6` a `7`.
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`.
+- Verificación: `fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate` pasa `spirv-val.exe --target-env vulkan1.3` dentro de `cargo test --workspace` (`80/80`) y las 4 puertas Debug terminan con `validation_msgs=0`.
 
 ### [BLK-048] Texturas `BCn`/HDR sin decodificar, swizzle `DST_SEL` ignorado y desalineación de slots SRT > 256 B
 
-- **ID:** `BLK-048`
-- **Fecha:** 2026-12-20
-- **Categoría:** PM4 `T#` (`pm4.rs`) + FFI (`rust/ffi/src/lib.rs`) + `cpp/main.cpp`
-- **Commit:** (Fase 18)
-- **Síntoma:** las texturas de interfaz/post-proceso comprimidas (`BC1`/`BC3`/`BC4`/`BC5`/`BC7`), en formatos flotantes HDR (`RGBA16F`, `RG16F`, `R11G11B10F`) o con swizzle `DST_SEL` no identidad se subían corruptas o vacías; además los PS/CS con descriptores `T#` en offsets SRT `> 0x100` (`0x140`, `0x1C0`, `0x338`) quedaban desalineados respecto al escaneo secuencial de `256 B`.
-- **Causa raíz:** `Rdna2ImageDesc::decode_to_rgba8` solo cubría formatos descomprimidos básicos sin aplicar `DST_SEL_X/Y/Z/W`, la ventana SRT estaba acotada a `256 B` y el puente C++ enlazaba `tsharps[slot_idx]` por orden de aparición en vez de por el offset `SMEM` exacto del shader.
-- **Solución:** añadidos decodificadores `BC1`/`BC3`/`BC4`/`BC5`/`BC7`, `apply_rdna2_dst_sel` y formatos HDR GFX10.3 en `rust/hle/src/pm4.rs`; ampliada la ventana SRT a `1024 B` (256 dwords); exportado `sampled_tex_srt_dwords: [i32; 8]` en `YoteiLiftStats`/`VkLiftedPipeline` y añadido acceso directo `yotei_runtime_peek_srt_tsharp` / `yotei_runtime_copy_srt_tsharp_rgba8` con respaldo al escaneo.
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp`.
-- **Verificación:** test `fase18_bcn_dst_sel_rgba16f_exact_srt_and_rectlist` pasando (`80/80`); en Release 120 s `phase18_cb0_capture.png` sube de `224` a `985` colores únicos (`+340%`) y de `10.10%` a `16.14%` píxeles no dominantes sin regresiones de audio (`WASAPI drops=0`).
+- ID: `BLK-048`
+- Fecha: 2026-12-20
+- Categoría: PM4 `T#` (`pm4.rs`) + FFI (`rust/ffi/src/lib.rs`) + `cpp/main.cpp`
+- Commit: (Fase 18)
+- Síntoma: las texturas de interfaz/post-proceso comprimidas (`BC1`/`BC3`/`BC4`/`BC5`/`BC7`), en formatos flotantes HDR (`RGBA16F`, `RG16F`, `R11G11B10F`) o con swizzle `DST_SEL` no identidad se subían corruptas o vacías; además los PS/CS con descriptores `T#` en offsets SRT `> 0x100` (`0x140`, `0x1C0`, `0x338`) quedaban desalineados respecto al escaneo secuencial de `256 B`.
+- Causa raíz: `Rdna2ImageDesc::decode_to_rgba8` solo cubría formatos descomprimidos básicos sin aplicar `DST_SEL_X/Y/Z/W`, la ventana SRT estaba acotada a `256 B` y el puente C++ enlazaba `tsharps[slot_idx]` por orden de aparición en vez de por el offset `SMEM` exacto del shader.
+- Solución: añadidos decodificadores `BC1`/`BC3`/`BC4`/`BC5`/`BC7`, `apply_rdna2_dst_sel` y formatos HDR GFX10.3 en `rust/hle/src/pm4.rs`; ampliada la ventana SRT a `1024 B` (256 dwords); exportado `sampled_tex_srt_dwords: [i32; 8]` en `YoteiLiftStats`/`VkLiftedPipeline` y añadido acceso directo `yotei_runtime_peek_srt_tsharp` / `yotei_runtime_copy_srt_tsharp_rgba8` con respaldo al escaneo.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificación: test `fase18_bcn_dst_sel_rgba16f_exact_srt_and_rectlist` pasando (`80/80`); en Release 120 s `phase18_cb0_capture.png` sube de `224` a `985` colores únicos (`+340%`) y de `10.10%` a `16.14%` píxeles no dominantes sin regresiones de audio (`WASAPI drops=0`).
 
 ### [BLK-049] Topología `DI_PT_RECTLIST` (`0x11`) dibujada como triángulo único de 3 vértices
 
-- **ID:** `BLK-049`
-- **Fecha:** 2026-12-20
-- **Categoría:** PM4 `VGT_PRIMITIVE_TYPE` + Vulkan 1.3 (`vk_swapchain`/`vk_lifted_pipeline`)
-- **Commit:** (Fase 18)
-- **Síntoma:** los draws de composición UI con topología RDNA2 `DI_PT_RECTLIST` (`0x11`, 3 vértices definiendo un rectángulo alineado) dejaban medio quad sin cubrir o recortado por *backface culling*.
-- **Causa raíz:** `pm4.rs` no rastreaba el registro `VGT_PRIMITIVE_TYPE` (`0xC242` / Oberon `0xC003`) y `VkSwapchain::execute_guest_draw_on_cb0` emitía directamente `vkCmdDraw` con 3 vértices sin expansión ni `VK_CULL_MODE_NONE`.
-- **Solución:** añadido seguimiento de `VGT_PRIMITIVE_TYPE` (`0xC242` + respaldo Oberon `0xC003`) en `pm4.rs`, expansión `3 -> 6` vértices por rectángulo sobre `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST` en `vk_swapchain.cpp` y forzado de `VK_CULL_MODE_NONE` en `vk_lifted_pipeline.cpp` (incluyendo `#include <array>` en `vk_lifted_pipeline.hpp`).
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
-- **Verificación:** test `fase18_bcn_dst_sel_rgba16f_exact_srt_and_rectlist` pasando (`80/80`) y corrida Release 120 s con `pm4_draws_vk=15.051 [guest=15.051]` y `validation_msgs=0`.
+- ID: `BLK-049`
+- Fecha: 2026-12-20
+- Categoría: PM4 `VGT_PRIMITIVE_TYPE` + Vulkan 1.3 (`vk_swapchain`/`vk_lifted_pipeline`)
+- Commit: (Fase 18)
+- Síntoma: los draws de composición UI con topología RDNA2 `DI_PT_RECTLIST` (`0x11`, 3 vértices definiendo un rectángulo alineado) dejaban medio quad sin cubrir o recortado por backface culling.
+- Causa raíz: `pm4.rs` no rastreaba el registro `VGT_PRIMITIVE_TYPE` (`0xC242` / Oberon `0xC003`) y `VkSwapchain::execute_guest_draw_on_cb0` emitía directamente `vkCmdDraw` con 3 vértices sin expansión ni `VK_CULL_MODE_NONE`.
+- Solución: añadido seguimiento de `VGT_PRIMITIVE_TYPE` (`0xC242` + respaldo Oberon `0xC003`) en `pm4.rs`, expansión `3 -> 6` vértices por rectángulo sobre `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST` en `vk_swapchain.cpp` y forzado de `VK_CULL_MODE_NONE` en `vk_lifted_pipeline.cpp` (incluyendo `#include <array>` en `vk_lifted_pipeline.hpp`).
+- Archivos afectados: `rust/hle/src/pm4.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
+- Verificación: test `fase18_bcn_dst_sel_rgba16f_exact_srt_and_rectlist` pasando (`80/80`) y corrida Release 120 s con `pm4_draws_vk=15.051 [guest=15.051]` y `validation_msgs=0`.
 
 ### [BLK-050] `MIMG 0x47` (`GATHER4_LZ`) sin soporte y `EXP compr` f16x2 leyendo F32 escalar sin `en_mask` (canal verde `G=0.00` en `CB0`)
 
-- **ID:** `BLK-050`
-- **Fecha:** 2026-12-20
-- **Categoría:** `shader-lifter` (`ABI v8`, `MIMG 0x47` + `EXP compr` f16x2)
-- **Commit:** (Fase 19)
-- **Síntoma:** `phase18_cb0_capture.png` mostraba `MEAN_RGB=(16.56, 0.00, 1.01)` con el canal verde anulado (`G>0` solo `2/129600`) y la UI del menú salía sin nitidez; los PS que usaban `MIMG 0x47` (`PS=0x80003d6400`) o `EXP compr` f16x2 (`PS=0x8000418200`, `PS=0x80003f9b00`) perdían canales.
-- **Causa raíz:** `rdna2_decode.rs` no reconocía `0x47`/`0x57` (`IMAGE_GATHER4_LZ`/`GATHER4_LZ_O`); `ir.rs`/`spirv_emit.rs` interpretaban `EXP compr` como F32 escalar por `vsrc` sin empaquetar `f16x2` ni respetar `en_mask`, de modo que `MovB32 v0, 0x3C003C00` + `Exp Mrt(0) en_mask=3 compr=true` perdía `G`/`A`.
-- **Solución:** añadidos `MimgOp::Gather4Lz`/`Gather4LzO` (`0x47|0x57`), `IrOp::GatherTex2DComp` (`OpImageGather` sin `Lod`), `IrOp::UnpackHalf2x16` + `EXP compr` con `en_mask`/`packed_f16`, `vec2f32` perezoso, `Rdna2Asm::exp_with_compr` e incrementado `LIFTER_ABI_VERSION` de `7` a `8` (`ABI_SIGNATURE` con `gather4lz:exp-compr-f16x2`).
-- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,rdna2_asm,lib}.rs`.
-- **Verificación:** test `fase19_exp_compr_f16x2_and_gather4_lz_validate` con `spirv-val.exe --target-env vulkan1.3` y `cargo test -p yotei-shader-lifter` (`14/14` OK).
+- ID: `BLK-050`
+- Fecha: 2026-12-20
+- Categoría: `shader-lifter` (`ABI v8`, `MIMG 0x47` + `EXP compr` f16x2)
+- Commit: (Fase 19)
+- Síntoma: `phase18_cb0_capture.png` mostraba `MEAN_RGB=(16.56, 0.00, 1.01)` con el canal verde anulado (`G>0` solo `2/129600`) y la UI del menú salía sin nitidez; los PS que usaban `MIMG 0x47` (`PS=0x80003d6400`) o `EXP compr` f16x2 (`PS=0x8000418200`, `PS=0x80003f9b00`) perdían canales.
+- Causa raíz: `rdna2_decode.rs` no reconocía `0x47`/`0x57` (`IMAGE_GATHER4_LZ`/`GATHER4_LZ_O`); `ir.rs`/`spirv_emit.rs` interpretaban `EXP compr` como F32 escalar por `vsrc` sin empaquetar `f16x2` ni respetar `en_mask`, de modo que `MovB32 v0, 0x3C003C00` + `Exp Mrt(0) en_mask=3 compr=true` perdía `G`/`A`.
+- Solución: añadidos `MimgOp::Gather4Lz`/`Gather4LzO` (`0x47|0x57`), `IrOp::GatherTex2DComp` (`OpImageGather` sin `Lod`), `IrOp::UnpackHalf2x16` + `EXP compr` con `en_mask`/`packed_f16`, `vec2f32` perezoso, `Rdna2Asm::exp_with_compr` e incrementado `LIFTER_ABI_VERSION` de `7` a `8` (`ABI_SIGNATURE` con `gather4lz:exp-compr-f16x2`).
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,rdna2_asm,lib}.rs`.
+- Verificación: test `fase19_exp_compr_f16x2_and_gather4_lz_validate` con `spirv-val.exe --target-env vulkan1.3` y `cargo test -p yotei-shader-lifter` (`14/14` OK).
 
 ### [BLK-051] Detiling PS5 GFX10 no-RB+ ausente, formatos `T#` desalineados de `kFormatLookup` y `LOAD_*_REG` (`0x5E..0x61`) ignorados en Oberon
 
-- **ID:** `BLK-051`
-- **Fecha:** 2026-12-20
-- **Categoría:** PM4 `T#`/detiling PS5 (`pm4.rs`) + opcodes Oberon `LOAD_*_REG`
-- **Commit:** (Fase 19)
-- **Síntoma:** `decode_to_rgba8` usaba un Morton 8x8 y pitch fijo en vez del tiling real de PS5 (swizzle XOR 64KB/4KB y `pipeBankXor`), clasificaba mal formatos PS5 (`0x82` como BC1, `0x17` como R32F, `0x32` como R10G10B10A2, etc.) y `execute_type3` ignoraba `LOAD_UCONFIG/SH/CONFIG/CONTEXT_REG` (`0x5E..0x61`), dejando `primitive_type()` en 0 cuando el microcódigo PM4 usaba esos paquetes.
-- **Causa raíz:** tablas de detiling PS5 no portadas; numeración de formatos heredada de GFX10.3 en vez de `kFormatLookup` PS5; `0x5E..0x61` caían en `_ => {}`.
-- **Solución:** portado el bloque PS5 completo en `rust/hle/src/pm4.rs` (`PsDetileGeom`, `resolve_ps_tile_mode`, `PS_SWIZZLE_EQUATIONS` con **80 entradas** [corrige la cifra "82" de notas previas: 16 modos × 5 elementos], `equationOffset`/`standardOffset`/`standard64Extra`, pitch lineal PS5), cableado en `decode_to_rgba8` (BCn como bloques 4x4), `BcFormat`/`bc_format()`/`bytes_per_pixel()`/flags alineados a `kFormatLookup` PS5 (BC1 `0xA9/0xAA` ... BC7 `0xB5/0xB6`, RGBA16F `0x47`, RGBA8 `0x38`, `img_type` `8..=14`), y `execute_type3` maneja `0x5E..0x61` con `Pm4QueueState::write_regs`.
-- **Archivos afectados:** `rust/hle/src/pm4.rs`.
-- **Verificación:** `cargo test --workspace` `84/84` (`16` en `pm4`, incl. `fase19_ps5_pipe_bank_xor_and_standard4kb_detile`, `fase19_ps5_linear_pitch_bcn_tiled_and_bijective_tables`, `fase19_load_reg_opcodes_0x5e_0x61_update_state_and_primitive`); pendiente captura/Release al cierre de Fase 19.
+- ID: `BLK-051`
+- Fecha: 2026-12-20
+- Categoría: PM4 `T#`/detiling PS5 (`pm4.rs`) + opcodes Oberon `LOAD_*_REG`
+- Commit: (Fase 19)
+- Síntoma: `decode_to_rgba8` usaba un Morton 8x8 y pitch fijo en vez del tiling real de PS5 (swizzle XOR 64KB/4KB y `pipeBankXor`), clasificaba mal formatos PS5 (`0x82` como BC1, `0x17` como R32F, `0x32` como R10G10B10A2, etc.) y `execute_type3` ignoraba `LOAD_UCONFIG/SH/CONFIG/CONTEXT_REG` (`0x5E..0x61`), dejando `primitive_type()` en 0 cuando el microcódigo PM4 usaba esos paquetes.
+- Causa raíz: tablas de detiling PS5 no portadas; numeración de formatos heredada de GFX10.3 en vez de `kFormatLookup` PS5; `0x5E..0x61` caían en `_ => {}`.
+- Solución: portado el bloque PS5 completo en `rust/hle/src/pm4.rs` (`PsDetileGeom`, `resolve_ps_tile_mode`, `PS_SWIZZLE_EQUATIONS` con 80 entradas [corrige la cifra "82" de notas previas: 16 modos × 5 elementos], `equationOffset`/`standardOffset`/`standard64Extra`, pitch lineal PS5), cableado en `decode_to_rgba8` (BCn como bloques 4x4), `BcFormat`/`bc_format()`/`bytes_per_pixel()`/flags alineados a `kFormatLookup` PS5 (BC1 `0xA9/0xAA` ... BC7 `0xB5/0xB6`, RGBA16F `0x47`, RGBA8 `0x38`, `img_type` `8..=14`), y `execute_type3` maneja `0x5E..0x61` con `Pm4QueueState::write_regs`.
+- Archivos afectados: `rust/hle/src/pm4.rs`.
+- Verificación: `cargo test --workspace` `84/84` (`16` en `pm4`, incl. `fase19_ps5_pipe_bank_xor_and_standard4kb_detile`, `fase19_ps5_linear_pitch_bcn_tiled_and_bijective_tables`, `fase19_load_reg_opcodes_0x5e_0x61_update_state_and_primitive`); pendiente captura/Release al cierre de Fase 19.
 
 ### [BLK-052] 7 opcodes VOP3 GFX10.3 permutados (`0x346` `v_lshl_add_u32`) causando patrón rojo diádico en Compute Shaders
 
-- **ID:** `BLK-052`
-- **Fecha:** 2026-12-21
-- **Categoría:** `shader-lifter` (`ABI v9`, tabla VOP3 GFX10.3)
-- **Commit:** (Fase 19)
-- **Síntoma:** `frame_trace` aisló un patrón rojo diádico `(255,0,0,255)` en `cs_8000407f00` (`DISP #22`), `0x80003ed300`, `0x80003f5300`, `0x80003d2300` y `0x80003e3600` (`x` sólido `0..242`, paso 2 `244..484`, paso 4 `488..960`).
-- **Causa raíz:** En `rdna2_decode.rs`, 7 opcodes VOP3 GFX10.3 diferían del ISA oficial LLVM AMDGPU (`VOP3Instructions.td`): especialmente `0x346` se emitía como `AddLshlU32` (`(wgid.x + 3) << lid.x`) en lugar de `LshlAddU32` (`(wgid.x << 3) + lid.x`).
-- **Solución:** Corregidos los 7 opcodes VOP3 (`0x148` `BfeU32`, `0x169` `MulLoU32`, `0x345` `XadU32`, `0x346` `LshlAddU32`, `0x347` `AddLshlU32`, `0x36D` `Add3U32`, `0x36F` `LshlOrB32`), subido `LIFTER_ABI_VERSION=9`, y saneado de `rdna2_tex_images_` en `vk_swapchain.cpp` (`clear_tex_slot_if_dirty`).
-- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir}.rs`, `cpp/gpu-vk/vk_swapchain.cpp`.
-- **Verificación:** `16/16` tests en `yotei-shader-lifter` con `spirv-val`, `sonda_inspect` 26/26 VS/PS `VAL=OK` (`unk=0`), Release `p19i_trace_35s.log` (`RUN_EXIT=0`, `validation_msgs=0`, patrón rojo diádico eliminado en `phase19_cb0_capture.png`).
+- ID: `BLK-052`
+- Fecha: 2026-12-21
+- Categoría: `shader-lifter` (`ABI v9`, tabla VOP3 GFX10.3)
+- Commit: (Fase 19)
+- Síntoma: `frame_trace` aisló un patrón rojo diádico `(255,0,0,255)` en `cs_8000407f00` (`DISP #22`), `0x80003ed300`, `0x80003f5300`, `0x80003d2300` y `0x80003e3600` (`x` sólido `0..242`, paso 2 `244..484`, paso 4 `488..960`).
+- Causa raíz: En `rdna2_decode.rs`, 7 opcodes VOP3 GFX10.3 diferían del ISA oficial LLVM AMDGPU (`VOP3Instructions.td`): especialmente `0x346` se emitía como `AddLshlU32` (`(wgid.x + 3) << lid.x`) en lugar de `LshlAddU32` (`(wgid.x << 3) + lid.x`).
+- Solución: Corregidos los 7 opcodes VOP3 (`0x148` `BfeU32`, `0x169` `MulLoU32`, `0x345` `XadU32`, `0x346` `LshlAddU32`, `0x347` `AddLshlU32`, `0x36D` `Add3U32`, `0x36F` `LshlOrB32`), subido `LIFTER_ABI_VERSION=9`, y saneado de `rdna2_tex_images_` en `vk_swapchain.cpp` (`clear_tex_slot_if_dirty`).
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,rdna2_decode,ir}.rs`, `cpp/gpu-vk/vk_swapchain.cpp`.
+- Verificación: `16/16` tests en `yotei-shader-lifter` con `spirv-val`, `sonda_inspect` 26/26 VS/PS `VAL=OK` (`unk=0`), Release `p19i_trace_35s.log` (`RUN_EXIT=0`, `validation_msgs=0`, patrón rojo diádico eliminado en `phase19_cb0_capture.png`).
 
 ### [BLK-053] Multi-UAV, predicación `EXEC`, cadena GPU `GDS -> DMA_DATA -> vkCmdDispatchIndirect`, `VS` `V#`/`SMEM` y estado AGC/viewport PS5 (`ABI v10..v14`)
 
-- **ID:** `BLK-053`
-- **Fecha:** 2026-12-21
-- **Categoría:** `shader-lifter` (`ABI v10..v14`) + PM4/AGC + `VkSwapchain`
-- **Commit:** (Fase 19, sin commitear)
-- **Síntoma:** (1) Compute Shaders con múltiples `storageImage` pisaban un único slot `b3`; (2) escrituras `StoreImage2D`/`StoreSsboU32`/`GdsAtomicAddU32` carecían de predicación `EXEC`; (3) `DS_APPEND`/`DS_CONSUME` (`gds=1`) y `DMA_DATA`/`IT_DISPATCH_INDIRECT` no formaban cadena GPU; (4) `VS` no enlazaba sus `V#`/`SMEM` propios ni se aplicaban viewport Y-flip, winding CW/CCW ni blending real de `CB_BLEND0_CONTROL`; (5) `prim=0` persistía por `agcPublicRegDefaultsV11` y `sceAgcCreatePrimState` ausentes.
-- **Causa raíz:** ABI de `shader-lifter` limitada a 1 UAV y sin `EXEC`/GDS/slots `VS`; `pm4.rs`/`agc.rs`/`vk_swapchain.cpp` no exponían la tabla de 137 registros AGC v11, `D9sr1xGUriE`, `rdna2_indirect_buffer_`, `vs_ud_vsharps`, ni el decodificador de estado de blending/viewport PS5.
-- **Solución:** `ABI v10` (`OpTypeArray` fijo de 8 `OpTypeImage` en `Set 0 b3` + `uav_srt_dwords[8]` + fix crash `nvoglv64.dll` + snapshot `EXCLUDED_SELF`), `ABI v11` (predicación single-lane `EXEC` + `OpPhi`), `ABI v12`/`v13` (SSBO GDS 64 KiB en `Set 0 b4` + `rdna2_indirect_buffer_` 128×16 B + `DS_APPEND`/`DS_CONSUME` con `(M0>>16)+offset` + `SMEM` Compute `sbase==0` vía `LoadSmemU32` + `cs_pc` desde `d.user_data_head`), `ABI v14` (`vs_mubuf_srsrc`/`vs_smem_sbase`, `vs_ud_vsharps`, `SMEM` VS en dwords `512..1023`), `agcPublicRegDefaultsV11`, `REG_CB_COLOR0_ATTRIB2=0xA3B0`, `D9sr1xGUriE`, `gds_mem`/`gds_gen`/`TC_L2`, `front_face_cw` + `cull_mode=3` + `vport_y_flip`, blending real y fallback NGG/GS-merged.
-- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/hle/src/{pm4,agc}.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
-- **Verificación:** `cargo test --workspace` `92/92`, `p19aa` Release 25 s (`BUILD_EXIT=0`, `RUN_EXIT=0`, `validation_msgs=0`, `frames=1749`, `flips=58`, `pm4_draws_vk=1299`, `pm4_dispatches_vk=4702 [ind_vk=744, ind_miss=184]`, `uav_writes=2843`, `chain_hits=7275`, `AudioOut2 nonzero=1618`, `peak=0.487`, `WASAPI drops=0`).
+- ID: `BLK-053`
+- Fecha: 2026-12-21
+- Categoría: `shader-lifter` (`ABI v10..v14`) + PM4/AGC + `VkSwapchain`
+- Commit: (Fase 19, sin commitear)
+- Síntoma: (1) Compute Shaders con múltiples `storageImage` pisaban un único slot `b3`; (2) escrituras `StoreImage2D`/`StoreSsboU32`/`GdsAtomicAddU32` carecían de predicación `EXEC`; (3) `DS_APPEND`/`DS_CONSUME` (`gds=1`) y `DMA_DATA`/`IT_DISPATCH_INDIRECT` no formaban cadena GPU; (4) `VS` no enlazaba sus `V#`/`SMEM` propios ni se aplicaban viewport Y-flip, winding CW/CCW ni blending real de `CB_BLEND0_CONTROL`; (5) `prim=0` persistía por `agcPublicRegDefaultsV11` y `sceAgcCreatePrimState` ausentes.
+- Causa raíz: ABI de `shader-lifter` limitada a 1 UAV y sin `EXEC`/GDS/slots `VS`; `pm4.rs`/`agc.rs`/`vk_swapchain.cpp` no exponían la tabla de 137 registros AGC v11, `D9sr1xGUriE`, `rdna2_indirect_buffer_`, `vs_ud_vsharps`, ni el decodificador de estado de blending/viewport PS5.
+- Solución: `ABI v10` (`OpTypeArray` fijo de 8 `OpTypeImage` en `Set 0 b3` + `uav_srt_dwords[8]` + fix crash `nvoglv64.dll` + snapshot `EXCLUDED_SELF`), `ABI v11` (predicación single-lane `EXEC` + `OpPhi`), `ABI v12`/`v13` (SSBO GDS 64 KiB en `Set 0 b4` + `rdna2_indirect_buffer_` 128×16 B + `DS_APPEND`/`DS_CONSUME` con `(M0>>16)+offset` + `SMEM` Compute `sbase==0` vía `LoadSmemU32` + `cs_pc` desde `d.user_data_head`), `ABI v14` (`vs_mubuf_srsrc`/`vs_smem_sbase`, `vs_ud_vsharps`, `SMEM` VS en dwords `512..1023`), `agcPublicRegDefaultsV11`, `REG_CB_COLOR0_ATTRIB2=0xA3B0`, `D9sr1xGUriE`, `gds_mem`/`gds_gen`/`TC_L2`, `front_face_cw` + `cull_mode=3` + `vport_y_flip`, blending real y fallback NGG/GS-merged.
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/hle/src/{pm4,agc}.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
+- Verificación: `cargo test --workspace` `92/92`, `p19aa` Release 25 s (`BUILD_EXIT=0`, `RUN_EXIT=0`, `validation_msgs=0`, `frames=1749`, `flips=58`, `pm4_draws_vk=1299`, `pm4_dispatches_vk=4702 [ind_vk=744, ind_miss=184]`, `uav_writes=2843`, `chain_hits=7275`, `AudioOut2 nonzero=1618`, `peak=0.487`, `WASAPI drops=0`).
 
 ### [BLK-054] Regresión GPU en `cs_8000375600` por wraparound `LoadSmemU32`, límite CFG `16384` y `ds_read_*` LDS no nulo (`ABI v15`)
 
-- **ID:** `BLK-054`
-- **Fecha:** 2026-12-21
-- **Categoría:** `shader-lifter` (`ABI v15`, CFG estructurado + `LoadSmemU32` + `ds_read_*` LDS)
-- **Commit:** (Fase 19, sin commitear)
-- **Síntoma:** al activar el CFG estructurado (`ABI v15`), `cs_8000375600` (`240x135x1`) tardaba `1926.55 ms` max en GPU (caída a `163` frames en 25 s), y tras corregir `LoadSmemU32` + `c_u32_max_steps` persistía en `110.46 ms` max.
-- **Causa raíz:** (1) `LoadSmemU32` usaba wraparound `& 0x3FF`, haciendo que índices `1526..1569` leyeran basura de SRT hacia un bucle CFG de `c_u32_max_steps = 16384`; (2) `ds_read_*` LDS (`gds=false`) dejaba `v0 = 4*tid` sin escribir `0`, sosteniendo 7 back-edges (`0x1A88..0x2168`) y `ds_read_b96` (`0x1248`) en 255/256 hilos.
-- **Solución:** añadido emisor lineal + state-machine CFG estructurado (`OpLoopMerge`/`OpSwitch`/`StorageClass::Function`) con `c_u32_max_steps = 1024`, bounds-check `index < 1024 ? val : 0` en `LoadSmemU32`, retorno `0` para `Smem` indirecto (`sbase != 0`) / `BufferLoad*` en Compute, `Smem.soffset` dinámico (`!= 125`), 17 opcodes GFX10.3 + SDWA, y escritura de `0` en `vdst..vdst+count` para `ds_read_*` LDS (`gds=false`).
-- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit}.rs`, `cpp/gpu-vk/vk_swapchain.cpp`.
-- **Verificación:** `92/92` tests Rust, `sonda_inspect` (`26` VS/PS y `59` CS con `val_fail=0`), y Release 25 s `p19aj` (`RUN_EXIT=0`, `validation_msgs=0`, `3293` frames, `flips=77`, `pm4_draws_vk=1386`, `pm4_dispatches_vk=8295 [ind_vk=1262, ind_miss=308]`, `gds_vk=(fill=320, copy=1185)`, `AudioOut2 nonzero=2631`, `peak=0.533`, `at9_sf_ok=1257`, `at9_sf_fail=667`, `WASAPI drops=0`).
+- ID: `BLK-054`
+- Fecha: 2026-12-21
+- Categoría: `shader-lifter` (`ABI v15`, CFG estructurado + `LoadSmemU32` + `ds_read_*` LDS)
+- Commit: (Fase 19, sin commitear)
+- Síntoma: al activar el CFG estructurado (`ABI v15`), `cs_8000375600` (`240x135x1`) tardaba `1926.55 ms` max en GPU (caída a `163` frames en 25 s), y tras corregir `LoadSmemU32` + `c_u32_max_steps` persistía en `110.46 ms` max.
+- Causa raíz: (1) `LoadSmemU32` usaba wraparound `& 0x3FF`, haciendo que índices `1526..1569` leyeran basura de SRT hacia un bucle CFG de `c_u32_max_steps = 16384`; (2) `ds_read_*` LDS (`gds=false`) dejaba `v0 = 4*tid` sin escribir `0`, sosteniendo 7 back-edges (`0x1A88..0x2168`) y `ds_read_b96` (`0x1248`) en 255/256 hilos.
+- Solución: añadido emisor lineal + state-machine CFG estructurado (`OpLoopMerge`/`OpSwitch`/`StorageClass::Function`) con `c_u32_max_steps = 1024`, bounds-check `index < 1024 ? val : 0` en `LoadSmemU32`, retorno `0` para `Smem` indirecto (`sbase != 0`) / `BufferLoad*` en Compute, `Smem.soffset` dinámico (`!= 125`), 17 opcodes GFX10.3 + SDWA, y escritura de `0` en `vdst..vdst+count` para `ds_read_*` LDS (`gds=false`).
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit}.rs`, `cpp/gpu-vk/vk_swapchain.cpp`.
+- Verificación: `92/92` tests Rust, `sonda_inspect` (`26` VS/PS y `59` CS con `val_fail=0`), y Release 25 s `p19aj` (`RUN_EXIT=0`, `validation_msgs=0`, `3293` frames, `flips=77`, `pm4_draws_vk=1386`, `pm4_dispatches_vk=8295 [ind_vk=1262, ind_miss=308]`, `gds_vk=(fill=320, copy=1185)`, `AudioOut2 nonzero=2631`, `peak=0.533`, `at9_sf_ok=1257`, `at9_sf_fail=667`, `WASAPI drops=0`).
 
 ### [BLK-055] Stalls multi-segundo por logging bajo `Mutex<HleDispatcher>` hacia HDD SATA `H:` y deadlock de apagado en `SyncEngine`
 
-- **ID:** `BLK-055`
-- **Fecha:** 2026-12-21
-- **Categoría:** Concurrencia / E/S (`rust/hle/src/sync.rs` + logging de sondas hacia HDD `H:`)
-- **Commit:** (Fase 19, sin commitear)
-- **Síntoma:** congelamientos multi-segundo en ventana (`p19_diag15`, picos `609 ms` entre `p19_t0` y `p19_t_disp0` y bloqueos en `HLE_LOCK`) y riesgo de auto-deadlock durante el apagado cooperativo de `SyncEngine`.
-- **Causa raíz:** (1) `println!`/`eprintln!` de sondas P19 emitidos bajo `Mutex<HleDispatcher>` redirigidos al HDD mecánico SATA `H:` generaban contención severa de E/S; (2) `SyncEngine::should_stop()` y `wake_all_waiters()` interactuaban con `GuestCond::state` bajo lock, exponiendo un auto-deadlock al vencer el deadline.
-- **Solución:** en `rust/hle/src/sync.rs`, `SyncEngine::should_stop()` pasó a ser estrictamente lock-free (`stop_requested.store(true, Ordering::Release)` al vencer deadline) y `wake_all_waiters()` usa `GuestCond::wake_all()` sin lock; logs temporales de diagnóstico redirigidos a `C:\Users\juanl\AppData\Local\Temp\opencode\` (NVMe).
-- **Archivos afectados:** `rust/hle/src/sync.rs`.
-- **Verificación:** corrida Release 15 s `p19_ssd` con salida en NVMe (`HLE_LOCK` `101 ms`, `0` `STALL`s, `1516` frames ~101 FPS, `flips=41`, `guest_pipes=24/24+cs=87/87`, `uav_writes=3397`, `AudioOut2 nonzero=608`, `peak=0.326`, `WASAPI drops=0`, `BOOT WINDOW OK` en `16.2 s`).
+- ID: `BLK-055`
+- Fecha: 2026-12-21
+- Categoría: Concurrencia / E/S (`rust/hle/src/sync.rs` + logging de sondas hacia HDD `H:`)
+- Commit: (Fase 19, sin commitear)
+- Síntoma: congelamientos multi-segundo en ventana (`p19_diag15`, picos `609 ms` entre `p19_t0` y `p19_t_disp0` y bloqueos en `HLE_LOCK`) y riesgo de auto-deadlock durante el apagado cooperativo de `SyncEngine`.
+- Causa raíz: (1) `println!`/`eprintln!` de sondas P19 emitidos bajo `Mutex<HleDispatcher>` redirigidos al HDD mecánico SATA `H:` generaban contención severa de E/S; (2) `SyncEngine::should_stop()` y `wake_all_waiters()` interactuaban con `GuestCond::state` bajo lock, exponiendo un auto-deadlock al vencer el deadline.
+- Solución: en `rust/hle/src/sync.rs`, `SyncEngine::should_stop()` pasó a ser estrictamente lock-free (`stop_requested.store(true, Ordering::Release)` al vencer deadline) y `wake_all_waiters()` usa `GuestCond::wake_all()` sin lock; logs temporales de diagnóstico redirigidos a `C:\Users\juanl\AppData\Local\Temp\opencode\` (NVMe).
+- Archivos afectados: `rust/hle/src/sync.rs`.
+- Verificación: corrida Release 15 s `p19_ssd` con salida en NVMe (`HLE_LOCK` `101 ms`, `0` `STALL`s, `1516` frames ~101 FPS, `flips=41`, `guest_pipes=24/24+cs=87/87`, `uav_writes=3397`, `AudioOut2 nonzero=608`, `peak=0.326`, `WASAPI drops=0`, `BOOT WINDOW OK` en `16.2 s`).
 
 ### [BLK-056] `OpTypeVector %uint 3` duplicado en `spirv_emit.rs`, `VkQueryPool` sin destruir (`VUID-05137`) y cableado 3D `ABI v18` validado
 
-- **ID:** `BLK-056`
-- **Fecha:** 2026-12-21
-- **Categoría:** `shader-lifter` (`ABI v18` 3D) + Vulkan 1.3 (`cpp/gpu-vk/vk_swapchain.cpp`)
-- **Commit:** (Fase 19, sin commitear)
-- **Síntoma:** al añadir `ABI v18` (`b5` `sampler3D[4]` / `b6` `image3D[4]` `RGBA16F`), la emisión SPIR-V generaba `OpTypeVector %uint 3` duplicado y la validación Vulkan reportaba los 4 `VkQueryPool` de `g_p19_prof` sin destruir al cerrar dispositivo (`VUID-vkDestroyDevice-device-05137`).
-- **Causa raíz:** `spirv_emit.rs` declaraba `ty_vec3u32_id` en vez de reutilizar `e.ty_vec3u32` (`:303`); `vk_swapchain.cpp` creaba `g_p19_prof.pools[0..4]` sin destruirlos en `VkSwapchain::shutdown()` y dejaba `g_p19_prof.used[p19_fi]` desfasado.
-- **Solución:** reutilizado `e.ty_vec3u32` en `spirv_emit.rs`, corregido `g_p19_prof.used[p19_fi]` y destruidos los 4 `VkQueryPool` en `VkSwapchain::shutdown()`; completado el cableado 3D `b5`/`b6` en Rust/FFI, `vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp` y `vk_swapchain.{hpp,cpp}` (`ensure_uav3d_surface`).
-- **Archivos afectados:** `rust/shader-lifter/src/spirv_emit.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp`, `rust/ffi/src/lib.rs`.
-- **Verificación:** corrida Release 15 s `p19_3d_probe` con `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` y `VK_LOADER_LAYERS_DISABLE=~implicit~` (`BUILD_EXIT=0`, `0` errores SPIR-V/timestamp/`VUID-05137`, `UAV3D_NEW` creando `25` superficies 3D incl. `0x5062bf0000` `64x64x64` y `0x50c0400000` `64x32x64`, `ps_80003b0a00` resolviendo `t3_dw=[48,64]` hacia ambas).
+- ID: `BLK-056`
+- Fecha: 2026-12-21
+- Categoría: `shader-lifter` (`ABI v18` 3D) + Vulkan 1.3 (`cpp/gpu-vk/vk_swapchain.cpp`)
+- Commit: (Fase 19, sin commitear)
+- Síntoma: al añadir `ABI v18` (`b5` `sampler3D[4]` / `b6` `image3D[4]` `RGBA16F`), la emisión SPIR-V generaba `OpTypeVector %uint 3` duplicado y la validación Vulkan reportaba los 4 `VkQueryPool` de `g_p19_prof` sin destruir al cerrar dispositivo (`VUID-vkDestroyDevice-device-05137`).
+- Causa raíz: `spirv_emit.rs` declaraba `ty_vec3u32_id` en vez de reutilizar `e.ty_vec3u32` (`:303`); `vk_swapchain.cpp` creaba `g_p19_prof.pools[0..4]` sin destruirlos en `VkSwapchain::shutdown()` y dejaba `g_p19_prof.used[p19_fi]` desfasado.
+- Solución: reutilizado `e.ty_vec3u32` en `spirv_emit.rs`, corregido `g_p19_prof.used[p19_fi]` y destruidos los 4 `VkQueryPool` en `VkSwapchain::shutdown()`; completado el cableado 3D `b5`/`b6` en Rust/FFI, `vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp` y `vk_swapchain.{hpp,cpp}` (`ensure_uav3d_surface`).
+- Archivos afectados: `rust/shader-lifter/src/spirv_emit.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/main.cpp`, `rust/ffi/src/lib.rs`.
+- Verificación: corrida Release 15 s `p19_3d_probe` con `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` y `VK_LOADER_LAYERS_DISABLE=~implicit~` (`BUILD_EXIT=0`, `0` errores SPIR-V/timestamp/`VUID-05137`, `UAV3D_NEW` creando `25` superficies 3D incl. `0x5062bf0000` `64x64x64` y `0x50c0400000` `64x32x64`, `ps_80003b0a00` resolviendo `t3_dw=[48,64]` hacia ambas).
 
 ### [BLK-057] 10 opcodes GFX10.3, emulación LDS `Workgroup` (16 KiB) + `s_barrier` y `neg_tex_cache` en `LiveBridgeState`
 
-- **ID:** `BLK-057`
-- **Fecha:** 2026-12-21
-- **Categoría:** `shader-lifter` (`GFX10.3` + `LDS`/`s_barrier`) + CPU `cpp/main.cpp` (`neg_tex_cache`)
-- **Commit:** (Fase 19, sin commitear)
-- **Síntoma:** `cs_80003d5800` producía `R=G=0` (`(0,0,0,1)`) en `0x50c0000000`/`0x50c0810000` por lecturas LDS (`ds_read_*`) forzadas a `0`, y los 4 CS 3D aún reportaban opcodes VOP GFX10.3 sin implementar; además `resolve_tsharp_slot` repetía lookups negativos en CPU y los miembros `static constexpr` en clase local `LiveBridgeState` disparaban `C2246` en MSVC.
-- **Causa raíz:** (1) `rdna2_decode.rs`/`ir.rs` carecían de 10 opcodes GFX10.3 (`CvtF32F16`, `MulU32U24`, `Min/Max{I,U}32`, `SubrevNcU32`, `MadU32U24`, `BfeI32`, `BfiB32`) y de `SoppOp::Barrier` (`10`); (2) `ir.rs` descartaba todas las ops LDS (`gds=false`) devolviendo `0` en `0x36`/`0x76` para los 6 opcodes de `cs_80003d5800` (`0x00`/`0x0D`/`0x36`/`0x40`/`0x4D`/`0x76`); (3) MSVC prohíbe `static` dentro de clases locales.
-- **Solución:** añadidos los 10 opcodes GFX10.3, `SoppOp::Barrier` (`10`), `IrOp::{LdsReadU32, LdsWriteU32, LdsAtomicAddU32, WorkgroupBarrier}`, `StorageClass::Workgroup` `uint[4096]` (16 KiB) con bounds-check `& 0xFFF` y `OpControlBarrier` (emulando 64-bit en 2 dwords con carry en `DS_ADD_U64`, manteniendo zero-fill para otros `ds_read_*`); añadida caché negativa `neg_tex_cache` (256 entradas, TTL `500 ms`, `enum : std::uint32_t`) en `LiveBridgeState`.
-- **Archivos afectados:** `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit}.rs`, `cpp/main.cpp`.
-- **Verificación:** `cargo test -p yotei-shader-lifter` (`18/18` OK), los 104 shaders reales en `frame_trace\shaders\` con `val_fail=0`, y corrida Release 15 s `p19_lds` con `VK_LAYER_KHRONOS_validation` (`BUILD_RC=0`, `VAL_ERRORS=0`, `887` frames ~59 FPS con validación, `0x50c0810000` pasó a `(0,1,0,1)`).
+- ID: `BLK-057`
+- Fecha: 2026-12-21
+- Categoría: `shader-lifter` (`GFX10.3` + `LDS`/`s_barrier`) + CPU `cpp/main.cpp` (`neg_tex_cache`)
+- Commit: (Fase 19, sin commitear)
+- Síntoma: `cs_80003d5800` producía `R=G=0` (`(0,0,0,1)`) en `0x50c0000000`/`0x50c0810000` por lecturas LDS (`ds_read_*`) forzadas a `0`, y los 4 CS 3D aún reportaban opcodes VOP GFX10.3 sin implementar; además `resolve_tsharp_slot` repetía lookups negativos en CPU y los miembros `static constexpr` en clase local `LiveBridgeState` disparaban `C2246` en MSVC.
+- Causa raíz: (1) `rdna2_decode.rs`/`ir.rs` carecían de 10 opcodes GFX10.3 (`CvtF32F16`, `MulU32U24`, `Min/Max{I,U}32`, `SubrevNcU32`, `MadU32U24`, `BfeI32`, `BfiB32`) y de `SoppOp::Barrier` (`10`); (2) `ir.rs` descartaba todas las ops LDS (`gds=false`) devolviendo `0` en `0x36`/`0x76` para los 6 opcodes de `cs_80003d5800` (`0x00`/`0x0D`/`0x36`/`0x40`/`0x4D`/`0x76`); (3) MSVC prohíbe `static` dentro de clases locales.
+- Solución: añadidos los 10 opcodes GFX10.3, `SoppOp::Barrier` (`10`), `IrOp::{LdsReadU32, LdsWriteU32, LdsAtomicAddU32, WorkgroupBarrier}`, `StorageClass::Workgroup` `uint[4096]` (16 KiB) con bounds-check `& 0xFFF` y `OpControlBarrier` (emulando 64-bit en 2 dwords con carry en `DS_ADD_U64`, manteniendo zero-fill para otros `ds_read_*`); añadida caché negativa `neg_tex_cache` (256 entradas, TTL `500 ms`, `enum : std::uint32_t`) en `LiveBridgeState`.
+- Archivos afectados: `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit}.rs`, `cpp/main.cpp`.
+- Verificación: `cargo test -p yotei-shader-lifter` (`18/18` OK), los 104 shaders reales en `frame_trace\shaders\` con `val_fail=0`, y corrida Release 15 s `p19_lds` con `VK_LAYER_KHRONOS_validation` (`BUILD_RC=0`, `VAL_ERRORS=0`, `887` frames ~59 FPS con validación, `0x50c0810000` pasó a `(0,1,0,1)`).
 
 ### [BLK-058] Carrera TOCTOU en payloads PM4 (`smem`/`vsh`) y clear `(48,69,93,255)` en `CB_COLOR0`
 
-- **ID:** `BLK-058`
-- **Fecha:** 2026-12-21
-- **Categoría:** PM4/FFI/`cpp` (snapshots inmutables) + `VkSwapchain` (`cb0_clear_rgba`/`preferred_cb0_va`)
-- **Commit:** (Fase 19, sin commitear)
-- **Síntoma:** en `p19_vo`, 16/64 draws presentaban paquetes PM4 Type-3 en `smem` y `D#36,40..44,47` mostraban pares reg/val en `vsh[0:8]` por leer memoria invitada viva después del drain/EOP; además `CB_COLOR0` mostraba fondo plano `(48,69,93,255)` por reutilizar `frame.clear_rgba` (`{0.03,0.06,0.11,1.0}`).
-- **Causa raíz:** (1) `signal_agc_eop_events` permitía a la CPU invitada reciclar buffers SRT/`V#`/`vs_smem` antes de que `cpp/main.cpp` drenara `recent_draws`/`recent_dispatches` (doble lectura viva vía `peek_srt_tsharp*`); (2) `LOAD_OP_CLEAR` sobre `VK_FORMAT_B8G8R8A8_SRGB` usaba el default del host en vez del clear del invitado y no priorizaba `vo.buffer_addr` (`0x5005160000`/`0x5007190000`).
-- **Solución:** añadidos pools circulares de snapshots inmutables en `rust/hle/src/pm4.rs` (`capture_draw_snapshot`, `capture_dispatch_snapshot`, `copy_draw_snapshot`, `copy_dispatch_snapshot`, `PM4_SNAPSHOT_POOL_LEN=256`, `SRT<=4096 B`, `V#<=8192 B`), APIs FFI `yotei_runtime_pm4_copy_*_snapshot` y lectura `T#`/tabla indirecta desde bytes inmutables en `rust/ffi/src/lib.rs`, migración total en `cpp/main.cpp` (0 refs a `peek_srt_tsharp|copy_srt_tsharp|fill_indirect_smem_table(`), y separación `cb0_clear_rgba` + `preferred_cb0_va` en `vk_swapchain.{hpp,cpp}` y `cpp/main.cpp`.
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
-- **Verificación:** build Release `BUILD_RC=0` (41 s, `cbindgen` OK) + corrida Release 15 s `p19_snap` (`VK_LAYER_KHRONOS_validation`, `validation_msgs=0`, `688` frames, `pm4_draws_vk=724`, `pm4_dispatches_vk=2006 [ind_vk=321, ind_miss=77]`, `gds_vk=(fill=134, copy=489)`, `uav_writes=1479`, `chain_hits=3804`, `WASAPI drops=0`, `BOOT WINDOW OK`). En `frame_trace_snap\trace.jsonl` (`80` draws, `100` dispatches): **`DRAWS PM4_IN_SMEM=0 PM4_IN_VSH=0`**, **`DISPS PM4_IN_SMEM=0`**, `CB0_CAP va=0x5005160000` (`min=0, max=2, mean=0.99`, sin `(48,69,93)`).
+- ID: `BLK-058`
+- Fecha: 2026-12-21
+- Categoría: PM4/FFI/`cpp` (snapshots inmutables) + `VkSwapchain` (`cb0_clear_rgba`/`preferred_cb0_va`)
+- Commit: (Fase 19, sin commitear)
+- Síntoma: en `p19_vo`, 16/64 draws presentaban paquetes PM4 Type-3 en `smem` y `D#36,40..44,47` mostraban pares reg/val en `vsh[0:8]` por leer memoria invitada viva después del drain/EOP; además `CB_COLOR0` mostraba fondo plano `(48,69,93,255)` por reutilizar `frame.clear_rgba` (`{0.03,0.06,0.11,1.0}`).
+- Causa raíz: (1) `signal_agc_eop_events` permitía a la CPU invitada reciclar buffers SRT/`V#`/`vs_smem` antes de que `cpp/main.cpp` drenara `recent_draws`/`recent_dispatches` (doble lectura viva vía `peek_srt_tsharp*`); (2) `LOAD_OP_CLEAR` sobre `VK_FORMAT_B8G8R8A8_SRGB` usaba el default del host en vez del clear del invitado y no priorizaba `vo.buffer_addr` (`0x5005160000`/`0x5007190000`).
+- Solución: añadidos pools circulares de snapshots inmutables en `rust/hle/src/pm4.rs` (`capture_draw_snapshot`, `capture_dispatch_snapshot`, `copy_draw_snapshot`, `copy_dispatch_snapshot`, `PM4_SNAPSHOT_POOL_LEN=256`, `SRT<=4096 B`, `V#<=8192 B`), APIs FFI `yotei_runtime_pm4_copy_*_snapshot` y lectura `T#`/tabla indirecta desde bytes inmutables en `rust/ffi/src/lib.rs`, migración total en `cpp/main.cpp` (0 refs a `peek_srt_tsharp|copy_srt_tsharp|fill_indirect_smem_table(`), y separación `cb0_clear_rgba` + `preferred_cb0_va` en `vk_swapchain.{hpp,cpp}` y `cpp/main.cpp`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
+- Verificación: build Release `BUILD_RC=0` (41 s, `cbindgen` OK) + corrida Release 15 s `p19_snap` (`VK_LAYER_KHRONOS_validation`, `validation_msgs=0`, `688` frames, `pm4_draws_vk=724`, `pm4_dispatches_vk=2006 [ind_vk=321, ind_miss=77]`, `gds_vk=(fill=134, copy=489)`, `uav_writes=1479`, `chain_hits=3804`, `WASAPI drops=0`, `BOOT WINDOW OK`). En `frame_trace_snap\trace.jsonl` (`80` draws, `100` dispatches): `DRAWS PM4_IN_SMEM=0 PM4_IN_VSH=0`, `DISPS PM4_IN_SMEM=0`, `CB0_CAP va=0x5005160000` (`min=0, max=2, mean=0.99`, sin `(48,69,93)`).
 
 ### [BLK-059] Prólogo `cfg_mode` sin precarga `PushConstF32` en `s0..s2` (`ABI v19`)
 
-- **ID:** `BLK-059`
-- **Fecha:** 2026-12-21
-- **Categoría:** `shader-lifter` (`ABI v19`, prólogo `cfg_mode`)
-- **Commit:** (Fase 20, sin commitear)
-- **Síntoma:** en shaders compute GDS compilados con flujo estructurado (`cfg_mode`), `s0..s2` arrancaban en `0` en lugar de recibir las push constants (`PushConstF32`), arriesgando offsets/máscaras inválidas en la cadena GDS.
-- **Causa raíz:** la precarga de push constants hacia SGPRs de usuario no se ejecutaba en el prólogo del modo `cfg_mode`.
-- **Solución:** añadida precarga `PushConstF32` en `s0..pc_limit` (sin pisar `WorkgroupId`) en `rust/shader-lifter/src/ir.rs`, bump de `LIFTER_ABI_VERSION=19` (`cfg-pc-preload`, `abi=0x5876dc229cee4fa6`) en `rust/shader-lifter/src/cache_key.rs` y test unitario `fase20_cfg_mode_gds_preloads_user_sgpr_s2_from_push_constants`.
-- **Archivos afectados:** `rust/shader-lifter/src/{cache_key,ir,lib}.rs`.
-- **Verificación:** `cargo test --workspace` `98/98` (validado con `spirv-val.exe --target-env vulkan1.3`), y en trazas `p20_trace5`/`p20_trace7` el buffer `rdna2_gds_buffer_` registró `total_nz_dwords=6` (`0xd18..0xd64`) con cadena `fill -> cs_80003f7b00 -> copy -> cs_8000304100`.
+- ID: `BLK-059`
+- Fecha: 2026-12-21
+- Categoría: `shader-lifter` (`ABI v19`, prólogo `cfg_mode`)
+- Commit: (Fase 20, sin commitear)
+- Síntoma: en shaders compute GDS compilados con flujo estructurado (`cfg_mode`), `s0..s2` arrancaban en `0` en lugar de recibir las push constants (`PushConstF32`), arriesgando offsets/máscaras inválidas en la cadena GDS.
+- Causa raíz: la precarga de push constants hacia SGPRs de usuario no se ejecutaba en el prólogo del modo `cfg_mode`.
+- Solución: añadida precarga `PushConstF32` en `s0..pc_limit` (sin pisar `WorkgroupId`) en `rust/shader-lifter/src/ir.rs`, bump de `LIFTER_ABI_VERSION=19` (`cfg-pc-preload`, `abi=0x5876dc229cee4fa6`) en `rust/shader-lifter/src/cache_key.rs` y test unitario `fase20_cfg_mode_gds_preloads_user_sgpr_s2_from_push_constants`.
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,ir,lib}.rs`.
+- Verificación: `cargo test --workspace` `98/98` (validado con `spirv-val.exe --target-env vulkan1.3`), y en trazas `p20_trace5`/`p20_trace7` el buffer `rdna2_gds_buffer_` registró `total_nz_dwords=6` (`0xd18..0xd64`) con cadena `fill -> cs_80003f7b00 -> copy -> cs_8000304100`.
 
 ### [BLK-060] Contención de `Mutex<HleDispatcher>` en envíos APR (`hle_apr_submit_common`)
 
-- **ID:** `BLK-060`
-- **Fecha:** 2026-12-21
-- **Categoría:** Concurrencia / APR (`vfs.rs`, `sync.rs`, `kernel.rs`, `ffi`)
-- **Commit:** (Fase 20, sin commitear)
-- **Síntoma:** `qvMUCyyaCSI` (`sceKernelAprSubmitCommandBufferAndGetId`) y `ASoW5WE-UPo` (`sceKernelAprSubmitCommandBufferAndGetResult`) retenían el lock global `Mutex<HleDispatcher>` durante E/S de lectura y marcadores APR (picos de decenas a cientos de ms).
-- **Causa raíz:** `hle_apr_submit_common` ejecutaba `apr_cmdbuf_execute` de forma síncrona dentro del despachador bloqueado.
-- **Solución:** aplicado split-lock mediante `PendingBlockingOp::AprExecute` y `AprExecuteJob` en `rust/hle/src/{vfs,sync,kernel}.rs` + `rust/ffi/src/lib.rs`, ejecutando las lecturas APR fuera de `Mutex<HleDispatcher>`, contabilizando bytes con `apr_bytes_read: Arc<AtomicU64>` y devolviendo `Result<usize, i32>` desde `apr_cmdbuf_execute`. Test unitario `fase20_apr_split_lock_deferred_and_bytes_read`.
-- **Archivos afectados:** `rust/hle/src/{vfs,sync,kernel,lib}.rs`, `rust/ffi/src/lib.rs`.
-- **Verificación:** `cargo test --workspace` `98/98`, Gate 3 (`bytes_read=54.503.714`, `writes_rejected=0`, `fallbacks=0`), Gate 4 (`validation_msgs=0`) y Release 120 s (`bytes_read=74.288.217`, `15.721` frames, `EXIT=0`).
+- ID: `BLK-060`
+- Fecha: 2026-12-21
+- Categoría: Concurrencia / APR (`vfs.rs`, `sync.rs`, `kernel.rs`, `ffi`)
+- Commit: (Fase 20, sin commitear)
+- Síntoma: `qvMUCyyaCSI` (`sceKernelAprSubmitCommandBufferAndGetId`) y `ASoW5WE-UPo` (`sceKernelAprSubmitCommandBufferAndGetResult`) retenían el lock global `Mutex<HleDispatcher>` durante E/S de lectura y marcadores APR (picos de decenas a cientos de ms).
+- Causa raíz: `hle_apr_submit_common` ejecutaba `apr_cmdbuf_execute` de forma síncrona dentro del despachador bloqueado.
+- Solución: aplicado split-lock mediante `PendingBlockingOp::AprExecute` y `AprExecuteJob` en `rust/hle/src/{vfs,sync,kernel}.rs` + `rust/ffi/src/lib.rs`, ejecutando las lecturas APR fuera de `Mutex<HleDispatcher>`, contabilizando bytes con `apr_bytes_read: Arc<AtomicU64>` y devolviendo `Result<usize, i32>` desde `apr_cmdbuf_execute`. Test unitario `fase20_apr_split_lock_deferred_and_bytes_read`.
+- Archivos afectados: `rust/hle/src/{vfs,sync,kernel,lib}.rs`, `rust/ffi/src/lib.rs`.
+- Verificación: `cargo test --workspace` `98/98`, Gate 3 (`bytes_read=54.503.714`, `writes_rejected=0`, `fallbacks=0`), Gate 4 (`validation_msgs=0`) y Release 120 s (`bytes_read=74.288.217`, `15.721` frames, `EXIT=0`).
 
 ### [BLK-061] Lock-gap en snapshots de dispatches/draws PM4 y diagnóstico de `ind_miss`/`pm4_drops`/`GDS`
 
-- **ID:** `BLK-061`
-- **Fecha:** 2026-12-21
-- **Categoría:** PM4/FFI/`cpp` (`dispatch_snaps`/`draw_snaps` y ring buffers)
-- **Commit:** (Fase 20, sin commitear)
-- **Síntoma:** separar el drain de dispatches de la copia de sus snapshots introducía riesgo de lock-gap (`snap_miss`), mientras `recent_gds_ops` expulsaba entradas bajo ráfaga (`gds_ops_dropped=716` en 25 s) y no quedaba claro si `ind_miss`/`pm4_drops` provenían de snapshots perdidos o de memoria invitada.
-- **Causa raíz:** (1) la API FFI no drenaba eventos y snapshots en la misma adquisición del lock; (2) `PM4_SNAPSHOT_POOL_LEN=256` y `MAX_GDS_OPS=512` resultaban pequeños bajo ráfaga; (3) `draws_dropped`/`dispatches_dropped` registran toda expulsión histórica del ring buffer (`total - 1024`), y `ind_miss` ocurre con `raw=(0,1,1)` (`readable=true`, sin `WRITE_DATA`/`COPY_DATA` CPU hacia esas direcciones).
-- **Solución:** añadidas `yotei_runtime_pm4_drain_dispatches_with_snapshots` y `yotei_runtime_pm4_drop_counts` en `rust/ffi/src/lib.rs`, `draws_dropped`/`dispatches_dropped` en `rust/hle/src/pm4.rs`, ampliación a `PM4_SNAPSHOT_POOL_LEN=1024` y `MAX_GDS_OPS=2048`, y telemetría `snap_miss`/`pm4_drops` en `cpp/main.cpp`. Mantenido GPU-only GDS→mem (sin forzar `grid` ni readback CPU).
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`.
-- **Verificación:** Gate 4 (`snap_miss=(disp=0,draw=0)`, `pm4_drops=(draw=0,disp=1537,gds=0)`, `validation_msgs=0`) y Release 120 s (`snap_miss=(disp=0,draw=0)`, `pm4_draws_vk=11.517 [guest=11.517]`, `pm4_dispatches_vk=66.507 [guest=66.507, ind_vk=8.359, ind_miss=1.804]`, `gds_vk=(fill=2.157, copy=7.908)`).
+- ID: `BLK-061`
+- Fecha: 2026-12-21
+- Categoría: PM4/FFI/`cpp` (`dispatch_snaps`/`draw_snaps` y ring buffers)
+- Commit: (Fase 20, sin commitear)
+- Síntoma: separar el drain de dispatches de la copia de sus snapshots introducía riesgo de lock-gap (`snap_miss`), mientras `recent_gds_ops` expulsaba entradas bajo ráfaga (`gds_ops_dropped=716` en 25 s) y no quedaba claro si `ind_miss`/`pm4_drops` provenían de snapshots perdidos o de memoria invitada.
+- Causa raíz: (1) la API FFI no drenaba eventos y snapshots en la misma adquisición del lock; (2) `PM4_SNAPSHOT_POOL_LEN=256` y `MAX_GDS_OPS=512` resultaban pequeños bajo ráfaga; (3) `draws_dropped`/`dispatches_dropped` registran toda expulsión histórica del ring buffer (`total - 1024`), y `ind_miss` ocurre con `raw=(0,1,1)` (`readable=true`, sin `WRITE_DATA`/`COPY_DATA` CPU hacia esas direcciones).
+- Solución: añadidas `yotei_runtime_pm4_drain_dispatches_with_snapshots` y `yotei_runtime_pm4_drop_counts` en `rust/ffi/src/lib.rs`, `draws_dropped`/`dispatches_dropped` en `rust/hle/src/pm4.rs`, ampliación a `PM4_SNAPSHOT_POOL_LEN=1024` y `MAX_GDS_OPS=2048`, y telemetría `snap_miss`/`pm4_drops` en `cpp/main.cpp`. Mantenido GPU-only GDS→mem (sin forzar `grid` ni readback CPU).
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`.
+- Verificación: Gate 4 (`snap_miss=(disp=0,draw=0)`, `pm4_drops=(draw=0,disp=1537,gds=0)`, `validation_msgs=0`) y Release 120 s (`snap_miss=(disp=0,draw=0)`, `pm4_draws_vk=11.517 [guest=11.517]`, `pm4_dispatches_vk=66.507 [guest=66.507, ind_vk=8.359, ind_miss=1.804]`, `gds_vk=(fill=2.157, copy=7.908)`).
 
 ### [BLK-062] Decisión final `LibAtrac9` `h=2` y limpieza de warnings residuales
 
-- **ID:** `BLK-062`
-- **Fecha:** 2026-12-21
-- **Categoría:** Audio (`LibAtrac9` `h=2`) + Higiene warnings
-- **Commit:** (Fase 20, sin commitear)
-- **Síntoma:** ~`769` superframes residuales en `LibAtrac9` (streams estéreo secundarios con cabecera `09 xx xx xx ff fc/fd`, `ch_cfg=7 -> 1`) fallan la validación estricta de `LibAtrac9`; además persistían warnings menores de MSVC/Rust (`getenv`, variables sin usar).
-- **Causa raíz:** streams `h=2` no compatibles con la validación estricta de `LibAtrac9` sin enmascarar errores reales, y warnings menores en `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`, `rust/hle/src/agc.rs` y `rust/hle/src/pm4.rs`.
-- **Solución:** formalizado en `cpp/audio/atrac9_host_decoder.cpp` emitir silencio limpio + resincronizar al siguiente superframe e incrementar de forma honesta `superframes_failed_` (sin falsear OK). Migrado `getenv` a `_dupenv_s` en `cpp/gpu-vk/vk_swapchain.cpp` y limpiados warnings en `cpp/main.cpp`, `rust/hle/src/agc.rs` y `rust/hle/src/pm4.rs`.
-- **Archivos afectados:** `cpp/audio/atrac9_host_decoder.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`, `rust/hle/src/{agc,pm4}.rs`.
-- **Verificación:** builds Debug y Release con `0` warnings (`BUILD_DBG_EXIT=0`, `BUILD_REL_EXIT=0`), `AudioOut2 nonzero=3.090`, `peak=0.533`, `at9_sf_ok=3.989`, `at9_sf_fail=769`, `WASAPI drops=0`.
+- ID: `BLK-062`
+- Fecha: 2026-12-21
+- Categoría: Audio (`LibAtrac9` `h=2`) + Higiene warnings
+- Commit: (Fase 20, sin commitear)
+- Síntoma: ~`769` superframes residuales en `LibAtrac9` (streams estéreo secundarios con cabecera `09 xx xx xx ff fc/fd`, `ch_cfg=7 -> 1`) fallan la validación estricta de `LibAtrac9`; además persistían warnings menores de MSVC/Rust (`getenv`, variables sin usar).
+- Causa raíz: streams `h=2` no compatibles con la validación estricta de `LibAtrac9` sin enmascarar errores reales, y warnings menores en `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`, `rust/hle/src/agc.rs` y `rust/hle/src/pm4.rs`.
+- Solución: formalizado en `cpp/audio/atrac9_host_decoder.cpp` emitir silencio limpio + resincronizar al siguiente superframe e incrementar de forma honesta `superframes_failed_` (sin falsear OK). Migrado `getenv` a `_dupenv_s` en `cpp/gpu-vk/vk_swapchain.cpp` y limpiados warnings en `cpp/main.cpp`, `rust/hle/src/agc.rs` y `rust/hle/src/pm4.rs`.
+- Archivos afectados: `cpp/audio/atrac9_host_decoder.cpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`, `rust/hle/src/{agc,pm4}.rs`.
+- Verificación: builds Debug y Release con `0` warnings (`BUILD_DBG_EXIT=0`, `BUILD_REL_EXIT=0`), `AudioOut2 nonzero=3.090`, `peak=0.533`, `at9_sf_ok=3.989`, `at9_sf_fail=769`, `WASAPI drops=0`.
 
 ### [BLK-063] Emulación LDS de `DS_WRITE2`/`DS_READ2` (`0x0e`/`0x0f`/`0x37`/`0x38`) y `LIFTER_ABI_VERSION=20`
 
-- **ID:** `BLK-063`
-- **Fecha:** 2026-12-22
-- **Categoría:** `shader-lifter` (`ABI v20`, LDS)
-- **Commit:** (Fase 21, sin commitear)
-- **Síntoma:** compute shaders reales con operaciones LDS de escritura/lectura doble (`DS_WRITE2_B32` `0x0e`, `DS_WRITE2ST64_B32` `0x0f`, `DS_READ2_B32` `0x37`, `DS_READ2ST64_B32` `0x38`) no tenían emulación LDS (caían a cero o ignoraban el segundo dato), afectando a `cs_8000399500`, `cs_8000403100` y otros.
-- **Causa raíz:** `DecodedKind::Ds` no transportaba `data1` y la emulación LDS de `ir.rs` no cubría los opcodes dobles ni el stride `st64` (64 dwords / 256 B).
-- **Solución:** añadido `data1: Vgpr` a `DecodedKind::Ds` en `rust/shader-lifter/src/rdna2_decode.rs`, emulación LDS en `rust/shader-lifter/src/ir.rs` para `0x0E/0x0F/0x37/0x38` (offsets `offset0`/`offset1` en dwords ×4 B), bump `LIFTER_ABI_VERSION=20` (`ds-read2-lds`, `abi=0x9bb5eb20980ef911`) en `cache_key.rs`, y test `fase21_ds_write2_read2_b32_and_st64_lift_to_valid_spirv` en `lib.rs`.
-- **Archivos afectados:** `rust/shader-lifter/src/{rdna2_decode,ir,cache_key,lib}.rs`.
-- **Verificación:** `cargo test --workspace` `100/100` (incluye `fase21_ds_single_offset_16bit_is_not_truncated`, validado con `spirv-val.exe --target-env vulkan1.3`) y corridas Debug/Release de Fase 21 (`EXIT=0`).
+- ID: `BLK-063`
+- Fecha: 2026-12-22
+- Categoría: `shader-lifter` (`ABI v20`, LDS)
+- Commit: (Fase 21, sin commitear)
+- Síntoma: compute shaders reales con operaciones LDS de escritura/lectura doble (`DS_WRITE2_B32` `0x0e`, `DS_WRITE2ST64_B32` `0x0f`, `DS_READ2_B32` `0x37`, `DS_READ2ST64_B32` `0x38`) no tenían emulación LDS (caían a cero o ignoraban el segundo dato), afectando a `cs_8000399500`, `cs_8000403100` y otros.
+- Causa raíz: `DecodedKind::Ds` no transportaba `data1` y la emulación LDS de `ir.rs` no cubría los opcodes dobles ni el stride `st64` (64 dwords / 256 B).
+- Solución: añadido `data1: Vgpr` a `DecodedKind::Ds` en `rust/shader-lifter/src/rdna2_decode.rs`, emulación LDS en `rust/shader-lifter/src/ir.rs` para `0x0E/0x0F/0x37/0x38` (offsets `offset0`/`offset1` en dwords ×4 B), bump `LIFTER_ABI_VERSION=20` (`ds-read2-lds`, `abi=0x9bb5eb20980ef911`) en `cache_key.rs`, y test `fase21_ds_write2_read2_b32_and_st64_lift_to_valid_spirv` en `lib.rs`.
+- Archivos afectados: `rust/shader-lifter/src/{rdna2_decode,ir,cache_key,lib}.rs`.
+- Verificación: `cargo test --workspace` `100/100` (incluye `fase21_ds_single_offset_16bit_is_not_truncated`, validado con `spirv-val.exe --target-env vulkan1.3`) y corridas Debug/Release de Fase 21 (`EXIT=0`).
 
 ### [BLK-064] Telemetría real de drops PM4 (`undrained_*_dropped`) separada de expulsiones históricas
 
-- **ID:** `BLK-064`
-- **Fecha:** 2026-12-22
-- **Categoría:** PM4/FFI/`cpp` (telemetría de drops y blend)
-- **Commit:** (Fase 21, sin commitear)
-- **Síntoma:** `pm4_drops` contaba toda expulsión histórica del ring buffer (`total - 1024`), ocultando si un evento reciente se había perdido sin drenar; además faltaba estado de blend (`REG_CB_BLEND_RED..ALPHA`) y el escaneo inline de `USER_DATA_*` podía interpretar falsos `V#` al mezclar punteros SRT con palabras contiguas.
-- **Causa raíz:** los contadores `draws_dropped`/`dispatches_dropped`/`gds_ops_dropped` no distinguían entradas ya drenadas de las pendientes (`last_drained_*_seq`), y el escaneo de descriptores no filtraba explícitamente ese patrón SRT-vs-`V#`.
-- **Solución:** añadidos `REG_CB_BLEND_RED..ALPHA`, `cb_blend_constants`, contadores `undrained_*_dropped` y `last_drained_*_seq` en `rust/hle/src/pm4.rs`; propagación y API `yotei_runtime_pm4_undrained_drop_counts` en `rust/ffi/src/lib.rs`; `VK_DYNAMIC_STATE_BLEND_CONSTANTS` y `vkCmdSetBlendConstants` en `cpp/gpu-vk/{vk_lifted_pipeline.cpp,vk_swapchain.{hpp,cpp}}`; log `undrained_drops` en `cpp/main.cpp`; fix SRT-vs-`V#` con `scan_descriptor_words_filtered`; gating `write_gen`/`uav3d`/`cs_to_cs` por `dispatched_any`.
-- **Archivos afectados:** `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/{vk_lifted_pipeline.cpp,vk_swapchain.hpp,vk_swapchain.cpp}`, `cpp/main.cpp`.
-- **Verificación:** Release 25 s sin traza (`p21_notrace3_25s.log`, caché fría): `undrained_drops=(draw=0,disp=56,gds=0)` vs `pm4_drops=(draw=1233,disp=9830,gds=0)`; Release 120 s (`p21_fix_release120.log`, caché caliente): `undrained_drops=(draw=0,disp=0,gds=0)` con `snap_miss=(disp=0,draw=0)`.
+- ID: `BLK-064`
+- Fecha: 2026-12-22
+- Categoría: PM4/FFI/`cpp` (telemetría de drops y blend)
+- Commit: (Fase 21, sin commitear)
+- Síntoma: `pm4_drops` contaba toda expulsión histórica del ring buffer (`total - 1024`), ocultando si un evento reciente se había perdido sin drenar; además faltaba estado de blend (`REG_CB_BLEND_RED..ALPHA`) y el escaneo inline de `USER_DATA_*` podía interpretar falsos `V#` al mezclar punteros SRT con palabras contiguas.
+- Causa raíz: los contadores `draws_dropped`/`dispatches_dropped`/`gds_ops_dropped` no distinguían entradas ya drenadas de las pendientes (`last_drained_*_seq`), y el escaneo de descriptores no filtraba explícitamente ese patrón SRT-vs-`V#`.
+- Solución: añadidos `REG_CB_BLEND_RED..ALPHA`, `cb_blend_constants`, contadores `undrained_*_dropped` y `last_drained_*_seq` en `rust/hle/src/pm4.rs`; propagación y API `yotei_runtime_pm4_undrained_drop_counts` en `rust/ffi/src/lib.rs`; `VK_DYNAMIC_STATE_BLEND_CONSTANTS` y `vkCmdSetBlendConstants` en `cpp/gpu-vk/{vk_lifted_pipeline.cpp,vk_swapchain.{hpp,cpp}}`; log `undrained_drops` en `cpp/main.cpp`; fix SRT-vs-`V#` con `scan_descriptor_words_filtered`; gating `write_gen`/`uav3d`/`cs_to_cs` por `dispatched_any`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/{vk_lifted_pipeline.cpp,vk_swapchain.hpp,vk_swapchain.cpp}`, `cpp/main.cpp`.
+- Verificación: Release 25 s sin traza (`p21_notrace3_25s.log`, caché fría): `undrained_drops=(draw=0,disp=56,gds=0)` vs `pm4_drops=(draw=1233,disp=9830,gds=0)`; Release 120 s (`p21_fix_release120.log`, caché caliente): `undrained_drops=(draw=0,disp=0,gds=0)` con `snap_miss=(disp=0,draw=0)`.
 
 ### [BLK-065] Cierre Fase 21 con bloqueo documentado: cadena `CB_COLOR0` en `unique_rgb=3`
 
-- **ID:** `BLK-065`
-- **Fecha:** 2026-12-22
-- **Categoría:** PM4/Vulkan (`CB0`/UAV/`ind_miss`)
-- **Commit:** (Fase 21, sin commitear)
-- **Síntoma:** tras `BLK-063` (LDS `DS_WRITE2`/`DS_READ2`) y `BLK-064` (telemetría `undrained_*_dropped`), `phase21_cb0_capture.png` permanece en `unique_rgb=3`, `dom_rgb=(1,1,1)`, `max_rgba=(2,2,2,255)`. `cs_8000399500` (`seq=23/24`, `uav=0x5062b40000`) sigue leyendo 5 slots `STALE_UNBOUND` (`0x5052bd0000`, `0x5054bb0000`, `0x5056b90000`, `0x5002870000`, `0x5004850000`).
-- **Causa raíz:** (1) los productores tempranos de la cadena siguen en cero aun cuando existen (`0x5052bd0000` por `ps_8000417e00`); (2) rutas compute críticas llegan por `ind_miss` (`groups_x=0`) en direcciones indirectas (`0x20028ac6*`, `0x200292af*`, `0x200962af*`); (3) `0x5004850000` no presenta productor PM4 en las trazas de Fase 21; y (4) existe incompatibilidad estructural entre `ensure_cb0_surface` (retira superficies UAV al promover a RT) y `ensure_uav_surface` (devuelve `nullptr` cuando esa VA ya es CB0), por lo que un intercalado agresivo por `op_seq` en esta fase no era cambio mínimo seguro.
-- **Solución:** cierre de Fase 21 por diagnóstico consolidado (sin aplicar intercalado `draw/dispatch` por `op_seq` en esta fase), manteniendo `BLK-063`/`BLK-064` y dejando frontera explícita para la fase siguiente: instrumentar productores de `CB_COLOR1..7`/`DB_Z`, corregir gating de traza para correlación draw+dispatch del mismo frame y rediseñar `CB0`↔UAV antes de intentar reordenamiento temporal.
-- **Archivos afectados:** `docs/phase21_cb0_zero_chain_and_pm4_telemetry_report.md`, `BLOQUEOS_SUPERADOS.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md`.
-- **Verificación:** 4 puertas Debug reales (Puertas 1..4, secuenciales; Gate4 con `Validation: ON`, `validation_msgs=0`) y Release 120 s (`BOOT WINDOW OK`, `snap_miss=(disp=0,draw=0)`, `undrained_drops=(draw=0,disp=0,gds=0)`), con persistencia del bloqueo visual (`unique_rgb=3`), sin regresión en `fallbacks`/`writes_rejected` y alerta abierta de audio (`WASAPI drops>0`) para Fase 22.
+- ID: `BLK-065`
+- Fecha: 2026-12-22
+- Categoría: PM4/Vulkan (`CB0`/UAV/`ind_miss`)
+- Commit: (Fase 21, sin commitear)
+- Síntoma: tras `BLK-063` (LDS `DS_WRITE2`/`DS_READ2`) y `BLK-064` (telemetría `undrained_*_dropped`), `phase21_cb0_capture.png` permanece en `unique_rgb=3`, `dom_rgb=(1,1,1)`, `max_rgba=(2,2,2,255)`. `cs_8000399500` (`seq=23/24`, `uav=0x5062b40000`) sigue leyendo 5 slots `STALE_UNBOUND` (`0x5052bd0000`, `0x5054bb0000`, `0x5056b90000`, `0x5002870000`, `0x5004850000`).
+- Causa raíz: (1) los productores tempranos de la cadena siguen en cero aun cuando existen (`0x5052bd0000` por `ps_8000417e00`); (2) rutas compute críticas llegan por `ind_miss` (`groups_x=0`) en direcciones indirectas (`0x20028ac6*`, `0x200292af*`, `0x200962af*`); (3) `0x5004850000` no presenta productor PM4 en las trazas de Fase 21; y (4) existe incompatibilidad estructural entre `ensure_cb0_surface` (retira superficies UAV al promover a RT) y `ensure_uav_surface` (devuelve `nullptr` cuando esa VA ya es CB0), por lo que un intercalado agresivo por `op_seq` en esta fase no era cambio mínimo seguro.
+- Solución: cierre de Fase 21 por diagnóstico consolidado (sin aplicar intercalado `draw/dispatch` por `op_seq` en esta fase), manteniendo `BLK-063`/`BLK-064` y dejando frontera explícita para la fase siguiente: instrumentar productores de `CB_COLOR1..7`/`DB_Z`, corregir gating de traza para correlación draw+dispatch del mismo frame y rediseñar `CB0`↔UAV antes de intentar reordenamiento temporal.
+- Archivos afectados: `docs/phase21_cb0_zero_chain_and_pm4_telemetry_report.md`, `BLOQUEOS_SUPERADOS.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md`.
+- Verificación: 4 puertas Debug reales (Puertas 1..4, secuenciales; Gate4 con `Validation: ON`, `validation_msgs=0`) y Release 120 s (`BOOT WINDOW OK`, `snap_miss=(disp=0,draw=0)`, `undrained_drops=(draw=0,disp=0,gds=0)`), con persistencia del bloqueo visual (`unique_rgb=3`), sin regresión en `fallbacks`/`writes_rejected` y alerta abierta de audio (`WASAPI drops>0`) para Fase 22.
 
 ### [BLK-066] Traza `YOTEI_TRACE_FRAME` con `undrained_drops` y ventana no comparable draw+dispatch
 
-- **ID:** `BLK-066`
-- **Fecha:** 2026-12-23
-- **Categoría:** Traza `YOTEI_TRACE_FRAME` (`cpp/gpu-vk/vk_swapchain.cpp`) + PM4 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`)
-- **Commit:** (Fase 22, sin commitear)
-- **Síntoma:** con la traza encendida en modo `meta-only` (`YOTEI_TRACE_MAX_DRAWS=0`, `YOTEI_TRACE_MAX_DISPS=0`) aparecían `undrained_drops=(draw=0,disp=528,gds=0)`, es decir, dispatches reales perdidos sin drenar solo por capturar; la ventana contaba frames aunque no llevaran lote PM4 (draws y dispatches del mismo frame caían en ventanas distintas); la tabla de productores solo se poblaba dentro de la ventana; `dispatch_meta` describía UAVs ya filtrados (causas como `UAV2D_BLOCKED_CB0` inalcanzables) y `fmt` de `CB_COLORn` se leía de los 8 bits bajos de `info` (daba `8`/`40` en vez de `2`/`10`).
-- **Causa raíz:** (1) `emit_trace_meta` abría dos `std::ofstream` por línea dentro de `render_guest_frame`, y la pausa resultante desbordaba `PM4_SNAPSHOT_POOL_LEN=1024` antes del drenaje; (2) `++trace_frames_captured_` se incrementaba antes de comprobar `has_batch_draws`/`has_batch_dispatches`; (3) el registro de productores estaba bloqueado por `!trace_meta_active_` y `dispatch_meta` iteraba la lista filtrada en vez de `d.uav_addrs`/`d.uav3d_addrs`; (4) el formato decodificado se toma de los bits `[6:2]` de `CB_COLOR_INFO`, no de los 8 bajos.
-- **Solución:** `*_meta` bufferizados por frame en `trace_meta_jbuf`/`trace_meta_tbuf` con un único volcado por archivo y frame; latch movido detrás de `has_batch_*`; tabla `trace_va_producers_` en RAM desde el frame 1 (`trace_producers_active_`, cota `kTraceMaxProducerVas=4096`, limpieza al cerrar la ventana y en `shutdown()`); `dispatch_meta` sobre los UAVs reales con dedupe intra-evento y causas diferenciadas (`UAV2D_BLOCKED_CB0`, `UAV2D_BLOCKED_3D`, `UAV2D_NO_SURF`, `UAV3D_NO_SURF`, `UAV3D_BLOCKED_2D`, `UAV2D_IND_MISS`); `draw_meta` con `fmt=(info>>2)&0x1F`, `raw` y `zvalid=(DB_Z_INFO&0x7)!=0`; `describe_producer` con auto-exclusión (`SELF_ONLY`, sufijo `/PREV`); eliminados los campos muertos `cb_pitches`/`cb_slices`/`db_depth_size`/`db_depth_slice` de `Pm4DrawEvent`/`YoteiPm4DrawEvent` y test `fase22_clear_state_keeps_context_regs_so_db_writes_need_z_info_format`.
-- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/include/yotei_core.h` (regenerado).
-- **Verificación:** Release `meta-only` con `--boot-window --auto-close --timeout-ms=45000`: `undrained_drops=(0,0,0)` con la traza encendida, `snap_miss=(disp=0,draw=0)`, `WASAPI drops=0`, `validation_msgs=0`, `UAV2D_BLOCKED_CB0` con `196` eventos en la ventana; `cargo test --workspace` `102/102`, Release y Debug (`scripts\build.cmd --run`, `Validation: ON`, `SMOKE TEST OK`) con `0` warnings.
+- ID: `BLK-066`
+- Fecha: 2026-12-23
+- Categoría: Traza `YOTEI_TRACE_FRAME` (`cpp/gpu-vk/vk_swapchain.cpp`) + PM4 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`)
+- Commit: (Fase 22, sin commitear)
+- Síntoma: con la traza encendida en modo `meta-only` (`YOTEI_TRACE_MAX_DRAWS=0`, `YOTEI_TRACE_MAX_DISPS=0`) aparecían `undrained_drops=(draw=0,disp=528,gds=0)`, es decir, dispatches reales perdidos sin drenar solo por capturar; la ventana contaba frames aunque no llevaran lote PM4 (draws y dispatches del mismo frame caían en ventanas distintas); la tabla de productores solo se poblaba dentro de la ventana; `dispatch_meta` describía UAVs ya filtrados (causas como `UAV2D_BLOCKED_CB0` inalcanzables) y `fmt` de `CB_COLORn` se leía de los 8 bits bajos de `info` (daba `8`/`40` en vez de `2`/`10`).
+- Causa raíz: (1) `emit_trace_meta` abría dos `std::ofstream` por línea dentro de `render_guest_frame`, y la pausa resultante desbordaba `PM4_SNAPSHOT_POOL_LEN=1024` antes del drenaje; (2) `++trace_frames_captured_` se incrementaba antes de comprobar `has_batch_draws`/`has_batch_dispatches`; (3) el registro de productores estaba bloqueado por `!trace_meta_active_` y `dispatch_meta` iteraba la lista filtrada en vez de `d.uav_addrs`/`d.uav3d_addrs`; (4) el formato decodificado se toma de los bits `[6:2]` de `CB_COLOR_INFO`, no de los 8 bajos.
+- Solución: `*_meta` bufferizados por frame en `trace_meta_jbuf`/`trace_meta_tbuf` con un único volcado por archivo y frame; latch movido detrás de `has_batch_*`; tabla `trace_va_producers_` en RAM desde el frame 1 (`trace_producers_active_`, cota `kTraceMaxProducerVas=4096`, limpieza al cerrar la ventana y en `shutdown()`); `dispatch_meta` sobre los UAVs reales con dedupe intra-evento y causas diferenciadas (`UAV2D_BLOCKED_CB0`, `UAV2D_BLOCKED_3D`, `UAV2D_NO_SURF`, `UAV3D_NO_SURF`, `UAV3D_BLOCKED_2D`, `UAV2D_IND_MISS`); `draw_meta` con `fmt=(info>>2)&0x1F`, `raw` y `zvalid=(DB_Z_INFO&0x7)!=0`; `describe_producer` con auto-exclusión (`SELF_ONLY`, sufijo `/PREV`); eliminados los campos muertos `cb_pitches`/`cb_slices`/`db_depth_size`/`db_depth_slice` de `Pm4DrawEvent`/`YoteiPm4DrawEvent` y test `fase22_clear_state_keeps_context_regs_so_db_writes_need_z_info_format`.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/include/yotei_core.h` (regenerado).
+- Verificación: Release `meta-only` con `--boot-window --auto-close --timeout-ms=45000`: `undrained_drops=(0,0,0)` con la traza encendida, `snap_miss=(disp=0,draw=0)`, `WASAPI drops=0`, `validation_msgs=0`, `UAV2D_BLOCKED_CB0` con `196` eventos en la ventana; `cargo test --workspace` `102/102`, Release y Debug (`scripts\build.cmd --run`, `Validation: ON`, `SMOKE TEST OK`) con `0` warnings.
 
 ### [BLK-067] Líneas `draw_meta` JSON inválido (llave sobrante y `info` en hex sin comillas)
 
-- **ID:** `BLK-067`
-- **Fecha:** 2026-12-23
-- **Categoría:** Traza JSONL (`draw_meta` en `cpp/gpu-vk/vk_swapchain.cpp`)
-- **Commit:** (Fase 22, sin commitear)
-- **Síntoma:** todas las líneas `draw_meta` de `trace.jsonl` eran JSON inválido (`336/336` en la traza posterior al dictamen y `528/528` en la anterior; `json.loads` reportaba `Extra data: line 1 column 332`), de modo que el lado draws de la instrumentación no podía analizarse aunque `dispatch_meta` sí fuese válido.
-- **Causa raíz:** `draw_meta` cerraba con `"}}"` (objeto `db` más objeto raíz) y `emit_trace_meta` añadía otra `}` al envolver la línea; además `db.info` se emitía en `std::hex` sin comillas. `ConvertFrom-Json` de PowerShell 5.1 solo informaba `Primitivo JSON no válido: .`, lo que llevó a atribuir el fallo al parser y no a la traza.
-- **Solución:** cierre único `"}"` en `draw_meta` (la raíz la abre y cierra `emit_trace_meta`), `info` entre comillas, y validación con `json.loads` estricto (`p22_b1_fix_analyze.py` en el directorio temporal local, fuera del árbol).
-- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.cpp`.
-- **Verificación:** traza `frame_trace_p22_b1_fix_meta2`: `json_lines=1806`, `json_invalid=0` (`336` `draw_meta` + `1470` `dispatch_meta`).
+- ID: `BLK-067`
+- Fecha: 2026-12-23
+- Categoría: Traza JSONL (`draw_meta` en `cpp/gpu-vk/vk_swapchain.cpp`)
+- Commit: (Fase 22, sin commitear)
+- Síntoma: todas las líneas `draw_meta` de `trace.jsonl` eran JSON inválido (`336/336` en la traza posterior al dictamen y `528/528` en la anterior; `json.loads` reportaba `Extra data: line 1 column 332`), de modo que el lado draws de la instrumentación no podía analizarse aunque `dispatch_meta` sí fuese válido.
+- Causa raíz: `draw_meta` cerraba con `"}}"` (objeto `db` más objeto raíz) y `emit_trace_meta` añadía otra `}` al envolver la línea; además `db.info` se emitía en `std::hex` sin comillas. `ConvertFrom-Json` de PowerShell 5.1 solo informaba `Primitivo JSON no válido: .`, lo que llevó a atribuir el fallo al parser y no a la traza.
+- Solución: cierre único `"}"` en `draw_meta` (la raíz la abre y cierra `emit_trace_meta`), `info` entre comillas, y validación con `json.loads` estricto (`p22_b1_fix_analyze.py` en el directorio temporal local, fuera del árbol).
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.cpp`.
+- Verificación: traza `frame_trace_p22_b1_fix_meta2`: `json_lines=1806`, `json_invalid=0` (`336` `draw_meta` + `1470` `dispatch_meta`).
 
 ### [BLK-068] Tabla de productores incompleta (`CB0` heredado no registrado) y columna `prev_shader` en decimal
 
-- **ID:** `BLK-068`
-- **Fecha:** 2026-12-23
-- **Categoría:** Traza de productores (`cpp/gpu-vk/vk_swapchain.cpp`)
-- **Commit:** (Fase 22, sin commitear)
-- **Síntoma:** (1) La tabla `trace_va_producers_` registraba solo las VAs de `CB_COLOR0..7` crudos (`dc.cb_bases`), pero la VA que el helper renderiza de verdad (`dc.cb0_addr`) llega por herencia del último `CB_COLOR0_BASE` no nulo. Con el estado crudo a cero (`CB=[]`, `CB_TARGET_MASK=0x0`, `CB_SHADER_MASK=0x0`) el draw se ejecutaba igual sobre esa VA y la tabla no lo reflejaba: 14 de 336 `draw_meta` (1 por frame, todos sobre `0x505cb30000`) tenían `cb0` fuera de `cb[]`. (2) La columna `prev_shader` de `trace_producers.txt` salía en decimal con prefijo `0x` (p. ej. `0x549760105984` = `0x8000417e00`) en todas las filas con más de una escritura. Ninguno de los dos lo detectó el dictamen de `@arquitecto`: el primero apareció al atribuir la brecha `DRAWS` frente a `pm4_draws_vk` y el segundo al revisar el volcado propio.
-- **Causa raíz:** (1) `main.cpp` rellena `cb0_addr` con herencia (`pm4.last_cb0_addr`) mientras `cb_bases[0]` es el valor crudo sin herencia, y el bloque de telemetría iteraba solo el segundo. (2) `dump_trace_producers` escribía `p.prev_shader_va` sin `std::hex` (las columnas `first_shader`/`last_shader` sí lo llevaban).
-- **Solución:** (1) Dentro del bloque `trace_meta` de draws, si `dc.cb0_addr != 0` y no aparece en `CB_COLOR0..7`, se registra como `CB0_INH` (bit0 = pipeline válido, porque el estado crudo no tiene `FORMAT` ni máscaras para esa VA) y se añade como elemento `"k":"CB0_INH"` a la lista `cb` del `draw_meta`. (2) `std::hex` antes de `p.prev_shader_va`. Ambos cambios quedan dentro de rutas que solo se ejecutan con la traza encendida.
-- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.cpp`.
-- **Verificación:** Release `meta-only` (`frame_trace_p22_b1_fix_meta4`): `json_invalid=0` (1806 líneas), `CB0_INH` x14 sobre `0x505cb30000`, 0 draws con `cb0` fuera de `cb[]`, 0 columnas de shader con formato sospechoso; las 8 VAs `STALE_UNBOUND` sin productor (`0x5004850000`, `0x50091c0400/0800/0f00`, `0x5039a40000`, `0x50446c0000`, `0x5061360000`, `0x50633b0000`) siguen ausentes también por herencia; `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `validation_msgs=0`, `WASAPI drops=0`; `cargo test --workspace` `102/102` y Release con `0` warnings.
+- ID: `BLK-068`
+- Fecha: 2026-12-23
+- Categoría: Traza de productores (`cpp/gpu-vk/vk_swapchain.cpp`)
+- Commit: (Fase 22, sin commitear)
+- Síntoma: (1) La tabla `trace_va_producers_` registraba solo las VAs de `CB_COLOR0..7` crudos (`dc.cb_bases`), pero la VA que el helper renderiza de verdad (`dc.cb0_addr`) llega por herencia del último `CB_COLOR0_BASE` no nulo. Con el estado crudo a cero (`CB=[]`, `CB_TARGET_MASK=0x0`, `CB_SHADER_MASK=0x0`) el draw se ejecutaba igual sobre esa VA y la tabla no lo reflejaba: 14 de 336 `draw_meta` (1 por frame, todos sobre `0x505cb30000`) tenían `cb0` fuera de `cb[]`. (2) La columna `prev_shader` de `trace_producers.txt` salía en decimal con prefijo `0x` (p. ej. `0x549760105984` = `0x8000417e00`) en todas las filas con más de una escritura. Ninguno de los dos lo detectó el dictamen de `@arquitecto`: el primero apareció al atribuir la brecha `DRAWS` frente a `pm4_draws_vk` y el segundo al revisar el volcado propio.
+- Causa raíz: (1) `main.cpp` rellena `cb0_addr` con herencia (`pm4.last_cb0_addr`) mientras `cb_bases[0]` es el valor crudo sin herencia, y el bloque de telemetría iteraba solo el segundo. (2) `dump_trace_producers` escribía `p.prev_shader_va` sin `std::hex` (las columnas `first_shader`/`last_shader` sí lo llevaban).
+- Solución: (1) Dentro del bloque `trace_meta` de draws, si `dc.cb0_addr != 0` y no aparece en `CB_COLOR0..7`, se registra como `CB0_INH` (bit0 = pipeline válido, porque el estado crudo no tiene `FORMAT` ni máscaras para esa VA) y se añade como elemento `"k":"CB0_INH"` a la lista `cb` del `draw_meta`. (2) `std::hex` antes de `p.prev_shader_va`. Ambos cambios quedan dentro de rutas que solo se ejecutan con la traza encendida.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.cpp`.
+- Verificación: Release `meta-only` (`frame_trace_p22_b1_fix_meta4`): `json_invalid=0` (1806 líneas), `CB0_INH` x14 sobre `0x505cb30000`, 0 draws con `cb0` fuera de `cb[]`, 0 columnas de shader con formato sospechoso; las 8 VAs `STALE_UNBOUND` sin productor (`0x5004850000`, `0x50091c0400/0800/0f00`, `0x5039a40000`, `0x50446c0000`, `0x5061360000`, `0x50633b0000`) siguen ausentes también por herencia; `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `validation_msgs=0`, `WASAPI drops=0`; `cargo test --workspace` `102/102` y Release con `0` warnings.
+
+### [BLK-069] Convivencia `CB0/MRT`↔UAV, materialización de `MRT1..3` y no-herencia `CB0_INH`
+
+- ID: `BLK-069`
+- Fecha: 2026-12-24
+- Categoría: Vulkan 1.3 / `shader-lifter` (`ABI v21`) / PM4 (`cpp/gpu-vk/vk_context.cpp`, `vk_lifted_pipeline.{hpp,cpp}`, `vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `rust/shader-lifter/src/{ir,spirv_emit,cache_key,lib}.rs`)
+- Commit: (Fase 22 Bloque 2, sin commitear)
+- Síntoma: (1) ~14/frame (`196` en la traza Bloque 1) eventos `UAV2D_BLOCKED_CB0` impedían coexistencia de escritura compute UAV2D sobre superficies gestionadas como `CB0/MRT`. (2) Los 5 slots `MRT1..3` con `flags=1` (`0x5061bd0000`, `0x5061f10000`, `0x5062050000`, `0x506e8f0000`, `0x5070120000`) no se materializaban. (3) Draws con `CB_TARGET_MASK=0` / `CB_DISABLE` heredaban `CB_COLOR0_BASE` (`CB0_INH` x14 en `0x505cb30000`). (4) Al emitir MRT se dispararon `VUID-VkPipelineColorBlendStateCreateInfo-pAttachments-00605` y 10 warnings por `Output variable, Location 1` cuando el shader declaraba salidas no enlazadas.
+- Causa raíz: (1) Asimetría entre `ensure_cb0_surface` y la ruta UAV sin layouts/barreras dual-uso. (2) `shader-lifter` y el pipeline gráfico solo declaraban un attachment `Location 0` sin máscara de MRT activos ni `independentBlend`. (3) `pm4.rs` heredaba `cb0_addr` sin validar `CB_COLOR_CONTROL` / `CB_TARGET_MASK`.
+- Solución: `LIFTER_ABI_VERSION=20→21` (`abi=0x42520ef70fb02461`), `color_export_mask` + `active_mrt_mask` (`emit_spirv_from_ir_with_mrt`, `lift_rdna2_stage_with_mrt_mask`, `yotei_runtime_lift_guest_shader_with_mrt`), `bound_mrt_mask`/`render_att_count` en `GfxKey`/`CachedGfxEntry`, `independentBlend = VK_TRUE` en `vk_context.cpp`, relleno con `VK_FORMAT_UNDEFINED`, barreras `COLOR_ATTACHMENT_OPTIMAL ↔ GENERAL` y gating `CB0_INH` por `CB_COLOR_CONTROL` y `CB_TARGET_MASK`.
+- Archivos afectados: `cpp/gpu-vk/vk_context.cpp`, `vk_lifted_pipeline.{hpp,cpp}`, `vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `rust/ffi/src/lib.rs`, `rust/hle/src/pm4.rs`, `rust/shader-lifter/src/{ir,spirv_emit,cache_key,lib}.rs`.
+- Verificación: `p22_b2_meta2` (`1563` JSON, `0` inválidas): `UAV2D_BLOCKED_CB0=0`, `CB0_INH=0`, 5 `MRT1..3` con `flags=1`, `0x505c8b0000` `writes=30 flags=1`, `UAV2D` `677` líneas (`931` slots), `UAV2D_IND_MISS` `33` líneas (`143` slots), `UAV3D` `121` slots, `validation_msgs=0`. (Nota: `STALE_UNBOUND` no se emite en modo `meta-only`.)
+
+### [BLK-070] Hallazgos de contra-auditoría Bloque 2: doble gamma sRGB→UNORM, estado post-`UAV2D`, tope `cb0_surface_cache_` y consumo de `pending_cb0_clear_addr`
+
+- ID: `BLK-070`
+- Fecha: 2026-12-24
+- Categoría: Vulkan 1.3 / PM4 / `shader-lifter` (contra-auditoría `git diff` vía `@arquitecto`, `ses_d57d7c7baffeWTLavJAf96Dohz`)
+- Commit: (Fase 22 Bloque 2, sin commitear)
+- Síntoma: La contra-auditoría emitió `VEREDICTO: CON OBSERVACIONES` señalando 4 defectos reales + higiene menor: (1) doble codificación gamma sRGB (`(1,1,1) -> (13,13,13)` en `p22_b2_rel.log` con rampa bilineal `2..12`); (2) post-dispatch `UAV2D` no marcaba `initialized=true` ni `active_w/h`; (3) fallo de `ensure_cb0_surface` dentro del bucle MRT usaba `continue;` en lugar de `return;` y el techo `128u` en `cb0_surface_cache_` quedaba muy ajustado (`117` activas); (4) `pm4.rs` podía consumir `pending_cb0_clear_addr` cuando `cb_color_enabled` era falso o `cb0_base` no coincidía, y no usaba `cb0_base` en `gpu_written_surfaces` cuando `i == 0 && raw_va < 0x10000`.
+- Causa raíz: Desajuste `SRGB`/`UNORM` en vistas dual-uso y present (Opción A), actualización incompleta de metadatos post-dispatch/post-draw, manejo parcial de error/techo de caché y consumo prematuro del clear pendiente.
+- Solución: Opción A (`rt_vci.format` y `offscreen_color_format_` en `VK_FORMAT_R8G8B8A8_UNORM`, eliminando `MUTABLE_FORMAT_BIT`/`EXTENDED_USAGE_BIT`/`fmt_list`); `initialized=true` y `active_w/h` tras `UAV2D` y `draw_w/h` tras MRT; `return;` ante fallo de `ensure_cb0_surface` y techo `128u→256u` en `ensure_cb0_surface`/`ensure_uav3d_surface`; guarda exacta `cb_color_enabled && cb0_base != 0 && self.pending_cb0_clear_addr == cb0_base` y fallback `cb0_base` en `pm4.rs`; init CFG de `out_color_vars.values()` en `spirv_emit.rs`; mezcla `active_mrt_mask != 0xFF` en `hash_shader_key_with_options_and_mrt`; `draw_meta` `aw` checando `cb_color_control`; `need_clear` usando `att_need_clear[primary_idx]`.
+- Archivos afectados: `cpp/gpu-vk/vk_lifted_pipeline.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `rust/hle/src/pm4.rs`, `rust/shader-lifter/src/{spirv_emit,cache_key,lib}.rs`.
+- Verificación: `cargo test --workspace` `104/104` (`8+54+16+26`), 4 puertas Debug `EXIT=0` (`validation_msgs=0`), Release 120 s sin traza (`p22_b2_rel_notrace_120.log`): `EXIT=0`, `frames=13561`, `cb0_surfaces=117/256`, `guest_pipes=26/26+cs=95/95`, `WASAPI drops=0`, `peak=0.533`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)`, `cap_drops=(0,0)`, `fallbacks=0`, `writes_rejected=0`, `validation_msgs=0`. La captura CB0 lineal resulta `(0,0,0)` porque los valores de Bloque 1 en `SRGB` estaban todos en `{0,1,2}` (`<= 0.000607` lineal `< 0.5/255` en 8-bit `UNORM`).

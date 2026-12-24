@@ -427,7 +427,14 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     std::int32_t* out_ind_smem_srt_dwords,
     std::int32_t* out_ind_smem_byte_offsets,
     std::uint8_t* out_sampled_tex3d_slots,
-    std::int32_t* out_sampled_tex3d_srt_dwords) {
+    std::int32_t* out_sampled_tex3d_srt_dwords,
+    std::uint32_t full_cb_target_mask,
+    std::uint8_t color_attachment_count,
+    std::uint8_t bound_mrt_mask,
+    std::uint8_t* out_render_att_count) {
+    if (out_render_att_count != nullptr) {
+        *out_render_att_count = std::clamp<std::uint8_t>(color_attachment_count, 1u, 8u);
+    }
     if (out_sampled_tex_slots != nullptr) {
         *out_sampled_tex_slots = 0;
     }
@@ -484,9 +491,28 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         topo_key = 4;
         effective_cull = 0u;
     }
-    const GfxKey key{vs_addr, ps_addr, blend_enable, blend_control, color_write_mask, effective_cull, topo_key, front_face_cw};
+    (void)color_write_mask;
+    const std::uint8_t att_count = std::clamp<std::uint8_t>(color_attachment_count, 1u, 8u);
+    const std::uint32_t att_mask_bits =
+        (att_count >= 8u) ? 0xFFFFFFFFu : ((1u << (4u * att_count)) - 1u);
+    const std::uint32_t effective_target_mask = full_cb_target_mask & att_mask_bits;
+    const GfxKey key{
+        vs_addr,
+        ps_addr,
+        blend_enable,
+        blend_control,
+        effective_target_mask,
+        att_count,
+        bound_mrt_mask,
+        effective_cull,
+        topo_key,
+        front_face_cw,
+    };
     if (const auto it = guest_gfx_cache_.find(key); it != guest_gfx_cache_.end()) {
         ++guest_cache_hits_;
+        if (out_render_att_count != nullptr) {
+            *out_render_att_count = it->second.render_att_count;
+        }
         if (out_sampled_tex_slots != nullptr) {
             *out_sampled_tex_slots = it->second.sampled_tex_slots;
         }
@@ -521,7 +547,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     auto lift_guest_mod = [&](std::uint64_t addr, YoteiShaderStage stage, YoteiLiftStats* out_stats) -> VkShaderModule {
         YoteiSpirvBlob blob{};
         YoteiLiftStats st_info{};
-        const YoteiStatus st = yotei_runtime_lift_guest_shader(runtime, addr, stage, &blob, &st_info);
+        const YoteiStatus st = (stage == YoteiShaderStage::Fragment)
+            ? yotei_runtime_lift_guest_shader_with_mrt(runtime, addr, stage, bound_mrt_mask, &blob, &st_info)
+            : yotei_runtime_lift_guest_shader(runtime, addr, stage, &blob, &st_info);
         if (out_stats != nullptr) {
             *out_stats = st_info;
         }
@@ -645,16 +673,45 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         blend_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         blend_att.alphaBlendOp = VK_BLEND_OP_ADD;
     }
-    // Fase 16/19: si el Pixel Shader invitado no emite ninguna exportacion de color (`exp mrt*`),
-    // desactivar escritura de color; en otro caso respetar `CB_TARGET_MASK` (MRT0).
-    blend_att.colorWriteMask = (fs_st.export_count > 0u)
-        ? static_cast<VkColorComponentFlags>(color_write_mask & 0xFu)
-        : 0u;
+    // Fase 16/19/22: configurar blend/mascara por MRT (0..render_att_count-1) respetando
+    // `CB_TARGET_MASK`, `bound_mrt_mask` y `fs_st.color_export_mask` (solo los `exp mrt*` emitidos).
+    // Si el PS exporta `Location k` sin render target enlazado, declarar el slot con
+    // `VK_FORMAT_UNDEFINED`, `blendEnable = VK_FALSE` y `colorWriteMask = 0` para empatar con
+    // `VkRenderingAttachmentInfo::imageView = VK_NULL_HANDLE` sin alocar superficies fantasma.
+    std::array<VkPipelineColorBlendAttachmentState, 8> blend_atts{};
+    std::array<VkFormat, 8> color_formats{};
+    const std::uint8_t ps_color_mask =
+        (fs_st.color_export_mask != 0u) ? fs_st.color_export_mask : ((fs_st.export_count > 0u) ? 0x01u : 0x00u);
+    const std::uint8_t active_ps_color_mask = static_cast<std::uint8_t>(ps_color_mask & bound_mrt_mask);
+    std::uint8_t render_att_count = att_count;
+    for (std::uint8_t i = 0u; i < 8u; ++i) {
+        if ((active_ps_color_mask & (1u << i)) != 0u) {
+            render_att_count = std::max<std::uint8_t>(render_att_count, static_cast<std::uint8_t>(i + 1u));
+        }
+    }
+    render_att_count = std::clamp<std::uint8_t>(render_att_count, 1u, 8u);
+    for (std::uint8_t i = 0u; i < render_att_count; ++i) {
+        const bool bound_i = (bound_mrt_mask & (1u << i)) != 0u;
+        if (!bound_i) {
+            blend_atts[i] = {};
+            blend_atts[i].blendEnable = VK_FALSE;
+            blend_atts[i].colorWriteMask = 0u;
+            color_formats[i] = VK_FORMAT_UNDEFINED;
+            continue;
+        }
+        blend_atts[i] = blend_att;
+        const std::uint32_t nibble = (effective_target_mask >> (4u * i)) & 0xFu;
+        const bool ps_writes_i = (ps_color_mask & (1u << i)) != 0u;
+        blend_atts[i].colorWriteMask = ps_writes_i
+            ? static_cast<VkColorComponentFlags>(nibble)
+            : 0u;
+        color_formats[i] = offscreen_color_format_;
+    }
 
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = 1;
-    blend.pAttachments = &blend_att;
+    blend.attachmentCount = render_att_count;
+    blend.pAttachments = blend_atts.data();
 
     // Fase 21: habilitar estado dinamico de blendConstants para soportar factores CONSTANT_COLOR/ALPHA.
     const std::array<VkDynamicState, 3> dyn_states = {
@@ -669,8 +726,8 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
 
     VkPipelineRenderingCreateInfo rendering_ci{};
     rendering_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    rendering_ci.colorAttachmentCount = 1;
-    rendering_ci.pColorAttachmentFormats = &color_format_;
+    rendering_ci.colorAttachmentCount = render_att_count;
+    rendering_ci.pColorAttachmentFormats = color_formats.data();
 
     VkGraphicsPipelineCreateInfo gp_ci{};
     gp_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -702,6 +759,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     CachedGfxEntry entry{};
     entry.pipeline = compiled;
     entry.sampled_tex_slots = sampled_slots;
+    entry.render_att_count = (compiled != VK_NULL_HANDLE) ? render_att_count : att_count;
     if (compiled != VK_NULL_HANDLE) {
         const auto& src_dwords = (fs_st.sampled_tex_slots >= vs_st.sampled_tex_slots)
             ? fs_st.sampled_tex_srt_dwords
@@ -750,6 +808,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     }
     if (out_sampled_tex3d_srt_dwords != nullptr) {
         std::memcpy(out_sampled_tex3d_srt_dwords, entry.sampled_tex3d_srt_dwords.data(), 4 * sizeof(std::int32_t));
+    }
+    if (out_render_att_count != nullptr) {
+        *out_render_att_count = entry.render_att_count;
     }
     return compiled;
 }
