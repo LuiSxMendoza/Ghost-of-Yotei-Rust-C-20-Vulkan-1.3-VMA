@@ -1859,29 +1859,25 @@ fn hle_agc_emit_sync_nop(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, false)
 }
 
-/// Rellena un array de `count` structs `sce::Agc::Register` (`{ u32 m_offset, u32 m_data }`,
-/// 8 bytes cada uno) con indices `m_offset` validos (`1..=60`) y `m_data = 0` para evitar que
-/// `StateBuffer::setState` (`eboot+0x16c2884`) lea basura de pila en `[rdi + r9*4]`.
-fn write_safe_agc_registers(dst_ptr: u64, count: usize, base_offset: u32) {
-    let bytes = count.saturating_mul(8);
-    if dst_ptr == 0 || bytes == 0 || !ensure_guest_range_writable(dst_ptr, bytes) {
-        return;
-    }
-    unsafe {
-        let dst = dst_ptr as usize as *mut u32;
-        for i in 0..count {
-            let reg_off = 1u32 + ((base_offset + i as u32) % 60);
-            std::ptr::write_unaligned(dst.add(i * 2), reg_off);
-            std::ptr::write_unaligned(dst.add(i * 2 + 1), 0u32);
+/// `libSceAgc::dbOlWdppb4o(out_regs_32, ...)`: inicializa los 32 `sce::Agc::Register`
+/// de `SPI_PS_INPUT_CNTL_0..31` (`0x0191..=0x01B0`, `m_data = 0`, 256 B) en la pila antes
+/// de `StateBuffer::setState(ctx, out_regs, 0x20)` (`eboot+0x16c9e45`). Antes escribia
+/// `0x0001..=0x0020`, pisando `0xA001..=0xA020` (`DB_Z_INFO`, `DB_Z_READ/WRITE_BASE`,
+/// `DB_DEPTH_SIZE*` y `0xA00D`).
+fn hle_agc_build_cx_registers_32(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    const SPI_PS_INPUT_CNTL_0_OFF: u32 = 0x0191;
+    const REG_COUNT: usize = 32;
+    let out_regs = args.first().copied().unwrap_or(0);
+    let bytes = REG_COUNT * 8;
+    if out_regs != 0 && ensure_guest_range_writable(out_regs, bytes) {
+        unsafe {
+            let dst = out_regs as usize as *mut u32;
+            for i in 0..REG_COUNT {
+                std::ptr::write_unaligned(dst.add(i * 2), SPI_PS_INPUT_CNTL_0_OFF + i as u32);
+                std::ptr::write_unaligned(dst.add(i * 2 + 1), 0u32);
+            }
         }
     }
-}
-
-/// `libSceAgc::dbOlWdppb4o(out_regs_32, ...)`: inicializa hasta 32 `sce::Agc::Register`
-/// (256 B) en la pila antes de `StateBuffer::setState(ctx, out_regs, 0x20)` (`eboot+0x16c9e45`).
-fn hle_agc_build_cx_registers_32(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
-    let out_regs = args.first().copied().unwrap_or(0);
-    write_safe_agc_registers(out_regs, 32, 0);
     0
 }
 
@@ -2144,4 +2140,27 @@ pub const AGC_ENTRIES: &[HleStubEntry] = &[
 /// Registra los 71 NIDs de `libSceAgc` en el despachador HLE.
 pub fn register(dispatcher: &mut HleDispatcher) {
     dispatcher.register_entries(AGC_ENTRIES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_ol_wdppb4o_writes_spi_ps_input_cntl_not_db_regs() {
+        let mut regs = vec![0xDEAD_BEEFu32; 64];
+        let mut state = HleRuntimeState::default();
+        let ret = hle_agc_build_cx_registers_32(&mut state, &[regs.as_mut_ptr() as u64]);
+        assert_eq!(ret, 0);
+        for i in 0..32usize {
+            let m_offset = regs[i * 2];
+            let m_data = regs[i * 2 + 1];
+            assert_eq!(m_offset, 0x0191 + i as u32, "slot {i} debe escribir SPI_PS_INPUT_CNTL_{i}");
+            assert_eq!(m_data, 0u32, "slot {i} debe inicializarse a 0");
+            assert!(
+                !(0x0001..=0x0020).contains(&m_offset),
+                "slot {i} no debe pisar 0xA001..=0xA020 (DB_Z_* / 0xA00D)"
+            );
+        }
+    }
 }

@@ -1,7 +1,7 @@
 # Informe de Fase 23 — Formatos reales RDNA2 / HDR FP16 por MRT e intercalado `op_seq`
 
 - Version base: `pre-v0.23` (`d4b0035`, rama `master`)
-- Estado: Bloque 1 completado (checkpoint local); Bloque 2 pendiente (`draw <-> dispatch` por `op_seq`, `DB_Z_INFO=0x0`, `CB_BLEND1..7_CONTROL`)
+- Estado: Fase 23 cerrada (Bloque 1 en `518922f` y Bloque 2 en cierre definitivo de release `pre-v0.24`)
 - ABI de shaders: `LIFTER_ABI_VERSION=22` (`abi=0x7881d0e6f7692661`, `:uav2d-fmt-unk`)
 
 ## 1. Problema de Bloque 1
@@ -66,9 +66,48 @@ La segunda auditoria dedicada de `@arquitecto` (`ses_d566f8a1effe2tEea5q2EDTFmB`
   - `bbox=[0,0..1919,1079]`
 - Los `46423` pixeles con `linear_nonzero` pero `sRGB=0` corresponden exactamente a valores lineales FP16 negativos clampeados a `0` al convertir a sRGB.
 
-## 7. Pendiente para Bloque 2
+## 7. Bloque 2 — Implementacion (`op_seq`, `CB_BLEND1..7_CONTROL`, `dbOlWdppb4o`)
 
-- Intercalado `draw <-> dispatch` por `op_seq`.
-- Diagnostico de `DB_Z_INFO=0x0` (`DIAGNOSTICO PARCIAL`).
-- `CB_BLEND1..7_CONTROL` por MRT.
-- Higiene secundaria: eviccion LRU en `cb0_surface_cache_` (`256u`), alineacion de reset de slots en `render_frame()`, revision de `ind_miss` aguas arriba y validacion Release 120 s sin traza para el cierre completo de Fase 23.
+Sobre el checkpoint local de Bloque 1 (`518922f`), se implementaron los tres frentes del diseno aprobado por `@arquitecto` sin modificar `rust/shader-lifter/` ni `LIFTER_ABI_VERSION` (`22`, `abi=0x7881d0e6f7692661`):
+
+- `rust/hle/src/agc.rs` (`BLK-072`): `hle_agc_build_cx_registers_32` (`dbOlWdppb4o`) escribe `0x0191..=0x01B0` (`SPI_PS_INPUT_CNTL_0..31`, `m_data = 0`) en vez de sobreescribir `0xA001..=0xA020` con ceros; se elimino `write_safe_agc_registers` muerta y se anadio `db_ol_wdppb4o_writes_spi_ps_input_cntl_not_db_regs`.
+- `rust/hle/src/pm4.rs` y `rust/ffi/src/lib.rs` (`BLK-073`): agregados `op_seq: u64` y `cb_blend_controls: [u32; 8]` en `Pm4DrawEvent`/`YoteiPm4DrawEvent`, helpers `cb_blend_control`/`cb_blend_controls`/`cb_blend_enabled` (delegando `cb0_blend_enabled()` a `self.cb_blend_enabled(0)`), y 2 pruebas unitarias nuevas (`op_seq_total_order_across_gds_dispatch_draw` y `per_mrt_blend_controls_and_bypass`).
+- `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`: `GfxKey`/`GfxKeyHash` reemplazan el blend escalar por `blend_controls` normalizado por MRT (`normalize_pm4_blend_control`, colapsando bits reservados/redundantes y poniendo a cero MRTs inactivos/enmascarados/`BLEND_BYPASS`), con decodificacion independiente en `blend_atts[0..render_att_count]`.
+- `cpp/main.cpp`: drenado consecutivo de las 3 colas PM4 (dispatches, GDS, draws) antes de compilar shaders/decodificar `T#`, propagacion de `op_seq` y `eff_blend_controls` (enmascarando `BLEND_BYPASS`, bit 16 de `CB_COLORn_INFO`).
+- `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`: bucle de dos punteros sin asignaciones que mezcla `exec_disp` y `execute_guest_draw_on_cb0` por `op_seq` llamando `flush_gds_until`, barreras `synchronization2` perezosas (`cs_writes_pending_cs`, `cs_writes_pending_gfx`, `gfx_reads_shared_pending`), extraccion de `reset_custom_rdna2_slots()` (en `render_frame()` y `render_guest_frame()`), filtro `dup_va` en el sub-bucle de draws de `uav_max_extents` y desambiguacion `op_seq` en `dispatch_meta`/`draw_meta`/`trace.txt`/`trace_producers.txt`.
+
+## 8. Contra-auditoria de Bloque 2 (`@arquitecto`) y fixes aplicados
+
+La contra-auditoria dedicada del `git diff` (`ses_d56232e64ffe02tabNVnkvaeD4`, `ask_antigravity.ps1`) emitio `DIAGNOSTICO PARCIAL` (por binario Debug previo y ausencia de readback por evento en `meta-only`) y confirmo 6 hallazgos concretos, aplicando todos los fixes minimos:
+
+- `cpp/gpu-vk/vk_swapchain.cpp`: barrera `cs_to_gfx` unificada post-bucle para cubrir tambien Ruta 2 (`draw_lifted_overlay`) cuando el ultimo evento del lote es un dispatch; `flush_gds_until((op_seq == 0u) ? UINT64_MAX : op_seq)` para rutas legadas sin `op_seq`; `VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT` y `VK_ACCESS_2_TRANSFER_WRITE_BIT` en `emit_gds_op` (`kind == 2`); guarda `same_event` en `trace_record_producer` evitando que `DB_Z_RD`/`DB_Z_WR` del mismo `op_seq` pisen `prev_*`; `reset_custom_rdna2_slots()` movido antes de `collect_retired_cb0_surfaces(false)`.
+- `cpp/main.cpp`: guarda `g_count < drained_gds.size()` antes de avanzar `last_pm4_dma_total`, eliminacion de la clausula obsoleta `pm4.dispatch_count > st->last_pm4_dispatch_seq`, y copia de `eff_blend_controls` (con `BLEND_BYPASS` aplicado) en `cmd_item.blend_controls`.
+- `cpp/gpu-vk/vk_lifted_pipeline.cpp`: preservado el contrato legado (`blend_enable == true && blend_control == 0u` con `mrt_blend_controls == nullptr` -> `0x65010504u`) y uso consistente de `effective_bound_mrt_mask` en `active_ps_color_mask`/`bound_i`.
+- `rust/hle/src/pm4.rs`: `cb0_blend_enabled()` delega en `self.cb_blend_enabled(0)`.
+
+## 9. Validacion secuencial de cierre (Bloque 2)
+
+| Puerta | Comando / Log | Resultado |
+| --- | --- | --- |
+| Tests Rust | `cargo test --workspace` | `109/109` (`8+58+16+27`), `0` warnings |
+| Traza `meta-only` (pre-fixes) | `p23_b2_meta.log` (`35 s`) | `EXIT=0`, frames `2353` y `2365` con `129` eventos (`24` draws, `105` disps), `mono_op_seq=True`, `26` transiciones, `DB_Z_INFO=0xa0000183`/`0x80000183` (`zvalid=1`), `db_width=0`/`db_height=0`, `cb_ge_8k_count=0`, `dbOlWdppb4o=3106` |
+| Puerta 1 Debug `--run` | `p23_b2_final_gate1_run.log` (`VK_LOADER_LAYERS_DISABLE=~implicit~`) | `EXIT=0`, `Validation: ON`, `[SelfCheck] cb_format=OK`, `YVKC hit: 3965874 B`, `SMOKE TEST OK`, `validation_msgs=0` |
+| Puerta 2 Debug `--boot-probe` | `p23_b2_final_gate2.log` | `EXIT=0`, `total_global=1026`, `fallbacks=0`, `writes_rejected=0`, `BOOT PROBE OK` |
+| Puerta 3 Debug `--boot-probe --lle-libc --threads` | `p23_b2_final_gate3.log` | `EXIT=0`, `total_global=1026`, `fallbacks=0`, `writes_rejected=0`, `BOOT PROBE OK` |
+| Puerta 4 Debug `--boot-window-smoke` | `p23_b2_final_gate4.log` (`--auto-close --timeout-ms=45000 --target-flips 20`) | `EXIT=0`, `Validation: ON`, `frames=720`, `guest_blits=365`, `cb0_blits=60`, `cb0_surfaces=108`, `guest_pipes=23/23+cs=87/87`, `at9_sf_ok=246`, `at9_sf_fail=0`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)`, `cap_drops=(0,0)`, `fallbacks=0`, `writes_rejected=0`, `validation_msgs=0` |
+| Release build | `scripts\build.cmd --release` (`p23_b2_final_rel_build.log`) | `EXIT=0`, `0` warnings, `109/109` tests Rust |
+| Release 120 s sin traza | `p23_b2_final_rel_notrace_120.log` (`--auto-close --timeout-ms=120000`) | `EXIT=0`, `frames=11478`, `guest_blits=2290`, `cb0_blits=8973`, `cb0_surfaces=117/256`, `pm4_draws_vk=9952`, `pm4_dispatches_vk=67840 [ind_vk=8560, ind_miss=1852]`, `gds_vk=(fill=2238, copy=8097)`, `guest_pipes=23/23+cs=95/95 hits=81841`, `uav_writes=57401`, `chain_hits=109204`, `flips=463`, `frames_decoded=582`, `WASAPI drops=0` (`pushed=3632128 played=3632128`, `underruns=1138`), `peak=0.533`, `at9_sf_ok=3969`, `at9_sf_fail=769`, `VFS opens_ok=45 unique=16 not_found=0 writes_rejected=0 bytes_read=81628249`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)`, `cap_drops=(0,0)`, `fallbacks=0`, `validation_msgs=0`, `dbOlWdppb4o=12268` |
+
+## 10. Evidencia visual CB0 y pendientes abiertos para Fase 24
+
+- Comparativa de captura `phase21_cb0_capture.png` (`fmt=RGBA16_SFLOAT`):
+  - Bloque 1 (`45 s`): `unique_rgb=3`, `min_lin=-0.000691891`, `max_lin=0.000531197`.
+  - Bloque 2 (`120 s`, `p23_b2_final_rel_notrace_120.log`): `nonzero_pixels=2073600/2073600`, `linear_nonzero=2073600`, `non_dominant=0 [0%]`, `unique_rgb=1`, `dom_rgb=(255,255,255)`, `min_lin=(0.997559,0.997559,0.997559)`, `max_lin=(0.999023,0.999023,0.999023)`.
+  - El usuario observo cortes dinamicos en vivo sobre la pantalla blanca tras el logo durante la ejecucion; el frame final quedo uniforme en `~0.998`. La causa exacta requiere captura con readback por evento (`op_seq`).
+- Throughput: `frames=11478` frente a `pre-v0.23` (`13561`) y `flips=463` frente a `498`; coherente con las `26` transiciones reales `CS <-> GFX` por frame y `guest_pipes=23/23+cs=95/95` (holgado respecto al cap `256u`).
+- Higiene y pendientes diferidos a Fase 24:
+  - Captura con readback por evento (`op_seq`) alrededor del frame `2353` para aislar que pase lleva la imagen a `~0.998`.
+  - Drenado atomico unico en FFI (`yotei_runtime_pm4_drain_batch`) para cerrar la ventana teorica de torn snapshot entre los 3 locks de `runtime.dispatcher`.
+  - Mapeo del registro Oberon real de dimensiones de depth (`db_width`/`db_height`) al abrir el bloque de Depth Buffer.
+  - Eviccion LRU en `cb0_surface_cache_` (`256u`) e investigacion profunda de `ind_miss` (`1852` en 120 s).
+- Nota de gobernanza: `RESIDUAL_HITS=0` para `[SONDA` en `cpp/` y `rust/`; `git ls-files` limpio sin `yotei_core.h` ni `Reporte fin de Fase.MD`. Fase 23 cerrada con actualizacion de `README.md`, `ESTADO_PROYECTO.md`, `CHANGELOG.md`, `SIGUIENTE_PASO.md` y `SESION_ACTUAL.md` para el corte y publicacion gobernada de `pre-v0.24`.

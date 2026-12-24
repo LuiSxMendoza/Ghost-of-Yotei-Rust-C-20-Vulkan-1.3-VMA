@@ -185,12 +185,15 @@ struct GuestFramePresentData {
         std::array<std::uint64_t, kMaxSampledTex3DSlots> tex3d_addrs{};
         /// Metadatos de traza (YOTEI_TRACE_FRAME=1):
         std::uint64_t trace_seq = 0;
+        /// Fase 23 (Bloque 2): secuencia PM4 compartida con `GuestDispatchCmd` y `GuestGdsOpCmd`.
+        std::uint64_t op_seq = 0;
         std::uint64_t vs_va = 0;
         std::uint64_t ps_va = 0;
         std::uint64_t srt_va = 0;
         bool blend_enable = false;
-        // Fase 21: registro crudo CB_BLEND0_CONTROL y constantes RGBA f32 de blending.
+        // Fase 21/23: registros crudos CB_BLEND0..7_CONTROL y constantes RGBA f32 de blending.
         std::uint32_t blend_control = 0;
+        std::array<std::uint32_t, 8> blend_controls{};
         float blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         std::uint8_t cull_mode = 0;
         bool front_face_cw = false;
@@ -420,6 +423,7 @@ private:
         std::uint32_t width,
         std::uint32_t height,
         std::uint32_t depth);
+    void reset_custom_rdna2_slots() noexcept;
     void collect_retired_cb0_surfaces(bool force_all) noexcept;
     void destroy_cb0_surfaces() noexcept;
 
@@ -579,14 +583,17 @@ private:
         std::uint64_t shader_va = 0;      // `ps_va`/`cs_va` del PRIMER productor
         std::uint64_t last_shader_va = 0; // `ps_va`/`cs_va` del ULTIMO productor
         std::uint64_t seq = 0;
+        std::uint64_t op_seq = 0;
         std::uint64_t frame = 0;
         std::uint64_t last_seq = 0;
+        std::uint64_t last_op_seq = 0;
         std::uint64_t last_frame = 0;
         // Productor anterior al ultimo: permite describir la VA sin atribuirle al evento lector su
         // propia escritura (`describe_producer` con `self_seq`/`self_frame`).
         const char* prev_kind = "NONE";
         std::uint64_t prev_shader_va = 0;
         std::uint64_t prev_seq = 0;
+        std::uint64_t prev_op_seq = 0;
         std::uint64_t prev_frame = 0;
         std::uint32_t w = 0;
         std::uint32_t h = 0;

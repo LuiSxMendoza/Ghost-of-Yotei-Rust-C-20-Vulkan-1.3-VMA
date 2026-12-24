@@ -1076,16 +1076,19 @@ int main(int argc, char** argv) {
                 }
             };
 
+            // Fase 23 (Bloque 2): drenar las 3 colas PM4 (`dispatch`, `gds`, `draw`) de forma
+            // consecutiva ANTES de compilar shaders o decodificar `T#` para capturar un instante
+            // coherente de `op_seq` entre los tres tipos de evento.
+            auto& drained_disps = st->drained_disps_buf;
+            auto& disp_srt_lens = st->disp_srt_lens_buf;
+            auto& disp_vsharp_lens = st->disp_vsharp_lens_buf;
+            auto& disp_snap_ok = st->disp_snap_ok_buf;
+            std::uint32_t d_count = 0;
             if (have_pm4 && pm4.dispatch_count > st->last_pm4_dispatch_seq) {
-                auto& drained_disps = st->drained_disps_buf;
-                auto& disp_srt_lens = st->disp_srt_lens_buf;
-                auto& disp_vsharp_lens = st->disp_vsharp_lens_buf;
-                auto& disp_snap_ok = st->disp_snap_ok_buf;
                 std::fill(disp_srt_lens.begin(), disp_srt_lens.end(), 0u);
                 std::fill(disp_vsharp_lens.begin(), disp_vsharp_lens.end(), 0u);
                 std::fill(disp_snap_ok.begin(), disp_snap_ok.end(), std::uint8_t{0});
                 std::uint64_t batch_misses = 0;
-                std::uint32_t d_count = 0;
                 if (yotei_runtime_pm4_drain_dispatches_with_snapshots(
                         rt,
                         st->last_pm4_dispatch_seq,
@@ -1103,10 +1106,79 @@ int main(int argc, char** argv) {
                     d_count > 0) {
                     st->disp_snap_misses += batch_misses;
                     for (std::uint32_t i = 0; i < d_count; ++i) {
-                        const auto& ev = drained_disps[i];
-                        if (ev.dispatch_seq > st->last_pm4_dispatch_seq) {
-                            st->last_pm4_dispatch_seq = ev.dispatch_seq;
+                        if (drained_disps[i].dispatch_seq > st->last_pm4_dispatch_seq) {
+                            st->last_pm4_dispatch_seq = drained_disps[i].dispatch_seq;
                         }
+                    }
+                } else {
+                    d_count = 0;
+                }
+            }
+
+            std::array<YoteiPm4GdsOp, 256> drained_gds{};
+            std::uint32_t g_count = 0;
+            if (have_pm4 && (pm4.dma_fill_pkts + pm4.dma_copy_pkts > st->last_pm4_dma_total ||
+                             pm4.draw_count > st->last_pm4_draw_seq ||
+                             d_count > 0)) {
+                if (yotei_runtime_pm4_drain_gds_ops(
+                        rt,
+                        st->last_pm4_gds_op_seq,
+                        drained_gds.data(),
+                        static_cast<std::uint32_t>(drained_gds.size()),
+                        &g_count) == YoteiStatus::Ok) {
+                    if (g_count < drained_gds.size()) {
+                        st->last_pm4_dma_total = pm4.dma_fill_pkts + pm4.dma_copy_pkts;
+                    }
+                    if (g_count > 0) {
+                        for (std::uint32_t i = 0; i < g_count; ++i) {
+                            const auto& op = drained_gds[i];
+                            if (op.op_seq > st->last_pm4_gds_op_seq) {
+                                st->last_pm4_gds_op_seq = op.op_seq;
+                            }
+                            yotei::gpu::GuestFramePresentData::GuestGdsOpCmd gcmd{};
+                            gcmd.op_seq = op.op_seq;
+                            gcmd.kind = op.kind;
+                            gcmd.src_gds_off = op.src_gds_off;
+                            gcmd.dst_gds_off = op.dst_gds_off;
+                            gcmd.mem_va = op.mem_va;
+                            gcmd.size_bytes = op.size_bytes;
+                            gcmd.fill_value = op.fill_value;
+                            gcmd.inline_len = op.inline_len;
+                            std::memcpy(gcmd.inline_data.data(), op.inline_data, sizeof(gcmd.inline_data));
+                            st->batch_gds_ops.push_back(gcmd);
+                        }
+                        frame.pm4_gds_ops = st->batch_gds_ops.data();
+                        frame.pm4_gds_ops_count = st->batch_gds_ops.size();
+                    }
+                } else {
+                    g_count = 0;
+                }
+            }
+
+            auto& drained_draws = st->drained_draws_buf;
+            std::uint32_t dr_count = 0;
+            if (have_pm4 && pm4.draw_count > st->last_pm4_draw_seq) {
+                if (yotei_runtime_pm4_drain_draws(
+                        rt,
+                        st->last_pm4_draw_seq,
+                        drained_draws.data(),
+                        static_cast<std::uint32_t>(drained_draws.size()),
+                        &dr_count) == YoteiStatus::Ok &&
+                    dr_count > 0) {
+                    for (std::uint32_t i = 0; i < dr_count; ++i) {
+                        if (drained_draws[i].draw_seq > st->last_pm4_draw_seq) {
+                            st->last_pm4_draw_seq = drained_draws[i].draw_seq;
+                        }
+                    }
+                } else {
+                    dr_count = 0;
+                }
+            }
+
+            if (d_count > 0) {
+                {
+                    for (std::uint32_t i = 0; i < d_count; ++i) {
+                        const auto& ev = drained_disps[i];
                         yotei::gpu::GuestFramePresentData::GuestDispatchCmd cmd_item{};
                         cmd_item.op_seq = ev.op_seq;
                         cmd_item.indirect_addr = ev.indirect_addr;
@@ -1350,53 +1422,8 @@ int main(int argc, char** argv) {
                     frame.pm4_dispatches_count = st->batch_disp_cmds.size();
                 }
             }
-            // Fase 19: drenar ops GDS (`DMA_DATA` fill/copy) en orden por `op_seq` sin leer ni pisar
-            // `rdna2_gds_buffer_` desde CPU.
-            if (have_pm4 && (pm4.dma_fill_pkts + pm4.dma_copy_pkts > st->last_pm4_dma_total ||
-                             pm4.dispatch_count > st->last_pm4_dispatch_seq ||
-                             !st->batch_disp_cmds.empty())) {
-                st->last_pm4_dma_total = pm4.dma_fill_pkts + pm4.dma_copy_pkts;
-                std::array<YoteiPm4GdsOp, 256> drained_gds{};
-                std::uint32_t g_count = 0;
-                if (yotei_runtime_pm4_drain_gds_ops(
-                        rt,
-                        st->last_pm4_gds_op_seq,
-                        drained_gds.data(),
-                        static_cast<std::uint32_t>(drained_gds.size()),
-                        &g_count) == YoteiStatus::Ok &&
-                    g_count > 0) {
-                    for (std::uint32_t i = 0; i < g_count; ++i) {
-                        const auto& op = drained_gds[i];
-                        if (op.op_seq > st->last_pm4_gds_op_seq) {
-                            st->last_pm4_gds_op_seq = op.op_seq;
-                        }
-                        yotei::gpu::GuestFramePresentData::GuestGdsOpCmd gcmd{};
-                        gcmd.op_seq = op.op_seq;
-                        gcmd.kind = op.kind;
-                        gcmd.src_gds_off = op.src_gds_off;
-                        gcmd.dst_gds_off = op.dst_gds_off;
-                        gcmd.mem_va = op.mem_va;
-                        gcmd.size_bytes = op.size_bytes;
-                        gcmd.fill_value = op.fill_value;
-                        gcmd.inline_len = op.inline_len;
-                        std::memcpy(gcmd.inline_data.data(), op.inline_data, sizeof(gcmd.inline_data));
-                        st->batch_gds_ops.push_back(gcmd);
-                    }
-                    frame.pm4_gds_ops = st->batch_gds_ops.data();
-                    frame.pm4_gds_ops_count = st->batch_gds_ops.size();
-                }
-            }
-
-            if (have_pm4 && pm4.draw_count > st->last_pm4_draw_seq) {
-                auto& drained_draws = st->drained_draws_buf;
-                std::uint32_t dr_count = 0;
-                if (yotei_runtime_pm4_drain_draws(
-                        rt,
-                        st->last_pm4_draw_seq,
-                        drained_draws.data(),
-                        static_cast<std::uint32_t>(drained_draws.size()),
-                        &dr_count) == YoteiStatus::Ok &&
-                    dr_count > 0) {
+            if (dr_count > 0) {
+                {
                     // Fase 23: pre-pass de formatos por VA en todo el lote unido con el formato
                     // residente en `cb0_surface_cache_` para evitar mismatch pipeline<->attachment.
                     std::unordered_map<std::uint64_t, VkFormat> batch_va_fmt;
@@ -1453,16 +1480,20 @@ int main(int argc, char** argv) {
                     }
                     for (std::uint32_t i = 0; i < dr_count; ++i) {
                         const auto& ev = drained_draws[i];
-                        if (ev.draw_seq > st->last_pm4_draw_seq) {
-                            st->last_pm4_draw_seq = ev.draw_seq;
-                        }
                         yotei::gpu::GuestFramePresentData::GuestDrawCmd cmd_item{};
                         cmd_item.trace_seq = ev.draw_seq;
+                        cmd_item.op_seq = ev.op_seq;
                         cmd_item.vs_va = ev.vs_pgm;
                         cmd_item.ps_va = ev.ps_pgm;
                         cmd_item.srt_va = (ev.ps_srt_ptr != 0) ? ev.ps_srt_ptr : ev.vs_srt_ptr;
                         cmd_item.blend_enable = ev.blend_enable;
                         cmd_item.blend_control = ev.cb0_blend_control;
+                        std::array<std::uint32_t, 8> eff_blend_controls{};
+                        for (std::uint8_t t = 0u; t < 8u; ++t) {
+                            const bool bypass = (ev.cb_infos[t] & 0x10000u) != 0u;
+                            eff_blend_controls[t] = bypass ? 0u : ev.cb_blend_controls[t];
+                        }
+                        cmd_item.blend_controls = eff_blend_controls;
                         std::memcpy(cmd_item.blend_constants, ev.cb_blend_constants, sizeof(cmd_item.blend_constants));
                         cmd_item.cull_mode = ev.cull_mode;
                         cmd_item.front_face_cw = ev.front_face_cw;
@@ -1566,7 +1597,8 @@ int main(int argc, char** argv) {
                                 att_count,
                                 bound_mrt_mask,
                                 &render_att_count,
-                                cb_vk_formats.data());
+                                cb_vk_formats.data(),
+                                eff_blend_controls.data());
                             cmd_item.color_attachment_count = std::max(att_count, render_att_count);
                         }
                         // Fase 19 (ABI v14/v19): seleccionar el V# exacto indicado por `srsrc`/`sbase` del VS

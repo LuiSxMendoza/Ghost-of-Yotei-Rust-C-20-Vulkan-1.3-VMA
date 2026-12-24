@@ -603,12 +603,16 @@ impl Default for YoteiPm4OpcodeEntry {
 pub struct YoteiPm4DrawEvent {
     /// Fase 15: numero secuencial global monotono del draw (1..N) para drenaje completo.
     pub draw_seq: u64,
+    /// Fase 23 (Bloque 2): secuencia PM4 compartida con `YoteiPm4DispatchEvent` y `YoteiPm4GdsOp`.
+    pub op_seq: u64,
     pub submit_seq: u64,
     pub opcode: u8,
     pub matched_vs_shader: bool,
     pub matched_ps_shader: bool,
     pub blend_enable: bool,
     pub cb0_blend_control: u32,
+    /// Fase 23 (Bloque 2): registros crudos `CB_BLEND0..7_CONTROL` (`0xA1E0..0xA1E7`).
+    pub cb_blend_controls: [u32; 8],
     /// Fase 21: constantes RGBA f32 de blending (`CB_BLEND_RED..ALPHA`, 0xA105..0xA108).
     pub cb_blend_constants: [f32; 4],
     pub cb0_color_write_mask: u8,
@@ -2141,12 +2145,14 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         map_tsharp_arrays(&ev.tsharps);
     YoteiPm4DrawEvent {
         draw_seq: ev.draw_seq,
+        op_seq: ev.op_seq,
         submit_seq: ev.submit_seq,
         opcode: ev.opcode,
         matched_vs_shader: ev.matched_vs_shader,
         matched_ps_shader: ev.matched_ps_shader,
         blend_enable: ev.blend_enable,
         cb0_blend_control: ev.cb0_blend_control,
+        cb_blend_controls: ev.cb_blend_controls,
         cb_blend_constants: ev.cb_blend_constants,
         cb0_color_write_mask: ev.cb0_color_write_mask,
         cull_mode: ev.cull_mode,

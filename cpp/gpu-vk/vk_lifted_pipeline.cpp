@@ -432,7 +432,8 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     std::uint8_t color_attachment_count,
     std::uint8_t bound_mrt_mask,
     std::uint8_t* out_render_att_count,
-    const VkFormat* mrt_formats) {
+    const VkFormat* mrt_formats,
+    const std::uint32_t* mrt_blend_controls) {
     if (out_render_att_count != nullptr) {
         *out_render_att_count = std::clamp<std::uint8_t>(color_attachment_count, 1u, 8u);
     }
@@ -502,18 +503,40 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     const std::uint8_t effective_bound_mrt_mask = static_cast<std::uint8_t>(bound_mrt_mask & att_mrt_bits);
     std::array<VkFormat, 8> key_color_formats{};
     key_color_formats.fill(VK_FORMAT_UNDEFINED);
+    auto normalize_pm4_blend_control = [](std::uint32_t ctrl) -> std::uint32_t {
+        if ((ctrl & 0x40000000u) == 0u) {
+            return 0u;
+        }
+        // Limpiar bit 31 y bits [15:13] reservados/sin uso.
+        ctrl &= ~0x8000E000u;
+        const std::uint32_t color_bits = ctrl & 0x1FFFu;
+        const std::uint32_t alpha_bits = (ctrl >> 16u) & 0x1FFFu;
+        // Sin SEPARATE_ALPHA_BLEND o con alfa identico a color, colapsar bit 29 y [28:16].
+        if ((ctrl & 0x20000000u) == 0u || alpha_bits == color_bits) {
+            ctrl &= ~0x3FFF0000u;
+        }
+        return ctrl;
+    };
+    std::array<std::uint32_t, 8> key_blend_controls{};
     for (std::uint8_t i = 0u; i < att_count; ++i) {
         if ((effective_bound_mrt_mask & (1u << i)) == 0u) {
             continue;
         }
         const VkFormat f = (mrt_formats != nullptr) ? mrt_formats[i] : offscreen_color_format_;
         key_color_formats[i] = (f != VK_FORMAT_UNDEFINED) ? f : offscreen_color_format_;
+        if (((effective_target_mask >> (4u * i)) & 0xFu) != 0u) {
+            // Preservar contrato legado: si `mrt_blend_controls == nullptr`, `blend_enable == true`
+            // y `blend_control == 0`, usar (SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD; ONE, ONE_MINUS_SRC_ALPHA, ADD).
+            const std::uint32_t raw_bc = (mrt_blend_controls != nullptr)
+                ? mrt_blend_controls[i]
+                : (blend_enable ? ((blend_control != 0u) ? blend_control : 0x65010504u) : 0u);
+            key_blend_controls[i] = normalize_pm4_blend_control(raw_bc);
+        }
     }
     const GfxKey key{
         vs_addr,
         ps_addr,
-        blend_enable,
-        blend_control,
+        key_blend_controls,
         effective_target_mask,
         att_count,
         effective_bound_mrt_mask,
@@ -668,35 +691,17 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
             default: return VK_BLEND_OP_ADD;
         }
     };
-    VkPipelineColorBlendAttachmentState blend_att{};
-    blend_att.blendEnable = blend_enable ? VK_TRUE : VK_FALSE;
-    if (blend_enable && blend_control != 0u) {
-        blend_att.srcColorBlendFactor = decode_pm4_blend_factor(blend_control & 0x1Fu);
-        blend_att.colorBlendOp = decode_pm4_blend_op((blend_control >> 5u) & 0x7u);
-        blend_att.dstColorBlendFactor = decode_pm4_blend_factor((blend_control >> 8u) & 0x1Fu);
-        const std::uint32_t alpha_bits =
-            ((blend_control & 0x20000000u) != 0u) ? (blend_control >> 16u) : blend_control;
-        blend_att.srcAlphaBlendFactor = decode_pm4_blend_factor(alpha_bits & 0x1Fu);
-        blend_att.alphaBlendOp = decode_pm4_blend_op((alpha_bits >> 5u) & 0x7u);
-        blend_att.dstAlphaBlendFactor = decode_pm4_blend_factor((alpha_bits >> 8u) & 0x1Fu);
-    } else {
-        blend_att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        blend_att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        blend_att.colorBlendOp = VK_BLEND_OP_ADD;
-        blend_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        blend_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        blend_att.alphaBlendOp = VK_BLEND_OP_ADD;
-    }
-    // Fase 16/19/22: configurar blend/mascara por MRT (0..render_att_count-1) respetando
-    // `CB_TARGET_MASK`, `bound_mrt_mask` y `fs_st.color_export_mask` (solo los `exp mrt*` emitidos).
-    // Si el PS exporta `Location k` sin render target enlazado, declarar el slot con
-    // `VK_FORMAT_UNDEFINED`, `blendEnable = VK_FALSE` y `colorWriteMask = 0` para empatar con
-    // `VkRenderingAttachmentInfo::imageView = VK_NULL_HANDLE` sin alocar superficies fantasma.
+    // Fase 16/19/22/23: configurar blend/mascara por MRT (0..render_att_count-1) respetando
+    // `CB_BLEND0..7_CONTROL`, `CB_TARGET_MASK`, `bound_mrt_mask` y `fs_st.color_export_mask`
+    // (solo los `exp mrt*` emitidos). Si el PS exporta `Location k` sin render target enlazado,
+    // declarar el slot con `VK_FORMAT_UNDEFINED`, `blendEnable = VK_FALSE` y `colorWriteMask = 0`
+    // para empatar con `VkRenderingAttachmentInfo::imageView = VK_NULL_HANDLE` sin alocar
+    // superficies fantasma.
     std::array<VkPipelineColorBlendAttachmentState, 8> blend_atts{};
     std::array<VkFormat, 8> color_formats{};
     const std::uint8_t ps_color_mask =
         (fs_st.color_export_mask != 0u) ? fs_st.color_export_mask : ((fs_st.export_count > 0u) ? 0x01u : 0x00u);
-    const std::uint8_t active_ps_color_mask = static_cast<std::uint8_t>(ps_color_mask & bound_mrt_mask);
+    const std::uint8_t active_ps_color_mask = static_cast<std::uint8_t>(ps_color_mask & effective_bound_mrt_mask);
     std::uint8_t render_att_count = att_count;
     for (std::uint8_t i = 0u; i < 8u; ++i) {
         if ((active_ps_color_mask & (1u << i)) != 0u) {
@@ -705,7 +710,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     }
     render_att_count = std::clamp<std::uint8_t>(render_att_count, 1u, 8u);
     for (std::uint8_t i = 0u; i < render_att_count; ++i) {
-        const bool bound_i = (bound_mrt_mask & (1u << i)) != 0u;
+        const bool bound_i = (effective_bound_mrt_mask & (1u << i)) != 0u;
         if (!bound_i) {
             blend_atts[i] = {};
             blend_atts[i].blendEnable = VK_FALSE;
@@ -713,9 +718,29 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
             color_formats[i] = VK_FORMAT_UNDEFINED;
             continue;
         }
-        blend_atts[i] = blend_att;
         const std::uint32_t nibble = (effective_target_mask >> (4u * i)) & 0xFu;
         const bool ps_writes_i = (ps_color_mask & (1u << i)) != 0u;
+        const std::uint32_t bc_i = (i < 8u) ? key_blend_controls[i] : 0u;
+        const bool blend_on_i = ps_writes_i && (nibble != 0u) && ((bc_i & 0x40000000u) != 0u);
+        blend_atts[i] = {};
+        blend_atts[i].blendEnable = blend_on_i ? VK_TRUE : VK_FALSE;
+        if (blend_on_i) {
+            blend_atts[i].srcColorBlendFactor = decode_pm4_blend_factor(bc_i & 0x1Fu);
+            blend_atts[i].colorBlendOp = decode_pm4_blend_op((bc_i >> 5u) & 0x7u);
+            blend_atts[i].dstColorBlendFactor = decode_pm4_blend_factor((bc_i >> 8u) & 0x1Fu);
+            const std::uint32_t alpha_bits =
+                ((bc_i & 0x20000000u) != 0u) ? (bc_i >> 16u) : bc_i;
+            blend_atts[i].srcAlphaBlendFactor = decode_pm4_blend_factor(alpha_bits & 0x1Fu);
+            blend_atts[i].alphaBlendOp = decode_pm4_blend_op((alpha_bits >> 5u) & 0x7u);
+            blend_atts[i].dstAlphaBlendFactor = decode_pm4_blend_factor((alpha_bits >> 8u) & 0x1Fu);
+        } else {
+            blend_atts[i].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            blend_atts[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            blend_atts[i].colorBlendOp = VK_BLEND_OP_ADD;
+            blend_atts[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            blend_atts[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            blend_atts[i].alphaBlendOp = VK_BLEND_OP_ADD;
+        }
         blend_atts[i].colorWriteMask = ps_writes_i
             ? static_cast<VkColorComponentFlags>(nibble)
             : 0u;

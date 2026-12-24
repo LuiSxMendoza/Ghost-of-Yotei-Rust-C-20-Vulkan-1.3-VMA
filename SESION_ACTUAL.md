@@ -1,46 +1,40 @@
-Compactaciones: 3/4 | Ciclo: 97 | Actualizado: 2026-12-24 13:54
+Compactaciones: 0/4 | Ciclo: 99 | Actualizado: 2026-12-24 15:54
 
-# SESION_ACTUAL — Fase 23 Bloque 1 cerrado (listo para Bloque 2)
+# SESION_ACTUAL — Arranque limpio de Fase 24 (post pre-v0.24)
 
 ## 1. Proceso activo
 
-- Fase 23 Bloque 1 completado y validado localmente sobre `pre-v0.23` (`d4b0035`, `master`, sin push ni tag).
-- Siguiente paso: Fase 23 Bloque 2 (intercalado `draw <-> dispatch` por `op_seq`, diagnostico `DB_Z_INFO=0x0` y `CB_BLEND1..7_CONTROL`).
+- Fase 23 cerrada y publicada en `pre-v0.24` (Bloque 1 en `518922f` y Bloque 2 + docs de cierre en el commit de release).
+- Listo para iniciar Fase 24 sobre un arbol limpio siguiendo `SIGUIENTE_PASO.md`.
 
 ## 2. Pendientes
 
-- Delegar diseno de intercalado `draw <-> dispatch` por `op_seq` a `@arquitecto` (`ask_antigravity.ps1`).
-- Diagnosticar `DB_Z_INFO=0x0` (`DIAGNOSTICO PARCIAL`) y evaluar `CB_BLEND1..7_CONTROL` por MRT.
-- Higiene secundaria: eviccion LRU en `cb0_surface_cache_` (`256u`), alineacion de reset de slots en `render_frame()`, revision de `ind_miss` aguas arriba.
-- Para el cierre completo de Fase 23 (`pre-v0.24`): 4 puertas Debug secuenciales, Release 120 s sin traza y actualizacion de `ESTADO_PROYECTO.md`/`CHANGELOG.md`/`README.md`.
+- Abrir `docs/phase24_<tema>_report.md` y capturar traza con readback por evento `op_seq` alrededor del frame `2353` para aislar el pase que satura `CB0` a `~0.998`.
+- Localizar registro Oberon de dimensiones de depth (`db_width`/`db_height`) y disenar depth attachment cuando `zvalid=1`.
+- Implementar drenado atomico FFI `yotei_runtime_pm4_drain_batch` (cierre de ventana teorica entre 3 locks PM4).
+- Higiene secundaria: eviccion LRU en `cb0_surface_cache_` (`256u`) e investigacion `ind_miss` (`1852` en 120 s).
 
 ## 3. Informacion recabada
 
-- ABI vigente: `LIFTER_ABI_VERSION=22` (`abi=0x7881d0e6f7692661`, `:uav2d-fmt-unk`, `shaderStorageImageWriteWithoutFormat = VK_TRUE`).
-- Informe de fase: `docs/phase23_mrt_hdr_formats_and_opseq_report.md`; bloqueo resuelto: `BLK-071` en `BLOQUEOS_SUPERADOS.md`.
-- Baseline validado Bloque 1:
-  - `cargo test --workspace`: `106/106` (`8+55+16+27`), `0` warnings.
-  - Debug `--run` (`p23_b1_fix_debug_run.log`): `EXIT=0`, `Validation: ON`, `[SelfCheck] cb_format=OK`, `SMOKE TEST OK`.
-  - Debug `--boot-window-smoke` caliente (`p23_b1_fix_debug_win_smoke.log`): `EXIT=0`, `YVKC hit: 3745760 B`, `frames=734`, `cb0_surfaces=108`, `guest_pipes=25/25+cs=87/87`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `validation_msgs=0`.
-  - Release build (`p23_b1_fix_release_build.log`): `EXIT=0`, `0` warnings.
-  - Release 45 s (`p23_b1_fix_release_win45s.log`): `EXIT=0`, `frames=4639`, `cb0_blits=2342`, `cb0_surfaces=117`, `guest_pipes=25/25+cs=95/95`, `WASAPI drops=0` (`pushed=1691648 played=1691648`), `underruns=212`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `validation_msgs=0`.
-  - Captura CB0 HDR (`fmt=RGBA16_SFLOAT`): `nonzero_pixels=2027177/2073600`, `linear_nonzero=2073600`, `non_dominant=96851 [4.67067%]`, `unique_rgb=3`, `dom_rgb=(2,2,2)`, `min_lin=-0.000691891`, `max_lin=0.000531197`.
+- ABI vigente: `LIFTER_ABI_VERSION=22` (`abi=0x7881d0e6f7692661`, `:uav2d-fmt-unk`).
+- Baseline `pre-v0.24`: `cargo test --workspace` `109/109` (`8+58+16+27`, `0` warnings); 4 puertas Debug secuenciales exit `0` (`Validation: ON`, `validation_msgs=0`, Gate 4 `frames=720`, `guest_pipes=23/23+cs=87/87`, `at9_sf_ok=246`, `at9_sf_fail=0`).
+- Release 120 s sin traza (`p23_b2_final_rel_notrace_120.log`): `frames=11478`, `cb0_blits=8973`, `cb0_surfaces=117/256`, `pm4_draws_vk=9952`, `pm4_dispatches_vk=67840 [ind_vk=8560, ind_miss=1852]`, `gds_vk=(fill=2238, copy=8097)`, `guest_pipes=23/23+cs=95/95 hits=81841`, `flips=463`, `WASAPI drops=0`, `underruns=1138`, `peak=0.533`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)`, `cap_drops=(0,0)`, `fallbacks=0`, `writes_rejected=0`, `validation_msgs=0`, `dbOlWdppb4o=12268`.
+- Captura CB0 HDR (`RGBA16_SFLOAT`): blanco uniforme `unique_rgb=1`, `dom_rgb=(255,255,255)`, `min_lin=0.997559`, `max_lin=0.999023`; cortes de geometria dinamica observados en vivo tras los logos.
+- `p23_b2_meta`: frames `2353` y `2365` con `129` eventos (`24` draws + `105` disps), `mono_op_seq=True`, `26` transiciones, `DB_Z_INFO=0xa0000183`/`0x80000183` (`zvalid=1`), `db_width=0`/`db_height=0`.
 
 ## 4. Descartado
 
-- `R8G8B8A8_UNORM` como formato unico de CB0/MRT (cuantizaba a cero valores `{0,1,2}` sRGB `<= 0.000607` lineal).
-- Cuantizacion como causa de los `46423` pixeles negros en la captura HDR: son valores lineales negativos clampeados a `0` al convertir a sRGB.
-- `undrained_drops=(0,1346,0)` en `p23_b1_debug_win_smoke.log`: artefacto de compilacion en frio ABI v22 (desaparecio en caliente).
-- `WASAPI drops=2400` en `p23_b1_release_win45s.log`: causado por escrituras escalares de 16 bits a staging WC y flush `VK_WHOLE_SIZE` (eliminado al usar buffer `thread_local` cacheable + `memcpy` + flush acotado).
+- `dbOlWdppb4o` escribiendo `SPI_PS_INPUT_CNTL_0..31=0` o `BLEND_BYPASS` como causas del frame blanco `~0.998`.
+- Agregar `REG_DB_DEPTH_SIZE_OBERON = 0xA007` sin evidencia en `AGC_V11_BANK0_REGS` (`0xA00F` ausente).
+- Re-abrir `BLK-071` (WC staging T#), `BLK-072` (`dbOlWdppb4o`) o `BLK-073` (fixes de contra-auditoria Bloque 2) salvo regresion nueva.
 
 ## 5. Confirmado
 
-- La auditoria `git diff` de `@arquitecto` detecto 5 defectos reales + staging WC (`BLK-071`), todos corregidos y revalidados.
-- `binding 3` (`image2D[8]`) con `IMAGE_FORMAT_UNKNOWN` y `CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT = 56` coexiste limpiamente con superficies `RGBA16_SFLOAT` y `validation_msgs=0`.
+- Fase 23 cerrada con `BLK-071`, `BLK-072` y `BLK-073` registrados en `BLOQUEOS_SUPERADOS.md`.
+- `RESIDUAL_HITS=0` para `[SONDA` en `cpp/` y `rust/`.
+- `pipelines.vkcache`: `4094853 B` tras Release 120 s.
 
 ## 6. Cambios aplicados
 
-- Rust: `rust/hle/src/pm4.rs`, `rust/shader-lifter/src/{cache_key,spirv_emit,lib}.rs`.
-- C++: `cpp/gpu-vk/vk_context.cpp`, `cpp/gpu-vk/vk_cb_format.hpp` (nuevo), `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
-- Docs: `docs/phase23_mrt_hdr_formats_and_opseq_report.md`, `BLOQUEOS_SUPERADOS.md` (`BLK-071`), `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md`, `Reporte fin de Fase.MD` (gitignored).
-- Checkpoint commit pendiente de ejecutar en esta secuencia (sin push ni tag).
+- Cierre documental de Fase 23 y corte `pre-v0.24`: actualizados `CHANGELOG.md`, `ESTADO_PROYECTO.md`, `README.md`, `docs/phase23_mrt_hdr_formats_and_opseq_report.md`, `BLOQUEOS_SUPERADOS.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md` y `Reporte fin de Fase.MD` (ignorado por git).
+- Codigo de Fase 23 ya validado sin cambios adicionales en el cierre documental.

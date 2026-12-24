@@ -175,6 +175,10 @@ pub const REG_CB_TARGET_MASK: u32 = 0xA08E;
 pub const REG_CB_SHADER_MASK: u32 = 0xA08F;
 pub const REG_CB_COLOR_CONTROL: u32 = 0xA202;
 pub const REG_CB_BLEND0_CONTROL: u32 = 0xA1E0;
+/// Fase 23 (Bloque 2): familia `CB_BLEND0..7_CONTROL` (`0xA1E0..0xA1E7`, stride 1).
+pub const fn reg_cb_blend_control(idx: usize) -> u32 {
+    REG_CB_BLEND0_CONTROL + (idx as u32)
+}
 // Fase 21: constantes RGBA f32 de blending (`CB_BLEND_RED..ALPHA`, GFX10.3/RDNA2).
 pub const REG_CB_BLEND_RED: u32 = 0xA105;
 pub const REG_CB_BLEND_GREEN: u32 = 0xA106;
@@ -2210,6 +2214,8 @@ pub fn combine_shifted_addr_256(lo: u32, hi: u32) -> u64 {
 pub struct Pm4DrawEvent {
     /// Fase 15: numero secuencial global monotono del draw (1..N) para drenaje sin perdidas.
     pub draw_seq: u64,
+    /// Fase 23 (Bloque 2): secuencia PM4 compartida con `Pm4DispatchEvent` y `Pm4GdsOp`.
+    pub op_seq: u64,
     pub submit_seq: u64,
     pub opcode: u8,
     pub count: u32,
@@ -2225,10 +2231,12 @@ pub struct Pm4DrawEvent {
     pub matched_ps_shader: bool,
     /// Topologia capturada de `VGT_PRIMITIVE_TYPE` (`0xC242`).
     pub primitive_type: u32,
-    /// Fase 15/19: estado PM4 de blending (`CB_BLEND0_CONTROL`), mascara (`CB_TARGET_MASK`),
+    /// Fase 15/19/23: estado PM4 de blending (`CB_BLEND0..7_CONTROL`), mascara (`CB_TARGET_MASK`),
     /// culling (`PA_SU_SC_MODE_CNTL`) y bandera de clear previo por `DMA_DATA` fill sobre `cb0_base`.
     pub blend_enable: bool,
     pub cb0_blend_control: u32,
+    /// Fase 23 (Bloque 2): registros crudos `CB_BLEND0..7_CONTROL` (`0xA1E0..0xA1E7`).
+    pub cb_blend_controls: [u32; MAX_CB_COLOR_TARGETS],
     // Fase 21: constantes RGBA f32 de blending (`CB_BLEND_RED..ALPHA`, 0xA105..0xA108).
     pub cb_blend_constants: [f32; 4],
     pub cb0_color_write_mask: u8,
@@ -2709,10 +2717,35 @@ impl Pm4QueueState {
 
     /// Fase 15/19: lee `CB_BLEND0_CONTROL` (`0xA1E0`) crudo.
     pub fn cb0_blend_control(&self) -> u32 {
+        self.cb_blend_control(0)
+    }
+
+    /// Fase 23 (Bloque 2): lee `CB_BLEND<i>_CONTROL` (`0xA1E0..0xA1E7`) crudo.
+    pub fn cb_blend_control(&self, idx: usize) -> u32 {
+        if idx >= MAX_CB_COLOR_TARGETS {
+            return 0;
+        }
         self.context_regs
-            .get(&REG_CB_BLEND0_CONTROL)
+            .get(&reg_cb_blend_control(idx))
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Fase 23 (Bloque 2): snapshot de `CB_BLEND0..7_CONTROL` crudos.
+    pub fn cb_blend_controls(&self) -> [u32; MAX_CB_COLOR_TARGETS] {
+        let mut out = [0u32; MAX_CB_COLOR_TARGETS];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.cb_blend_control(i);
+        }
+        out
+    }
+
+    /// Fase 23 (Bloque 2): indica si `CB_BLEND<i>_CONTROL` (bit 30 `ENABLE`) habilita blending
+    /// y `CB_COLOR<i>_INFO` (bit 16 `BLEND_BYPASS`) no lo desactiva.
+    pub fn cb_blend_enabled(&self, idx: usize) -> bool {
+        let blend = self.cb_blend_control(idx);
+        let cb_info = self.cb_color_info(idx);
+        ((blend >> 30) & 1) != 0 && (cb_info & 0x10000) == 0
     }
 
     /// Fase 21: lee las constantes RGBA f32 de blending (`CB_BLEND_RED..ALPHA`, `0xA105..0xA108`).
@@ -2737,13 +2770,7 @@ impl Pm4QueueState {
     /// Fase 15/19: indica si `CB_BLEND0_CONTROL` (`0xA1E0`, bit 30 `ENABLE`) habilita blending
     /// y `CB_COLOR0_INFO` (`0xA31C`, bit 16 `BLEND_BYPASS`) no lo desactiva.
     pub fn cb0_blend_enabled(&self) -> bool {
-        let blend = self.cb0_blend_control();
-        let cb0_info = self
-            .context_regs
-            .get(&REG_CB_COLOR0_INFO)
-            .copied()
-            .unwrap_or(0);
-        ((blend >> 30) & 1) != 0 && (cb0_info & 0x10000) == 0
+        self.cb_blend_enabled(0)
     }
 
     /// Fase 19: mascara de escritura de `CB_TARGET_MASK` (`0xA08E`) para MRT0 (bits `[3:0]`).
@@ -3960,6 +3987,7 @@ impl Pm4Tracker {
         let primitive_type = q.primitive_type();
         let blend_enable = q.cb0_blend_enabled();
         let cb0_blend_control = q.cb0_blend_control();
+        let cb_blend_controls = q.cb_blend_controls();
         let cb_blend_constants = q.cb_blend_constants();
         let cb0_color_write_mask = q.cb0_color_write_mask();
         let cull_mode = q.pa_cull_mode();
@@ -4190,8 +4218,10 @@ impl Pm4Tracker {
             primary_vsharp,
             &vs_ud_vsharps,
         );
+        let op_seq = self.next_op_seq();
         self.recent_draws.push(Pm4DrawEvent {
             draw_seq: self.draw_count,
+            op_seq,
             submit_seq: self.submit_seq,
             opcode,
             count,
@@ -4208,6 +4238,7 @@ impl Pm4Tracker {
             primitive_type,
             blend_enable,
             cb0_blend_control,
+            cb_blend_controls,
             cb_blend_constants,
             cb0_color_write_mask,
             cull_mode,
@@ -6111,5 +6142,115 @@ mod tests {
         assert_eq!(swapped.format, 10);
         assert_eq!(swapped.number_type, 6);
         assert_eq!(swapped.comp_swap, 2);
+    }
+
+    #[test]
+    fn op_seq_total_order_across_gds_dispatch_draw() {
+        let mut tracker = Pm4Tracker::default();
+        let dma_fill_hdr = (1u32 << 20) | (2u32 << 29); // dst_sel=1 (GDS), src_sel=2 (fill)
+        let dcb: Vec<u32> = vec![
+            // 1) GDS fill
+            pm4_type3(IT_DMA_DATA, 6),
+            dma_fill_hdr,
+            0,
+            0,
+            0x0100,
+            0,
+            16,
+            // 2) DISPATCH_DIRECT
+            pm4_type3(IT_DISPATCH_DIRECT, 3),
+            4,
+            4,
+            1,
+            // 3) DRAW_INDEX_AUTO
+            pm4_type3(IT_DRAW_INDEX_AUTO, 2),
+            3,
+            0,
+            // 4) GDS fill
+            pm4_type3(IT_DMA_DATA, 6),
+            dma_fill_hdr,
+            0,
+            0,
+            0x0110,
+            0,
+            16,
+            // 5) DISPATCH_DIRECT
+            pm4_type3(IT_DISPATCH_DIRECT, 3),
+            2,
+            2,
+            1,
+            // 6) DRAW_INDEX_AUTO
+            pm4_type3(IT_DRAW_INDEX_AUTO, 2),
+            6,
+            0,
+        ];
+        tracker.process_words(&dcb, false, 920, &|_| false);
+        let gds = &tracker.recent_gds_ops;
+        let disps = &tracker.recent_dispatches;
+        let draws = &tracker.recent_draws;
+        assert_eq!(gds.len(), 2);
+        assert_eq!(disps.len(), 2);
+        assert_eq!(draws.len(), 2);
+        let mut seqs = [
+            gds[0].op_seq,
+            disps[0].op_seq,
+            draws[0].op_seq,
+            gds[1].op_seq,
+            disps[1].op_seq,
+            draws[1].op_seq,
+        ];
+        for s in &seqs {
+            assert!(*s > 0, "op_seq debe ser estrictamente positivo");
+        }
+        assert!(
+            seqs.windows(2).all(|w| w[0] < w[1]),
+            "orden cronologico esperado gds0 < disp0 < draw0 < gds1 < disp1 < draw1, real={seqs:?}"
+        );
+        seqs.sort_unstable();
+        assert!(seqs.windows(2).all(|w| w[0] != w[1]));
+    }
+
+    #[test]
+    fn per_mrt_blend_controls_and_bypass() {
+        let mut tracker = Pm4Tracker::default();
+        let b0 = 0x4001_0504u32; // ENABLE=1, src=SRC_ALPHA, dst=ONE_MINUS_SRC_ALPHA
+        let b1 = 0x4000_0101u32; // ENABLE=1, ONE + ONE
+        let b2 = 0x6005_0401u32; // ENABLE=1, SEPARATE_ALPHA=1
+        let b3 = 0x0001_0504u32; // ENABLE=0
+        let dcb: Vec<u32> = vec![
+            // CB_BLEND0..3_CONTROL (0xA1E0..0xA1E3)
+            pm4_type3(IT_SET_CONTEXT_REG, 5),
+            REG_CB_BLEND0_CONTROL - PM4_CONTEXT_REG_BASE,
+            b0,
+            b1,
+            b2,
+            b3,
+            // CB_COLOR0_INFO: sin BLEND_BYPASS
+            pm4_type3(IT_SET_CONTEXT_REG, 2),
+            reg_cb_color_info(0) - PM4_CONTEXT_REG_BASE,
+            0x0000_0730,
+            // CB_COLOR1_INFO: con BLEND_BYPASS (bit 16)
+            pm4_type3(IT_SET_CONTEXT_REG, 2),
+            reg_cb_color_info(1) - PM4_CONTEXT_REG_BASE,
+            0x0001_0730,
+            // DRAW_INDEX_AUTO
+            pm4_type3(IT_DRAW_INDEX_AUTO, 2),
+            3,
+            0,
+        ];
+        tracker.process_words(&dcb, false, 921, &|_| false);
+        let draws = &tracker.recent_draws;
+        assert_eq!(draws.len(), 1);
+        let ev = &draws[0];
+        assert!(ev.blend_enable);
+        assert_eq!(ev.cb0_blend_control, b0);
+        assert_eq!(ev.cb_blend_controls[0], b0);
+        assert_eq!(ev.cb_blend_controls[1], b1);
+        assert_eq!(ev.cb_blend_controls[2], b2);
+        assert_eq!(ev.cb_blend_controls[3], b3);
+        assert!(tracker.dcb_state.cb_blend_enabled(0));
+        assert!(!tracker.dcb_state.cb_blend_enabled(1), "BLEND_BYPASS debe desactivar MRT1");
+        assert!(tracker.dcb_state.cb_blend_enabled(2));
+        assert!(!tracker.dcb_state.cb_blend_enabled(3), "ENABLE=0 debe desactivar MRT3");
     }
 }

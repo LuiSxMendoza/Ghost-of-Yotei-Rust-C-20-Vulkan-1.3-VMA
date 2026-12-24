@@ -87,7 +87,8 @@ public:
         std::uint8_t color_attachment_count = 1u,
         std::uint8_t bound_mrt_mask = 0xFFu,
         std::uint8_t* out_render_att_count = nullptr,
-        const VkFormat* mrt_formats = nullptr);
+        const VkFormat* mrt_formats = nullptr,
+        const std::uint32_t* mrt_blend_controls = nullptr);
 
     /// Fase 14/16/17/18: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
     /// SPIR-V 1.6 via FFI inyectando el `LocalSize` real (`threads_x/y/z`) y `COMPUTE_PGM_RSRC2`.
@@ -148,8 +149,7 @@ private:
     struct GfxKey {
         std::uint64_t vs_addr = 0;
         std::uint64_t ps_addr = 0;
-        bool blend_enable = false;
-        std::uint32_t blend_control = 0;
+        std::array<std::uint32_t, 8> blend_controls{};
         std::uint32_t cb_target_mask = 0xFu;
         std::uint8_t color_attachment_count = 1u;
         std::uint8_t bound_mrt_mask = 0xFFu;
@@ -159,7 +159,7 @@ private:
         bool front_face_cw = false;
         bool operator==(const GfxKey& o) const noexcept {
             return vs_addr == o.vs_addr && ps_addr == o.ps_addr &&
-                   blend_enable == o.blend_enable && blend_control == o.blend_control &&
+                   blend_controls == o.blend_controls &&
                    cb_target_mask == o.cb_target_mask &&
                    color_attachment_count == o.color_attachment_count &&
                    bound_mrt_mask == o.bound_mrt_mask &&
@@ -171,14 +171,16 @@ private:
     struct GfxKeyHash {
         std::size_t operator()(const GfxKey& k) const noexcept {
             std::uint64_t h = k.vs_addr ^ (k.ps_addr * 0x9E3779B97F4A7C15ULL);
-            h ^= (static_cast<std::uint64_t>(k.blend_enable ? 1u : 0u) << 1)
-               | (static_cast<std::uint64_t>(k.cull_mode) << 3)
+            h ^= (static_cast<std::uint64_t>(k.cull_mode) << 3)
                | (static_cast<std::uint64_t>(k.topology_key) << 6)
                | (static_cast<std::uint64_t>(k.front_face_cw ? 1u : 0u) << 9)
                | (static_cast<std::uint64_t>(k.color_attachment_count) << 10)
                | (static_cast<std::uint64_t>(k.bound_mrt_mask) << 14)
-               ^ (static_cast<std::uint64_t>(k.blend_control) * 0xD6E8FEB86659FD93ULL)
                ^ (static_cast<std::uint64_t>(k.cb_target_mask) * 0xA24BAED4963EE407ULL);
+            for (std::size_t i = 0; i < k.blend_controls.size(); ++i) {
+                h ^= static_cast<std::uint64_t>(k.blend_controls[i]) +
+                     0xD6E8FEB86659FD93ULL + (h << 6) + (h >> 2);
+            }
             for (std::size_t i = 0; i < k.color_formats.size(); ++i) {
                 h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.color_formats[i])) +
                      0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
