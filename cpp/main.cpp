@@ -587,6 +587,7 @@ int main(int argc, char** argv) {
                 kTSharpW = 256,
                 kTSharpH = 256,
                 kMaxBatchDispatches = 128,
+                kMaxBatchGdsOps = 256,
                 kMaxBatchDraws = 128,
                 kMaxBatchTex = 16,
                 kMaxBatchTex3D = 8,
@@ -608,7 +609,9 @@ int main(int argc, char** argv) {
             std::vector<std::size_t> disp_srt_lens_buf;
             std::vector<std::size_t> disp_vsharp_lens_buf;
             std::vector<std::uint8_t> disp_snap_ok_buf;
+            std::vector<YoteiPm4GdsOp> drained_gds_buf;
             std::vector<YoteiPm4DrawEvent> drained_draws_buf;
+            bool pm4_batch_has_more = false;
             std::uint64_t disp_snap_misses = 0;
             std::uint64_t draw_snap_misses = 0;
             std::array<std::vector<std::uint8_t>, kMaxBatchDraws> batch_draw_vsharp;
@@ -683,6 +686,7 @@ int main(int argc, char** argv) {
         live.disp_srt_lens_buf.resize(LiveBridgeState::kMaxBatchDispatches, 0u);
         live.disp_vsharp_lens_buf.resize(LiveBridgeState::kMaxBatchDispatches, 0u);
         live.disp_snap_ok_buf.resize(LiveBridgeState::kMaxBatchDispatches, std::uint8_t{0});
+        live.drained_gds_buf.resize(LiveBridgeState::kMaxBatchGdsOps);
         live.drained_draws_buf.resize(LiveBridgeState::kMaxBatchDraws);
         for (auto& b : live.batch_draw_vsharp) b.resize(LiveBridgeState::kMaxVSharpPayload, 0u);
         for (auto& b : live.batch_draw_smem) b.resize(LiveBridgeState::kMaxSmemBytes, 0u);
@@ -1076,65 +1080,58 @@ int main(int argc, char** argv) {
                 }
             };
 
-            // Fase 23 (Bloque 2): drenar las 3 colas PM4 (`dispatch`, `gds`, `draw`) de forma
-            // consecutiva ANTES de compilar shaders o decodificar `T#` para capturar un instante
-            // coherente de `op_seq` entre los tres tipos de evento.
+            // Fase 24 (Bloque 1): drenar las 3 colas PM4 (`dispatch` + snapshots, `gds`, `draw`)
+            // bajo un unico lock con corte coherente `cutoff_op_seq` antes de compilar shaders o
+            // decodificar `T#`.
             auto& drained_disps = st->drained_disps_buf;
             auto& disp_srt_lens = st->disp_srt_lens_buf;
             auto& disp_vsharp_lens = st->disp_vsharp_lens_buf;
             auto& disp_snap_ok = st->disp_snap_ok_buf;
+            auto& drained_gds = st->drained_gds_buf;
+            auto& drained_draws = st->drained_draws_buf;
             std::uint32_t d_count = 0;
-            if (have_pm4 && pm4.dispatch_count > st->last_pm4_dispatch_seq) {
+            std::uint32_t g_count = 0;
+            std::uint32_t dr_count = 0;
+            if (have_pm4 && (pm4.dispatch_count > st->last_pm4_dispatch_seq ||
+                             pm4.draw_count > st->last_pm4_draw_seq ||
+                             (pm4.dma_fill_pkts + pm4.dma_copy_pkts) > st->last_pm4_dma_total ||
+                             st->pm4_batch_has_more)) {
                 std::fill(disp_srt_lens.begin(), disp_srt_lens.end(), 0u);
                 std::fill(disp_vsharp_lens.begin(), disp_vsharp_lens.end(), 0u);
                 std::fill(disp_snap_ok.begin(), disp_snap_ok.end(), std::uint8_t{0});
-                std::uint64_t batch_misses = 0;
-                if (yotei_runtime_pm4_drain_dispatches_with_snapshots(
-                        rt,
-                        st->last_pm4_dispatch_seq,
-                        drained_disps.data(),
-                        static_cast<std::uint32_t>(drained_disps.size()),
-                        &d_count,
-                        st->batch_disp_smem_flat.data(),
-                        LiveBridgeState::kMaxSmemBytes,
-                        disp_srt_lens.data(),
-                        st->batch_disp_vsharp_flat.data(),
-                        LiveBridgeState::kMaxVSharpPayload,
-                        disp_vsharp_lens.data(),
-                        disp_snap_ok.data(),
-                        &batch_misses) == YoteiStatus::Ok &&
-                    d_count > 0) {
-                    st->disp_snap_misses += batch_misses;
-                    for (std::uint32_t i = 0; i < d_count; ++i) {
-                        if (drained_disps[i].dispatch_seq > st->last_pm4_dispatch_seq) {
-                            st->last_pm4_dispatch_seq = drained_disps[i].dispatch_seq;
-                        }
+                YoteiPm4DrainBatchBuffers batch_req{};
+                batch_req.after_dispatch_seq = st->last_pm4_dispatch_seq;
+                batch_req.after_gds_op_seq = st->last_pm4_gds_op_seq;
+                batch_req.after_draw_seq = st->last_pm4_draw_seq;
+                batch_req.out_dispatches = drained_disps.data();
+                batch_req.max_dispatches = static_cast<std::uint32_t>(drained_disps.size());
+                batch_req.dst_disp_srt_flat = st->batch_disp_smem_flat.data();
+                batch_req.disp_srt_stride = LiveBridgeState::kMaxSmemBytes;
+                batch_req.out_disp_srt_lens = disp_srt_lens.data();
+                batch_req.dst_disp_vsharp_flat = st->batch_disp_vsharp_flat.data();
+                batch_req.disp_vsharp_stride = LiveBridgeState::kMaxVSharpPayload;
+                batch_req.out_disp_vsharp_lens = disp_vsharp_lens.data();
+                batch_req.out_disp_snap_ok = disp_snap_ok.data();
+                batch_req.out_gds_ops = drained_gds.data();
+                batch_req.max_gds_ops = static_cast<std::uint32_t>(drained_gds.size());
+                batch_req.out_draws = drained_draws.data();
+                batch_req.max_draws = static_cast<std::uint32_t>(drained_draws.size());
+                YoteiPm4DrainBatchResult batch_res{};
+                if (yotei_runtime_pm4_drain_batch(rt, &batch_req, &batch_res) == YoteiStatus::Ok) {
+                    st->last_pm4_dispatch_seq = batch_res.last_dispatch_seq;
+                    st->last_pm4_gds_op_seq = batch_res.last_gds_op_seq;
+                    st->last_pm4_draw_seq = batch_res.last_draw_seq;
+                    st->disp_snap_misses += batch_res.disp_snap_misses;
+                    st->pm4_batch_has_more = batch_res.has_more;
+                    if (!batch_res.has_more) {
+                        st->last_pm4_dma_total = batch_res.dma_total_pkts;
                     }
-                } else {
-                    d_count = 0;
-                }
-            }
-
-            std::array<YoteiPm4GdsOp, 256> drained_gds{};
-            std::uint32_t g_count = 0;
-            if (have_pm4 && (pm4.dma_fill_pkts + pm4.dma_copy_pkts > st->last_pm4_dma_total ||
-                             pm4.draw_count > st->last_pm4_draw_seq ||
-                             d_count > 0)) {
-                if (yotei_runtime_pm4_drain_gds_ops(
-                        rt,
-                        st->last_pm4_gds_op_seq,
-                        drained_gds.data(),
-                        static_cast<std::uint32_t>(drained_gds.size()),
-                        &g_count) == YoteiStatus::Ok) {
-                    if (g_count < drained_gds.size()) {
-                        st->last_pm4_dma_total = pm4.dma_fill_pkts + pm4.dma_copy_pkts;
-                    }
+                    d_count = batch_res.dispatch_count;
+                    g_count = batch_res.gds_count;
+                    dr_count = batch_res.draw_count;
                     if (g_count > 0) {
                         for (std::uint32_t i = 0; i < g_count; ++i) {
                             const auto& op = drained_gds[i];
-                            if (op.op_seq > st->last_pm4_gds_op_seq) {
-                                st->last_pm4_gds_op_seq = op.op_seq;
-                            }
                             yotei::gpu::GuestFramePresentData::GuestGdsOpCmd gcmd{};
                             gcmd.op_seq = op.op_seq;
                             gcmd.kind = op.kind;
@@ -1150,28 +1147,6 @@ int main(int argc, char** argv) {
                         frame.pm4_gds_ops = st->batch_gds_ops.data();
                         frame.pm4_gds_ops_count = st->batch_gds_ops.size();
                     }
-                } else {
-                    g_count = 0;
-                }
-            }
-
-            auto& drained_draws = st->drained_draws_buf;
-            std::uint32_t dr_count = 0;
-            if (have_pm4 && pm4.draw_count > st->last_pm4_draw_seq) {
-                if (yotei_runtime_pm4_drain_draws(
-                        rt,
-                        st->last_pm4_draw_seq,
-                        drained_draws.data(),
-                        static_cast<std::uint32_t>(drained_draws.size()),
-                        &dr_count) == YoteiStatus::Ok &&
-                    dr_count > 0) {
-                    for (std::uint32_t i = 0; i < dr_count; ++i) {
-                        if (drained_draws[i].draw_seq > st->last_pm4_draw_seq) {
-                            st->last_pm4_draw_seq = drained_draws[i].draw_seq;
-                        }
-                    }
-                } else {
-                    dr_count = 0;
                 }
             }
 

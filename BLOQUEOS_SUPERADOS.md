@@ -81,6 +81,8 @@
 | [BLK-071](#blk-071) | 2026-12-24 | Vulkan 1.3 (HDR `FP16` / MRT / staging WC) | 5 defectos de auditoria en formatos por MRT, invalidacion `T#` (`1ULL`), carry `f32_to_f16`, `trace_pending`/`any_finite`, y `WASAPI drops=2400` por escrituras 16-bit a memoria WC | (Fase 23 B1) |
 | [BLK-072](#blk-072) | 2026-12-24 | `libSceAgc` (`dbOlWdppb4o`, `rust/hle/src/agc.rs`) | `DB_Z_INFO=0x0` por sobreescritura de `0xA001..=0xA020` en lugar de `SPI_PS_INPUT_CNTL_0..31` (`0x0191..=0x01B0`) | (Fase 23 B2) |
 | [BLK-073](#blk-073) | 2026-12-24 | PM4 / Vulkan 1.3 (`op_seq`, `CB_BLEND0..7`, `synchronization2`, productores) | Intercalado cronologico `draw <-> dispatch <-> gds`, blend independiente por MRT y 6 hallazgos de contra-auditoria `git diff` | (Fase 23 B2) |
+| [BLK-074](#blk-074) | 2026-12-24 | PM4 Oberon (`rust/hle/src/pm4.rs`) | `db_width`/`db_height` siempre en cero por leer solo `0xA00F` en lugar de `REG_DB_DEPTH_SIZE_XY_OBERON = 0xA007` con guarda `zvalid` | (Fase 24 B1) |
+| [BLK-075](#blk-075) | 2026-12-24 | FFI / PM4 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`) | Ventana teorica de torn snapshot entre 3 locks PM4 reemplazada por `yotei_runtime_pm4_drain_batch` + guarda `isize::MAX` y correccion de offsets SH en tests | (Fase 24 B1) |
 
 ---
 
@@ -961,3 +963,27 @@
 - Solucion: Se propago `op_seq` y `cb_blend_controls: [u32; 8]` en `pm4.rs`, `ffi/src/lib.rs`, `main.cpp`, `vk_swapchain.{hpp,cpp}` y `vk_lifted_pipeline.{hpp,cpp}` (bucle de dos punteros sin asignaciones, `flush_gds_until`, barreras `synchronization2` perezosas, `normalize_pm4_blend_control` en `GfxKey`, `reset_custom_rdna2_slots()` antes de `collect_retired_cb0_surfaces`, `dup_va` en `uav_max_extents` y desambiguacion `op_seq` en productores); se aplicaron todos los fixes minimos de contra-auditoria: `cs_to_gfx` unificado post-bucle, `(seq == 0) ? UINT64_MAX : seq` en `flush_gds_until`, `VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT` y `VK_ACCESS_2_TRANSFER_WRITE_BIT` en `emit_gds_op` `kind == 2`, guarda `same_event` en `trace_record_producer`, guarda `g_count < drained_gds.size()` sin clausula obsoleta en `main.cpp`, `eff_blend_controls` en `cmd_item`, fallback legado `0x65010504u` y `effective_bound_mrt_mask` en `vk_lifted_pipeline.cpp`, y delegacion `cb0_blend_enabled() -> self.cb_blend_enabled(0)`.
 - Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
 - Verificacion: `cargo test --workspace` `109/109` (`8+58+16+27`, `0` warnings); 4 puertas Debug secuenciales con `VK_LOADER_LAYERS_DISABLE=~implicit~` (`EXIT=0`, `Validation: ON`, `[SelfCheck] cb_format=OK`, `validation_msgs=0`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, Gate 4 `frames=720`, `guest_pipes=23/23+cs=87/87`, `at9_sf_ok=246`, `at9_sf_fail=0`); Release build `EXIT=0` (`0` warnings); Release 120 s sin traza `EXIT=0` (`frames=11478`, `cb0_blits=8973`, `cb0_surfaces=117`, `guest_pipes=23/23+cs=95/95`, `WASAPI drops=0`, `peak=0.533`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)`, `cap_drops=(0,0)`, `fallbacks=0`, `writes_rejected=0`, `validation_msgs=0`). Queda para Fase 24 el drenado atomico unico en FFI (ventana teorica de torn snapshot entre los 3 locks) y la traza con readback por evento para aislar el frame final en blanco uniforme (`[0.997559..0.999023]`).
+
+### [BLK-074] Dimensiones de depth Oberon en cero por leer `0xA00F` en lugar de `0xA007`
+
+- ID: `BLK-074`
+- Fecha: 2026-12-24
+- Categoria: PM4 Oberon (`rust/hle/src/pm4.rs`)
+- Commit: (Fase 24 Bloque 1, sin commitear)
+- Sintoma: los eventos de draw reportaban `db_width=0` y `db_height=0` incluso con `DB_Z_INFO` restaurado (`0xa0000183`, `zvalid=1`, `zr=zw=0x5002870000`).
+- Causa raiz: `db_dimensions()` solo consultaba `REG_DB_DEPTH_SIZE_XY = 0xA00F` (GFX9), ausente en `AGC_V11_BANK0_REGS`; la sonda temporal `[SONDA_DB_REGS]` (`p24_b1_sonda_run.log`) confirmo que PS5 Oberon escribe `0x086f0eff` (`3840x2160`) en `0xA007` (`0xA00D=0x08700f00`, `0xA013/0xA015=0x50048500`).
+- Solucion: agregada constante `REG_DB_DEPTH_SIZE_XY_OBERON = 0xA007`; `db_dimensions()` lee `0xA007` primero (saltando valor `0`, default V11) con fallback a `0xA00F` y rango `2..=16384`; `record_draw` aplica guarda `zvalid = (db_z_info & 0x7) != 0 && (db_z_read_base != 0 || db_z_write_base != 0)`. Sonda retirada (`RESIDUAL_HITS=0`).
+- Archivos afectados: `rust/hle/src/pm4.rs`.
+- Verificacion: test `fase24_oberon_db_depth_size_xy_y_guarda_zvalid` en verde (extremos `2x2` y `16384x16384`, casos aislados fuera de rango, precedencia, fallback `0xA007=0` y guarda `zvalid`); traza acotada `p24_b1_dbverify\trace.jsonl`: `ZVALID_DIMS={(3840, 2160): 1}`, `ZOFF_DIMS={(0, 0): 1}`.
+
+### [BLK-075] Drenado atomico PM4 bajo un unico lock y hallazgos de contra-auditoria FFI
+
+- ID: `BLK-075`
+- Fecha: 2026-12-24
+- Categoria: FFI / PM4 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`)
+- Commit: (Fase 24 Bloque 1, sin commitear)
+- Sintoma: `cpp/main.cpp` drenaba `dispatches`, `gds_ops` y `draws` en 3 llamadas FFI/locks separados (ventana teorica de torn snapshot entre colas); en la contra-auditoria `@arquitecto` (`ses_d55c54fc5ffexrBDb6XwKXRzeN`) se detecto falta de chequeo de overflow / `isize::MAX` en `disp_*_stride`, `has_more` implicito via `cutoff != u64::MAX`, offsets SH GFX6/7 en los tests nuevos y sobrescritura manual de `pm4.last_drained_draw_seq = 2`.
+- Causa raiz: ausencia de un punto de entrada FFI unificado con corte causal `cutoff_op_seq` bajo `dispatcher.lock()`, y ausencia de validacion `checked_mul` previa a `ptr::add` en snapshots de dispatch.
+- Solucion: implementados `Pm4BatchCutoff` / `compute_drain_batch_cutoff()` (con `has_more` explicito) en `pm4.rs`, `map_pm4_gds_op` / `YoteiPm4DrainBatchBuffers` / `YoteiPm4DrainBatchResult` / `yotei_runtime_pm4_drain_batch` (con guarda `checked_mul` y techo `<= isize::MAX`) en `lib.rs` manteniendo las 4 funciones FFI heredadas, e integracion unica en `cpp/main.cpp` (`128/256/128`, `pm4_batch_has_more`, `last_pm4_dma_total` actualizado solo si `!has_more`). Tests corregidos con `REG_SPI_SHADER_PGM_LO_{VS,PS} - PM4_SH_REG_BASE` y `assert_eq!(pm4.last_drained_draw_seq, 2)`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`.
+- Verificacion: `cargo test --workspace` `112/112` (`9+60+16+27`, `0` warnings); Debug `--run` (`Validation: ON`, `SMOKE TEST OK`, `EXIT=0`); Debug Gate 4 (`frames=703`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `validation_msgs=0`); Release build (`0` warnings) y Release 45 s (`frames=4750`, `cb0_blits=2473`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `validation_msgs=0`; alerta abierta `WASAPI drops=13152` a vigilar en Release 120 s).

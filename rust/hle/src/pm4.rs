@@ -132,6 +132,9 @@ pub const REG_CB_COLOR0_ATTRIB2_LEGACY: u32 = 0xA3A1;
 // estaban rotulados como `DB_Z_{READ,WRITE}_BASE`, pero son `DB_Z_INFO`/`DB_Z_READ_BASE`.
 pub const REG_DB_HTILE_DATA_BASE: u32 = 0xA005;
 pub const REG_DB_HTILE_DATA_BASE_EXT: u32 = 0xA01E;
+/// PS5 Oberon / GFX10.3 `DB_DEPTH_SIZE_XY` (`0x0007` en `AGC_V11_BANK0_REGS`):
+/// `X_MAX[14:0]` y `Y_MAX[30:16]` (ambos menos 1).
+pub const REG_DB_DEPTH_SIZE_XY_OBERON: u32 = 0xA007;
 pub const REG_DB_DEPTH_SIZE_XY: u32 = 0xA00F;
 pub const REG_DB_Z_INFO: u32 = 0xA010;
 pub const REG_DB_STENCIL_INFO: u32 = 0xA011;
@@ -2607,14 +2610,21 @@ impl Pm4QueueState {
             .unwrap_or(0)
     }
 
-    /// Fase 22: dimensiones `(width, height)` del depth buffer desde `DB_DEPTH_SIZE_XY`
-    /// (`0xA00F`, campos de 15 bits en GFX9+). `(0, 0)` si no llego.
+    /// Fase 22/24: dimensiones `(width, height)` del depth buffer desde `DB_DEPTH_SIZE_XY`
+    /// Oberon (`0xA007`, escrito por el guest en PS5 / `AGC_V11_BANK0_REGS`) con respaldo GFX9
+    /// (`0xA00F`). Salta valores `0` (default V11) para evitar falsos `1x1`. `(0, 0)` si no hay
+    /// dimensiones validas.
     pub fn db_dimensions(&self) -> (u32, u32) {
-        if let Some(&v) = self.context_regs.get(&REG_DB_DEPTH_SIZE_XY) {
-            let w = (v & 0x7FFF) + 1;
-            let h = ((v >> 16) & 0x7FFF) + 1;
-            if w > 1 && h > 1 && w <= 16384 && h <= 16384 {
-                return (w, h);
+        for &reg in &[REG_DB_DEPTH_SIZE_XY_OBERON, REG_DB_DEPTH_SIZE_XY] {
+            if let Some(&v) = self.context_regs.get(&reg) {
+                if v == 0 {
+                    continue;
+                }
+                let w = (v & 0x7FFF) + 1;
+                let h = ((v >> 16) & 0x7FFF) + 1;
+                if w > 1 && h > 1 && w <= 16384 && h <= 16384 {
+                    return (w, h);
+                }
             }
         }
         (0, 0)
@@ -4016,10 +4026,15 @@ impl Pm4Tracker {
         let db_htile_base = q.db_htile_base_addr();
         let db_z_info = q.db_z_info();
         let db_depth_control = q.db_depth_control();
-        // Fase 22: `DB_DEPTH_SIZE`/`DB_DEPTH_SLICE` ya no viajan en el evento (nadie los leia y
-        // costaban 2 busquedas `BTreeMap` y 8 B por draw); las dimensiones del depth salen de
-        // `DB_DEPTH_SIZE_XY` via `db_dimensions()`.
-        let (db_width, db_height) = q.db_dimensions();
+        // Fase 22/24: `0xA007` es pegajoso en `context_regs`; emitir `(0, 0)` cuando el draw no
+        // tiene depth activo (`DB_Z_INFO.FORMAT == 0` o sin bases read/write).
+        let (db_width, db_height) = if (db_z_info & 0x7) != 0
+            && (db_z_read_base != 0 || db_z_write_base != 0)
+        {
+            q.db_dimensions()
+        } else {
+            (0, 0)
+        };
 
         // Fase 12/15: decodificar descriptores RDNA2 (V#/T#/S#) y punteros SRT desde USER_DATA.
         let vs_res = decode_user_data_resources(&vs_ud);
@@ -4882,6 +4897,82 @@ impl Pm4Tracker {
 
     pub fn unique_uconfig_reg_count(&self) -> u32 {
         (self.dcb_state.uconfig_regs.len() + self.acb_state.uconfig_regs.len()) as u32
+    }
+}
+
+/// Fase 24: resultado del calculo de corte `op_seq` compartido entre colas PM4 activas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pm4BatchCutoff {
+    pub cutoff_op_seq: u64,
+    pub has_more: bool,
+}
+
+impl Pm4Tracker {
+    /// Calcula el techo `cutoff_op_seq` compartido entre las colas PM4 activas (`max_* > 0`)
+    /// para que un drenado atomico nunca adelante una cola respecto a otra en orden `op_seq`.
+    pub fn compute_drain_batch_cutoff(
+        &self,
+        after_dispatch_seq: u64,
+        max_dispatches: usize,
+        after_gds_op_seq: u64,
+        max_gds_ops: usize,
+        after_draw_seq: u64,
+        max_draws: usize,
+    ) -> Pm4BatchCutoff {
+        let mut cutoff = u64::MAX;
+        let mut has_more = false;
+        if max_dispatches > 0 {
+            let mut seen = 0usize;
+            let mut cap_op = u64::MAX;
+            for ev in &self.recent_dispatches {
+                if ev.dispatch_seq > after_dispatch_seq {
+                    if seen == max_dispatches - 1 {
+                        cap_op = ev.op_seq;
+                    } else if seen == max_dispatches {
+                        cutoff = cutoff.min(cap_op);
+                        has_more = true;
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        if max_gds_ops > 0 {
+            let mut seen = 0usize;
+            let mut cap_op = u64::MAX;
+            for op in &self.recent_gds_ops {
+                if op.op_seq > after_gds_op_seq {
+                    if seen == max_gds_ops - 1 {
+                        cap_op = op.op_seq;
+                    } else if seen == max_gds_ops {
+                        cutoff = cutoff.min(cap_op);
+                        has_more = true;
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        if max_draws > 0 {
+            let mut seen = 0usize;
+            let mut cap_op = u64::MAX;
+            for ev in &self.recent_draws {
+                if ev.draw_seq > after_draw_seq {
+                    if seen == max_draws - 1 {
+                        cap_op = ev.op_seq;
+                    } else if seen == max_draws {
+                        cutoff = cutoff.min(cap_op);
+                        has_more = true;
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        Pm4BatchCutoff {
+            cutoff_op_seq: cutoff,
+            has_more,
+        }
     }
 }
 
@@ -6252,5 +6343,121 @@ mod tests {
         assert!(!tracker.dcb_state.cb_blend_enabled(1), "BLEND_BYPASS debe desactivar MRT1");
         assert!(tracker.dcb_state.cb_blend_enabled(2));
         assert!(!tracker.dcb_state.cb_blend_enabled(3), "ENABLE=0 debe desactivar MRT3");
+    }
+
+    #[test]
+    fn fase24_oberon_db_depth_size_xy_y_guarda_zvalid() {
+        let set_ctx = |reg: u32, val: u32| -> [u32; 3] {
+            [pm4_type3(IT_SET_CONTEXT_REG, 2), reg - 0xA000, val]
+        };
+        let vs_addr: u64 = 0x0000_8000_0030_0000;
+        let ps_addr: u64 = 0x0000_8000_0030_1000;
+        let set_vs = |addr: u64| -> [u32; 4] {
+            [
+                pm4_type3(IT_SET_SH_REG, 3),
+                REG_SPI_SHADER_PGM_LO_VS - PM4_SH_REG_BASE,
+                (addr >> 8) as u32,
+                (addr >> 40) as u32,
+            ]
+        };
+        let set_ps = |addr: u64| -> [u32; 4] {
+            [
+                pm4_type3(IT_SET_SH_REG, 3),
+                REG_SPI_SHADER_PGM_LO_PS - PM4_SH_REG_BASE,
+                (addr >> 8) as u32,
+                (addr >> 40) as u32,
+            ]
+        };
+
+        // 1) 0xA007=0x086f0eff -> 3840x2160 con zvalid=1 (zr y zw validos).
+        let mut dcb: Vec<u32> = Vec::new();
+        dcb.extend_from_slice(&set_vs(vs_addr));
+        dcb.extend_from_slice(&set_ps(ps_addr));
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_INFO, 0xA000_0183));
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_READ_BASE, 0x5002_8700));
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_WRITE_BASE, 0x5002_8700));
+        dcb.extend_from_slice(&set_ctx(REG_DB_DEPTH_SIZE_XY_OBERON, 0x086F_0EFF));
+        dcb.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        let mut tr = Pm4Tracker::default();
+        tr.process_words(&dcb, false, 1, &|a| a == vs_addr || a == ps_addr);
+        assert_eq!(tr.recent_draws[0].vs_pgm, vs_addr);
+        assert_eq!(tr.recent_draws[0].ps_pgm, ps_addr);
+        assert_eq!((tr.recent_draws[0].db_width, tr.recent_draws[0].db_height), (3840, 2160));
+
+        // 2) Precedencia 0xA007 sobre 0xA00F.
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_SIZE_XY, (1079u32 << 16) | 1919u32);
+        assert_eq!(tr.dcb_state.db_dimensions(), (3840, 2160));
+
+        // 3) 0xA007=0 (default V11) cae limpiamente a 0xA00F o (0, 0).
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_SIZE_XY_OBERON, 0);
+        assert_eq!(tr.dcb_state.db_dimensions(), (1920, 1080));
+        tr.dcb_state.context_regs.remove(&REG_DB_DEPTH_SIZE_XY);
+        assert_eq!(tr.dcb_state.db_dimensions(), (0, 0));
+
+        // 4) Extremos validos (2x2, 16384x16384) y casos aislados fuera de rango (w=1, h=1, w=16385, h=16385).
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_SIZE_XY_OBERON, 0x0001_0001);
+        assert_eq!(tr.dcb_state.db_dimensions(), (2, 2));
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_SIZE_XY_OBERON, 0x3FFF_3FFF);
+        assert_eq!(tr.dcb_state.db_dimensions(), (16384, 16384));
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_SIZE_XY_OBERON, 1079u32 << 16);
+        assert_eq!(tr.dcb_state.db_dimensions(), (0, 0));
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_SIZE_XY_OBERON, 1919u32);
+        assert_eq!(tr.dcb_state.db_dimensions(), (0, 0));
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_SIZE_XY_OBERON, (1079u32 << 16) | 0x4000u32);
+        assert_eq!(tr.dcb_state.db_dimensions(), (0, 0));
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_SIZE_XY_OBERON, (0x4000u32 << 16) | 1919u32);
+        assert_eq!(tr.dcb_state.db_dimensions(), (0, 0));
+
+        // 5) 0xA007 pegajoso con DB_Z_INFO FORMAT=0 (0x80000180) -> evento emite (0, 0).
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_SIZE_XY_OBERON, 0x086F_0EFF);
+        let mut dcb2: Vec<u32> = Vec::new();
+        dcb2.extend_from_slice(&set_ctx(REG_DB_Z_INFO, 0x8000_0180));
+        dcb2.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        tr.process_words(&dcb2, false, 2, &|a| a == vs_addr || a == ps_addr);
+        assert_eq!((tr.recent_draws.last().unwrap().db_width, tr.recent_draws.last().unwrap().db_height), (0, 0));
+
+        // 6) FORMAT != 0 pero zr==0 && zw==0 -> (0, 0); solo zr!=0 -> (3840, 2160).
+        let mut dcb3: Vec<u32> = Vec::new();
+        dcb3.extend_from_slice(&set_ctx(REG_DB_Z_INFO, 0xA000_0183));
+        dcb3.extend_from_slice(&set_ctx(REG_DB_Z_READ_BASE, 0));
+        dcb3.extend_from_slice(&set_ctx(REG_DB_Z_WRITE_BASE, 0));
+        dcb3.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        tr.process_words(&dcb3, false, 3, &|a| a == vs_addr || a == ps_addr);
+        assert_eq!((tr.recent_draws.last().unwrap().db_width, tr.recent_draws.last().unwrap().db_height), (0, 0));
+
+        let mut dcb4: Vec<u32> = Vec::new();
+        dcb4.extend_from_slice(&set_ctx(REG_DB_Z_READ_BASE, 0x5002_8700));
+        dcb4.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        tr.process_words(&dcb4, false, 4, &|a| a == vs_addr || a == ps_addr);
+        assert_eq!((tr.recent_draws.last().unwrap().db_width, tr.recent_draws.last().unwrap().db_height), (3840, 2160));
+    }
+
+    #[test]
+    fn fase24_compute_drain_batch_cutoff_ordena_y_respeta_max_cero() {
+        let mut tr = Pm4Tracker::default();
+        tr.recent_dispatches.push(Pm4DispatchEvent { dispatch_seq: 1, op_seq: 1, ..Pm4DispatchEvent::default() });
+        tr.recent_gds_ops.push_back(Pm4GdsOp { op_seq: 2, ..Pm4GdsOp::default() });
+        tr.recent_draws.push(Pm4DrawEvent { draw_seq: 1, op_seq: 3, ..Pm4DrawEvent::default() });
+        tr.recent_dispatches.push(Pm4DispatchEvent { dispatch_seq: 2, op_seq: 4, ..Pm4DispatchEvent::default() });
+        tr.recent_draws.push(Pm4DrawEvent { draw_seq: 2, op_seq: 5, ..Pm4DrawEvent::default() });
+
+        let c_full = tr.compute_drain_batch_cutoff(0, 10, 0, 10, 0, 10);
+        assert_eq!(c_full, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false });
+
+        let c_disp = tr.compute_drain_batch_cutoff(0, 1, 0, 10, 0, 10);
+        assert_eq!(c_disp, Pm4BatchCutoff { cutoff_op_seq: 1, has_more: true });
+
+        let c_gds = tr.compute_drain_batch_cutoff(1, 10, 0, 1, 0, 10);
+        assert_eq!(c_gds, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false });
+
+        let c_draw = tr.compute_drain_batch_cutoff(0, 10, 0, 10, 0, 1);
+        assert_eq!(c_draw, Pm4BatchCutoff { cutoff_op_seq: 3, has_more: true });
+
+        tr.recent_gds_ops.push_back(Pm4GdsOp { op_seq: 6, ..Pm4GdsOp::default() });
+        let c_gds_cap = tr.compute_drain_batch_cutoff(0, 10, 0, 1, 0, 10);
+        assert_eq!(c_gds_cap, Pm4BatchCutoff { cutoff_op_seq: 2, has_more: true });
+
+        let c_skip_disp = tr.compute_drain_batch_cutoff(0, 0, 0, 10, 0, 10);
+        assert_eq!(c_skip_disp, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false });
     }
 }

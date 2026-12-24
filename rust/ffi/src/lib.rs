@@ -2554,6 +2554,255 @@ pub unsafe extern "C" fn yotei_runtime_pm4_undrained_drop_counts(
     YoteiStatus::Ok
 }
 
+#[inline]
+fn map_pm4_gds_op(op: &yotei_hle::pm4::Pm4GdsOp) -> YoteiPm4GdsOp {
+    YoteiPm4GdsOp {
+        op_seq: op.op_seq,
+        kind: op.kind,
+        src_gds_off: op.src_gds_off,
+        dst_gds_off: op.dst_gds_off,
+        mem_va: op.mem_va,
+        size_bytes: op.size_bytes,
+        fill_value: op.fill_value,
+        inline_len: op.inline_len,
+        inline_data: op.inline_data,
+    }
+}
+
+/// Fase 24: buffers provistos por el caller para `yotei_runtime_pm4_drain_batch`.
+///
+/// Cualquier cola con `max_* == 0` se omite y no restringe `cutoff_op_seq`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct YoteiPm4DrainBatchBuffers {
+    pub after_dispatch_seq: u64,
+    pub after_gds_op_seq: u64,
+    pub after_draw_seq: u64,
+    pub out_dispatches: *mut YoteiPm4DispatchEvent,
+    pub max_dispatches: u32,
+    pub dst_disp_srt_flat: *mut u8,
+    pub disp_srt_stride: usize,
+    pub out_disp_srt_lens: *mut usize,
+    pub dst_disp_vsharp_flat: *mut u8,
+    pub disp_vsharp_stride: usize,
+    pub out_disp_vsharp_lens: *mut usize,
+    pub out_disp_snap_ok: *mut u8,
+    pub out_gds_ops: *mut YoteiPm4GdsOp,
+    pub max_gds_ops: u32,
+    pub out_draws: *mut YoteiPm4DrawEvent,
+    pub max_draws: u32,
+}
+
+/// Fase 24: resultado del drenado atomico de las 3 colas PM4 bajo un unico lock.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiPm4DrainBatchResult {
+    pub dispatch_count: u32,
+    pub gds_count: u32,
+    pub draw_count: u32,
+    pub has_more: bool,
+    pub disp_snap_misses: u64,
+    pub last_dispatch_seq: u64,
+    pub last_gds_op_seq: u64,
+    pub last_draw_seq: u64,
+    pub cutoff_op_seq: u64,
+    pub dma_total_pkts: u64,
+}
+
+/// Fase 24: drena `dispatches` (+ snapshots), `gds_ops` y `draws` bajo un unico lock de
+/// `HleDispatcher`, aplicando un corte coherente `cutoff_op_seq` cuando alguna cola activa se
+/// llena para preservar el orden causal entre colas.
+///
+/// # Safety
+/// `runtime`, `req` y `out_result` deben ser punteros validos, alineados y no solapados. Cada
+/// buffer `out_*` debe tener capacidad para `max_*` elementos cuando `max_* > 0`. Los buffers de
+/// snapshots de dispatch (`dst_disp_*`, `out_disp_*`) son opcionales (pueden ser nulos); cuando
+/// `dst_disp_srt_flat` / `dst_disp_vsharp_flat` no sean nulos y su `stride > 0`, deben tener
+/// capacidad no solapada de al menos `max_dispatches * stride` bytes (`<= isize::MAX`).
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
+    runtime: *mut YoteiRuntime,
+    req: *const YoteiPm4DrainBatchBuffers,
+    out_result: *mut YoteiPm4DrainBatchResult,
+) -> YoteiStatus {
+    if runtime.is_null() || req.is_null() || out_result.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let r = &*req;
+    let max_d = r.max_dispatches as usize;
+    let max_g = r.max_gds_ops as usize;
+    let max_dr = r.max_draws as usize;
+    if (max_d > 0 && r.out_dispatches.is_null())
+        || (max_g > 0 && r.out_gds_ops.is_null())
+        || (max_dr > 0 && r.out_draws.is_null())
+    {
+        return YoteiStatus::InvalidArg;
+    }
+    if max_d > 0 {
+        if !r.dst_disp_srt_flat.is_null()
+            && r.disp_srt_stride > 0
+            && max_d
+                .checked_mul(r.disp_srt_stride)
+                .map_or(true, |n| n > isize::MAX as usize)
+        {
+            return YoteiStatus::InvalidArg;
+        }
+        if !r.dst_disp_vsharp_flat.is_null()
+            && r.disp_vsharp_stride > 0
+            && max_d
+                .checked_mul(r.disp_vsharp_stride)
+                .map_or(true, |n| n > isize::MAX as usize)
+        {
+            return YoteiStatus::InvalidArg;
+        }
+    }
+    let mut res = YoteiPm4DrainBatchResult {
+        last_dispatch_seq: r.after_dispatch_seq,
+        last_gds_op_seq: r.after_gds_op_seq,
+        last_draw_seq: r.after_draw_seq,
+        cutoff_op_seq: u64::MAX,
+        ..YoteiPm4DrainBatchResult::default()
+    };
+    *out_result = res;
+
+    let runtime = &*runtime;
+    let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    let pm4 = &mut disp.state.agc.pm4;
+    let cut = pm4.compute_drain_batch_cutoff(
+        r.after_dispatch_seq,
+        max_d,
+        r.after_gds_op_seq,
+        max_g,
+        r.after_draw_seq,
+        max_dr,
+    );
+    res.cutoff_op_seq = cut.cutoff_op_seq;
+    let mut has_more = cut.has_more;
+
+    if max_d > 0 {
+        let dst = std::slice::from_raw_parts_mut(r.out_dispatches, max_d);
+        let mut written = 0usize;
+        let mut misses = 0u64;
+        let mut max_seq = pm4.last_drained_dispatch_seq;
+        for ev in &pm4.recent_dispatches {
+            if ev.dispatch_seq <= r.after_dispatch_seq {
+                continue;
+            }
+            if ev.op_seq > cut.cutoff_op_seq || written >= dst.len() {
+                has_more = true;
+                break;
+            }
+            dst[written] = map_pm4_dispatch_event(ev);
+            if ev.dispatch_seq > res.last_dispatch_seq {
+                res.last_dispatch_seq = ev.dispatch_seq;
+            }
+            if ev.dispatch_seq > max_seq {
+                max_seq = ev.dispatch_seq;
+            }
+            let srt_slice: &mut [u8] = if !r.dst_disp_srt_flat.is_null() && r.disp_srt_stride > 0 {
+                std::slice::from_raw_parts_mut(
+                    r.dst_disp_srt_flat.add(written * r.disp_srt_stride),
+                    r.disp_srt_stride,
+                )
+            } else {
+                &mut []
+            };
+            let v_slice: &mut [u8] =
+                if !r.dst_disp_vsharp_flat.is_null() && r.disp_vsharp_stride > 0 {
+                    std::slice::from_raw_parts_mut(
+                        r.dst_disp_vsharp_flat.add(written * r.disp_vsharp_stride),
+                        r.disp_vsharp_stride,
+                    )
+                } else {
+                    &mut []
+                };
+            if let Some((slen, vlen)) =
+                pm4.copy_dispatch_snapshot(ev.dispatch_seq, srt_slice, v_slice)
+            {
+                if !r.out_disp_srt_lens.is_null() {
+                    *r.out_disp_srt_lens.add(written) = slen;
+                }
+                if !r.out_disp_vsharp_lens.is_null() {
+                    *r.out_disp_vsharp_lens.add(written) = vlen;
+                }
+                if !r.out_disp_snap_ok.is_null() {
+                    *r.out_disp_snap_ok.add(written) = 1;
+                }
+            } else {
+                if !r.out_disp_srt_lens.is_null() {
+                    *r.out_disp_srt_lens.add(written) = 0;
+                }
+                if !r.out_disp_vsharp_lens.is_null() {
+                    *r.out_disp_vsharp_lens.add(written) = 0;
+                }
+                if !r.out_disp_snap_ok.is_null() {
+                    *r.out_disp_snap_ok.add(written) = 0;
+                }
+                misses = misses.saturating_add(1);
+            }
+            written += 1;
+        }
+        pm4.last_drained_dispatch_seq = max_seq;
+        res.dispatch_count = written as u32;
+        res.disp_snap_misses = misses;
+    }
+
+    if max_g > 0 {
+        let dst = std::slice::from_raw_parts_mut(r.out_gds_ops, max_g);
+        let mut written = 0usize;
+        let mut max_seq = pm4.last_drained_gds_op_seq;
+        for op in &pm4.recent_gds_ops {
+            if op.op_seq <= r.after_gds_op_seq {
+                continue;
+            }
+            if op.op_seq > cut.cutoff_op_seq || written >= dst.len() {
+                has_more = true;
+                break;
+            }
+            dst[written] = map_pm4_gds_op(op);
+            if op.op_seq > res.last_gds_op_seq {
+                res.last_gds_op_seq = op.op_seq;
+            }
+            if op.op_seq > max_seq {
+                max_seq = op.op_seq;
+            }
+            written += 1;
+        }
+        pm4.last_drained_gds_op_seq = max_seq;
+        res.gds_count = written as u32;
+    }
+
+    if max_dr > 0 {
+        let dst = std::slice::from_raw_parts_mut(r.out_draws, max_dr);
+        let mut written = 0usize;
+        let mut max_seq = pm4.last_drained_draw_seq;
+        for ev in &pm4.recent_draws {
+            if ev.draw_seq <= r.after_draw_seq {
+                continue;
+            }
+            if ev.op_seq > cut.cutoff_op_seq || written >= dst.len() {
+                has_more = true;
+                break;
+            }
+            dst[written] = map_pm4_draw_event(ev);
+            if ev.draw_seq > res.last_draw_seq {
+                res.last_draw_seq = ev.draw_seq;
+            }
+            if ev.draw_seq > max_seq {
+                max_seq = ev.draw_seq;
+            }
+            written += 1;
+        }
+        pm4.last_drained_draw_seq = max_seq;
+        res.draw_count = written as u32;
+    }
+
+    res.has_more = has_more;
+    res.dma_total_pkts = pm4.dma_fill_pkts.saturating_add(pm4.dma_copy_pkts);
+    *out_result = res;
+    YoteiStatus::Ok
+}
+
 /// Fase 19: drena en orden cronologico las ops GDS (`DMA_DATA` fill/copy) con `op_seq > after_seq`
 /// copiando solo metadatos pequenos bajo el lock de `HleDispatcher`.
 ///
@@ -2581,17 +2830,7 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_gds_ops(
             if written >= dst.len() {
                 break;
             }
-            dst[written] = YoteiPm4GdsOp {
-                op_seq: op.op_seq,
-                kind: op.kind,
-                src_gds_off: op.src_gds_off,
-                dst_gds_off: op.dst_gds_off,
-                mem_va: op.mem_va,
-                size_bytes: op.size_bytes,
-                fill_value: op.fill_value,
-                inline_len: op.inline_len,
-                inline_data: op.inline_data,
-            };
+            dst[written] = map_pm4_gds_op(op);
             if op.op_seq > max_seq {
                 max_seq = op.op_seq;
             }
@@ -5453,6 +5692,307 @@ mod tests {
             YoteiStatus::Ok
         );
         assert!(!copied);
+
+        unsafe { yotei_runtime_destroy(rt) };
+    }
+
+    #[test]
+    fn fase24_pm4_drain_batch_orden_truncamiento_y_guardas() {
+        use yotei_hle::pm4::{
+            Pm4DrawEvent, Pm4GdsOp, IT_DISPATCH_DIRECT, IT_DRAW_INDEX_AUTO, IT_SET_SH_REG,
+            PM4_SH_REG_BASE, PM4_SNAPSHOT_POOL_LEN, REG_COMPUTE_USER_DATA_0,
+            REG_SPI_SHADER_PGM_LO_PS, REG_SPI_SHADER_PGM_LO_VS,
+        };
+
+        let root = std::ffi::CString::new("Z:/ruta/inexistente/yotei").unwrap();
+        let cfg = YoteiConfig {
+            game_root_utf8: root.as_ptr(),
+            vram_budget_mb: 0,
+            enable_async_shader_compile: false,
+        };
+        let rt = unsafe { yotei_runtime_create(&cfg) };
+        assert!(!rt.is_null());
+
+        let mut res = YoteiPm4DrainBatchResult::default();
+        let req_null = YoteiPm4DrainBatchBuffers {
+            after_dispatch_seq: 0,
+            after_gds_op_seq: 0,
+            after_draw_seq: 0,
+            out_dispatches: ptr::null_mut(),
+            max_dispatches: 1,
+            dst_disp_srt_flat: ptr::null_mut(),
+            disp_srt_stride: 0,
+            out_disp_srt_lens: ptr::null_mut(),
+            dst_disp_vsharp_flat: ptr::null_mut(),
+            disp_vsharp_stride: 0,
+            out_disp_vsharp_lens: ptr::null_mut(),
+            out_disp_snap_ok: ptr::null_mut(),
+            out_gds_ops: ptr::null_mut(),
+            max_gds_ops: 0,
+            out_draws: ptr::null_mut(),
+            max_draws: 0,
+        };
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(ptr::null_mut(), &req_null, &mut res) },
+            YoteiStatus::InvalidArg
+        );
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(rt, ptr::null(), &mut res) },
+            YoteiStatus::InvalidArg
+        );
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(rt, &req_null, ptr::null_mut()) },
+            YoteiStatus::InvalidArg
+        );
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(rt, &req_null, &mut res) },
+            YoteiStatus::InvalidArg
+        );
+        let req_null_gds = YoteiPm4DrainBatchBuffers {
+            max_dispatches: 0,
+            max_gds_ops: 1,
+            ..req_null
+        };
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(rt, &req_null_gds, &mut res) },
+            YoteiStatus::InvalidArg
+        );
+        let req_null_draw = YoteiPm4DrainBatchBuffers {
+            max_dispatches: 0,
+            max_draws: 1,
+            ..req_null
+        };
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(rt, &req_null_draw, &mut res) },
+            YoteiStatus::InvalidArg
+        );
+
+        let req_empty = YoteiPm4DrainBatchBuffers {
+            max_dispatches: 0,
+            ..req_null
+        };
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(rt, &req_empty, &mut res) },
+            YoteiStatus::Ok
+        );
+        assert_eq!(res.dispatch_count, 0);
+        assert_eq!(res.gds_count, 0);
+        assert_eq!(res.draw_count, 0);
+        assert!(!res.has_more);
+
+        // Poblar cola intercalada via PM4 real:
+        // disp(1,op1), draw(1,op2), disp(2,op3), draw(2,op4), gds(op5).
+        let pm4_type3 = |op: u8, count: u32| -> u32 {
+            (3u32 << 30) | ((count.saturating_sub(1) & 0x3FFF) << 16) | (u32::from(op) << 8)
+        };
+        let cs_addr: u64 = 0x0000_8000_0020_0000;
+        let vs_addr: u64 = 0x0000_8000_0030_0000;
+        let ps_addr: u64 = 0x0000_8000_0030_1000;
+        let disp_pkt = |ud0: u32| -> Vec<u32> {
+            vec![
+                pm4_type3(IT_SET_SH_REG, 3),
+                0x2E03 - PM4_SH_REG_BASE,
+                (cs_addr >> 8) as u32,
+                (cs_addr >> 40) as u32,
+                pm4_type3(IT_SET_SH_REG, 2),
+                REG_COMPUTE_USER_DATA_0 - PM4_SH_REG_BASE,
+                ud0,
+                pm4_type3(IT_DISPATCH_DIRECT, 4),
+                1,
+                1,
+                1,
+                0x21,
+            ]
+        };
+        let draw_pkt = vec![
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_SPI_SHADER_PGM_LO_VS - PM4_SH_REG_BASE,
+            (vs_addr >> 8) as u32,
+            (vs_addr >> 40) as u32,
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_SPI_SHADER_PGM_LO_PS - PM4_SH_REG_BASE,
+            (ps_addr >> 8) as u32,
+            (ps_addr >> 40) as u32,
+            pm4_type3(IT_DRAW_INDEX_AUTO, 2),
+            3,
+            0,
+        ];
+        {
+            let rt_ref = unsafe { &*rt };
+            let mut disp = rt_ref.dispatcher.lock().unwrap();
+            let pm4 = &mut disp.state.agc.pm4;
+            let known = |a: u64| a == cs_addr || a == vs_addr || a == ps_addr;
+            pm4.process_words(&disp_pkt(0x4433_2211), true, 1, &known);
+            pm4.process_words(&draw_pkt, false, 2, &known);
+            pm4.process_words(&disp_pkt(0x0000_BBAA), true, 3, &known);
+            pm4.process_words(&draw_pkt, false, 4, &known);
+            pm4.recent_gds_ops.push_back(Pm4GdsOp {
+                op_seq: 5,
+                kind: 1,
+                ..Pm4GdsOp::default()
+            });
+            pm4.dma_fill_pkts = 7;
+            pm4.dma_copy_pkts = 3;
+        }
+
+        let mut d_buf = vec![YoteiPm4DispatchEvent::default(); 8];
+        let mut srt_flat = vec![0u8; 8 * 16];
+        let mut srt_lens = vec![0usize; 8];
+        let mut snap_ok = vec![0u8; 8];
+        let mut g_buf = vec![YoteiPm4GdsOp::default(); 8];
+        let mut dr_buf = vec![YoteiPm4DrawEvent::default(); 8];
+
+        // Guarda de overflow / isize::MAX en disp_srt_stride.
+        let req_overflow = YoteiPm4DrainBatchBuffers {
+            after_dispatch_seq: 0,
+            after_gds_op_seq: 0,
+            after_draw_seq: 0,
+            out_dispatches: d_buf.as_mut_ptr(),
+            max_dispatches: 2,
+            dst_disp_srt_flat: srt_flat.as_mut_ptr(),
+            disp_srt_stride: usize::MAX,
+            out_disp_srt_lens: srt_lens.as_mut_ptr(),
+            dst_disp_vsharp_flat: ptr::null_mut(),
+            disp_vsharp_stride: 0,
+            out_disp_vsharp_lens: ptr::null_mut(),
+            out_disp_snap_ok: snap_ok.as_mut_ptr(),
+            out_gds_ops: g_buf.as_mut_ptr(),
+            max_gds_ops: 8,
+            out_draws: dr_buf.as_mut_ptr(),
+            max_draws: 8,
+        };
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(rt, &req_overflow, &mut res) },
+            YoteiStatus::InvalidArg
+        );
+
+        // 1) Truncamiento en max_dispatches=1 -> cutoff_op_seq=1, solo sale disp1.
+        let req_trunc_disp = YoteiPm4DrainBatchBuffers {
+            after_dispatch_seq: 0,
+            after_gds_op_seq: 0,
+            after_draw_seq: 0,
+            out_dispatches: d_buf.as_mut_ptr(),
+            max_dispatches: 1,
+            dst_disp_srt_flat: srt_flat.as_mut_ptr(),
+            disp_srt_stride: 16,
+            out_disp_srt_lens: srt_lens.as_mut_ptr(),
+            dst_disp_vsharp_flat: ptr::null_mut(),
+            disp_vsharp_stride: 0,
+            out_disp_vsharp_lens: ptr::null_mut(),
+            out_disp_snap_ok: snap_ok.as_mut_ptr(),
+            out_gds_ops: g_buf.as_mut_ptr(),
+            max_gds_ops: 8,
+            out_draws: dr_buf.as_mut_ptr(),
+            max_draws: 8,
+        };
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(rt, &req_trunc_disp, &mut res) },
+            YoteiStatus::Ok
+        );
+        assert_eq!(res.cutoff_op_seq, 1);
+        assert!(res.has_more);
+        assert_eq!((res.dispatch_count, res.gds_count, res.draw_count), (1, 0, 0));
+        assert_eq!(res.disp_snap_misses, 0);
+        assert_eq!(snap_ok[0], 1);
+        assert_eq!(srt_lens[0], 16);
+        assert_eq!(&srt_flat[..4], &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(res.last_dispatch_seq, 1);
+        assert_eq!(res.last_gds_op_seq, 0);
+        assert_eq!(res.last_draw_seq, 0);
+        assert_eq!(res.dma_total_pkts, 10);
+        {
+            let rt_ref = unsafe { &*rt };
+            let disp = rt_ref.dispatcher.lock().unwrap();
+            let pm4 = &disp.state.agc.pm4;
+            assert_eq!(
+                (pm4.last_drained_dispatch_seq, pm4.last_drained_gds_op_seq, pm4.last_drained_draw_seq),
+                (1, 0, 0)
+            );
+        }
+
+        // 2) Truncamiento en max_draws=1 -> cutoff_op_seq=2, solo sale draw1 con vs/ps reales.
+        let req_trunc_draw = YoteiPm4DrainBatchBuffers {
+            after_dispatch_seq: res.last_dispatch_seq,
+            after_gds_op_seq: res.last_gds_op_seq,
+            after_draw_seq: res.last_draw_seq,
+            max_dispatches: 8,
+            max_draws: 1,
+            ..req_trunc_disp
+        };
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(rt, &req_trunc_draw, &mut res) },
+            YoteiStatus::Ok
+        );
+        assert_eq!(res.cutoff_op_seq, 2);
+        assert!(res.has_more);
+        assert_eq!((res.dispatch_count, res.gds_count, res.draw_count), (0, 0, 1));
+        assert_eq!(dr_buf[0].draw_seq, 1);
+        assert_eq!(dr_buf[0].vs_pgm, vs_addr);
+        assert_eq!(dr_buf[0].ps_pgm, ps_addr);
+        assert_eq!((res.last_dispatch_seq, res.last_gds_op_seq, res.last_draw_seq), (1, 0, 1));
+        {
+            let rt_ref = unsafe { &*rt };
+            let disp = rt_ref.dispatcher.lock().unwrap();
+            let pm4 = &disp.state.agc.pm4;
+            assert_eq!(
+                (pm4.last_drained_dispatch_seq, pm4.last_drained_gds_op_seq, pm4.last_drained_draw_seq),
+                (1, 0, 1)
+            );
+        }
+
+        // 3) Tercera llamada con dst_disp_srt_flat nulo y out_disp_srt_lens no nulo -> seguro (srt_lens[0] == 0).
+        srt_lens[0] = 99;
+        let req_rest = YoteiPm4DrainBatchBuffers {
+            after_dispatch_seq: res.last_dispatch_seq,
+            after_gds_op_seq: res.last_gds_op_seq,
+            after_draw_seq: res.last_draw_seq,
+            max_dispatches: 8,
+            max_draws: 8,
+            dst_disp_srt_flat: ptr::null_mut(),
+            disp_srt_stride: 0,
+            ..req_trunc_disp
+        };
+        assert_eq!(
+            unsafe { yotei_runtime_pm4_drain_batch(rt, &req_rest, &mut res) },
+            YoteiStatus::Ok
+        );
+        assert!(!res.has_more);
+        assert_eq!((res.dispatch_count, res.gds_count, res.draw_count), (1, 1, 1));
+        assert_eq!(d_buf[0].dispatch_seq, 2);
+        assert_eq!(g_buf[0].op_seq, 5);
+        assert_eq!(dr_buf[0].draw_seq, 2);
+        assert_eq!(dr_buf[0].vs_pgm, vs_addr);
+        assert_eq!(dr_buf[0].ps_pgm, ps_addr);
+        assert_eq!(snap_ok[0], 1);
+        assert_eq!(srt_lens[0], 0);
+        assert_eq!((res.last_dispatch_seq, res.last_gds_op_seq, res.last_draw_seq), (2, 5, 2));
+
+        // 4) Honestidad de undrained_draws_dropped verificando que el cursor ya quedo en 2.
+        let drops = {
+            let rt_ref = unsafe { &*rt };
+            let mut disp = rt_ref.dispatcher.lock().unwrap();
+            let pm4 = &mut disp.state.agc.pm4;
+            assert_eq!(pm4.last_drained_draw_seq, 2);
+            for i in 0..(PM4_SNAPSHOT_POOL_LEN + 2) {
+                if pm4.recent_draws.len() >= PM4_SNAPSHOT_POOL_LEN {
+                    let evicted = pm4.recent_draws.remove(0);
+                    if evicted.draw_seq > pm4.last_drained_draw_seq {
+                        pm4.undrained_draws_dropped = pm4.undrained_draws_dropped.saturating_add(1);
+                    }
+                }
+                pm4.recent_draws.push(Pm4DrawEvent {
+                    draw_seq: 3 + i as u64,
+                    op_seq: 10 + i as u64,
+                    ..Pm4DrawEvent::default()
+                });
+            }
+            (
+                pm4.undrained_draws_dropped,
+                pm4.undrained_dispatches_dropped,
+                pm4.undrained_gds_ops_dropped,
+            )
+        };
+        assert_eq!(drops, (2, 0, 0));
 
         unsafe { yotei_runtime_destroy(rt) };
     }
