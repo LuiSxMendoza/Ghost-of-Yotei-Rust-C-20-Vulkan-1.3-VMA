@@ -185,6 +185,8 @@ bool VkSwapchain::initialize(const VkContext& ctx, const Win32Window& window, co
     pm4_draw_counter_ = 0;
     pm4_dispatch_counter_ = 0;
     pm4_descriptor_bind_counter_ = 0;
+    pm4_dispatch_cap_drop_counter_ = 0;
+    pm4_draw_cap_drop_counter_ = 0;
     supports_transfer_dst_ = false;
     needs_recreate_ = false;
 
@@ -1444,12 +1446,142 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             if (!mc.empty()) {
                 trace_max_disps_ = std::strtoull(mc.c_str(), nullptr, 10);
             }
+            // Fase 22 (Bloque 1): ventana de traza de N frames contiguos. Por defecto 1 frame si se
+            // uso `YOTEI_TRACE_AFTER` (draws y dispatches del MISMO frame tardio) y 0 = modo legado
+            // (sin ventana: mismo gating que antes y sin metadatos extra).
+            trace_max_frames_ = (trace_after_draw_ > 0) ? 1 : 0;
+            const std::string mfr = read_env("YOTEI_TRACE_FRAMES");
+            if (!mfr.empty()) {
+                trace_max_frames_ = std::strtoull(mfr.c_str(), nullptr, 10);
+            }
+            // Con ventana explicita la tabla de productores se puebla en RAM desde el frame 1 (sin
+            // I/O) para distinguir productores historicos de un `NONE` genuino en la ventana tardia.
+            trace_producers_active_ = trace_max_frames_ > 0;
             std::error_code ec;
             std::filesystem::create_directories(trace_dir_, ec);
             std::ofstream(trace_dir_ + "\\trace.jsonl", std::ios::trunc).close();
             std::ofstream(trace_dir_ + "\\trace.txt", std::ios::trunc).close();
+            std::ofstream(trace_dir_ + "\\trace_producers.txt", std::ios::trunc).close();
         }
     }
+
+    // Fase 22 (Bloque 1): utilidades de traza sin readback/PNG (costo cero con la traza apagada:
+    // solo se activan con `trace_meta_active_`/`trace_producers_active_`, es decir, ventana de
+    // traza explicita).
+    static const char* const kTraceMrtKinds[8] = {"CB0", "MRT1", "MRT2", "MRT3", "MRT4", "MRT5", "MRT6", "MRT7"};
+    // Buffer por frame de las lineas `*_meta`: abrir/cerrar dos `ofstream` por linea frenaba el
+    // drenaje del hilo de render y desbordaba `recent_dispatches` (`undrained_drops`). Se vuelcan
+    // UNA vez por frame junto al resto de la traza (tras `vkQueueSubmit2`).
+    std::string trace_meta_jbuf;
+    std::string trace_meta_tbuf;
+    // Encola una linea JSONL `{...}` y una linea TXT (mismo formato que `enqueue_trace_image`).
+    auto emit_trace_meta = [&](const std::string& jmeta, const std::string& tmeta) {
+        if (!trace_meta_active_) {
+            return;
+        }
+        trace_meta_jbuf += "{";
+        trace_meta_jbuf += jmeta;
+        trace_meta_jbuf += "}\n";
+        trace_meta_tbuf += tmeta;
+        trace_meta_tbuf += "\n";
+    };
+    // Registra un productor (draw o dispatch) para una VA invitada. `flags`: bit0 = escritura
+    // activa/despacho emitido, bit2 = bloqueado por CB0, bit3 = indirecto sin resolver,
+    // bit4 = sin superficie, bit5 = UAV2D bloqueado por 3D. Acotado a `kTraceMaxProducerVas`.
+    auto trace_record_producer = [&](std::uint64_t va, const char* kind, std::uint64_t shader_va,
+                                     std::uint64_t seq, std::uint32_t w, std::uint32_t h,
+                                     std::uint32_t fmt, std::uint32_t flags) {
+        if (!trace_producers_active_ || va == 0) {
+            return;
+        }
+        auto it = trace_va_producers_.find(va);
+        if (it == trace_va_producers_.end()) {
+            if (trace_va_producers_.size() >= kTraceMaxProducerVas) {
+                return;  // cota de memoria: solo se actualizan las VAs ya conocidas
+            }
+            it = trace_va_producers_.emplace(va, TraceProducerInfo{}).first;
+        }
+        TraceProducerInfo& p = it->second;
+        if (p.writes == 0) {
+            p.kind = kind;
+            p.shader_va = shader_va;
+            p.seq = seq;
+            p.frame = frame_counter_;
+            p.w = w;
+            p.h = h;
+            p.fmt = fmt;
+        } else {
+            p.prev_kind = p.last_kind;
+            p.prev_shader_va = p.last_shader_va;
+            p.prev_seq = p.last_seq;
+            p.prev_frame = p.last_frame;
+        }
+        p.last_kind = kind;
+        p.last_shader_va = shader_va;
+        p.last_seq = seq;
+        p.last_frame = frame_counter_;
+        p.flags |= flags;
+        ++p.writes;
+    };
+    // Resume los productores registrados para la VA pedida por un slot `T#`. `self_seq`/`self_frame`
+    // identifican el evento que lee el slot: si su propia escritura es la ultima registrada, se
+    // describe el productor previo (sufijo `/PREV`) en vez de atribuirle a si mismo el contenido.
+    auto describe_producer = [&](std::uint64_t va, std::uint64_t self_seq,
+                                 std::uint64_t self_frame) -> std::string {
+        if (!trace_meta_active_ || va == 0) {
+            return std::string("NA");
+        }
+        const auto it = trace_va_producers_.find(va);
+        if (it == trace_va_producers_.end()) {
+            return std::string("NONE");
+        }
+        const TraceProducerInfo& p = it->second;
+        std::ostringstream os;
+        if (p.last_seq == self_seq && p.last_frame == self_frame) {
+            if (p.writes <= 1u) {
+                return std::string("SELF_ONLY");
+            }
+            os << p.kind << "->" << p.prev_kind << "@f" << p.prev_frame << "/seq" << p.prev_seq
+               << "/sh=0x" << std::hex << p.prev_shader_va << std::dec << "/x" << (p.writes - 1u) << "/PREV";
+        } else {
+            os << p.kind;
+            if (std::string(p.last_kind) != std::string(p.kind)) {
+                os << "->" << p.last_kind;
+            }
+            os << "@f" << p.last_frame << "/seq" << p.last_seq
+               << "/sh=0x" << std::hex << p.last_shader_va << std::dec << "/x" << p.writes;
+        }
+        os << ((p.flags & 1u) != 0u ? "/W" : "/w")
+           << ((p.flags & 4u) != 0u ? "/BLK_CB0" : "")
+           << ((p.flags & 8u) != 0u ? "/IND_MISS" : "")
+           << ((p.flags & 16u) != 0u ? "/NO_SURF" : "");
+        return os.str();
+    };
+    // Vuelca la tabla de productores a `trace_producers.txt` (TSV, ordenado por VA). Solo se llama
+    // una vez, en el frame en que se cierra la ventana de traza; sin lectura de imagen ni `wait_idle()`.
+    auto dump_trace_producers = [&]() {
+        std::vector<const std::pair<const std::uint64_t, TraceProducerInfo>*> rows;
+        rows.reserve(trace_va_producers_.size());
+        for (const auto& kv : trace_va_producers_) {
+            rows.push_back(&kv);
+        }
+        std::sort(rows.begin(), rows.end(),
+                  [](const auto* a, const auto* b) { return a->first < b->first; });
+        std::ofstream tf(trace_dir_ + "\\trace_producers.txt", std::ios::app);
+        if (!tf.is_open()) {
+            return;
+        }
+        tf << "va\tfirst_kind\tfirst_frame\tfirst_seq\tfirst_shader\tlast_kind\tlast_frame\tlast_seq"
+              "\tlast_shader\tprev_kind\tprev_frame\tprev_seq\tprev_shader\twrites\tflags\tw\th\tfmt\n";
+        for (const auto* r : rows) {
+            const TraceProducerInfo& p = r->second;
+            tf << "0x" << std::hex << r->first
+               << "\t" << p.kind << "\t" << std::dec << p.frame << "\t" << p.seq << "\t0x" << std::hex << p.shader_va
+               << "\t" << p.last_kind << "\t" << std::dec << p.last_frame << "\t" << p.last_seq << "\t0x" << std::hex << p.last_shader_va
+               << "\t" << p.prev_kind << "\t" << std::dec << p.prev_frame << "\t" << p.prev_seq << "\t0x" << std::hex << p.prev_shader_va
+               << "\t" << std::dec << p.writes << "\t" << p.flags << "\t" << p.w << "\t" << p.h << "\t" << p.fmt << "\n";
+        }
+    };
 
     struct TraceReadbackItem {
         VkBuffer staging = VK_NULL_HANDLE;
@@ -1902,18 +2034,23 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 return false;
             };
             const std::uint32_t n = std::min(slot_count, kMaxSampledTexSlots);
-            for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
-                trace_last_slots_[t] = TraceSlotInfo{};
+            // Fase 22: `trace_last_slots_` solo se mantiene con la traza activa (costo cero apagada).
+            if (trace_enabled_) {
+                for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
+                    trace_last_slots_[t] = TraceSlotInfo{};
+                }
             }
             for (std::uint32_t t = 0; t < n; ++t) {
                 const auto& ts = slots[t];
                 bool bound_from_gpu = false;
                 const bool excluded = is_excluded(ts.addr);
-                trace_last_slots_[t].addr = ts.addr;
-                if (ts.addr == 0) {
-                    trace_last_slots_[t].status = "ZERO_ADDR";
-                } else if (excluded) {
-                    trace_last_slots_[t].status = "EXCLUDED_SELF";
+                if (trace_enabled_) {
+                    trace_last_slots_[t].addr = ts.addr;
+                    if (ts.addr == 0) {
+                        trace_last_slots_[t].status = "ZERO_ADDR";
+                    } else if (excluded) {
+                        trace_last_slots_[t].status = "EXCLUDED_SELF";
+                    }
                 }
                 // Fase 19: permitir snapshot GPU-to-GPU de la generacion previa cuando el shader
                 // lee una superficie que tambien es destino (UAV/CB0) del mismo pase. Como
@@ -1933,12 +2070,14 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             rdna2_tex_cached_gens_[t] == src_cb0.write_gen &&
                             src_cb0.write_gen != 0) {
                             bound_from_gpu = true;
-                            trace_last_slots_[t].status = excluded
-                                ? (src_cb0.is_storage_uav ? "GPU_SNAP_HIT_UAV" : "GPU_SNAP_HIT_CB0")
-                                : (src_cb0.is_storage_uav ? "GPU_HIT_UAV" : "GPU_HIT_CB0");
-                            trace_last_slots_[t].gen = src_cb0.write_gen;
-                            trace_last_slots_[t].w = src_cb0.width;
-                            trace_last_slots_[t].h = src_cb0.height;
+                            if (trace_enabled_) {
+                                trace_last_slots_[t].status = excluded
+                                    ? (src_cb0.is_storage_uav ? "GPU_SNAP_HIT_UAV" : "GPU_SNAP_HIT_CB0")
+                                    : (src_cb0.is_storage_uav ? "GPU_HIT_UAV" : "GPU_HIT_CB0");
+                                trace_last_slots_[t].gen = src_cb0.write_gen;
+                                trace_last_slots_[t].w = src_cb0.width;
+                                trace_last_slots_[t].h = src_cb0.height;
+                            }
                             ++pm4_tsharp_cache_hit_counter_;
                         } else {
                         VkImageMemoryBarrier2 prep_chain[2]{};
@@ -2024,37 +2163,45 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         rdna2_tex_cached_hashes_[t] = 0;
                         rdna2_tex_cached_gens_[t] = src_cb0.write_gen;
                         bound_from_gpu = true;
-                        trace_last_slots_[t].status = excluded
-                            ? (src_cb0.is_storage_uav ? "GPU_SNAP_UAV" : "GPU_SNAP_CB0")
-                            : (src_cb0.is_storage_uav ? "GPU_BLIT_UAV" : "GPU_BLIT_CB0");
-                        trace_last_slots_[t].gen = src_cb0.write_gen;
-                        trace_last_slots_[t].w = src_cb0.width;
-                        trace_last_slots_[t].h = src_cb0.height;
+                        if (trace_enabled_) {
+                            trace_last_slots_[t].status = excluded
+                                ? (src_cb0.is_storage_uav ? "GPU_SNAP_UAV" : "GPU_SNAP_CB0")
+                                : (src_cb0.is_storage_uav ? "GPU_BLIT_UAV" : "GPU_BLIT_CB0");
+                            trace_last_slots_[t].gen = src_cb0.write_gen;
+                            trace_last_slots_[t].w = src_cb0.width;
+                            trace_last_slots_[t].h = src_cb0.height;
+                        }
                         ++pm4_surface_chain_hit_counter_;
                         }
                     }
                 }
                 if (!bound_from_gpu && !excluded && ts.rgba != nullptr) {
                     if (upload_tsharp_slot_if_needed(t, ts.rgba, ts.rgba_w, ts.rgba_h, ts.addr, ts.hash)) {
-                        trace_last_slots_[t].status = "CPU_TSHARP";
-                        trace_last_slots_[t].gen = ts.hash;
-                        trace_last_slots_[t].w = ts.rgba_w;
-                        trace_last_slots_[t].h = ts.rgba_h;
+                        if (trace_enabled_) {
+                            trace_last_slots_[t].status = "CPU_TSHARP";
+                            trace_last_slots_[t].gen = ts.hash;
+                            trace_last_slots_[t].w = ts.rgba_w;
+                            trace_last_slots_[t].h = ts.rgba_h;
+                        }
                     } else {
                         clear_tex_slot_if_dirty(t);
-                        trace_last_slots_[t].status = "UPLOAD_CAP";
+                        if (trace_enabled_) {
+                            trace_last_slots_[t].status = "UPLOAD_CAP";
+                            trace_last_slots_[t].gen = 0;
+                            trace_last_slots_[t].w = kRdna2TexWidth;
+                            trace_last_slots_[t].h = kRdna2TexHeight;
+                        }
+                    }
+                } else if (!bound_from_gpu) {
+                    clear_tex_slot_if_dirty(t);
+                    if (trace_enabled_) {
+                        if (ts.addr != 0 && !excluded) {
+                            trace_last_slots_[t].status = "STALE_UNBOUND";
+                        }
                         trace_last_slots_[t].gen = 0;
                         trace_last_slots_[t].w = kRdna2TexWidth;
                         trace_last_slots_[t].h = kRdna2TexHeight;
                     }
-                } else if (!bound_from_gpu) {
-                    clear_tex_slot_if_dirty(t);
-                    if (ts.addr != 0 && !excluded) {
-                        trace_last_slots_[t].status = "STALE_UNBOUND";
-                    }
-                    trace_last_slots_[t].gen = 0;
-                    trace_last_slots_[t].w = kRdna2TexWidth;
-                    trace_last_slots_[t].h = kRdna2TexHeight;
                 }
             }
         };
@@ -2074,6 +2221,40 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         // Pre-escritura de slots para dispatches y draws del lote antes de emitirlos.
         const bool has_batch_dispatches = (frame.pm4_dispatches != nullptr && frame.pm4_dispatches_count > 0);
         const bool has_batch_draws = (frame.pm4_draws != nullptr && frame.pm4_draws_count > 0);
+
+        // Fase 22 (Bloque 1): latch de ventana de traza evaluado UNA vez por frame, antes de
+        // procesar el lote. Los dispatches corren antes que los draws y `pm4_guest_draw_counter_`
+        // sube al final de cada draw, asi que sin este latch los dispatches del frame umbral se
+        // perdian y los dos caminos usaban gating distinto. La ventana solo consume frames con
+        // trabajo PM4 (un frame sin lote no la abre ni la cierra). Costo cero con la traza apagada.
+        trace_frame_active_ = false;
+        trace_meta_active_ = false;
+        if (trace_enabled_) {
+            if (trace_max_frames_ == 0) {
+                // Modo legado: mismo gating por evento que antes de la Fase 22.
+                trace_frame_active_ = true;
+            } else if (!trace_window_closed_) {
+                if (!trace_window_opened_ && pm4_guest_draw_counter_ > trace_after_draw_) {
+                    trace_window_opened_ = true;
+                    trace_frames_captured_ = 0;
+                }
+                if (trace_window_opened_ && (has_batch_dispatches || has_batch_draws)) {
+                    trace_frame_active_ = true;
+                    trace_meta_active_ = true;
+                    if (++trace_frames_captured_ >= trace_max_frames_) {
+                        trace_window_closed_ = true;
+                        trace_dump_producers_ = true;
+                    }
+                }
+            } else {
+                // Ventana cerrada: la tabla ya se emitio con el ultimo frame; se libera y se deja
+                // de registrar productores.
+                trace_producers_active_ = false;
+                if (!trace_va_producers_.empty()) {
+                    trace_va_producers_.clear();
+                }
+            }
+        }
         std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> disp_slots{};
         std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> draw_slots{};
         const std::size_t n_disp = has_batch_dispatches
@@ -2082,6 +2263,13 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         const std::size_t n_draw = has_batch_draws
             ? std::min(frame.pm4_draws_count, static_cast<std::size_t>(kMaxRdna2SlotsPerFrame) - n_disp)
             : 0u;
+        // Contabiliza dispatches y draws recortados por el tope de slots por frame (128 disp / 256 total).
+        if (has_batch_dispatches && frame.pm4_dispatches_count > n_disp) {
+            pm4_dispatch_cap_drop_counter_ += static_cast<std::uint64_t>(frame.pm4_dispatches_count - n_disp);
+        }
+        if (has_batch_draws && frame.pm4_draws_count > n_draw) {
+            pm4_draw_cap_drop_counter_ += static_cast<std::uint64_t>(frame.pm4_draws_count - n_draw);
+        }
         std::array<std::array<std::uint64_t, kMaxUavImageSlots>, kMaxRdna2SlotsPerFrame> disp_uav_vas{};
         for (auto& arr : disp_uav_vas) {
             arr.fill(0);
@@ -2806,6 +2994,117 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         ++pm4_guest_dispatch_counter_;
                     }
                 }
+                // Fase 22 (Bloque 1): telemetria de los productores del dispatch sobre la lista REAL
+                // `d.uav_addrs`/`d.uav3d_addrs` (no sobre `disp_uav_vas`, que ya esta filtrada por
+                // "superficie UAV valida" y por eso ocultaba los UAV bloqueados por CB0/3D o sin
+                // superficie). Con ventana explicita la tabla se puebla en RAM desde el frame 1; las
+                // lineas `*_meta` solo se emiten dentro de la ventana.
+                if (trace_meta_active_ || trace_producers_active_) {
+                    const bool emit = trace_meta_active_;
+                    std::ostringstream jm, tm;
+                    if (emit) {
+                        jm << "\"kind\":\"dispatch_meta\",\"frame\":" << frame_counter_
+                           << ",\"seq\":" << d.trace_seq
+                           << ",\"cs_va\":\"0x" << std::hex << d.cs_va << "\",\"dispatched\":"
+                           << (dispatched_any ? "true" : "false")
+                           << ",\"indirect\":" << (d.is_indirect ? "true" : "false") << std::dec
+                           << ",\"grid\":[" << gx << "," << gy << "," << gz << "],\"uav\":[";
+                        tm << "DISP_META f=" << frame_counter_ << " seq=" << d.trace_seq
+                           << " cs=0x" << std::hex << d.cs_va << std::dec
+                           << " disp=" << (dispatched_any ? 1 : 0) << " ind=" << (d.is_indirect ? 1 : 0)
+                           << " grid=" << gx << "x" << gy << "x" << gz << " uav=";
+                    }
+                    bool first_u = true;
+                    // Dedupe dentro del evento: una VA repetida no debe pisar su propio `prev_*`.
+                    std::uint64_t seen[kMaxUavImageSlots + kMaxUav3DImageSlots] = {};
+                    std::uint32_t seen_n = 0;
+                    const std::uint32_t base_flags = dispatched_any ? 1u : 8u;
+                    const std::uint32_t u_count = std::min(d.uav_slot_count, kMaxUavImageSlots);
+                    for (std::uint32_t u = 0; u < u_count; ++u) {
+                        const std::uint64_t uva = d.uav_addrs[u];
+                        if (uva < 0x10000ULL) {
+                            continue;
+                        }
+                        bool dup = false;
+                        for (std::uint32_t k = 0; k < seen_n; ++k) {
+                            if (seen[k] == uva) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup || seen_n >= (kMaxUavImageSlots + kMaxUav3DImageSlots)) {
+                            continue;
+                        }
+                        seen[seen_n++] = uva;
+                        const auto sit = cb0_surface_cache_.find(uva);
+                        const bool has_surf = (sit != cb0_surface_cache_.end());
+                        const bool is_3d = has_surf && sit->second.is_3d;
+                        // Misma condicion de enlace que el descriptor real de arriba.
+                        const bool ok = has_surf && sit->second.is_storage_uav;
+                        const char* kind = !dispatched_any
+                            ? "UAV2D_IND_MISS"
+                            : (!has_surf ? "UAV2D_NO_SURF"
+                                         : (ok ? "UAV2D" : (is_3d ? "UAV2D_BLOCKED_3D" : "UAV2D_BLOCKED_CB0")));
+                        const std::uint32_t blk = ok ? 0u : (!has_surf ? 16u : (is_3d ? 32u : 4u));
+                        const std::uint32_t uw = ok ? sit->second.width : 0u;
+                        const std::uint32_t uh = ok ? sit->second.height : 0u;
+                        trace_record_producer(uva, kind, d.cs_va, d.trace_seq, uw, uh, 0u,
+                                              base_flags | blk);
+                        if (emit) {
+                            if (!first_u) {
+                                jm << ",";
+                                tm << ",";
+                            }
+                            first_u = false;
+                            jm << "{\"k\":\"" << kind << "\",\"va\":\"0x" << std::hex << uva << std::dec
+                               << "\",\"w\":" << uw << ",\"h\":" << uh << "}";
+                            tm << kind << ":0x" << std::hex << uva << std::dec;
+                        }
+                    }
+                    const std::uint32_t u3_count = std::min(d.uav3d_slot_count, kMaxUav3DImageSlots);
+                    for (std::uint32_t u = 0; u < u3_count; ++u) {
+                        const std::uint64_t uva = d.uav3d_addrs[u];
+                        if (uva < 0x10000ULL) {
+                            continue;
+                        }
+                        bool dup = false;
+                        for (std::uint32_t k = 0; k < seen_n; ++k) {
+                            if (seen[k] == uva) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup || seen_n >= (kMaxUavImageSlots + kMaxUav3DImageSlots)) {
+                            continue;
+                        }
+                        seen[seen_n++] = uva;
+                        const auto sit = cb0_surface_cache_.find(uva);
+                        const bool has_surf = (sit != cb0_surface_cache_.end());
+                        const bool ok = has_surf && sit->second.is_3d;
+                        const char* kind = !dispatched_any
+                            ? "UAV3D_IND_MISS"
+                            : (!has_surf ? "UAV3D_NO_SURF" : (ok ? "UAV3D" : "UAV3D_BLOCKED_2D"));
+                        const std::uint32_t blk = ok ? 0u : (!has_surf ? 16u : 4u);
+                        const std::uint32_t uw = ok ? sit->second.width : 0u;
+                        const std::uint32_t uh = ok ? sit->second.height : 0u;
+                        trace_record_producer(uva, kind, d.cs_va, d.trace_seq, uw, uh, 0u,
+                                              base_flags | blk);
+                        if (emit) {
+                            if (!first_u) {
+                                jm << ",";
+                                tm << ",";
+                            }
+                            first_u = false;
+                            jm << "{\"k\":\"" << kind << "\",\"va\":\"0x" << std::hex << uva << std::dec
+                               << "\",\"w\":" << uw << ",\"h\":" << uh << "}";
+                            tm << kind << ":0x" << std::hex << uva << std::dec;
+                        }
+                    }
+                    if (emit) {
+                        jm << "]";
+                        emit_trace_meta(jm.str(), tm.str());
+                    }
+                }
                 bool any_uav_written = false;
                 bool trace_this_disp = false;
                 std::uint64_t didx = 0;
@@ -2835,7 +3134,8 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         ++pm4_uav_write_counter_;
                         any_uav_written = true;
                     }
-                    if (trace_enabled_) {
+                    // Fase 22: gating unico por frame (mismo `trace_frame_active_` que los draws).
+                    if (trace_frame_active_) {
                         if (!trace_this_disp && trace_disps_dumped_ < trace_max_disps_) {
                             didx = trace_disps_dumped_++;
                             trace_this_disp = true;
@@ -2908,10 +3208,12 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                       << "\",\"addr\":\"0x" << std::hex << si.addr << std::dec
                                       << "\",\"cached\":\"0x" << std::hex << rdna2_tex_cached_addrs_[t] << std::dec
                                       << "\",\"gen\":" << si.gen
-                                      << ",\"w\":" << si.w << ",\"h\":" << si.h << "}";
+                                      << ",\"w\":" << si.w << ",\"h\":" << si.h
+                                      << ",\"prod\":\"" << describe_producer(si.addr, d.trace_seq, frame_counter_) << "\"}";
                                 if (u == 0) {
                                     tmeta << "t" << t << ":" << si.status << "@0x" << std::hex << si.addr
-                                          << "(" << std::dec << si.w << "x" << si.h << ",act=0x" << std::hex << rdna2_tex_cached_addrs_[t] << std::dec << ")";
+                                          << "(" << std::dec << si.w << "x" << si.h << ",act=0x" << std::hex << rdna2_tex_cached_addrs_[t] << std::dec << ")"
+                                          << "[" << describe_producer(si.addr, d.trace_seq, frame_counter_) << "]";
                                 }
                             }
                             if (u == 0 && d.tex_slot_count > 0) {
@@ -3016,6 +3318,130 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         // uso de la superficie o cuando el juego emitio un clear explicito (`DMA_DATA` fill).
         auto execute_guest_draw_on_cb0 = [&](const GuestFramePresentData::GuestDrawCmd& dc,
                                              std::uint32_t slot_idx) {
+            // Fase 22 (Bloque 1): telemetria de los productores MRT (`CB_COLOR0..7`) y depth (`DB_Z`)
+            // ANTES de cualquier retorno temprano (pipeline nulo, CB0=0, filtro res-alias), para que
+            // no queden invisibles los pases Z-only ni los targets MRT que hoy no se renderizan.
+            // `aw=1` = escritura activa: pipeline valido, `FORMAT` (bits [6:2] de `CB_COLOR<i>_INFO`)
+            // != 0 y el nibble `i` de `CB_TARGET_MASK`/`CB_SHADER_MASK` distinto de cero; en `DB_Z`
+            // ademas `DB_Z_INFO.FORMAT` (bits [2:0]) != 0, porque `IT_CLEAR_STATE` no resetea el
+            // contexto y un `DB_DEPTH_CONTROL` residual queda pegajoso. Con ventana explicita la
+            // tabla se puebla en RAM desde el frame 1; las lineas `*_meta` solo salen en la ventana.
+            if (trace_meta_active_ || trace_producers_active_) {
+                const bool emit = trace_meta_active_;
+                const bool z_enable = (dc.db_depth_control & 0x2u) != 0u;
+                const bool z_write = (dc.db_depth_control & 0x4u) != 0u;
+                const bool z_valid = (dc.db_z_info & 0x7u) != 0u;  // `DB_Z_INFO.FORMAT` != invalido
+                const bool has_pipe = (dc.pipeline != VK_NULL_HANDLE);
+                std::ostringstream jm, tm;
+                if (emit) {
+                    jm << "\"kind\":\"draw_meta\",\"frame\":" << frame_counter_
+                       << ",\"seq\":" << dc.trace_seq
+                       << ",\"vs_va\":\"0x" << std::hex << dc.vs_va << "\",\"ps_va\":\"0x" << dc.ps_va << "\""
+                       << ",\"cb0\":\"0x" << dc.cb0_addr << "\",\"pipe\":" << (has_pipe ? 1 : 0)
+                       << ",\"tm\":\"0x" << dc.cb_target_mask << "\",\"sm\":\"0x" << dc.cb_shader_mask << "\""
+                       << std::dec << ",\"cb\":[";
+                    tm << "DRAW_META f=" << frame_counter_ << " seq=" << dc.trace_seq
+                       << " vs=0x" << std::hex << dc.vs_va << " ps=0x" << dc.ps_va
+                       << " cb0=0x" << dc.cb0_addr << " tm=0x" << dc.cb_target_mask
+                       << " sm=0x" << dc.cb_shader_mask << std::dec << " pipe=" << (has_pipe ? 1 : 0)
+                       << " cb=";
+                }
+                bool first_t = true;
+                for (std::uint32_t t = 0; t < 8u; ++t) {
+                    const std::uint64_t va = dc.cb_bases[t];
+                    if (va == 0) {
+                        continue;
+                    }
+                    // GFX10.3: `CB_COLOR<i>_INFO.FORMAT` ocupa los bits [6:2].
+                    const std::uint32_t fmt = (dc.cb_infos[t] >> 2) & 0x1Fu;
+                    const bool aw = has_pipe && fmt != 0u &&
+                        (((dc.cb_target_mask >> (4u * t)) & 0xFu) != 0u) &&
+                        (((dc.cb_shader_mask >> (4u * t)) & 0xFu) != 0u);
+                    trace_record_producer(va, kTraceMrtKinds[t], dc.ps_va, dc.trace_seq,
+                                          dc.cb_widths[t], dc.cb_heights[t], fmt, aw ? 1u : 0u);
+                    if (emit) {
+                        if (!first_t) {
+                            jm << ",";
+                            tm << ",";
+                        }
+                        first_t = false;
+                        jm << "{\"k\":\"" << kTraceMrtKinds[t] << "\",\"va\":\"0x" << std::hex << va << std::dec
+                           << "\",\"fmt\":" << fmt << ",\"raw\":\"0x" << std::hex << dc.cb_infos[t] << std::dec
+                           << "\",\"w\":" << dc.cb_widths[t]
+                           << ",\"h\":" << dc.cb_heights[t] << ",\"aw\":" << (aw ? 1 : 0) << "}";
+                        tm << kTraceMrtKinds[t] << ":0x" << std::hex << va << std::dec
+                           << "/f" << fmt << "/info0x" << std::hex << dc.cb_infos[t] << std::dec
+                           << "/" << dc.cb_widths[t] << "x" << dc.cb_heights[t]
+                           << (aw ? "/W" : "/w");
+                    }
+                }
+                // Fase 22 (Bloque 1): la VA que se renderiza de verdad (`cb0_addr`) puede llegar por
+                // herencia del ultimo `CB_COLOR0_BASE` no nulo cuando el estado crudo tiene todas las
+                // bases a cero (en la traza: 1 draw por frame sobre `0x505cb30000` con `CB=[]`). Ese
+                // draw si escribe en la superficie, asi que se registra como `CB0_INH` (CB0 heredado):
+                // sin esto la tabla de productores omitia esas escrituras. `aw` aqui solo exige
+                // pipeline valido porque el estado crudo no tiene FORMAT ni mascaras para esa VA.
+                bool cb0_in_raw = false;
+                for (std::uint32_t t = 0; t < 8u; ++t) {
+                    cb0_in_raw = cb0_in_raw || (dc.cb_bases[t] != 0u && dc.cb_bases[t] == dc.cb0_addr);
+                }
+                const bool cb0_inherited = (dc.cb0_addr != 0u) && !cb0_in_raw;
+                if (cb0_inherited) {
+                    trace_record_producer(dc.cb0_addr, "CB0_INH", dc.ps_va, dc.trace_seq,
+                                          dc.cb0_width, dc.cb0_height, 0u, has_pipe ? 1u : 0u);
+                    if (emit) {
+                        if (!first_t) {
+                            jm << ",";
+                            tm << ",";
+                        }
+                        first_t = false;
+                        jm << "{\"k\":\"CB0_INH\",\"va\":\"0x" << std::hex << dc.cb0_addr << std::dec
+                           << "\",\"fmt\":0,\"raw\":\"0x0\",\"w\":" << dc.cb0_width
+                           << ",\"h\":" << dc.cb0_height << ",\"aw\":" << (has_pipe ? 1 : 0) << "}";
+                        tm << "CB0_INH:0x" << std::hex << dc.cb0_addr << std::dec
+                           << "/f0/info0x0/" << dc.cb0_width << "x" << dc.cb0_height
+                           << (has_pipe ? "/W" : "/w");
+                    }
+                }
+                if (emit) {
+                    jm << "],\"db\":{";
+                    tm << " db=";
+                }
+                const std::uint32_t db_fmt = dc.db_z_info & 0x7u;
+                if (dc.db_z_read_base != 0) {
+                    trace_record_producer(dc.db_z_read_base, "DB_Z_RD", dc.ps_va, dc.trace_seq,
+                                          dc.db_width, dc.db_height, db_fmt,
+                                          (z_valid && z_enable) ? 1u : 0u);
+                }
+                if (dc.db_z_write_base != 0) {
+                    trace_record_producer(dc.db_z_write_base, "DB_Z_WR", dc.ps_va, dc.trace_seq,
+                                          dc.db_width, dc.db_height, db_fmt,
+                                          (z_valid && z_enable && z_write) ? 1u : 0u);
+                }
+                if (dc.db_htile_base != 0) {
+                    trace_record_producer(dc.db_htile_base, "DB_HTILE", dc.ps_va, dc.trace_seq,
+                                          dc.db_width, dc.db_height, db_fmt,
+                                          (z_valid && z_enable && z_write) ? 1u : 0u);
+                }
+                if (emit) {
+                    // `info` (como `dc`) siempre en hex con prefijo y entre comillas: JSON valido.
+                    jm << "\"zr\":\"0x" << std::hex << dc.db_z_read_base << "\",\"zw\":\"0x" << dc.db_z_write_base
+                       << "\",\"ht\":\"0x" << dc.db_htile_base << "\",\"info\":\"0x" << dc.db_z_info
+                       << "\",\"dc\":\"0x" << dc.db_depth_control << "\"" << std::dec
+                       << ",\"w\":" << dc.db_width << ",\"h\":" << dc.db_height
+                       << ",\"zen\":" << (z_enable ? 1 : 0) << ",\"zwr\":" << (z_write ? 1 : 0)
+                       // Cierra solo `db`: el objeto de nivel superior lo abre y cierra `emit_trace_meta`.
+                       // (Con `"}}"` sobraba una llave y toda linea `draw_meta` era JSON invalido.)
+                       << ",\"zvalid\":" << (z_valid ? 1 : 0) << "}";
+                    tm << "zr=0x" << std::hex << dc.db_z_read_base << " zw=0x" << dc.db_z_write_base
+                       << " ht=0x" << dc.db_htile_base << " info=0x" << dc.db_z_info
+                       << " dc=0x" << dc.db_depth_control << std::dec
+                       << " " << dc.db_width << "x" << dc.db_height
+                       << " zen=" << (z_enable ? 1 : 0) << " zwr=" << (z_write ? 1 : 0)
+                       << " zvalid=" << (z_valid ? 1 : 0);
+                    emit_trace_meta(jm.str(), tm.str());
+                }
+            }
             if (dc.pipeline == VK_NULL_HANDLE || dc.cb0_addr == 0 ||
                 overlay_pipeline == nullptr || overlay_pipeline->layout() == VK_NULL_HANDLE) {
                 return;
@@ -3180,7 +3606,9 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             ++pm4_guest_draw_counter_;
             ++pm4_draw_counter_;
 
-            if (trace_enabled_ &&
+            // Fase 22: mismo `trace_frame_active_` que los dispatches (draws y dispatches del
+            // mismo frame comparten ventana); se conserva el umbral original por contador de draws.
+            if (trace_frame_active_ &&
                 pm4_guest_draw_counter_ > trace_after_draw_ &&
                 trace_draws_dumped_ < trace_max_draws_) {
                 const std::uint64_t didx = trace_draws_dumped_++;
@@ -3247,9 +3675,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                           << "\",\"addr\":\"0x" << std::hex << si.addr << std::dec
                           << "\",\"cached\":\"0x" << std::hex << rdna2_tex_cached_addrs_[t] << std::dec
                           << "\",\"gen\":" << si.gen
-                          << ",\"w\":" << si.w << ",\"h\":" << si.h << "}";
+                          << ",\"w\":" << si.w << ",\"h\":" << si.h
+                          << ",\"prod\":\"" << describe_producer(si.addr, dc.trace_seq, frame_counter_) << "\"}";
                     tmeta << "t" << t << ":" << si.status << "@0x" << std::hex << si.addr
-                          << "(act=0x" << rdna2_tex_cached_addrs_[t] << ")" << std::dec;
+                          << "(act=0x" << rdna2_tex_cached_addrs_[t] << ")"
+                          << "[" << describe_producer(si.addr, dc.trace_seq, frame_counter_) << "]" << std::dec;
                 }
                 jmeta << "],\"png\":\"" << pname.str() << "\"";
                 tmeta << "]";
@@ -3639,6 +4069,29 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         }
         last_error_ = "vkQueueSubmit2 fallo";
         return false;
+    }
+
+    // Fase 22: volcado unico por frame de los metadatos bufferizados (1 apertura por archivo y por
+    // frame, en vez de 2 por linea). En modo `meta-only` (`YOTEI_TRACE_MAX_DRAWS=0` /
+    // `YOTEI_TRACE_MAX_DISPS=0`) es la unica escritura de traza: sin readbacks ni `wait_idle()`.
+    if (trace_meta_active_ && !(trace_meta_jbuf.empty() && trace_meta_tbuf.empty())) {
+        std::ofstream mjf(trace_dir_ + "\\trace.jsonl", std::ios::app);
+        if (mjf.is_open()) {
+            mjf << trace_meta_jbuf;
+        }
+        std::ofstream mtf(trace_dir_ + "\\trace.txt", std::ios::app);
+        if (mtf.is_open()) {
+            mtf << trace_meta_tbuf;
+        }
+    }
+    trace_meta_jbuf.clear();
+    trace_meta_tbuf.clear();
+    // Al cerrarse la ventana de traza se vuelca UNA vez la tabla de productores (RAM, desde el
+    // frame 1): permite distinguir una VA nunca escrita por draws/dispatches en la corrida de una
+    // escrita antes de la ventana. Sin lectura de imagen ni `wait_idle()`.
+    if (trace_dump_producers_) {
+        trace_dump_producers_ = false;
+        dump_trace_producers();
     }
 
     if (!trace_pending.empty()) {
@@ -4203,6 +4656,9 @@ void VkSwapchain::shutdown() noexcept {
     destroy_upload_resources();
     destroy_swapchain_resources();
     destroy_frame_sync_and_commands();
+    // Fase 22: la tabla de productores de traza solo vive mientras la ventana de traza esta abierta.
+    trace_va_producers_.clear();
+    trace_producers_active_ = false;
 
     if (surface_ != VK_NULL_HANDLE && ctx_->instance() != VK_NULL_HANDLE) {
         vkDestroySurfaceKHR(ctx_->instance(), surface_, nullptr);

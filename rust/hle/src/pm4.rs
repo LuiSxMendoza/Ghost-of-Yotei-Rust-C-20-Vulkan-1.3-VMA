@@ -128,10 +128,48 @@ pub const REG_CB_COLOR0_CLEAR_WORD1: u32 = 0xA324;
 pub const REG_CB_COLOR0_BASE_EXT: u32 = 0xA394;
 pub const REG_CB_COLOR0_ATTRIB2: u32 = 0xA3B0;
 pub const REG_CB_COLOR0_ATTRIB2_LEGACY: u32 = 0xA3A1;
-pub const REG_DB_Z_READ_BASE: u32 = 0xA010;
-pub const REG_DB_Z_WRITE_BASE: u32 = 0xA012;
+// Fase 22 (Bloque 1): `DB_*` GFX10.3 con offsets reales (`mmDB_* >> 2`). Antes `0xA010`/`0xA012`
+// estaban rotulados como `DB_Z_{READ,WRITE}_BASE`, pero son `DB_Z_INFO`/`DB_Z_READ_BASE`.
+pub const REG_DB_HTILE_DATA_BASE: u32 = 0xA005;
+pub const REG_DB_HTILE_DATA_BASE_EXT: u32 = 0xA01E;
+pub const REG_DB_DEPTH_SIZE_XY: u32 = 0xA00F;
+pub const REG_DB_Z_INFO: u32 = 0xA010;
+pub const REG_DB_STENCIL_INFO: u32 = 0xA011;
+pub const REG_DB_Z_READ_BASE: u32 = 0xA012;
+pub const REG_DB_Z_WRITE_BASE: u32 = 0xA014;
 pub const REG_DB_Z_READ_BASE_EXT: u32 = 0xA01A;
 pub const REG_DB_Z_WRITE_BASE_EXT: u32 = 0xA01C;
+pub const REG_DB_DEPTH_SIZE: u32 = 0xA016;
+pub const REG_DB_DEPTH_SLICE: u32 = 0xA017;
+pub const REG_DB_DEPTH_CONTROL: u32 = 0xA200;
+// Fase 22 (Bloque 1): familia MRT `CB_COLOR0..7` (stride `0x0F` en GFX10.3; `BASE_EXT`,
+// `ATTRIB2` y `ATTRIB2_LEGACY` usan stride 1). El respaldo Oberon solo cubre `CB0..2`.
+pub const REG_CB_COLOR_STRIDE: u32 = 0x0F;
+pub const MAX_CB_COLOR_TARGETS: usize = 8;
+pub const fn reg_cb_color_base(idx: usize) -> u32 {
+    REG_CB_COLOR0_BASE + (idx as u32) * REG_CB_COLOR_STRIDE
+}
+pub const fn reg_cb_color_pitch(idx: usize) -> u32 {
+    REG_CB_COLOR0_PITCH + (idx as u32) * REG_CB_COLOR_STRIDE
+}
+pub const fn reg_cb_color_slice(idx: usize) -> u32 {
+    REG_CB_COLOR0_SLICE + (idx as u32) * REG_CB_COLOR_STRIDE
+}
+pub const fn reg_cb_color_info(idx: usize) -> u32 {
+    REG_CB_COLOR0_INFO + (idx as u32) * REG_CB_COLOR_STRIDE
+}
+pub const fn reg_cb_color_base_ext(idx: usize) -> u32 {
+    // Stride 1 verificado de forma empirica: `0xA394` es preexistente (CB0, render funcional desde
+    // Fase 21) y `0xA394 + idx` reprodujo en traza las VAs completas de MRT1/MRT2
+    // (`0x5054bb0000`, `0x5056b90000`). No cambiar la base sin evidencia nueva.
+    REG_CB_COLOR0_BASE_EXT + (idx as u32)
+}
+pub const fn reg_cb_color_attrib2(idx: usize) -> u32 {
+    REG_CB_COLOR0_ATTRIB2 + (idx as u32)
+}
+pub const fn reg_cb_color_attrib2_legacy(idx: usize) -> u32 {
+    REG_CB_COLOR0_ATTRIB2_LEGACY + (idx as u32)
+}
 // Fase 15/19: registros de estado de blending, mascara y rasterizacion GFX10.3 / RDNA2.
 pub const REG_CB_TARGET_MASK: u32 = 0xA08E;
 pub const REG_CB_SHADER_MASK: u32 = 0xA08F;
@@ -2216,6 +2254,24 @@ pub struct Pm4DrawEvent {
     pub primary_vsharp: Option<Rdna2BufferDesc>,
     /// Fase 19 (ABI v14): descriptores `V#` de `USER_DATA_VS` por bloque de 4 SGPRs (`s8/s12/s16/s20`).
     pub vs_ud_vsharps: [Option<Rdna2BufferDesc>; 4],
+    /// Fase 22 (Bloque 1): estado crudo de los productores MRT `CB_COLOR0..7` y depth `DB_Z`
+    /// por draw. Es solo telemetria: no crea superficies Vulkan ni entra en
+    /// `gpu_written_surfaces`. `cb_bases[0]` coincide con `cb0_base` crudo (sin herencia).
+    pub cb_bases: [u64; MAX_CB_COLOR_TARGETS],
+    pub cb_infos: [u32; MAX_CB_COLOR_TARGETS],
+    pub cb_widths: [u32; MAX_CB_COLOR_TARGETS],
+    pub cb_heights: [u32; MAX_CB_COLOR_TARGETS],
+    /// `CB_TARGET_MASK` / `CB_SHADER_MASK` crudos (default `0xF` si el registro no llego);
+    /// el nibble `i` indica si el target `CBi` puede escribirse en este draw.
+    pub cb_target_mask: u32,
+    pub cb_shader_mask: u32,
+    pub db_z_read_base: u64,
+    pub db_z_write_base: u64,
+    pub db_htile_base: u64,
+    pub db_z_info: u32,
+    pub db_depth_control: u32,
+    pub db_width: u32,
+    pub db_height: u32,
 }
 
 /// Evento de computo capturado al decodificar `DISPATCH_DIRECT` / `DISPATCH_INDIRECT`.
@@ -2349,8 +2405,10 @@ impl Pm4QueueState {
         0
     }
 
-    /// Reconstruye la direccion base de Depth Buffer (`DB_Z`) en offsets GFX10.3 reales
-    /// (`0xA012`/`0xA010`).
+    /// Reconstruye la direccion base de Depth Buffer (`DB_Z`): primero la de escritura
+    /// (`DB_Z_WRITE_BASE` `0xA014` + `0xA01C`) y luego la de lectura (`0xA012` + `0xA01A`),
+    /// con respaldo Oberon (`0xA028`/`0xA027`/`0xA031`).
+    /// Fase 22: offsets GFX10.3 corregidos (`0xA010` es `DB_Z_INFO`, no una direccion).
     pub fn db_z_base_addr(&self) -> u64 {
         for &(lo_reg, hi_reg) in &[
             (REG_DB_Z_WRITE_BASE, REG_DB_Z_WRITE_BASE_EXT),
@@ -2375,6 +2433,180 @@ impl Pm4QueueState {
             }
         }
         0
+    }
+
+    /// Fase 22 (Bloque 1): direccion base de `CB_COLOR<idx>` en GFX10.3
+    /// (`0xA318 + idx*0x0F` + `BASE_EXT`). El respaldo Oberon solo existe para `idx <= 2`
+    /// (`0xA04B`/`0xA05A`/`0xA069`); para `idx >= 3` no se extrapola porque `0xA04B + idx*0x0F`
+    /// colisionaria con `CB_TARGET_MASK` (`0xA08E`) y `CB_SHADER_MASK` (`0xA08F`).
+    pub fn cb_color_base_addr(&self, idx: usize) -> u64 {
+        if idx >= MAX_CB_COLOR_TARGETS {
+            return 0;
+        }
+        if let Some(&lo) = self.context_regs.get(&reg_cb_color_base(idx)) {
+            if lo != 0 {
+                let hi = self
+                    .context_regs
+                    .get(&reg_cb_color_base_ext(idx))
+                    .copied()
+                    .unwrap_or(0);
+                return combine_shifted_addr_256(lo, hi);
+            }
+        }
+        const OBERON_BASE: [u32; 3] = [
+            REG_CB_COLOR0_BASE_OBERON,
+            REG_CB_COLOR1_BASE_OBERON,
+            REG_CB_COLOR2_BASE_OBERON,
+        ];
+        if idx < OBERON_BASE.len() {
+            if let Some(&lo_oberon) = self.context_regs.get(&OBERON_BASE[idx]) {
+                if lo_oberon != 0 {
+                    return combine_shifted_addr_256(lo_oberon, 0);
+                }
+            }
+        }
+        0
+    }
+
+    /// Fase 22: `CB_COLOR<idx>_INFO` crudo (bits [7:0] = formato; `0` = target inactivo).
+    pub fn cb_color_info(&self, idx: usize) -> u32 {
+        if idx >= MAX_CB_COLOR_TARGETS {
+            return 0;
+        }
+        self.context_regs
+            .get(&reg_cb_color_info(idx))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Fase 22: `CB_COLOR<idx>_PITCH` crudo.
+    pub fn cb_color_pitch(&self, idx: usize) -> u32 {
+        if idx >= MAX_CB_COLOR_TARGETS {
+            return 0;
+        }
+        self.context_regs
+            .get(&reg_cb_color_pitch(idx))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Fase 22: `CB_COLOR<idx>_SLICE` crudo.
+    pub fn cb_color_slice(&self, idx: usize) -> u32 {
+        if idx >= MAX_CB_COLOR_TARGETS {
+            return 0;
+        }
+        self.context_regs
+            .get(&reg_cb_color_slice(idx))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Fase 22: dimensiones `(width, height)` de `CB_COLOR<idx>` desde `ATTRIB2` (misma
+    /// codificacion que `cb0_dimensions`, sin respaldo de scissor). `(0, 0)` si no llego.
+    pub fn cb_color_dimensions(&self, idx: usize) -> (u32, u32) {
+        if idx >= MAX_CB_COLOR_TARGETS {
+            return (0, 0);
+        }
+        if let Some(&attr2) = self.context_regs.get(&reg_cb_color_attrib2(idx)) {
+            let h = (attr2 & 0x3FFF) + 1;
+            let w = ((attr2 >> 14) & 0x3FFF) + 1;
+            if w > 1 && h > 1 && w <= 16384 && h <= 16384 {
+                return (w, h);
+            }
+        }
+        if let Some(&attr2) = self.context_regs.get(&reg_cb_color_attrib2_legacy(idx)) {
+            let w = (attr2 & 0x3FFF) + 1;
+            let h = ((attr2 >> 14) & 0x3FFF) + 1;
+            if w > 1 && h > 1 && w <= 16384 && h <= 16384 {
+                return (w, h);
+            }
+        }
+        (0, 0)
+    }
+
+    fn db_base_from(&self, lo_reg: u32, hi_reg: u32, oberon_reg: u32) -> u64 {
+        if let Some(&lo) = self.context_regs.get(&lo_reg) {
+            if lo != 0 {
+                let hi = self.context_regs.get(&hi_reg).copied().unwrap_or(0);
+                return combine_shifted_addr_256(lo, hi);
+            }
+        }
+        if let Some(&lo_oberon) = self.context_regs.get(&oberon_reg) {
+            if lo_oberon != 0 {
+                return combine_shifted_addr_256(lo_oberon, 0);
+            }
+        }
+        0
+    }
+
+    /// Fase 22: base `DB_Z` de lectura (`0xA012` + `0xA01A`; respaldo Oberon `0xA027`).
+    pub fn db_z_read_base_addr(&self) -> u64 {
+        self.db_base_from(
+            REG_DB_Z_READ_BASE,
+            REG_DB_Z_READ_BASE_EXT,
+            REG_DB_Z_READ_BASE_OBERON,
+        )
+    }
+
+    /// Fase 22: base `DB_Z` de escritura (`0xA014` + `0xA01C`; respaldo Oberon `0xA028`).
+    pub fn db_z_write_base_addr(&self) -> u64 {
+        self.db_base_from(
+            REG_DB_Z_WRITE_BASE,
+            REG_DB_Z_WRITE_BASE_EXT,
+            REG_DB_Z_WRITE_BASE_OBERON,
+        )
+    }
+
+    /// Fase 22: base `DB_HTILE_DATA_BASE` (`0xA005` + `0xA01E`; respaldo Oberon `0xA031`).
+    pub fn db_htile_base_addr(&self) -> u64 {
+        self.db_base_from(
+            REG_DB_HTILE_DATA_BASE,
+            REG_DB_HTILE_DATA_BASE_EXT,
+            REG_DB_HTILE_BASE_OBERON,
+        )
+    }
+
+    /// Fase 22: `DB_Z_INFO` crudo (bits [2:0] = `FORMAT`; en GFX10.3 `1` = `Z_16`, `2` = `Z_24`,
+    /// `3` = `Z_32_FLOAT`, `4` = `Z_16_FLOAT`; `0` = invalido).
+    pub fn db_z_info(&self) -> u32 {
+        self.context_regs.get(&REG_DB_Z_INFO).copied().unwrap_or(0)
+    }
+
+    /// Fase 22: `DB_DEPTH_CONTROL` crudo (bit 1 = `Z_ENABLE`, bit 2 = `Z_WRITE_ENABLE`).
+    pub fn db_depth_control(&self) -> u32 {
+        self.context_regs
+            .get(&REG_DB_DEPTH_CONTROL)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Fase 22: `DB_DEPTH_SIZE` crudo.
+    pub fn db_depth_size(&self) -> u32 {
+        self.context_regs
+            .get(&REG_DB_DEPTH_SIZE)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Fase 22: `DB_DEPTH_SLICE` crudo.
+    pub fn db_depth_slice(&self) -> u32 {
+        self.context_regs
+            .get(&REG_DB_DEPTH_SLICE)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Fase 22: dimensiones `(width, height)` del depth buffer desde `DB_DEPTH_SIZE_XY`
+    /// (`0xA00F`, campos de 15 bits en GFX9+). `(0, 0)` si no llego.
+    pub fn db_dimensions(&self) -> (u32, u32) {
+        if let Some(&v) = self.context_regs.get(&REG_DB_DEPTH_SIZE_XY) {
+            let w = (v & 0x7FFF) + 1;
+            let h = ((v >> 16) & 0x7FFF) + 1;
+            if w > 1 && h > 1 && w <= 16384 && h <= 16384 {
+                return (w, h);
+            }
+        }
+        (0, 0)
     }
 
     /// Reconstruye dimensiones `(width, height)` activas desde `CB_COLOR0_ATTRIB2` o scissor
@@ -3703,6 +3935,33 @@ impl Pm4Tracker {
         let ps_ud = q.user_data_ps();
         let gs_ud = q.user_data_gs();
 
+        // Fase 22 (Bloque 1): capturar el estado crudo de los productores MRT `CB_COLOR0..7`
+        // y depth `DB_Z` tal como llegan por SET/LOAD_CONTEXT_REG (solo telemetria de traza).
+        // `IT_CLEAR_STATE` no limpia `context_regs`, por eso se guardan tambien las mascaras
+        // `CB_TARGET_MASK`/`CB_SHADER_MASK` y los `INFO` para filtrar estado residual.
+        let cb_target_mask = q.context_regs.get(&REG_CB_TARGET_MASK).copied().unwrap_or(0xF);
+        let cb_shader_mask = q.context_regs.get(&REG_CB_SHADER_MASK).copied().unwrap_or(0xF);
+        let mut cb_bases = [0u64; MAX_CB_COLOR_TARGETS];
+        let mut cb_infos = [0u32; MAX_CB_COLOR_TARGETS];
+        let mut cb_widths = [0u32; MAX_CB_COLOR_TARGETS];
+        let mut cb_heights = [0u32; MAX_CB_COLOR_TARGETS];
+        for i in 0..MAX_CB_COLOR_TARGETS {
+            cb_bases[i] = q.cb_color_base_addr(i);
+            cb_infos[i] = q.cb_color_info(i);
+            let (mrt_w, mrt_h) = q.cb_color_dimensions(i);
+            cb_widths[i] = mrt_w;
+            cb_heights[i] = mrt_h;
+        }
+        let db_z_read_base = q.db_z_read_base_addr();
+        let db_z_write_base = q.db_z_write_base_addr();
+        let db_htile_base = q.db_htile_base_addr();
+        let db_z_info = q.db_z_info();
+        let db_depth_control = q.db_depth_control();
+        // Fase 22: `DB_DEPTH_SIZE`/`DB_DEPTH_SLICE` ya no viajan en el evento (nadie los leia y
+        // costaban 2 busquedas `BTreeMap` y 8 B por draw); las dimensiones del depth salen de
+        // `DB_DEPTH_SIZE_XY` via `db_dimensions()`.
+        let (db_width, db_height) = q.db_dimensions();
+
         // Fase 12/15: decodificar descriptores RDNA2 (V#/T#/S#) y punteros SRT desde USER_DATA.
         let vs_res = decode_user_data_resources(&vs_ud);
         let ps_res = decode_user_data_resources(&ps_ud);
@@ -3926,6 +4185,19 @@ impl Pm4Tracker {
             tsharp_slot_count: tsharp_slot_count as u8,
             primary_vsharp,
             vs_ud_vsharps,
+            cb_bases,
+            cb_infos,
+            cb_widths,
+            cb_heights,
+            cb_target_mask,
+            cb_shader_mask,
+            db_z_read_base,
+            db_z_write_base,
+            db_htile_base,
+            db_z_info,
+            db_depth_control,
+            db_width,
+            db_height,
         });
     }
 
@@ -5366,6 +5638,144 @@ mod tests {
         assert!(tracker.set_sh_reg_pkts >= 2);
         assert!(tracker.set_context_reg_pkts >= 1);
         assert!(tracker.set_config_reg_pkts >= 1);
+    }
+
+    #[test]
+    fn fase22_decodes_mrt_cb0_to_7_and_db_z_gfx103_and_oberon_fallback() {
+        // Fase 22 (Bloque 1): `CB_COLOR1..7` (MRT) y `DB_Z` deben decodificarse en cada draw para
+        // localizar el productor real de `0x5004850000` y los slots STALE_UNBOUND de D#046.
+        let vs_addr: u64 = 0x0000_0080_0041_7E00;
+        let ps_addr: u64 = 0x0000_0080_0041_7B00;
+        let cb0: u64 = 0x0000_5056_B900_00;
+        let cb1: u64 = 0x0000_5054_BB00_00;
+        let cb4: u64 = 0x0000_5004_8500_00;
+        let cb7: u64 = 0x0000_5063_3B00_00;
+        let db_z_read: u64 = 0x0000_5009_1C08_00;
+        let db_z_write: u64 = 0x0000_5062_BE00_00;
+        let db_htile: u64 = 0x0000_5063_3000_00;
+        fn set_ctx(reg: u32, val: u32) -> [u32; 3] {
+            [pm4_type3(IT_SET_CONTEXT_REG, 2), reg - PM4_CONTEXT_REG_BASE, val]
+        }
+        fn load_ctx(reg: u32, val: u32) -> [u32; 3] {
+            [pm4_type3(IT_LOAD_CONTEXT_REG, 2), reg - PM4_CONTEXT_REG_BASE, val]
+        }
+        fn set_vs(addr: u64) -> [u32; 4] {
+            [
+                pm4_type3(IT_LOAD_SH_REG, 3),
+                REG_SPI_SHADER_PGM_LO_VS - PM4_SH_REG_BASE,
+                (addr >> 8) as u32,
+                (addr >> 40) as u32,
+            ]
+        }
+        let mut dcb: Vec<u32> = Vec::new();
+        dcb.extend_from_slice(&set_vs(vs_addr));
+        dcb.extend_from_slice(&[
+            pm4_type3(IT_LOAD_SH_REG, 3),
+            REG_SPI_SHADER_PGM_LO_PS - PM4_SH_REG_BASE,
+            (ps_addr >> 8) as u32,
+            (ps_addr >> 40) as u32,
+        ]);
+        // Familia GFX10.3: `CB_COLOR<i>_BASE = 0xA318 + i*0x0F`.
+        dcb.extend_from_slice(&set_ctx(reg_cb_color_base(0), (cb0 >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(reg_cb_color_base(1), (cb1 >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(reg_cb_color_info(1), 0x0000_0050));
+        dcb.extend_from_slice(&set_ctx(reg_cb_color_base(4), (cb4 >> 8) as u32));
+        // `ATTRIB2`: `MIP0_WIDTH[27:14]`, `MIP0_HEIGHT[13:0]` (menos 1) -> 1920x1080.
+        dcb.extend_from_slice(&set_ctx(reg_cb_color_attrib2(4), (1919u32 << 14) | 1079u32));
+        dcb.extend_from_slice(&set_ctx(reg_cb_color_base(7), (cb7 >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(REG_CB_TARGET_MASK, 0x00F1));
+        dcb.extend_from_slice(&set_ctx(REG_CB_SHADER_MASK, 0x00FF));
+        // `DB_Z_INFO` (`0xA010`) debe quedar en `db_z_info` y no contaminar la base de lectura
+        // (`0xA012`), que era el bug de rotulado anterior. `FORMAT = 3` (`Z_32_FLOAT` en GFX10.3).
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_INFO, 3));
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_READ_BASE, (db_z_read >> 8) as u32));
+        dcb.extend_from_slice(&load_ctx(REG_DB_Z_WRITE_BASE, (db_z_write >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(REG_DB_HTILE_DATA_BASE, (db_htile >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(REG_DB_DEPTH_SIZE_XY, (1079u32 << 16) | 1919u32));
+        dcb.extend_from_slice(&set_ctx(REG_DB_DEPTH_SIZE, 0x1000));
+        dcb.extend_from_slice(&set_ctx(REG_DB_DEPTH_SLICE, 0x800));
+        dcb.extend_from_slice(&set_ctx(REG_DB_DEPTH_CONTROL, 0x6));
+        dcb.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+
+        let mut tracker = Pm4Tracker::default();
+        tracker.process_words(&dcb, false, 322, &|a| a == vs_addr || a == ps_addr);
+        assert_eq!(tracker.recent_draws.len(), 1);
+        let d = tracker.recent_draws[0];
+        assert_eq!(d.cb_bases, [cb0, cb1, 0, 0, cb4, 0, 0, cb7]);
+        assert_eq!(d.cb_infos[1] & 0xFF, 0x50);
+        assert_eq!((d.cb_widths[4], d.cb_heights[4]), (1920, 1080));
+        assert_eq!(d.cb_target_mask, 0x00F1);
+        assert_eq!(d.cb_shader_mask, 0x00FF);
+        assert_eq!(d.db_z_read_base, db_z_read, "DB_Z_READ_BASE es 0xA012; 0xA010 es DB_Z_INFO");
+        assert_eq!(d.db_z_write_base, db_z_write);
+        assert_eq!(d.db_htile_base, db_htile);
+        assert_eq!(d.db_z_info, 3);
+        assert_eq!(d.db_z_info & 0x7, 3, "FORMAT esta en los bits [2:0]");
+        assert_eq!(d.db_depth_control, 0x6);
+        // `DB_DEPTH_SIZE`/`DB_DEPTH_SLICE` ya no viajan en el evento; el decode del registro se
+        // sigue cubriendo sobre el estado del contexto.
+        assert_eq!(tracker.dcb_state.db_depth_size(), 0x1000);
+        assert_eq!(tracker.dcb_state.db_depth_slice(), 0x800);
+        assert_eq!((d.db_width, d.db_height), (1920, 1080));
+        assert_eq!(tracker.dcb_state.db_z_base_addr(), db_z_write);
+
+        // Respaldo Oberon solo para CB0..2 + pase Z-only (sin PS): el draw igual queda registrado
+        // y `0xA04B + idx*0x0F` no se extrapola a CB4 (colisionaria con `CB_TARGET_MASK`).
+        let cb0_ob: u64 = 0x0000_5052_BD00_00;
+        let mut dcb2: Vec<u32> = Vec::new();
+        dcb2.extend_from_slice(&set_ctx(REG_CB_COLOR0_BASE_OBERON, (cb0_ob >> 8) as u32));
+        dcb2.extend_from_slice(&set_ctx(REG_CB_COLOR1_BASE_OBERON, (cb1 >> 8) as u32));
+        dcb2.extend_from_slice(&set_ctx(REG_DB_Z_WRITE_BASE_OBERON, (db_z_write >> 8) as u32));
+        dcb2.extend_from_slice(&set_ctx(REG_DB_HTILE_BASE_OBERON, (db_htile >> 8) as u32));
+        dcb2.extend_from_slice(&set_vs(vs_addr));
+        dcb2.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        let mut tracker2 = Pm4Tracker::default();
+        tracker2.process_words(&dcb2, false, 323, &|a| a == vs_addr);
+        assert_eq!(tracker2.recent_draws.len(), 1);
+        let d2 = tracker2.recent_draws[0];
+        assert_eq!(d2.ps_pgm, 0);
+        assert_eq!(d2.cb_bases[0], cb0_ob);
+        assert_eq!(d2.cb_bases[1], cb1);
+        assert_eq!(d2.cb_bases[4], 0);
+        assert_eq!(
+            tracker2.dcb_state.context_regs.get(&REG_CB_TARGET_MASK),
+            None,
+            "el fallback Oberon no debe pisar CB_TARGET_MASK (0xA08E)"
+        );
+        assert_eq!(d2.cb_target_mask, 0xF);
+        assert_eq!(d2.db_z_write_base, db_z_write);
+        assert_eq!(d2.db_htile_base, db_htile);
+    }
+
+    #[test]
+    fn fase22_clear_state_keeps_context_regs_so_db_writes_need_z_info_format() {
+        // Fase 22 (Bloque 1): `IT_CLEAR_STATE` (0x12) no tiene handler que borre `context_regs`, asi
+        // que un `DB_DEPTH_CONTROL` con `Z_ENABLE`/`Z_WRITE_ENABLE` queda pegajoso en pases 2D sin
+        // depth target. Por eso el lado C++ solo considera activa una escritura a `DB_Z` si ademas
+        // `DB_Z_INFO.FORMAT` (bits [2:0]) es distinto de cero y la base es no nula.
+        fn set_ctx(reg: u32, val: u32) -> [u32; 3] {
+            [pm4_type3(IT_SET_CONTEXT_REG, 2), reg - PM4_CONTEXT_REG_BASE, val]
+        }
+        let vs_addr: u64 = 0x0000_0080_0041_7E00;
+        let mut dcb: Vec<u32> = Vec::new();
+        dcb.extend_from_slice(&set_ctx(REG_DB_DEPTH_CONTROL, 0x6));
+        dcb.extend_from_slice(&[pm4_type3(IT_CLEAR_STATE, 1), 0]);
+        dcb.extend_from_slice(&[
+            pm4_type3(IT_LOAD_SH_REG, 3),
+            REG_SPI_SHADER_PGM_LO_VS - PM4_SH_REG_BASE,
+            (vs_addr >> 8) as u32,
+            (vs_addr >> 40) as u32,
+        ]);
+        dcb.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        let mut tracker = Pm4Tracker::default();
+        tracker.process_words(&dcb, false, 324, &|a| a == vs_addr);
+        assert_eq!(tracker.recent_draws.len(), 1);
+        let d = tracker.recent_draws[0];
+        assert_eq!(d.db_depth_control, 0x6, "CLEAR_STATE no resetea el contexto");
+        assert_eq!(d.db_z_info, 0, "sin DB_Z_INFO el formato es invalido (bits [2:0] = 0)");
+        assert_eq!(d.db_z_write_base, 0);
+        assert_eq!(d.db_z_read_base, 0);
+        assert_eq!(d.db_htile_base, 0);
     }
 
     #[test]

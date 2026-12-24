@@ -1404,6 +1404,20 @@ int main(int argc, char** argv) {
                             : (dims_match_last_cb0 ? pm4.last_cb0_base : 0);
                         cmd_item.cb0_width = (ev.cb0_width >= 16u) ? ev.cb0_width : pm4.last_cb0_width;
                         cmd_item.cb0_height = (ev.cb0_height >= 16u) ? ev.cb0_height : pm4.last_cb0_height;
+                        // Fase 22 (Bloque 1): estado crudo MRT `CB_COLOR0..7` / `DB_Z` (solo traza).
+                        std::memcpy(cmd_item.cb_bases.data(), ev.cb_bases, sizeof(cmd_item.cb_bases));
+                        std::memcpy(cmd_item.cb_infos.data(), ev.cb_infos, sizeof(cmd_item.cb_infos));
+                        std::memcpy(cmd_item.cb_widths.data(), ev.cb_widths, sizeof(cmd_item.cb_widths));
+                        std::memcpy(cmd_item.cb_heights.data(), ev.cb_heights, sizeof(cmd_item.cb_heights));
+                        cmd_item.cb_target_mask = ev.cb_target_mask;
+                        cmd_item.cb_shader_mask = ev.cb_shader_mask;
+                        cmd_item.db_z_read_base = ev.db_z_read_base;
+                        cmd_item.db_z_write_base = ev.db_z_write_base;
+                        cmd_item.db_htile_base = ev.db_htile_base;
+                        cmd_item.db_z_info = ev.db_z_info;
+                        cmd_item.db_depth_control = ev.db_depth_control;
+                        cmd_item.db_width = ev.db_width;
+                        cmd_item.db_height = ev.db_height;
                         cmd_item.clear_before = ev.cb0_cleared_before;
                         std::uint8_t gfx_sampled_slots = 0;
                         std::array<std::int32_t, 16> gfx_srt_dwords{
@@ -1779,6 +1793,8 @@ int main(int argc, char** argv) {
                   << ",gds=" << pm4_undrained_gds << ")"
                   << ", snap_miss=(disp=" << live.disp_snap_misses
                   << ",draw=" << live.draw_snap_misses << ")"
+                  << ", cap_drops=(disp=" << swapchain.pm4_dispatch_cap_drops()
+                  << ",draw=" << swapchain.pm4_draw_cap_drops() << ")"
                   << ", gds_vk=(fill=" << swapchain.pm4_gds_fills_vk()
                   << ", copy=" << swapchain.pm4_gds_copies_vk() << ")"
                   << ", guest_pipes=" << lifted_pipeline.guest_gfx_pipelines_compiled()

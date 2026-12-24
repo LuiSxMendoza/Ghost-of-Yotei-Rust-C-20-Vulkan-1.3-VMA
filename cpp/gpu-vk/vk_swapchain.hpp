@@ -194,6 +194,22 @@ struct GuestFramePresentData {
         std::uint8_t cull_mode = 0;
         bool front_face_cw = false;
         bool vport_y_flip = false;
+        /// Fase 22 (Bloque 1): estado crudo de los productores MRT `CB_COLOR0..7` y depth `DB_Z`
+        /// del draw (solo telemetria de traza; no crea attachments Vulkan). El nibble `i` de
+        /// `cb_target_mask`/`cb_shader_mask` (4 bits por target) habilita el target `CBi`.
+        std::array<std::uint64_t, 8> cb_bases{};
+        std::array<std::uint32_t, 8> cb_infos{};
+        std::array<std::uint32_t, 8> cb_widths{};
+        std::array<std::uint32_t, 8> cb_heights{};
+        std::uint32_t cb_target_mask = 0xF;
+        std::uint32_t cb_shader_mask = 0xF;
+        std::uint64_t db_z_read_base = 0;
+        std::uint64_t db_z_write_base = 0;
+        std::uint64_t db_htile_base = 0;
+        std::uint32_t db_z_info = 0;
+        std::uint32_t db_depth_control = 0;
+        std::uint32_t db_width = 0;
+        std::uint32_t db_height = 0;
     };
 
     /// Fase 19: operacion GDS (`DMA_DATA` fill/copy) ordenada con `GuestDispatchCmd` por `op_seq`.
@@ -293,6 +309,9 @@ public:
     [[nodiscard]] std::uint64_t pm4_gds_copies_vk() const noexcept { return pm4_gds_copy_counter_; }
     [[nodiscard]] std::uint64_t pm4_dispatch_indirect_vk() const noexcept { return pm4_dispatch_indirect_vk_counter_; }
     [[nodiscard]] std::uint64_t pm4_dispatch_indirect_misses() const noexcept { return pm4_dispatch_indirect_miss_counter_; }
+    // Fase 22 (Bloque 1): eventos recortados por el tope de slots por frame (`128` disp / `256` total).
+    [[nodiscard]] std::uint64_t pm4_dispatch_cap_drops() const noexcept { return pm4_dispatch_cap_drop_counter_; }
+    [[nodiscard]] std::uint64_t pm4_draw_cap_drops() const noexcept { return pm4_draw_cap_drop_counter_; }
     // Fase 15/16: consulta si una direccion VRAM ya tiene una superficie renderizada o escrita
     // por GPU (CB0 o UAV) para encadenar GPU Surface Cache -> T# sin decodificar ceros desde RAM.
     [[nodiscard]] bool has_cb0_surface(std::uint64_t guest_va) const noexcept {
@@ -481,6 +500,8 @@ private:
     std::uint64_t pm4_gds_copy_counter_ = 0;
     std::uint64_t pm4_dispatch_indirect_vk_counter_ = 0;
     std::uint64_t pm4_dispatch_indirect_miss_counter_ = 0;
+    std::uint64_t pm4_dispatch_cap_drop_counter_ = 0;
+    std::uint64_t pm4_draw_cap_drop_counter_ = 0;
     std::uint64_t pm4_surface_chain_hit_counter_ = 0;
     std::uint64_t cb0_blit_counter_ = 0;
     std::unordered_map<std::uint64_t, Cb0Surface> cb0_surface_cache_;
@@ -510,6 +531,46 @@ private:
     std::uint64_t trace_disps_dumped_ = 0;
     std::unordered_map<std::uint64_t, std::uint64_t> trace_dumped_tex_keys_;
     std::array<TraceSlotInfo, kMaxSampledTexSlots> trace_last_slots_{};
+
+    // Fase 22 (Bloque 1): ventana de traza por frame (draws y dispatches del MISMO frame) y tabla
+    // de productores por VA invitada (`CB0`, `MRT1..7`, `DB_Z_*`, `UAV2D*`, `UAV3D`). Con
+    // `trace_max_frames_ == 0` rige el modo legado (sin ventana ni tabla). Con la traza apagada el
+    // costo es un unico `if (trace_enabled_)` por frame; con ventana explicita la tabla se puebla
+    // en RAM desde el frame 1 (`trace_producers_active_`) y solo se escribe a disco dentro de la
+    // ventana (`trace_meta_active_`).
+    struct TraceProducerInfo {
+        const char* kind = "NONE";        // primer productor registrado para la VA
+        const char* last_kind = "NONE";   // ultimo productor registrado
+        std::uint64_t shader_va = 0;      // `ps_va`/`cs_va` del PRIMER productor
+        std::uint64_t last_shader_va = 0; // `ps_va`/`cs_va` del ULTIMO productor
+        std::uint64_t seq = 0;
+        std::uint64_t frame = 0;
+        std::uint64_t last_seq = 0;
+        std::uint64_t last_frame = 0;
+        // Productor anterior al ultimo: permite describir la VA sin atribuirle al evento lector su
+        // propia escritura (`describe_producer` con `self_seq`/`self_frame`).
+        const char* prev_kind = "NONE";
+        std::uint64_t prev_shader_va = 0;
+        std::uint64_t prev_seq = 0;
+        std::uint64_t prev_frame = 0;
+        std::uint32_t w = 0;
+        std::uint32_t h = 0;
+        std::uint32_t fmt = 0;
+        // bit0 escritura activa/despachado, bit2 bloqueado por CB0 (o por una superficie 2D en
+        // UAV3D), bit3 ind_miss, bit4 sin superficie (cap 128 o no creada), bit5 UAV2D bloqueado por 3D.
+        std::uint32_t flags = 0;
+        std::uint32_t writes = 0;
+    };
+    static constexpr std::size_t kTraceMaxProducerVas = 4096;
+    std::uint64_t trace_max_frames_ = 0;
+    bool trace_window_opened_ = false;
+    bool trace_window_closed_ = false;
+    std::uint64_t trace_frames_captured_ = 0;
+    bool trace_frame_active_ = false;      // draws/dispatches del frame dentro de la ventana
+    bool trace_meta_active_ = false;       // ventana explicita: metadatos a disco + descripcion de slots
+    bool trace_producers_active_ = false;  // ventana explicita: tabla de productores en RAM desde el frame 1
+    bool trace_dump_producers_ = false;    // ventana cerrada en este frame: volcar la tabla una sola vez
+    std::unordered_map<std::uint64_t, TraceProducerInfo> trace_va_producers_;
 };
 
 } // namespace yotei::gpu

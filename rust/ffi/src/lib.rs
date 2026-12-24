@@ -644,6 +644,21 @@ pub struct YoteiPm4DrawEvent {
     pub tsharp_widths: [u32; 8],
     pub tsharp_heights: [u32; 8],
     pub tsharp_formats: [u16; 8],
+    /// Fase 22 (Bloque 1): estado crudo MRT `CB_COLOR0..7` y depth `DB_Z` por draw (solo
+    /// telemetria de traza; no altera el pipeline Vulkan ni `LIFTER_ABI_VERSION`).
+    pub cb_bases: [u64; 8],
+    pub cb_infos: [u32; 8],
+    pub cb_widths: [u32; 8],
+    pub cb_heights: [u32; 8],
+    pub cb_target_mask: u32,
+    pub cb_shader_mask: u32,
+    pub db_z_read_base: u64,
+    pub db_z_write_base: u64,
+    pub db_htile_base: u64,
+    pub db_z_info: u32,
+    pub db_depth_control: u32,
+    pub db_width: u32,
+    pub db_height: u32,
 }
 
 /// Fase 11/12/15: evento `DISPATCH_*` PM4 RDNA2/Oberon decodificado de DCB/ACB.
@@ -2162,6 +2177,20 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         tsharp_widths,
         tsharp_heights,
         tsharp_formats,
+        // Fase 22 (Bloque 1): productores MRT/DB_Z crudos (solo traza).
+        cb_bases: ev.cb_bases,
+        cb_infos: ev.cb_infos,
+        cb_widths: ev.cb_widths,
+        cb_heights: ev.cb_heights,
+        cb_target_mask: ev.cb_target_mask,
+        cb_shader_mask: ev.cb_shader_mask,
+        db_z_read_base: ev.db_z_read_base,
+        db_z_write_base: ev.db_z_write_base,
+        db_htile_base: ev.db_htile_base,
+        db_z_info: ev.db_z_info,
+        db_depth_control: ev.db_depth_control,
+        db_width: ev.db_width,
+        db_height: ev.db_height,
     }
 }
 

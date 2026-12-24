@@ -73,6 +73,9 @@
 | [BLK-063](#blk-063) | 2026-12-22 | `shader-lifter` (`ABI v20`, LDS `DS_WRITE2`/`DS_READ2`) | Emulación LDS de `DS_WRITE2_B32`/`DS_WRITE2ST64_B32`/`DS_READ2_B32`/`DS_READ2ST64_B32` (`0x0e`/`0x0f`/`0x37`/`0x38`) con `data1` en `DecodedKind::Ds` | (Fase 21) |
 | [BLK-064](#blk-064) | 2026-12-22 | PM4/FFI/`cpp` (telemetría de drops) | Separación de `undrained_*_dropped` reales frente a expulsiones históricas del ring buffer y reducción de `uav_writes`/`chain_hits` espurios | (Fase 21) |
 | [BLK-065](#blk-065) | 2026-12-22 | PM4/Vulkan (`CB0`/UAV/`ind_miss`) | `CB_COLOR0` se mantiene en `unique_rgb=3` por productores aguas arriba en cero, `ind_miss`, slot sin productor (`0x5004850000`) y conflicto estructural `CB0`↔UAV | (Fase 21) |
+| [BLK-066](#blk-066) | 2026-12-23 | Traza `YOTEI_TRACE_FRAME` (`vk_swapchain.cpp`) + PM4 (`pm4.rs`) | Traza encendida provocaba `undrained_drops=(0,528,0)` y ventana no comparable draw+dispatch; tabla de productores solo en ventana y UAVs filtrados | (Fase 22) |
+| [BLK-067](#blk-067) | 2026-12-23 | Traza JSONL (`draw_meta` en `vk_swapchain.cpp`) | Líneas `draw_meta` JSON inválido por llave sobrante y `info` en hex sin comillas; validador estricto obligatorio | (Fase 22) |
+| [BLK-068](#blk-068) | 2026-12-23 | Traza de productores (`vk_swapchain.cpp`) | Tabla de productores incompleta: no registraba los draws sobre `CB_COLOR0` heredado (`CB0_INH`); columna `prev_shader` del TSV impresa en decimal | (Fase 22) |
 
 ---
 
@@ -857,3 +860,39 @@
 - **Solución:** cierre de Fase 21 por diagnóstico consolidado (sin aplicar intercalado `draw/dispatch` por `op_seq` en esta fase), manteniendo `BLK-063`/`BLK-064` y dejando frontera explícita para la fase siguiente: instrumentar productores de `CB_COLOR1..7`/`DB_Z`, corregir gating de traza para correlación draw+dispatch del mismo frame y rediseñar `CB0`↔UAV antes de intentar reordenamiento temporal.
 - **Archivos afectados:** `docs/phase21_cb0_zero_chain_and_pm4_telemetry_report.md`, `BLOQUEOS_SUPERADOS.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md`.
 - **Verificación:** 4 puertas Debug reales (Puertas 1..4, secuenciales; Gate4 con `Validation: ON`, `validation_msgs=0`) y Release 120 s (`BOOT WINDOW OK`, `snap_miss=(disp=0,draw=0)`, `undrained_drops=(draw=0,disp=0,gds=0)`), con persistencia del bloqueo visual (`unique_rgb=3`), sin regresión en `fallbacks`/`writes_rejected` y alerta abierta de audio (`WASAPI drops>0`) para Fase 22.
+
+### [BLK-066] Traza `YOTEI_TRACE_FRAME` con `undrained_drops` y ventana no comparable draw+dispatch
+
+- **ID:** `BLK-066`
+- **Fecha:** 2026-12-23
+- **Categoría:** Traza `YOTEI_TRACE_FRAME` (`cpp/gpu-vk/vk_swapchain.cpp`) + PM4 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`)
+- **Commit:** (Fase 22, sin commitear)
+- **Síntoma:** con la traza encendida en modo `meta-only` (`YOTEI_TRACE_MAX_DRAWS=0`, `YOTEI_TRACE_MAX_DISPS=0`) aparecían `undrained_drops=(draw=0,disp=528,gds=0)`, es decir, dispatches reales perdidos sin drenar solo por capturar; la ventana contaba frames aunque no llevaran lote PM4 (draws y dispatches del mismo frame caían en ventanas distintas); la tabla de productores solo se poblaba dentro de la ventana; `dispatch_meta` describía UAVs ya filtrados (causas como `UAV2D_BLOCKED_CB0` inalcanzables) y `fmt` de `CB_COLORn` se leía de los 8 bits bajos de `info` (daba `8`/`40` en vez de `2`/`10`).
+- **Causa raíz:** (1) `emit_trace_meta` abría dos `std::ofstream` por línea dentro de `render_guest_frame`, y la pausa resultante desbordaba `PM4_SNAPSHOT_POOL_LEN=1024` antes del drenaje; (2) `++trace_frames_captured_` se incrementaba antes de comprobar `has_batch_draws`/`has_batch_dispatches`; (3) el registro de productores estaba bloqueado por `!trace_meta_active_` y `dispatch_meta` iteraba la lista filtrada en vez de `d.uav_addrs`/`d.uav3d_addrs`; (4) el formato decodificado se toma de los bits `[6:2]` de `CB_COLOR_INFO`, no de los 8 bajos.
+- **Solución:** `*_meta` bufferizados por frame en `trace_meta_jbuf`/`trace_meta_tbuf` con un único volcado por archivo y frame; latch movido detrás de `has_batch_*`; tabla `trace_va_producers_` en RAM desde el frame 1 (`trace_producers_active_`, cota `kTraceMaxProducerVas=4096`, limpieza al cerrar la ventana y en `shutdown()`); `dispatch_meta` sobre los UAVs reales con dedupe intra-evento y causas diferenciadas (`UAV2D_BLOCKED_CB0`, `UAV2D_BLOCKED_3D`, `UAV2D_NO_SURF`, `UAV3D_NO_SURF`, `UAV3D_BLOCKED_2D`, `UAV2D_IND_MISS`); `draw_meta` con `fmt=(info>>2)&0x1F`, `raw` y `zvalid=(DB_Z_INFO&0x7)!=0`; `describe_producer` con auto-exclusión (`SELF_ONLY`, sufijo `/PREV`); eliminados los campos muertos `cb_pitches`/`cb_slices`/`db_depth_size`/`db_depth_slice` de `Pm4DrawEvent`/`YoteiPm4DrawEvent` y test `fase22_clear_state_keeps_context_regs_so_db_writes_need_z_info_format`.
+- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/include/yotei_core.h` (regenerado).
+- **Verificación:** Release `meta-only` con `--boot-window --auto-close --timeout-ms=45000`: `undrained_drops=(0,0,0)` con la traza encendida, `snap_miss=(disp=0,draw=0)`, `WASAPI drops=0`, `validation_msgs=0`, `UAV2D_BLOCKED_CB0` con `196` eventos en la ventana; `cargo test --workspace` `102/102`, Release y Debug (`scripts\build.cmd --run`, `Validation: ON`, `SMOKE TEST OK`) con `0` warnings.
+
+### [BLK-067] Líneas `draw_meta` JSON inválido (llave sobrante y `info` en hex sin comillas)
+
+- **ID:** `BLK-067`
+- **Fecha:** 2026-12-23
+- **Categoría:** Traza JSONL (`draw_meta` en `cpp/gpu-vk/vk_swapchain.cpp`)
+- **Commit:** (Fase 22, sin commitear)
+- **Síntoma:** todas las líneas `draw_meta` de `trace.jsonl` eran JSON inválido (`336/336` en la traza posterior al dictamen y `528/528` en la anterior; `json.loads` reportaba `Extra data: line 1 column 332`), de modo que el lado draws de la instrumentación no podía analizarse aunque `dispatch_meta` sí fuese válido.
+- **Causa raíz:** `draw_meta` cerraba con `"}}"` (objeto `db` más objeto raíz) y `emit_trace_meta` añadía otra `}` al envolver la línea; además `db.info` se emitía en `std::hex` sin comillas. `ConvertFrom-Json` de PowerShell 5.1 solo informaba `Primitivo JSON no válido: .`, lo que llevó a atribuir el fallo al parser y no a la traza.
+- **Solución:** cierre único `"}"` en `draw_meta` (la raíz la abre y cierra `emit_trace_meta`), `info` entre comillas, y validación con `json.loads` estricto (`p22_b1_fix_analyze.py` en el directorio temporal local, fuera del árbol).
+- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.cpp`.
+- **Verificación:** traza `frame_trace_p22_b1_fix_meta2`: `json_lines=1806`, `json_invalid=0` (`336` `draw_meta` + `1470` `dispatch_meta`).
+
+### [BLK-068] Tabla de productores incompleta (`CB0` heredado no registrado) y columna `prev_shader` en decimal
+
+- **ID:** `BLK-068`
+- **Fecha:** 2026-12-23
+- **Categoría:** Traza de productores (`cpp/gpu-vk/vk_swapchain.cpp`)
+- **Commit:** (Fase 22, sin commitear)
+- **Síntoma:** (1) La tabla `trace_va_producers_` registraba solo las VAs de `CB_COLOR0..7` crudos (`dc.cb_bases`), pero la VA que el helper renderiza de verdad (`dc.cb0_addr`) llega por herencia del último `CB_COLOR0_BASE` no nulo. Con el estado crudo a cero (`CB=[]`, `CB_TARGET_MASK=0x0`, `CB_SHADER_MASK=0x0`) el draw se ejecutaba igual sobre esa VA y la tabla no lo reflejaba: 14 de 336 `draw_meta` (1 por frame, todos sobre `0x505cb30000`) tenían `cb0` fuera de `cb[]`. (2) La columna `prev_shader` de `trace_producers.txt` salía en decimal con prefijo `0x` (p. ej. `0x549760105984` = `0x8000417e00`) en todas las filas con más de una escritura. Ninguno de los dos lo detectó el dictamen de `@arquitecto`: el primero apareció al atribuir la brecha `DRAWS` frente a `pm4_draws_vk` y el segundo al revisar el volcado propio.
+- **Causa raíz:** (1) `main.cpp` rellena `cb0_addr` con herencia (`pm4.last_cb0_addr`) mientras `cb_bases[0]` es el valor crudo sin herencia, y el bloque de telemetría iteraba solo el segundo. (2) `dump_trace_producers` escribía `p.prev_shader_va` sin `std::hex` (las columnas `first_shader`/`last_shader` sí lo llevaban).
+- **Solución:** (1) Dentro del bloque `trace_meta` de draws, si `dc.cb0_addr != 0` y no aparece en `CB_COLOR0..7`, se registra como `CB0_INH` (bit0 = pipeline válido, porque el estado crudo no tiene `FORMAT` ni máscaras para esa VA) y se añade como elemento `"k":"CB0_INH"` a la lista `cb` del `draw_meta`. (2) `std::hex` antes de `p.prev_shader_va`. Ambos cambios quedan dentro de rutas que solo se ejecutan con la traza encendida.
+- **Archivos afectados:** `cpp/gpu-vk/vk_swapchain.cpp`.
+- **Verificación:** Release `meta-only` (`frame_trace_p22_b1_fix_meta4`): `json_invalid=0` (1806 líneas), `CB0_INH` x14 sobre `0x505cb30000`, 0 draws con `cb0` fuera de `cb[]`, 0 columnas de shader con formato sospechoso; las 8 VAs `STALE_UNBOUND` sin productor (`0x5004850000`, `0x50091c0400/0800/0f00`, `0x5039a40000`, `0x50446c0000`, `0x5061360000`, `0x50633b0000`) siguen ausentes también por herencia; `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `validation_msgs=0`, `WASAPI drops=0`; `cargo test --workspace` `102/102` y Release con `0` warnings.
