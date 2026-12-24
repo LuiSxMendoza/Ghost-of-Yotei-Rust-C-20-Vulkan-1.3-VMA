@@ -422,9 +422,17 @@ pub enum MimgOp {
     GetResInfo,
     Sample,
     SampleLz,
+    /// Fase 24 (ABI v23): `image_sample_l` (0x24): muestreo con LOD explicito `(u, v, lod)`.
+    SampleL,
+    /// Fase 24 (ABI v23): `image_sample_lz_o` (0x37): muestreo LOD 0 con offset entero empaquetado en `vaddr[0]`.
+    SampleLzO,
     /// Fase 19: `image_gather4_lz` (0x47) y su variante con offset `image_gather4_lz_o` (0x57):
     /// recolecta 4 texels alrededor de `(u, v)` con LOD 0 (`OpImageGather`).
     Gather4Lz,
+    /// Fase 24 (ABI v23): `image_gather4_c_lz` (0x4f): gather con comparacion (`zcompare` en `vaddr[0]`, `(u, v)` en `(vaddr_y, vaddr_z)`).
+    Gather4CLz,
+    /// Fase 24 (ABI v23): `image_atomic_fmax` (0x1f): reconocido explicitamente (no-op seguro sin `VK_EXT_shader_atomic_float`).
+    AtomicFmax,
     /// Variantes de muestreo GFX10.3 (`image_sample_b/c/d/l/o/lz_o`, opcodes 33..=63).
     SampleExt(u8),
     Other(u8),
@@ -1423,11 +1431,19 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 8..=13 => MimgOp::Store,
                 // En RDNA2 / GFX10.3, opcode 0x0E (14) es `image_get_resinfo`, no `image_store`.
                 14 => MimgOp::GetResInfo,
+                // Fase 24 (ABI v23): `0x1f` = IMAGE_ATOMIC_FMAX.
+                0x1F => MimgOp::AtomicFmax,
                 32 => MimgOp::Sample,
+                // Fase 24 (ABI v23): `0x24` = IMAGE_SAMPLE_L con `(u, v, lod)`.
+                0x24 => MimgOp::SampleL,
                 39 => MimgOp::SampleLz,
+                // Fase 24 (ABI v23): `0x37` = IMAGE_SAMPLE_LZ_O con offset en `vaddr[0]` y `(u, v)` en `(vaddr_y, vaddr_z)`.
+                0x37 => MimgOp::SampleLzO,
                 // Fase 19: `0x47` = IMAGE_GATHER4_LZ y `0x57` = IMAGE_GATHER4_LZ_O (mismo
                 // muestreo LOD 0 con 4 texels; el offset de `_O` se modela en logica).
                 0x47 | 0x57 => MimgOp::Gather4Lz,
+                // Fase 24 (ABI v23): `0x4f` = IMAGE_GATHER4_C_LZ con `zcompare` en `vaddr[0]` y `(u, v)` en `(vaddr_y, vaddr_z)`.
+                0x4F => MimgOp::Gather4CLz,
                 33..=63 => MimgOp::SampleExt(raw_op),
                 other => MimgOp::Other(other),
             };

@@ -1,41 +1,40 @@
-Compactaciones: 2/4 | Ciclo: 99 | Actualizado: 2026-12-24 16:58
+Compactaciones: 0/4 | Ciclo: 100 | Actualizado: 2026-12-24 17:42
 
-# SESION_ACTUAL — Fase 24 Bloque 1 cerrado (listo para Bloque 2)
+# SESION_ACTUAL — Punto de partida de Fase 25 (`pre-v0.25`)
 
 ## 1. Proceso activo
 
-- Fase 24 Bloque 1 completado y validado localmente sobre `pre-v0.24` (`29d1f2a`); sin push ni tag.
-- Siguiente paso: Fase 24 Bloque 2 segun `SIGUIENTE_PASO.md` (fix crop/clear `~0.998` en `vk_swapchain.cpp` + `LIFTER_ABI_VERSION=23` en `rust/shader-lifter/`).
+- Fase 24 cerrada y publicada en `pre-v0.25` (Bloque 1 `c2f2cfe` + Bloque 2 y docs de cierre).
+- Lista para abrir Fase 25 conforme a `SIGUIENTE_PASO.md`.
 
 ## 2. Pendientes
 
-- Fix de aliasing `active_w/h` / `T# 960x540` (clamp `3840x2160 -> 1920x1080` y llave `(src_w, src_h)`) y `LOAD_OP_CLEAR` parcial en `cpp/gpu-vk/vk_swapchain.cpp`.
-- Opcodes en `rust/shader-lifter/` (`MIMG 0x37/0x4f/0x24/0x1f`, `DS 0xdf`) subiendo `LIFTER_ABI_VERSION=23` + `spirv-val.exe --target-env vulkan1.3`.
-- Resolver `UAV2D_IND_MISS` (`ind_miss=732` en 45 s), materializar depth/stencil Vulkan cuando `zvalid=1` y eviccion LRU en `cb0_surface_cache_`.
-- Verificar `WASAPI drops=13152` (45 s) en Release 120 s al cerrar Fase 24 (frente a `drops=0` en `pre-v0.24`).
+- Materializar Depth/Stencil Vulkan real (`VkImage` + vistas D/S + transiciones `synchronization2`) cuando `zvalid=1` (`0x5002870000`/`0x5004850000`).
+- Investigar y resolver `UAV2D_IND_MISS` (`op=19016..19018`, `ind_miss=2308` en Release 120 s).
+- Implementar eviccion LRU en `cb0_surface_cache_` (`256u`).
+- Revisar sizing/pacing del ring de `WasapiAudioOut` (`600 ms`) frente a rafagas de audio (`drops=40256`, `underruns=799`).
 
 ## 3. Informacion recabada
 
-- ABI vigente: `LIFTER_ABI_VERSION=22` (`abi=0x7881d0e6f7692661`, sin cambios en `rust/shader-lifter/`).
-- Validacion B1: `cargo test --workspace` `112/112` (`9+60+16+27`, `0` warnings); Debug `--run` (`Validation: ON`, `SMOKE TEST OK`); Debug Gate 4 (`frames=703`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `at9_sf_ok=126`, `validation_msgs=0`); Release build (`0` warnings, `yotei_vk.exe` `3604992 B`).
-- Release 45 s sin traza (`p24_b1_rel_notrace_45.log`): `frames=4750`, `cb0_blits=2473`, `cb0_surfaces=117`, `guest_pipes=24/24+cs=95/95 hits=30148`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `fallbacks=0`, `writes_rejected=0`, `validation_msgs=0`, `WASAPI drops=13152`, `CB0 unique_rgb=1` (`[0.997559..0.999023]`).
-- Traza `p24_b1_dbverify\trace.jsonl`: `ZVALID_DIMS={(3840, 2160): 1}`, `ZOFF_DIMS={(0, 0): 1}` (`zr=zw=0x5002870000`, `info=0xa0000183`).
-- Causa raiz `~0.998` (`p24_b1_trace\trace.jsonl`, frame `3216`): `CS=0x80003ed700` llena `0x5062b40000` (`1920x1080`) con `G=65024`; `CS=0x80003d0000` limpia solo `960x540`; `vk_swapchain.cpp:3204-3209,2171-2177` ignora `T# 960x540` en `DRAW#19` (`PS=0x8000415e00`) y filtra `65024` al bloom (`t2=0x508df50000` -> `DRAW#20` -> `DRAW#09` con `AO=1.0` -> `DRAW#21`).
+- ABI vigente: `LIFTER_ABI_VERSION=23` (`abi=0x82a3d523e1a7acc0`).
+- `cargo test --workspace`: `114/114` (`9+60+16+29`, `0` warnings).
+- Puertas Debug 1..4 (`VK_LOADER_LAYERS_DISABLE=~implicit~`): `EXIT=0`, `Validation: ON`, `[SelfCheck] cb_format=OK`, `SMOKE TEST OK`, `BOOT PROBE OK` x2, Gate 4 caliente (`YVKC hit: 3834312 B`, `frames=714`, `guest_pipes=24/24+cs=87/87`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `at9_sf_ok=252 at9_sf_fail=0`, `validation_msgs=0`).
+- Release build: `EXIT=0`, `0` warnings (`3613184 B`).
+- Release 120 s sin traza (`p24_b2_rel_notrace_120.log`): `EXIT=0`, `frames=11795`, `flips=577`, `cb0_blits=9539`, `cb0_surfaces=117/256`, `pm4_draws_vk=12494`, `pm4_dispatches_vk=86306 [ind_vk=10762, ind_miss=2308]`, `guest_pipes=24/24+cs=95/95 hits=103874`, `dbOlWdppb4o=15385`, `WASAPI drops=40256`, `underruns=799`, `peak=0.533`, `validation_msgs=0`.
+- `phase21_cb0_capture.png`: `unique_rgb=3`, `dom_rgb=(2,2,2)`, `non_dominant=96851 [4.67067%]`, `min_lin=-0.000691891`, `max_lin=0.000531197` (`sha1=5796dd10d28d`).
 
 ## 4. Descartado
 
-- `PS=0x80003f9b00` (`DRAW#21`) como bug de tonemap: emite `[0.997559..0.999023]` fielmente desde `1.0`.
-- `REG_DB_DEPTH_SIZE_XY = 0xA00F` como registro primario de depth en PS5 Oberon (ausente en `AGC_V11_BANK0_REGS`).
-- `undrained_drops=448` y `WASAPI drops=208224` de `p24_b1_trace2.log` como fallos normales (son artefactos del readback sincrono de traza).
+- Contencion de lock entre `yotei_runtime_pm4_drain_batch` y WASAPI (`ring_mutex_` y `AudioOut2Shared` no comparten `dispatcher.lock()`).
+- `PS=0x80003f9b00` (`DRAW#21`) como bug de tonemap.
 
 ## 5. Confirmado
 
-- `BLK-074` (`0xA007` + guarda `zvalid`) y `BLK-075` (`yotei_runtime_pm4_drain_batch` + `checked_mul` + tests SH) registrados en `BLOQUEOS_SUPERADOS.md`.
-- Contra-auditoria `@arquitecto` (`ses_d55c54fc5ffexrBDb6XwKXRzeN`) aplicada integra antes de validar; `cpp/main.cpp` aprobado sin cambios adicionales.
-- `RESIDUAL_HITS=0` (`cpp=0`, `rust=0`) para `[SONDA`; `cpp/include/yotei_core.h` y `Reporte fin de Fase.MD` fuera de git.
+- `BLK-074` (`0xA007` Oberon `3840x2160` + guarda `zvalid`) y `BLK-075` (`yotei_runtime_pm4_drain_batch`).
+- `BLK-076` (crop `T#` `req_w/h`, `active_w/h` UAV2D, clear completo en `res_changed`) elimina la saturacion blanca `~0.998`.
+- `BLK-077` (`MIMG 0x37/0x4f/0x24/0x1f`, `DS 0xdf`, `LIFTER_ABI_VERSION=23`) validado con `spirv-val.exe --target-env vulkan1.3`.
+- `RESIDUAL_HITS=0` para `[SONDA` en `cpp/` y `rust/`.
 
 ## 6. Cambios aplicados
 
-- Codigo B1: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`.
-- Docs B1: `docs/phase24_opseq_readback_depth_and_atomic_pm4_report.md`, `BLOQUEOS_SUPERADOS.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md`, `Reporte fin de Fase.MD` (ignorado).
-- Sin tocar `README.md`, `ESTADO_PROYECTO.md`, `CHANGELOG.md`, `rust/shader-lifter/` ni `vk_swapchain.cpp`.
+- Cierre de Fase 24 y corte `pre-v0.25`: actualizados `docs/phase24_opseq_readback_depth_and_atomic_pm4_report.md`, `BLOQUEOS_SUPERADOS.md` (`BLK-074`..`BLK-077`), `CHANGELOG.md`, `ESTADO_PROYECTO.md`, `README.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md` y `Reporte fin de Fase.MD` (ignorado por git).

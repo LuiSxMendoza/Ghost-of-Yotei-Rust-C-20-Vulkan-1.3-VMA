@@ -2056,6 +2056,44 @@ pub fn emit_spirv_from_ir_with_mrt(
                     &[res_ty, res_id, texel_id, (comp.min(3)) as u32],
                 );
             }
+            IrOp::SampleTex2DLodComp { slot, u, v, lod, comp } => {
+                // Fase 24 (ABI v23): muestreo con LOD explicito para `IMAGE_SAMPLE_L` (0x24) e `IMAGE_SAMPLE_LZ_O` (0x37).
+                let (Some(tv), Some(si_ty), Some(ptr_si_elem), Some(vec2_ty)) = (
+                    var_sampled_image,
+                    ty_sampled_image_id,
+                    ptr_sampled_image_elem_id,
+                    ty_vec2f32_id,
+                )
+                else {
+                    return Err("missing sampled image declaration");
+                };
+                let slot_idx_id = e.get_const_32(ValueType::U32, (slot as usize).min(MAX_SAMPLED_TEXTURES - 1) as u32);
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_si_elem, elem_ptr, tv, slot_idx_id],
+                );
+                let si_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[si_ty, si_val, elem_ptr]);
+                let uv_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[vec2_ty, uv_id, id_of(u), id_of(v)],
+                );
+                let texel_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                    &[e.ty_vec4f32, texel_id, si_val, uv_id, spv::IMAGE_OPERAND_LOD, id_of(lod)],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_EXTRACT,
+                    &[res_ty, res_id, texel_id, (comp.min(3)) as u32],
+                );
+            }
             IrOp::FetchTex2DComp { slot, x, y, comp } => {
                 // Fase 18: emisión de `OpImageFetch` con coordenadas enteras `ivec2(x, y)` y
                 // `Lod = 0` extrayendo `OpTypeImage` del `sampler2D[slot]` mediante `OpImage`.

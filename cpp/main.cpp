@@ -989,6 +989,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 out_bind.addr = taddr;
+                out_bind.req_w = use_exact_srt ? std::min(tw, 1920u) : 0u;
+                out_bind.req_h = use_exact_srt ? std::min(th, 1080u) : 0u;
                 if (taddr < 0x10000ULL || is_excluded || tw < 1u || th < 1u) {
                     return;
                 }

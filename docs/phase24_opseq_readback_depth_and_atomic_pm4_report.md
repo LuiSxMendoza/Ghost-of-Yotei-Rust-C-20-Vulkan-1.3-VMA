@@ -1,8 +1,11 @@
 # Fase 24 — Diagnostico readback `op_seq`, dimensiones de depth Oberon y drenado atomico PM4
 
 - Version base: `pre-v0.24` (`29d1f2a`)
-- Bloque cubierto en este documento: Bloque 1 (diagnostico `~0.998`, fix Oberon `0xA007` + guarda `zvalid`, y drenado atomico FFI `yotei_runtime_pm4_drain_batch`)
-- ABI de shaders: `LIFTER_ABI_VERSION=22` (`abi=0x7881d0e6f7692661`, sin cambios en `rust/shader-lifter/`)
+- Version de cierre: `pre-v0.25` (Fase 24 cerrada)
+- Bloque cubierto en este documento: Bloque 1 (diagnostico `~0.998`, fix Oberon `0xA007` + guarda `zvalid`, y drenado atomico FFI `yotei_runtime_pm4_drain_batch`) y Bloque 2 (crop `T#` `req_w`/`req_h` + clear completo en `res_changed`, `LIFTER_ABI_VERSION=23` con `MIMG 0x37/0x4f/0x24/0x1f` y `DS 0xdf`, auditoria `WASAPI drops` y validacion de cierre)
+- Commit de Bloque 1: `c2f2cfe` (sobre `pre-v0.24` `29d1f2a`)
+- Bloque 2 y cierre documental: consolidados en el commit de cierre de Fase 24 y corte etiquetado `pre-v0.25`
+- ABI de shaders vigente: `LIFTER_ABI_VERSION=23` (`abi=0x82a3d523e1a7acc0`)
 - Ultima actualizacion: 2026-12-24
 
 ## 1. Resumen ejecutivo
@@ -89,3 +92,57 @@ Se ejecuto una contra-auditoria dedicada via `ask_antigravity.ps1` (`ses_d55c54f
 - `SIGUIENTE_PASO.md`
 - `SESION_ACTUAL.md`
 - `Reporte fin de Fase.MD` (local, ignorado por git)
+
+## 8. Bloque 2 — Correccion de aliasing `~0.998`, `LIFTER_ABI_VERSION=23` y auditoria WASAPI
+
+### 8.1 Crop `T#`, `active_w/h` UAV2D y clear completo en `res_changed`
+
+- `cpp/gpu-vk/vk_swapchain.hpp`: agregados `req_w`/`req_h` en `GuestFramePresentData::TexSlotBind` y arreglos de cache `rdna2_tex_cached_src_w_` / `rdna2_tex_cached_src_h_`.
+- `cpp/main.cpp`: poblados `out_bind.req_w` y `out_bind.req_h` con `use_exact_srt ? std::min(tw/th, 1920u/1080u) : 0u` (acota `T# 3840x2160` al techo `1920x1080` de `att_req_w`).
+- `cpp/gpu-vk/vk_swapchain.cpp`:
+  - `destroy_rdna2_descriptors`, `upload_tsharp_slot_if_needed`, `clear_tex_slot_if_dirty` y `ensure_cb0_surface` reinician `rdna2_tex_cached_src_w_` y `rdna2_tex_cached_src_h_`.
+  - En `bind_sampled_tex_slots` (`lineas 2121-2237`), `src_w`/`src_h` se recortan por `min(base_w/h, ts.req_w/h)` y entran tanto en la llave de acierto `rdna2_tex_cached_*` como en `blit_r.srcOffsets[1]` y `trace_last_slots_`.
+  - Post-dispatch `UAV2D` (`lineas 3221-3222`): `uav->active_w`/`uav->active_h` quedan acotados con `min(d.uav_widths/heights[u], uav->width/height)` cuando el descriptor reporta dimensiones mayores que cero.
+  - Cambio de resolucion (`lineas 3555-3715`): cuando `res_changed` es verdadero, se emiten barreras `synchronization2` hacia `TRANSFER_DST_OPTIMAL`, `vkCmdClearColorImage` sobre la imagen completa antes de `vkCmdBeginRendering` y `LOAD_OP_LOAD` al iniciar el pase, evitando el clear parcial al 25% que producia `LOAD_OP_CLEAR` sobre `renderArea`.
+
+### 8.2 `LIFTER_ABI_VERSION=23`: `MIMG 0x37/0x4f/0x24/0x1f` y `DS 0xdf`
+
+Encodings verificados byte a byte contra `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\cache_ps5\all_shaders.xpps` (`delta = 0x1364`):
+
+- `MIMG 0x37` (`IMAGE_SAMPLE_LZ_O`, `PS_3ea900`/`PS_3df400`, `nsa=1`): offset `int6` empaquetado en `vaddr[0]` (`x=[5:0]`, `y=[13:8]`, `z=[21:16]`), escalado por `1/QueryImageSizeComp` y sumado a `(u, v)` en `(vaddr_y, vaddr_z)` con `SampleTex2DLodComp` (`lod=0.0`).
+- `MIMG 0x24` (`IMAGE_SAMPLE_L`, `CS_3f5300`, `nsa=1`): `(u, v, lod)` leidos de `(vaddr, vaddr_y, vaddr_z)` y emitidos mediante `OpImageSampleExplicitLod`.
+- `MIMG 0x4f` (`IMAGE_GATHER4_C_LZ`, `CS_3d0000`, `nsa=1`): `zcompare` en `vaddr[0]` y `(u, v)` en `(vaddr_y, vaddr_z)`, emitido como 4 `GatherTex2DComp` (`OpImageGather` normal sobre `sampler2D[16]`).
+- `MIMG 0x1f` (`IMAGE_ATOMIC_FMAX`, `CS_3ed300`, `nsa=0`): reconocido explicitamente como no-op seguro mientras no exista `VK_EXT_shader_atomic_float`.
+- `DS 0xdf` (`DS_WRITE_B128`, `CS_3edb00`, `gds=0`, stride `0x10`): 4 escrituras `LdsWriteU32` consecutivas (`data0..data0+3` en `off + {0,4,8,12}`).
+- Archivos actualizados: `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,cache_key,lib}.rs`.
+- `LIFTER_ABI_VERSION` subido de `22` a `23` (`abi=0x82a3d523e1a7acc0`).
+- Nuevos tests unitarios validados con `spirv-val.exe --target-env vulkan1.3`: `fase24_mimg_lzo_sample_l_gather4c_and_atomic_fmax` y `fase24_ds_write_b128_emits_four_lds_writes_and_validates`.
+
+### 8.3 Auditoria de `WASAPI drops`
+
+- Revision de `yotei_runtime_pm4_drain_batch` (`rust/ffi/src/lib.rs:2669-2804`) y `WasapiAudioOut` (`cpp/audio/wasapi_audio_out.cpp:250-294`): el sink WASAPI usa `ring_mutex_` independiente y `AudioOut2Shared` no comparte lock con `dispatcher.lock()`.
+- Comparacion `pre-v0.24` (`p23_b2_final_rel_notrace_120.log`) frente a Bloque 2 (`p24_b2_rel_notrace_120.log`):
+  - `pre-v0.24` 120 s: `total_global=12748882`, `flips=463`, `pushed_frames=3632128`, `played_frames=3632128`, `drops=0`, `underruns=1138`.
+  - Fase 24 B2 120 s: `total_global=15165005` (`+19%`), `flips=577` (`+25%`), `pushed_frames=4307456` (`+19%`), `played_frames=4267200`, `drops=40256`, `underruns=799` (`-30%`).
+- Conclusion: no hay bug de contencion de lock en `yotei_runtime_pm4_drain_batch`; el crecimiento de `drops` refleja rafagas de audio por encima de la capacidad del ring (`600 ms`) al avanzar el invitado ~20-25% mas rapido en el mismo intervalo. No se modifico el codigo de audio ni de drenado en este bloque.
+
+### 8.4 Validacion secuencial de Bloque 2 y comparacion A/B de `CB0`
+
+- Higiene: `RESIDUAL_HITS=0` (`cpp=0`, `rust=0`) para `[SONDA`; `git check-ignore` confirma `Reporte fin de Fase.MD` y `cpp/include/yotei_core.h` ignorados; `git ls-files` limpio (`114` archivos).
+- `cargo test --workspace` (`p24_b2_cargo_test.log`): `EXIT=0`, `114/114` (`9+60+16+29`, `0` warnings).
+- Debug Gate 1 (`scripts\build.cmd --run`, `VK_LOADER_LAYERS_DISABLE=~implicit~`, `p24_b2_gate1_run.log`): `EXIT=0`, `Validation: ON`, `abi=0x82a3d523e1a7acc0`, `[SelfCheck] cb_format=OK`, `SMOKE TEST OK`, `0` warnings.
+- Debug Gate 2 (`--boot-probe`, `p24_b2_gate2.log`): `EXIT=0`, `BOOT PROBE OK`, `total_global=1026`, `fallbacks=0`, `writes_rejected=0`.
+- Debug Gate 3 (`--boot-probe --lle-libc --threads`, `p24_b2_gate3.log`): `EXIT=0`, `BOOT PROBE OK`, `total_global=1026`, `fallbacks=0`, `writes_rejected=0`.
+- Debug Gate 4 frio (`--boot-window-smoke --lle-libc --threads --max-hle-calls 0 --auto-close --timeout-ms=45000 --target-flips 20`, `p24_b2_gate4.log`): `EXIT=0`, `Validation: ON`, `frames=252`, `guest_pipes=24/24+cs=87/87`, `undrained_drops=(0,1343,0)` (compilacion en frio tras invalidar cache a ABI 23), `validation_msgs=0`.
+- Debug Gate 4 caliente (`p24_b2_gate4_warm.log`): `EXIT=0`, `Validation: ON`, `YVKC hit: 3834312 bytes`, `frames=714`, `guest_blits=370`, `cb0_blits=71`, `cb0_surfaces=108`, `pm4_draws_vk=394`, `pm4_dispatches_vk=2397 [ind_vk=334, ind_miss=76]`, `pm4_drops=(draw=0,disp=1449,gds=0)`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `gds_vk=(fill=88, copy=315)`, `guest_pipes=24/24+cs=87/87 hits=2851`, `at9_sf_ok=252 at9_sf_fail=0`, `fallbacks=0`, `writes_rejected=0`, `validation_msgs=0`.
+- Release build (`scripts\build.cmd --release`, `p24_b2_rel_build.log`): `EXIT=0`, `0` warnings (`build-release\yotei_vk.exe`, `3613184` bytes, `2026-12-24 17:29:25`).
+- Release 120 s sin traza (`p24_b2_rel_notrace_120.log`): `EXIT=0`, `BOOT PROBE OK`, `BOOT WINDOW OK`, `YVKC hit: 3558022 bytes` (guardado `3834312 bytes`), `frames=11795`, `guest_blits=2032`, `cb0_blits=9539`, `cb0_surfaces=117`, `pm4_draws_vk=12494`, `pm4_dispatches_vk=86306 [ind_vk=10762, ind_miss=2308]`, `pm4_drops=(draw=14355,disp=87590,gds=10957)`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `gds_vk=(fill=2820, copy=10185)`, `guest_pipes=24/24+cs=95/95 hits=103874`, `pm4_desc_binds=101108`, `uav_writes=73029`, `chain_hits=139638`, `tsharp_uploads=4990`, `tsharp_cache_hits=39689`, `flips=577`, `frames_decoded=582`, `dbOlWdppb4o=15385`, `VFS opens_ok=51 unique=16 not_found=0 writes_rejected=0 bytes_read=70205017`, `AudioOut2 nonzero=3067 peak=0.533 at9_sf_ok=4644 at9_sf_fail=769`, `WASAPI drops=40256 underruns=799`, `fallbacks=0`, `validation_msgs=0`.
+- Comparacion A/B de `phase21_cb0_capture.png`:
+  - Antes (Bloque 1, `p24_b1_cb0_prev.png`, `sha1=67b7bf8031f7`): `unique_rgb=1`, `dom_rgb=(255,255,255)`, `non_dominant=0 [0%]`, `min_lin=(0.997559,0.997559,0.997559)`, `max_lin=(0.999023,0.999023,0.999023)`.
+  - Despues (Bloque 2, `sha1=5796dd10d28d`): `unique_rgb=3`, `dom_rgb=(2,2,2)`, `non_dominant=96851 [4.67067%]`, `min_rgba=(0,0,0,255)`, `max_rgba=(2,2,2,255)`, `min_lin=(-0.000691891,-0.000691891,-0.000691891)`, `max_lin=(0.000531197,0.000531197,0.000531197)`, `bbox=[0,0..1919,1079]`.
+  - Resultado: la saturacion blanca uniforme `~0.998` causada por el aliasing `960x540` / `65024` en bloom quedo eliminada; el siguiente escalon para pasar de `unique_rgb=3` (oscuro) a escena completa corresponde a los items diferidos a Fase 25 (depth/stencil Vulkan real cuando `zvalid=1`, `ind_miss` profundo `op=19016..19018` y eviccion LRU en `cb0_surface_cache_`).
+
+### 8.5 Archivos tocados en Bloque 2 y cierre `pre-v0.25`
+
+- Codigo: `cpp/gpu-vk/vk_swapchain.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`, `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,cache_key,lib}.rs`.
+- Docs de cierre y corte `pre-v0.25`: `docs/phase24_opseq_readback_depth_and_atomic_pm4_report.md`, `BLOQUEOS_SUPERADOS.md` (`BLK-076`, `BLK-077`), `CHANGELOG.md`, `ESTADO_PROYECTO.md`, `README.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md` y `Reporte fin de Fase.MD` (local, ignorado por git).

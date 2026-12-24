@@ -99,6 +99,8 @@ struct GuestFramePresentData {
         const std::uint8_t* rgba = nullptr;
         std::uint32_t rgba_w = 0;
         std::uint32_t rgba_h = 0;
+        std::uint32_t req_w = 0;
+        std::uint32_t req_h = 0;
         std::uint64_t hash = 0;
     };
     /// Fase 19 (ABI v18): carga util CPU->GPU de una textura 3D (`RGBA16F`) hacia `cb0_surface_cache_`.
@@ -523,6 +525,8 @@ private:
     std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_addrs_{};
     std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_hashes_{};
     std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_gens_{};
+    std::array<std::uint32_t, kMaxSampledTexSlots> rdna2_tex_cached_src_w_{};
+    std::array<std::uint32_t, kMaxSampledTexSlots> rdna2_tex_cached_src_h_{};
 
     std::uint32_t current_frame_ = 0;
     std::uint64_t frame_counter_ = 0;

@@ -83,6 +83,8 @@
 | [BLK-073](#blk-073) | 2026-12-24 | PM4 / Vulkan 1.3 (`op_seq`, `CB_BLEND0..7`, `synchronization2`, productores) | Intercalado cronologico `draw <-> dispatch <-> gds`, blend independiente por MRT y 6 hallazgos de contra-auditoria `git diff` | (Fase 23 B2) |
 | [BLK-074](#blk-074) | 2026-12-24 | PM4 Oberon (`rust/hle/src/pm4.rs`) | `db_width`/`db_height` siempre en cero por leer solo `0xA00F` en lugar de `REG_DB_DEPTH_SIZE_XY_OBERON = 0xA007` con guarda `zvalid` | (Fase 24 B1) |
 | [BLK-075](#blk-075) | 2026-12-24 | FFI / PM4 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`) | Ventana teorica de torn snapshot entre 3 locks PM4 reemplazada por `yotei_runtime_pm4_drain_batch` + guarda `isize::MAX` y correccion de offsets SH en tests | (Fase 24 B1) |
+| [BLK-076](#blk-076) | 2026-12-24 | Vulkan 1.3 (`cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`) | Saturacion blanca uniforme `~0.998` en `CB0` por aliasing `T# 960x540` sobre `1920x1080` (`G=65024`) y `LOAD_OP_CLEAR` parcial en `res_changed` | (Fase 24 B2) |
+| [BLK-077](#blk-077) | 2026-12-24 | `shader-lifter` (`ABI v23`, `MIMG 0x37/0x4f/0x24/0x1f`, `DS 0xdf`) | Opcodes RDNA2 reales faltantes o ignorados en shaders de bloom/AO/compute (`PS_3ea900`/`3df400`, `CS_3d0000`/`3f5300`/`3ed300`/`3edb00`) | (Fase 24 B2) |
 
 ---
 
@@ -987,3 +989,27 @@
 - Solucion: implementados `Pm4BatchCutoff` / `compute_drain_batch_cutoff()` (con `has_more` explicito) en `pm4.rs`, `map_pm4_gds_op` / `YoteiPm4DrainBatchBuffers` / `YoteiPm4DrainBatchResult` / `yotei_runtime_pm4_drain_batch` (con guarda `checked_mul` y techo `<= isize::MAX`) en `lib.rs` manteniendo las 4 funciones FFI heredadas, e integracion unica en `cpp/main.cpp` (`128/256/128`, `pm4_batch_has_more`, `last_pm4_dma_total` actualizado solo si `!has_more`). Tests corregidos con `REG_SPI_SHADER_PGM_LO_{VS,PS} - PM4_SH_REG_BASE` y `assert_eq!(pm4.last_drained_draw_seq, 2)`.
 - Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`.
 - Verificacion: `cargo test --workspace` `112/112` (`9+60+16+27`, `0` warnings); Debug `--run` (`Validation: ON`, `SMOKE TEST OK`, `EXIT=0`); Debug Gate 4 (`frames=703`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `validation_msgs=0`); Release build (`0` warnings) y Release 45 s (`frames=4750`, `cb0_blits=2473`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `validation_msgs=0`; alerta abierta `WASAPI drops=13152` a vigilar en Release 120 s).
+
+### [BLK-076] Saturacion blanca uniforme `~0.998` en `CB0` por aliasing `T#` y clear parcial en `res_changed`
+
+- ID: `BLK-076`
+- Fecha: 2026-12-24
+- Categoria: Vulkan 1.3 (`cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`)
+- Commit: (Fase 24 Bloque 2, sin commitear)
+- Sintoma: `phase21_cb0_capture.png` quedaba saturada en blanco uniforme (`unique_rgb=1`, `dom_rgb=(255,255,255)`, `min_lin=0.997559`, `max_lin=0.999023`) por filtracion de `G=65024` hacia el bloom (`DRAW#19`, `PS=0x8000415e00`).
+- Causa raiz: `bind_sampled_tex_slots` ignoraba el tamaño solicitado `T#` (`960x540`) al blitear superficies `1920x1080` y omitia `(src_w, src_h)` en la llave de cache `rdna2_tex_cached_*`; post-dispatch `UAV2D` fijaba `active_w/h` al tamaño total de la superficie; y `LOAD_OP_CLEAR` solo limpiaba `renderArea` (`960x540`) al cambiar resolucion.
+- Solucion: agregados `req_w`/`req_h` en `TexSlotBind` (clamped a `1920x1080` con `use_exact_srt`) y `rdna2_tex_cached_src_{w,h}_` (invalidados en reset, upload, clear y retiro); recorte de `blit_r.srcOffsets[1]` y llave de cache por `(src_w, src_h)`; acotado `uav->active_w/h` con `d.uav_widths/heights[u]`; y clear de imagen completa via `vkCmdClearColorImage` con barreras `synchronization2` y `LOAD_OP_LOAD` cuando `res_changed`.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.hpp`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`.
+- Verificacion: Release 120 s sin traza (`p24_b2_rel_notrace_120.log`): `EXIT=0`, `frames=11795`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `validation_msgs=0`; `phase21_cb0_capture.png` (`sha1=5796dd10d28d` vs `67b7bf8031f7`) pasa de `unique_rgb=1` (`~0.998`) a `unique_rgb=3`, `dom_rgb=(2,2,2)`, `non_dominant=96851 [4.67067%]`, `min_lin=-0.000691891`, `max_lin=0.000531197`.
+
+### [BLK-077] Opcodes RDNA2 reales faltantes o ignorados (`MIMG 0x37/0x4f/0x24/0x1f`, `DS 0xdf`) en `LIFTER_ABI_VERSION=23`
+
+- ID: `BLK-077`
+- Fecha: 2026-12-24
+- Categoria: `shader-lifter` (`ABI v23`, `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,cache_key,lib}.rs`)
+- Commit: (Fase 24 Bloque 2, sin commitear)
+- Sintoma: shaders reales de post-procesado y compute (`PS_3ea900`, `PS_3df400`, `CS_3d0000`, `CS_3f5300`, `CS_3ed300`, `CS_3edb00`) contenian opcodes `MIMG` y `DS` sin soporte exacto o ignorados en `LIFTER_ABI_VERSION=22`.
+- Causa raiz: `rdna2_decode.rs` / `ir.rs` no modelaban `MIMG 0x37` (`IMAGE_SAMPLE_LZ_O`, offset `int6` en `vaddr[0]`), `0x24` (`IMAGE_SAMPLE_L`, LOD explicito), `0x4f` (`IMAGE_GATHER4_C_LZ`, `zcompare` en `vaddr[0]` y `(u, v)` en `(vaddr_y, vaddr_z)`), `0x1f` (`IMAGE_ATOMIC_FMAX`) ni `DS 0xdf` (`DS_WRITE_B128`, 4 dwords consecutivos).
+- Solucion: agregados los variantes `MimgOp::{SampleL, SampleLzO, Gather4CLz, AtomicFmax}`, `IrOp::SampleTex2DLodComp` (`OpImageSampleExplicitLod`), lowering de `DS 0xdf` a 4 `LdsWriteU32`, bump `LIFTER_ABI_VERSION` `22 -> 23` (`abi=0x82a3d523e1a7acc0`) y 2 tests unitarios validados con `spirv-val.exe --target-env vulkan1.3`.
+- Archivos afectados: `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,cache_key,lib}.rs`.
+- Verificacion: `cargo test --workspace` `114/114` (`9+60+16+29`, `0` warnings); Debug Gates 1..4 con `Validation: ON` y `validation_msgs=0` (Gate 4 caliente `YVKC hit: 3834312 bytes`, `frames=714`, `guest_pipes=24/24+cs=87/87`, `undrained_drops=(0,0,0)`); Release build `0` warnings y Release 120 s sin traza `EXIT=0` (`guest_pipes=24/24+cs=95/95`, `validation_msgs=0`).

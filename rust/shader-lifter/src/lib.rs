@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 22);
+        assert_eq!(LIFTER_ABI_VERSION, 23);
 
         // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
         // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
@@ -1611,5 +1611,144 @@ mod tests {
         assert!(saw_uav2d_unknown, "binding 3 UAV2D debe usar ImageFormat Unknown (0)");
         assert!(!saw_uav2d_rgba8, "binding 3 UAV2D no debe fijar ImageFormat Rgba8 (4)");
         validate_with_spirv_val("p23_cs_uav2d_unk", &lifted.spirv_words);
+    }
+
+    #[test]
+    fn fase24_mimg_lzo_sample_l_gather4c_and_atomic_fmax() {
+        // PS: `image_sample_lz_o` (0x37, nsa=1, dmask=0xf, vaddr=v2, w2=0x00001514 -> u=v20, v=v21).
+        let mut ps_bytes = Vec::new();
+        push_words_le(
+            &mut ps_bytes,
+            &[
+                0xF0DC_0F0A,
+                0x0061_0402,
+                0x0000_1514, // PS_3df400: op=0x37 dim=1 nsa=1 dmask=0xf srsrc=s4 ssamp=s12
+                0xF800_000F,
+                0x0706_0504, // exp mrt0 v4, v5, v6, v7
+                0xBF81_0000, // s_endpgm
+            ],
+        );
+        let ps_dec = rdna2_decode::decode_rdna2(&ps_bytes);
+        assert!(ps_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mimg {
+                op: rdna2_decode::MimgOp::SampleLzO,
+                vaddr: 2,
+                vaddr_y: 20,
+                vaddr_z: 21,
+                ..
+            }
+        )));
+        let ps_ir = ir::lower_decoded_to_ir(ShaderStage::Fragment, &ps_dec).expect("lower ps 0x37");
+        assert!(
+            ps_ir.insts.iter().any(|i| matches!(i.op, ir::IrOp::QueryImageSizeComp { .. })),
+            "0x37 debe consultar dimensiones para escalar offset int6"
+        );
+        let ps_lod_samples = ps_ir
+            .insts
+            .iter()
+            .filter(|i| matches!(i.op, ir::IrOp::SampleTex2DLodComp { .. }))
+            .count();
+        assert_eq!(ps_lod_samples, 4, "0x37 con dmask=0xf debe emitir 4 SampleTex2DLodComp");
+        let ps_lifted = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift ps 0x37");
+        assert_valid_spirv_header(&ps_lifted.spirv_words);
+        // OpImageSampleExplicitLod = 88
+        assert!(ps_lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 88));
+        validate_with_spirv_val("p24_ps_sample_lz_o", &ps_lifted.spirv_words);
+
+        // CS: `image_sample_l` (0x24, nsa=1), `image_gather4_c_lz` (0x4f, nsa=1) e `image_atomic_fmax` (0x1f, nsa=0).
+        let mut cs_bytes = Vec::new();
+        push_words_le(
+            &mut cs_bytes,
+            &[
+                0xF090_010A,
+                0x0061_0603,
+                0x0000_0A09, // CS_3f5300: op=0x24 dim=1 nsa=1 dmask=0x1 vaddr=v3 (u), w2=(v9,v10) (v,lod)
+                0xF13C_010A,
+                0x00C3_0006,
+                0x0000_0504, // CS_3d0000: op=0x4f dim=1 nsa=1 dmask=0x1 vaddr=v6 (zcmp), w2=(v4,v5) (u,v)
+                0xF07C_0108,
+                0x0001_0508, // CS_3ed300: op=0x1f dim=1 nsa=0 dmask=0x1 vaddr=v8 vdata=v5 srsrc=s4
+                0xBF81_0000, // s_endpgm
+            ],
+        );
+        let cs_dec = rdna2_decode::decode_rdna2(&cs_bytes);
+        assert!(cs_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mimg {
+                op: rdna2_decode::MimgOp::SampleL,
+                vaddr: 3,
+                vaddr_y: 9,
+                vaddr_z: 10,
+                ..
+            }
+        )));
+        assert!(cs_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mimg {
+                op: rdna2_decode::MimgOp::Gather4CLz,
+                vaddr: 6,
+                vaddr_y: 4,
+                vaddr_z: 5,
+                ..
+            }
+        )));
+        assert!(cs_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mimg {
+                op: rdna2_decode::MimgOp::AtomicFmax,
+                ..
+            }
+        )));
+        let cs_ir = ir::lower_decoded_to_ir(ShaderStage::Compute, &cs_dec).expect("lower cs mimg");
+        assert!(
+            cs_ir.insts.iter().any(|i| matches!(i.op, ir::IrOp::SampleTex2DLodComp { .. })),
+            "0x24 debe emitir SampleTex2DLodComp"
+        );
+        let gather_count = cs_ir
+            .insts
+            .iter()
+            .filter(|i| matches!(i.op, ir::IrOp::GatherTex2DComp { .. }))
+            .count();
+        assert_eq!(gather_count, 4, "0x4f debe emitir 4 GatherTex2DComp");
+        let cs_lifted = lift_rdna2_stage(ShaderStage::Compute, &cs_bytes).expect("lift cs mimg");
+        assert_valid_spirv_header(&cs_lifted.spirv_words);
+        // OpImageSampleExplicitLod = 88, OpImageGather = 96
+        assert!(cs_lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 88));
+        assert!(cs_lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 96));
+        validate_with_spirv_val("p24_cs_mimg_l_g4c_afmax", &cs_lifted.spirv_words);
+    }
+
+    #[test]
+    fn fase24_ds_write_b128_emits_four_lds_writes_and_validates() {
+        // DS_WRITE_B128 (0xdf, gds=0, off=0x0010, addr=v13, data0=v4..v7).
+        let w0 = 0xD800_0000u32 | (0xDFu32 << 18) | 0x0010u32;
+        let w1 = 13u32 | (4u32 << 8);
+        let mut bytes = Vec::new();
+        push_words_le(&mut bytes, &[w0, w1, 0xBF81_0000]);
+
+        let dec = rdna2_decode::decode_rdna2(&bytes);
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Ds {
+                raw_op: 0xDF,
+                gds: false,
+                offset: 0x0010,
+                addr: 13,
+                data0: 4,
+                ..
+            }
+        )));
+        let ir_mod = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower ds 0xdf");
+        assert!(ir_mod.uses_lds, "DS_WRITE_B128 debe activar uses_lds");
+        let writes = ir_mod
+            .insts
+            .iter()
+            .filter(|i| matches!(i.op, ir::IrOp::LdsWriteU32 { .. }))
+            .count();
+        assert_eq!(writes, 4, "DS_WRITE_B128 debe emitir 4 escrituras LDS de 32 bits");
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift ds 0xdf");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        validate_with_spirv_val("p24_ds_write_b128", &lifted.spirv_words);
     }
 }

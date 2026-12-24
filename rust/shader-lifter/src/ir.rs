@@ -176,6 +176,9 @@ pub enum IrOp {
     /// Fase 17: muestreo de textura 2D en `Set 0` binding 1 (`sampler2D[8]`, slot `0..7`),
     /// devolviendo el componente `0..3`.
     SampleTex2DComp { slot: u8, u: ValueId, v: ValueId, comp: u8 },
+    /// Fase 24 (ABI v23): muestreo de textura 2D con LOD explicito (`OpImageSampleExplicitLod`)
+    /// usado por `IMAGE_SAMPLE_L` (`0x24`) e `IMAGE_SAMPLE_LZ_O` (`0x37`).
+    SampleTex2DLodComp { slot: u8, u: ValueId, v: ValueId, lod: ValueId, comp: u8 },
     /// Fase 18: carga directa de texel sin filtrar (`MimgOp::Load` -> `OpImageFetch`) con
     /// coordenadas enteras `ivec2(x, y)` y `Lod = 0` sobre `Set 0` binding 1 (`sampler2D[8]`).
     /// A diferencia de `SampleTex2DComp` (UV normalizadas [0,1] con sampler), `FetchTex2DComp`
@@ -1452,15 +1455,18 @@ fn collect_sampled_tsharp_slots(decoded: &DecodedProgram, only_3d: bool, max_slo
             }
             DecodedKind::Mimg { op, dim, srsrc, .. } => {
                 let is_3d = *dim == 2;
-                let is_gather = matches!(op, MimgOp::Gather4Lz);
+                let is_gather = matches!(op, MimgOp::Gather4Lz | MimgOp::Gather4CLz);
                 let match_dim = if only_3d { is_3d && !is_gather } else { !is_3d || is_gather };
                 if match_dim
                     && matches!(
                         op,
                         MimgOp::Sample
                             | MimgOp::SampleLz
+                            | MimgOp::SampleL
+                            | MimgOp::SampleLzO
                             | MimgOp::SampleExt(_)
                             | MimgOp::Gather4Lz
+                            | MimgOp::Gather4CLz
                             | MimgOp::Load
                             | MimgOp::GetResInfo
                     )
@@ -3637,15 +3643,19 @@ pub fn lower_decoded_to_ir_with_options(
                             }
                         }
                     }
-                } else if matches!(op, MimgOp::Gather4Lz) {
-                    // Fase 19: `image_gather4_lz` (0x47/0x57) recolecta 4 texels del quad.
-                    // En RDNA2 el `dmask` de un gather tiene 1 bit (canal de textura) y la
-                    // instruccion escribe 4 VGPRs consecutivos `vdata..vdata+3` con los 4 texels.
-                    // Se modela como 4 `GatherTex2DComp` (mismo `OpImageGather`, distinto texel).
+                } else if matches!(op, MimgOp::Gather4Lz | MimgOp::Gather4CLz) {
+                    // Fase 19/24: `image_gather4_lz` (0x47/0x57) usa `(u, v) = (vaddr, vaddr_y)`.
+                    // `image_gather4_c_lz` (0x4f) lleva `zcompare` en `vaddr[0]` y `(u, v) = (vaddr_y, vaddr_z)`.
+                    // Como `sampler2D[16]` no es `sampler2DShadow`, se emite `OpImageGather` normal.
                     ctx.uses_sampled_image = true;
                     let slot = ctx.resolve_tex_slot(*srsrc);
-                    let u = ctx.read_vgpr(*vaddr, ValueType::F32);
-                    let v = ctx.read_vgpr(*vaddr_y, ValueType::F32);
+                    let (u_reg, v_reg) = if matches!(op, MimgOp::Gather4CLz) {
+                        (*vaddr_y, *vaddr_z)
+                    } else {
+                        (*vaddr, *vaddr_y)
+                    };
+                    let u = ctx.read_vgpr(u_reg, ValueType::F32);
+                    let v = ctx.read_vgpr(v_reg, ValueType::F32);
                     let channel = (*dmask).trailing_zeros().min(3) as u8;
                     for texel in 0..4u8 {
                         let gathered = ctx.emit(
@@ -3660,6 +3670,106 @@ pub fn lower_decoded_to_ir_with_options(
                         );
                         ctx.write_vgpr(vdata.saturating_add(texel), gathered);
                     }
+                } else if matches!(op, MimgOp::SampleLzO) {
+                    // Fase 24 (ABI v23): `image_sample_lz_o` (0x37) lleva offsets int6 empaquetados
+                    // en `vaddr[0]` (`x=[5:0]`, `y=[13:8]`, `z=[21:16]`) y `(u, v)` en `(vaddr_y, vaddr_z)`.
+                    let mask = if *dmask == 0 { 0xFu8 } else { *dmask };
+                    let mut dst_reg = *vdata;
+                    if is_3d {
+                        ctx.uses_sampled_image_3d = true;
+                        let slot = ctx.resolve_tex3d_slot(*srsrc);
+                        let u = ctx.read_vgpr(*vaddr_y, ValueType::F32);
+                        let v = ctx.read_vgpr(*vaddr_z, ValueType::F32);
+                        let w = ctx.read_vgpr(vaddr_z.saturating_add(1), ValueType::F32);
+                        for comp in 0..4u8 {
+                            if ((mask >> comp) & 1) != 0 {
+                                let sampled = ctx.emit(
+                                    ValueType::F32,
+                                    IrOp::SampleTex3DComp { slot, u, v, w, comp },
+                                );
+                                ctx.write_vgpr(dst_reg, sampled);
+                                dst_reg = dst_reg.saturating_add(1);
+                            }
+                        }
+                    } else {
+                        ctx.uses_sampled_image = true;
+                        let slot = ctx.resolve_tex_slot(*srsrc);
+                        let off_bits = ctx.read_vgpr(*vaddr, ValueType::U32);
+                        let off_i32 = ctx.coerce(off_bits, ValueType::I32);
+                        let c26 = ctx.emit(ValueType::U32, IrOp::ConstU32(26));
+                        let c8 = ctx.emit(ValueType::U32, IrOp::ConstU32(8));
+                        let dx_shl = ctx.emit(ValueType::I32, IrOp::Shl(off_i32, c26));
+                        let dx_i32 = ctx.emit(ValueType::I32, IrOp::Ashr(dx_shl, c26));
+                        let dx_f32 = ctx.emit(ValueType::F32, IrOp::CvtF32I32(dx_i32));
+                        let dy_raw_u32 = ctx.emit(ValueType::U32, IrOp::Lshr(off_bits, c8));
+                        let dy_raw_i32 = ctx.coerce(dy_raw_u32, ValueType::I32);
+                        let dy_shl = ctx.emit(ValueType::I32, IrOp::Shl(dy_raw_i32, c26));
+                        let dy_i32 = ctx.emit(ValueType::I32, IrOp::Ashr(dy_shl, c26));
+                        let dy_f32 = ctx.emit(ValueType::F32, IrOp::CvtF32I32(dy_i32));
+                        let w_u32 = ctx.emit(ValueType::U32, IrOp::QueryImageSizeComp { slot, comp: 0 });
+                        let h_u32 = ctx.emit(ValueType::U32, IrOp::QueryImageSizeComp { slot, comp: 1 });
+                        let w_f32 = ctx.emit(ValueType::F32, IrOp::CvtF32U32(w_u32));
+                        let h_f32 = ctx.emit(ValueType::F32, IrOp::CvtF32U32(h_u32));
+                        let inv_w = ctx.emit(ValueType::F32, IrOp::RcpF32(w_f32));
+                        let inv_h = ctx.emit(ValueType::F32, IrOp::RcpF32(h_f32));
+                        let du = ctx.emit(ValueType::F32, IrOp::MulF32(dx_f32, inv_w));
+                        let dv = ctx.emit(ValueType::F32, IrOp::MulF32(dy_f32, inv_h));
+                        let u_in = ctx.read_vgpr(*vaddr_y, ValueType::F32);
+                        let v_in = ctx.read_vgpr(*vaddr_z, ValueType::F32);
+                        let u = ctx.emit(ValueType::F32, IrOp::AddF32(u_in, du));
+                        let v = ctx.emit(ValueType::F32, IrOp::AddF32(v_in, dv));
+                        let lod = ctx.emit(ValueType::F32, IrOp::ConstF32(0.0f32.to_bits()));
+                        for comp in 0..4u8 {
+                            if ((mask >> comp) & 1) != 0 {
+                                let sampled = ctx.emit(
+                                    ValueType::F32,
+                                    IrOp::SampleTex2DLodComp { slot, u, v, lod, comp },
+                                );
+                                ctx.write_vgpr(dst_reg, sampled);
+                                dst_reg = dst_reg.saturating_add(1);
+                            }
+                        }
+                    }
+                } else if matches!(op, MimgOp::SampleL) {
+                    // Fase 24 (ABI v23): `image_sample_l` (0x24) usa `(u, v, lod) = (vaddr, vaddr_y, vaddr_z)`.
+                    let mask = if *dmask == 0 { 0xFu8 } else { *dmask };
+                    let mut dst_reg = *vdata;
+                    if is_3d {
+                        ctx.uses_sampled_image_3d = true;
+                        let slot = ctx.resolve_tex3d_slot(*srsrc);
+                        let u = ctx.read_vgpr(*vaddr, ValueType::F32);
+                        let v = ctx.read_vgpr(*vaddr_y, ValueType::F32);
+                        let w = ctx.read_vgpr(*vaddr_z, ValueType::F32);
+                        for comp in 0..4u8 {
+                            if ((mask >> comp) & 1) != 0 {
+                                let sampled = ctx.emit(
+                                    ValueType::F32,
+                                    IrOp::SampleTex3DComp { slot, u, v, w, comp },
+                                );
+                                ctx.write_vgpr(dst_reg, sampled);
+                                dst_reg = dst_reg.saturating_add(1);
+                            }
+                        }
+                    } else {
+                        ctx.uses_sampled_image = true;
+                        let slot = ctx.resolve_tex_slot(*srsrc);
+                        let u = ctx.read_vgpr(*vaddr, ValueType::F32);
+                        let v = ctx.read_vgpr(*vaddr_y, ValueType::F32);
+                        let lod = ctx.read_vgpr(*vaddr_z, ValueType::F32);
+                        for comp in 0..4u8 {
+                            if ((mask >> comp) & 1) != 0 {
+                                let sampled = ctx.emit(
+                                    ValueType::F32,
+                                    IrOp::SampleTex2DLodComp { slot, u, v, lod, comp },
+                                );
+                                ctx.write_vgpr(dst_reg, sampled);
+                                dst_reg = dst_reg.saturating_add(1);
+                            }
+                        }
+                    }
+                } else if matches!(op, MimgOp::AtomicFmax) {
+                    // Fase 24 (ABI v23): `image_atomic_fmax` (0x1f) reconocido explicitamente;
+                    // no-op seguro mientras no se habilite `VK_EXT_shader_atomic_float`.
                 } else if matches!(
                     op,
                     MimgOp::Sample | MimgOp::SampleLz | MimgOp::SampleExt(_)
@@ -4002,13 +4112,13 @@ pub fn lower_decoded_to_ir_with_options(
                     && stage == ShaderStage::Compute
                     && matches!(
                         *raw_op,
-                        0x00 | 0x0D | 0x0E | 0x0F | 0x36 | 0x37 | 0x38 | 0x40 | 0x4D | 0x76
+                        0x00 | 0x0D | 0x0E | 0x0F | 0x36 | 0x37 | 0x38 | 0x40 | 0x4D | 0x76 | 0xDF
                     )
                 {
-                    // Fase 19/21: emulación LDS real en `StorageClass::Workgroup` (16 KiB = 4096 dwords).
+                    // Fase 19/21/24: emulación LDS real en `StorageClass::Workgroup` (16 KiB = 4096 dwords).
                     // 0x00 DS_ADD_U32, 0x0D DS_WRITE_B32, 0x0E DS_WRITE2_B32, 0x0F DS_WRITE2ST64_B32,
                     // 0x36 DS_READ_B32, 0x37 DS_READ2_B32, 0x38 DS_READ2ST64_B32,
-                    // 0x40 DS_ADD_U64, 0x4D DS_WRITE_B64, 0x76 DS_READ_B64.
+                    // 0x40 DS_ADD_U64, 0x4D DS_WRITE_B64, 0x76 DS_READ_B64, 0xDF DS_WRITE_B128.
                     // En `DS_*2_B32` (`0x0e`/`0x0f`/`0x37`/`0x38`), `offset` contiene `off0` (w0[7:0])
                     // y `off1` (w0[15:8]), ambos en dwords; `st64` usa stride 64 dwords (256 bytes).
                     ctx.uses_lds = true;
@@ -4196,6 +4306,26 @@ pub fn lower_decoded_to_ir_with_options(
                             );
                             ctx.write_vgpr(*vdst, lo);
                             ctx.write_vgpr(vdst.saturating_add(1), hi);
+                        }
+                        0xDF => {
+                            // Fase 24 (ABI v23): DS_WRITE_B128 escribe 4 dwords consecutivos (`data0..data0+3`).
+                            for lane in 0..4u8 {
+                                let off_lane = if lane == 0 {
+                                    off_lo
+                                } else {
+                                    let c = ctx.emit(ValueType::U32, IrOp::ConstU32((lane as u32) * 4));
+                                    ctx.emit(ValueType::U32, IrOp::AddU32(off_lo, c))
+                                };
+                                let val = ctx.read_vgpr(data0.saturating_add(lane), ValueType::U32);
+                                ctx.emit(
+                                    ValueType::U32,
+                                    IrOp::LdsWriteU32 {
+                                        offset_bytes: off_lane,
+                                        value: val,
+                                        pred,
+                                    },
+                                );
+                            }
                         }
                         _ => unreachable!(),
                     }
