@@ -431,7 +431,8 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     std::uint32_t full_cb_target_mask,
     std::uint8_t color_attachment_count,
     std::uint8_t bound_mrt_mask,
-    std::uint8_t* out_render_att_count) {
+    std::uint8_t* out_render_att_count,
+    const VkFormat* mrt_formats) {
     if (out_render_att_count != nullptr) {
         *out_render_att_count = std::clamp<std::uint8_t>(color_attachment_count, 1u, 8u);
     }
@@ -496,6 +497,18 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     const std::uint32_t att_mask_bits =
         (att_count >= 8u) ? 0xFFFFFFFFu : ((1u << (4u * att_count)) - 1u);
     const std::uint32_t effective_target_mask = full_cb_target_mask & att_mask_bits;
+    const std::uint8_t att_mrt_bits =
+        (att_count >= 8u) ? 0xFFu : static_cast<std::uint8_t>((1u << att_count) - 1u);
+    const std::uint8_t effective_bound_mrt_mask = static_cast<std::uint8_t>(bound_mrt_mask & att_mrt_bits);
+    std::array<VkFormat, 8> key_color_formats{};
+    key_color_formats.fill(VK_FORMAT_UNDEFINED);
+    for (std::uint8_t i = 0u; i < att_count; ++i) {
+        if ((effective_bound_mrt_mask & (1u << i)) == 0u) {
+            continue;
+        }
+        const VkFormat f = (mrt_formats != nullptr) ? mrt_formats[i] : offscreen_color_format_;
+        key_color_formats[i] = (f != VK_FORMAT_UNDEFINED) ? f : offscreen_color_format_;
+    }
     const GfxKey key{
         vs_addr,
         ps_addr,
@@ -503,7 +516,8 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         blend_control,
         effective_target_mask,
         att_count,
-        bound_mrt_mask,
+        effective_bound_mrt_mask,
+        key_color_formats,
         effective_cull,
         topo_key,
         front_face_cw,
@@ -705,7 +719,8 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         blend_atts[i].colorWriteMask = ps_writes_i
             ? static_cast<VkColorComponentFlags>(nibble)
             : 0u;
-        color_formats[i] = offscreen_color_format_;
+        const VkFormat f = (mrt_formats != nullptr) ? mrt_formats[i] : offscreen_color_format_;
+        color_formats[i] = (f != VK_FORMAT_UNDEFINED) ? f : offscreen_color_format_;
     }
 
     VkPipelineColorBlendStateCreateInfo blend{};

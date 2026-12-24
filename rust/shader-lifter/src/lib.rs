@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 21);
+        assert_eq!(LIFTER_ABI_VERSION, 22);
 
         // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
         // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
@@ -1566,5 +1566,50 @@ mod tests {
         }
         assert_eq!(out_locs, vec![0], "active_mrt_mask=0x01 debe declarar solo Output Location 0");
         validate_with_spirv_val("p22_ps_mrt4_m0", &lifted_m0.spirv_words);
+    }
+
+    #[test]
+    fn fase23_uav2d_emits_unknown_format_and_write_without_format_capability() {
+        let cs_words: [u32; 3] = [
+            0xF020_0F00, // image_store v[4:7], v[0:1], s[4:11] dmask:0xf
+            0x0001_0400,
+            0xBF81_0000, // s_endpgm
+        ];
+        let cs_bytes: Vec<u8> = cs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &cs_bytes).expect("lift cs uav2d");
+        assert_valid_spirv_header(&lifted.spirv_words);
+
+        let mut has_cap_write_wo_fmt = false;
+        let mut saw_uav2d_unknown = false;
+        let mut saw_uav2d_rgba8 = false;
+        let mut pc = SPIRV_HEADER_WORDS;
+        while pc < lifted.spirv_words.len() {
+            let wc = (lifted.spirv_words[pc] >> 16) as usize;
+            let op = lifted.spirv_words[pc] & 0xFFFF;
+            if wc == 0 || pc + wc > lifted.spirv_words.len() {
+                break;
+            }
+            // OpCapability = 17, StorageImageWriteWithoutFormat = 56
+            if op == 17 && wc >= 2 && lifted.spirv_words[pc + 1] == 56 {
+                has_cap_write_wo_fmt = true;
+            }
+            // OpTypeImage = 25: [id, sampled_ty, dim(1=2D), depth, arrayed, ms, sampled(2=storage), fmt]
+            if op == 25
+                && wc >= 9
+                && lifted.spirv_words[pc + 3] == 1
+                && lifted.spirv_words[pc + 7] == 2
+            {
+                if lifted.spirv_words[pc + 8] == 0 {
+                    saw_uav2d_unknown = true;
+                } else if lifted.spirv_words[pc + 8] == 4 {
+                    saw_uav2d_rgba8 = true;
+                }
+            }
+            pc += wc;
+        }
+        assert!(has_cap_write_wo_fmt, "debe emitir OpCapability StorageImageWriteWithoutFormat");
+        assert!(saw_uav2d_unknown, "binding 3 UAV2D debe usar ImageFormat Unknown (0)");
+        assert!(!saw_uav2d_rgba8, "binding 3 UAV2D no debe fijar ImageFormat Rgba8 (4)");
+        validate_with_spirv_val("p23_cs_uav2d_unk", &lifted.spirv_words);
     }
 }

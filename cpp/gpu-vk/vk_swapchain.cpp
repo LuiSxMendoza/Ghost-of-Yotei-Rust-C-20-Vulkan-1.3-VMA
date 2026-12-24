@@ -178,6 +178,8 @@ bool VkSwapchain::initialize(const VkContext& ctx, const Win32Window& window, co
     }
 
     ctx_ = &ctx;
+    cb_format_caps_ = CbFormatCaps::query(ctx_->physical_device());
+    rdna2_tex_format_ = cb_format_caps_.hdr_f16;
     config_ = config;
     current_frame_ = 0;
     frame_counter_ = 0;
@@ -339,13 +341,11 @@ bool VkSwapchain::create_swapchain_resources(const Win32Window& window, VkSwapch
     ci.imageArrayLayers = 1;
     // Fase 9: solicitamos TRANSFER_DST_BIT si la superficie y los formatos soportan blit
     // para poder hacer `vkCmdBlitImage` directo del framebuffer invitado al swapchain.
-    VkFormatProperties src_fmt_props{};
     VkFormatProperties dst_fmt_props{};
-    vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_R8G8B8A8_UNORM, &src_fmt_props);
     vkGetPhysicalDeviceFormatProperties(phys, chosen_fmt.format, &dst_fmt_props);
+    const bool src_blit_ok = cb_format_caps_.supports_r8g8b8a8_unorm;
     const bool blit_formats_ok =
-        ((src_fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0) &&
-        ((src_fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0) &&
+        src_blit_ok &&
         ((dst_fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0);
     supports_transfer_dst_ =
         config_.enable_transfer_dst &&
@@ -846,11 +846,12 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         }
     }
 
-    // 2) Fase 17: banco residente de 8 texturas 2D (256x256 RGBA8) para Set 0 binding 1 (`sampler2D[8]`).
+    // 2) Fase 17/23: banco residente de 16 texturas 2D (256x256, `rdna2_tex_format_`: FP16 si soportado)
+    //    para Set 0 binding 1 (`sampler2D[16]`).
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.format = rdna2_tex_format_;
     ici.extent = {kRdna2TexWidth, kRdna2TexHeight, 1};
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
@@ -872,7 +873,7 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         iv_ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         iv_ci.image = rdna2_tex_images_[t];
         iv_ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        iv_ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        iv_ci.format = rdna2_tex_format_;
         iv_ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (vkCreateImageView(dev, &iv_ci, nullptr, &rdna2_tex_views_[t]) != VK_SUCCESS) {
             last_error_ = "vkCreateImageView (RDNA2 T# slot) fallo";
@@ -987,9 +988,9 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         }
     }
 
-    // 2b) Buffers staging VMA por frame en vuelo (hasta kMaxTexUploadsPerFrame x 256x256x4 = 1 MiB)
-    //     para permitir multiples subidas de T# en un mismo command buffer sin carreras CPU/GPU.
-    const VkDeviceSize kSingleTexBytes = static_cast<VkDeviceSize>(kRdna2TexWidth) * kRdna2TexHeight * 4u;
+    // 2b) Buffers staging VMA por frame en vuelo (kMaxTexUploadsPerFrame x 256x256xBPP; 8 MiB con FP16).
+    const VkDeviceSize kSingleTexBytes =
+        static_cast<VkDeviceSize>(kRdna2TexWidth) * kRdna2TexHeight * vk_format_bytes_per_pixel(rdna2_tex_format_);
     const VkDeviceSize kTexStagingBytes = kSingleTexBytes * kMaxTexUploadsPerFrame;
     for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         VkBufferCreateInfo sbci{};
@@ -1590,6 +1591,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         void* mapped = nullptr;
         std::uint32_t width = 0;
         std::uint32_t height = 0;
+        VkFormat src_format = VK_FORMAT_R8G8B8A8_UNORM;
         bool is_bgra = false;
         std::string png_name;
         std::string json_meta;
@@ -1600,6 +1602,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
     auto enqueue_trace_image = [&](VkImage img,
                                    std::uint32_t w,
                                    std::uint32_t h,
+                                   VkFormat src_format,
                                    VkImageLayout cur_layout,
                                    VkPipelineStageFlags2 src_stage,
                                    VkAccessFlags2 src_access,
@@ -1610,7 +1613,8 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         if (!trace_enabled_ || img == VK_NULL_HANDLE || w == 0 || h == 0 || ctx_->allocator_handle() == nullptr) {
             return;
         }
-        const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * static_cast<VkDeviceSize>(h) * 4u;
+        const std::uint32_t bpp = vk_format_bytes_per_pixel(src_format);
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * static_cast<VkDeviceSize>(h) * bpp;
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = bytes;
@@ -1627,6 +1631,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         item.mapped = ainfo.pMappedData;
         item.width = w;
         item.height = h;
+        item.src_format = src_format;
         item.is_bgra = is_bgra;
         item.png_name = png_name;
         item.json_meta = json_meta;
@@ -1890,12 +1895,34 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             if (tex_uploads_this_frame >= kMaxTexUploadsPerFrame) {
                 return false;
             }
-            const std::size_t single_bytes = static_cast<std::size_t>(kRdna2TexWidth) * kRdna2TexHeight * 4u;
+            const std::uint32_t tex_bpp = vk_format_bytes_per_pixel(rdna2_tex_format_);
+            const std::size_t px_count = static_cast<std::size_t>(kRdna2TexWidth) * kRdna2TexHeight;
+            const std::size_t single_bytes = px_count * tex_bpp;
             const VkDeviceSize staging_off = static_cast<VkDeviceSize>(tex_uploads_this_frame) * single_bytes;
             auto* dst_ptr = static_cast<std::uint8_t*>(rdna2_tex_staging_mapped_[current_frame_]) + staging_off;
-            std::memcpy(dst_ptr, rgba, single_bytes);
+            if (rdna2_tex_format_ == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                static const auto kU8ToF16 = []() {
+                    std::array<std::uint16_t, 256> lut{};
+                    for (std::uint32_t v = 0; v < 256u; ++v) {
+                        lut[v] = f32_to_f16(static_cast<float>(v) / 255.0f);
+                    }
+                    return lut;
+                }();
+                // Convertir en RAM cacheable antes de un unico memcpy secuencial hacia memoria WC.
+                thread_local std::vector<std::uint16_t> tmp_f16;
+                const std::size_t total_ch = px_count * 4u;
+                if (tmp_f16.size() != total_ch) {
+                    tmp_f16.resize(total_ch);
+                }
+                for (std::size_t k = 0; k < total_ch; ++k) {
+                    tmp_f16[k] = kU8ToF16[rgba[k]];
+                }
+                std::memcpy(dst_ptr, tmp_f16.data(), single_bytes);
+            } else {
+                std::memcpy(dst_ptr, rgba, single_bytes);
+            }
             ++tex_uploads_this_frame;
-            vmaFlushAllocation(ctx_->allocator_handle(), rdna2_tex_staging_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
+            vmaFlushAllocation(ctx_->allocator_handle(), rdna2_tex_staging_allocs_[current_frame_], staging_off, single_bytes);
 
             VkImage dst_img = rdna2_tex_images_[tex_slot];
             VkImageMemoryBarrier2 to_dst{};
@@ -2390,10 +2417,14 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         };
 
         if (has_batch_dispatches || has_batch_draws) {
-            // Fase 19: precalcular el tamano maximo por `uav_addr` en todo el lote para que
-            // `ensure_uav_surface` no retire/borre una superficie creada por un dispatch anterior
-            // del mismo frame (causaba UAF en `nvoglv64.dll` cuando `0x5062b40000` pasaba de 64x64 a 960x540).
-            std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> uav_max_extents;
+            // Fase 19/22/23: precalcular el tamano maximo y el formato unido (reticulo monotono)
+            // por VA en todo el lote para evitar recreaciones o ping-pong a mitad de frame.
+            struct SurfaceReq {
+                std::uint32_t w = 0;
+                std::uint32_t h = 0;
+                VkFormat fmt = VK_FORMAT_UNDEFINED;
+            };
+            std::unordered_map<std::uint64_t, SurfaceReq> uav_max_extents;
             for (std::size_t i = 0; i < n_disp; ++i) {
                 const auto& d = frame.pm4_dispatches[i];
                 const std::uint32_t u_count = std::min(d.uav_slot_count, kMaxUavImageSlots);
@@ -2413,12 +2444,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         ? std::clamp(raw_uh, 1u, 1080u)
                         : ((raw_uh >= 16u) ? std::clamp(raw_uh, 64u, 1080u) : kRdna2TexHeight);
                     auto& ext = uav_max_extents[d.uav_addrs[u]];
-                    ext.first = std::max(ext.first, uw);
-                    ext.second = std::max(ext.second, uh);
+                    ext.w = std::max(ext.w, uw);
+                    ext.h = std::max(ext.h, uh);
                 }
             }
-            // Fase 22 (Bloque 2): incluir todos los MRT activos de los draws del frame en el
-            // precalcular `uav_max_extents` para que las superficies dual-uso no se recreen a mitad de frame.
+            // Fase 22/23: incluir todos los MRT activos de los draws del frame y unir `CB_COLORn_INFO`.
             for (std::size_t i = 0; i < n_draw; ++i) {
                 const auto& dc = frame.pm4_draws[i];
                 if (dc.pipeline == VK_NULL_HANDLE || dc.cb_target_mask == 0u ||
@@ -2442,13 +2472,17 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     const std::uint32_t raw_h = (dc.cb_heights[t] >= 16u) ? dc.cb_heights[t] : dc.cb0_height;
                     const std::uint32_t rw = (raw_w >= 16u) ? std::min(raw_w, 1920u) : extent_.width;
                     const std::uint32_t rh = (raw_h >= 16u) ? std::min(raw_h, 1080u) : extent_.height;
+                    const VkFormat req_fmt = (dc.cb_vk_formats[t] != VK_FORMAT_UNDEFINED)
+                        ? dc.cb_vk_formats[t]
+                        : map_cb_color_info_to_vk_format(dc.cb_infos[t], cb_format_caps_);
                     auto& ext = uav_max_extents[va];
-                    ext.first = std::max(ext.first, rw);
-                    ext.second = std::max(ext.second, rh);
+                    ext.w = std::max(ext.w, rw);
+                    ext.h = std::max(ext.h, rh);
+                    ext.fmt = join_surface_vk_format(ext.fmt, req_fmt, cb_format_caps_);
                 }
             }
             for (const auto& [uva, ext] : uav_max_extents) {
-                (void)ensure_uav_surface(uva, ext.first, ext.second);
+                (void)ensure_uav_surface(uva, ext.w, ext.h, ext.fmt);
             }
             // Fase 19 (ABI v18): precalcular dimensiones maximas de UAVs 3D (`image3D[4]` RGBA16F).
             if (rdna2_3d_format_ok_) {
@@ -3286,7 +3320,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             }
                             jmeta << "],\"png\":\"" << pname.str() << "\"";
                             enqueue_trace_image(
-                                uav->image, uav->width, uav->height,
+                                uav->image, uav->width, uav->height, uav->format,
                                 uav->current_layout,
                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
@@ -3604,7 +3638,10 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 if (dup_va) {
                     continue;
                 }
-                Cb0Surface* surf = ensure_cb0_surface(att_vas[t], att_req_w[t], att_req_h[t]);
+                const VkFormat req_fmt = (dc.cb_vk_formats[t] != VK_FORMAT_UNDEFINED)
+                    ? dc.cb_vk_formats[t]
+                    : map_cb_color_info_to_vk_format(dc.cb_infos[t], cb_format_caps_);
+                Cb0Surface* surf = ensure_cb0_surface(att_vas[t], att_req_w[t], att_req_h[t], req_fmt);
                 if (surf == nullptr || surf->view == VK_NULL_HANDLE) {
                     return;
                 }
@@ -3836,7 +3873,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 tmeta << "]";
 
                 enqueue_trace_image(
-                    cb0->image, cb0->width, cb0->height,
+                    cb0->image, cb0->width, cb0->height, cb0->format,
                     cb0->current_layout,
                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
@@ -3865,7 +3902,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                            << " actual=0x" << rdna2_tex_cached_addrs_[t] << std::dec
                            << " gen=" << rdna2_tex_cached_gens_[t];
                     enqueue_trace_image(
-                        rdna2_tex_images_[t], kRdna2TexWidth, kRdna2TexHeight,
+                        rdna2_tex_images_[t], kRdna2TexWidth, kRdna2TexHeight, rdna2_tex_format_,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
@@ -3886,6 +3923,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             single.cb0_height = frame.pm4_cb0_height;
             single.vertex_count = frame.pm4_draw_vertex_count;
             single.instance_count = frame.pm4_draw_instance_count;
+            single.cb_vk_formats[0] = VK_FORMAT_R8G8B8A8_UNORM;
             single.clear_before = false;
             execute_guest_draw_on_cb0(single, 0u);
         }
@@ -4264,23 +4302,55 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             }
             vmaInvalidateAllocation(ctx_->allocator_handle(), item.alloc, 0, VK_WHOLE_SIZE);
             const auto* src = static_cast<const std::uint8_t*>(item.mapped);
+            const std::uint32_t bpp = vk_format_bytes_per_pixel(item.src_format);
+            const bool already_srgb = (item.src_format == VK_FORMAT_B8G8R8A8_SRGB);
             const std::size_t np = static_cast<std::size_t>(item.width) * item.height;
             double sr = 0, sg = 0, sb = 0, sa = 0;
             std::uint64_t nzr = 0, nzg = 0, nzb = 0, nza = 0;
+            std::uint64_t lin_nz = 0;
             std::uint8_t minv[4] = {255, 255, 255, 255};
             std::uint8_t maxv[4] = {0, 0, 0, 0};
+            float min_lin[3] = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+            float max_lin[3] = {-std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max()};
+            bool any_finite[3] = {false, false, false};
             std::unordered_map<std::uint32_t, std::uint32_t> uniq;
             const std::size_t stride = (np > 65536u) ? (np / 65536u) : 1u;
             std::uint64_t sampled = 0;
+            const bool swap_rb = item.is_bgra && bpp == 4u &&
+                                 item.src_format != VK_FORMAT_B8G8R8A8_UNORM &&
+                                 item.src_format != VK_FORMAT_B8G8R8A8_SRGB;
             for (std::size_t i = 0; i < np; i += stride) {
-                const std::uint8_t c0 = src[i * 4u + 0u];
-                const std::uint8_t c1 = src[i * 4u + 1u];
-                const std::uint8_t c2 = src[i * 4u + 2u];
-                const std::uint8_t c3 = src[i * 4u + 3u];
-                const std::uint8_t r = item.is_bgra ? c2 : c0;
-                const std::uint8_t g = c1;
-                const std::uint8_t b = item.is_bgra ? c0 : c2;
-                const std::uint8_t a = c3;
+                std::uint8_t r = 0, g = 0, b = 0, a = 255;
+                if (already_srgb) {
+                    r = src[i * bpp + 2u];
+                    g = src[i * bpp + 1u];
+                    b = src[i * bpp + 0u];
+                    a = src[i * bpp + 3u];
+                    if (r != 0u || g != 0u || b != 0u) {
+                        ++lin_nz;
+                    }
+                } else {
+                    float lin[4]{};
+                    decode_pixel_to_linear_rgba(src + i * bpp, item.src_format, lin);
+                    bool px_nz = false;
+                    for (int c = 0; c < 3; ++c) {
+                        if (std::isfinite(lin[c])) {
+                            any_finite[c] = true;
+                            min_lin[c] = std::min(min_lin[c], lin[c]);
+                            max_lin[c] = std::max(max_lin[c], lin[c]);
+                            if (lin[c] != 0.0f) {
+                                px_nz = true;
+                            }
+                        }
+                    }
+                    if (px_nz) {
+                        ++lin_nz;
+                    }
+                    r = swap_rb ? linear_to_srgb_u8(lin[2]) : linear_to_srgb_u8(lin[0]);
+                    g = linear_to_srgb_u8(lin[1]);
+                    b = swap_rb ? linear_to_srgb_u8(lin[0]) : linear_to_srgb_u8(lin[2]);
+                    a = static_cast<std::uint8_t>(std::lround(std::clamp(std::isfinite(lin[3]) ? lin[3] : 1.0f, 0.0f, 1.0f) * 255.0f));
+                }
                 sr += r; sg += g; sb += b; sa += a;
                 if (r > 0) ++nzr;
                 if (g > 0) ++nzg;
@@ -4296,6 +4366,12 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 }
                 ++sampled;
             }
+            for (int c = 0; c < 3; ++c) {
+                if (!any_finite[c]) {
+                    min_lin[c] = 0.0f;
+                    max_lin[c] = 0.0f;
+                }
+            }
             const std::uint32_t out_w = (item.width > 960u) ? 960u : item.width;
             const std::uint32_t out_h = (item.height > 540u) ? 540u : item.height;
             std::vector<std::uint8_t> rgba(static_cast<std::size_t>(out_w) * out_h * 4u);
@@ -4303,22 +4379,38 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 const std::uint32_t sy = static_cast<std::uint32_t>((static_cast<std::uint64_t>(oy) * item.height) / out_h);
                 for (std::uint32_t ox = 0; ox < out_w; ++ox) {
                     const std::uint32_t sx = static_cast<std::uint32_t>((static_cast<std::uint64_t>(ox) * item.width) / out_w);
-                    const std::size_t si = (static_cast<std::size_t>(sy) * item.width + sx) * 4u;
+                    const std::size_t spx = static_cast<std::size_t>(sy) * item.width + sx;
+                    const std::size_t si = spx * bpp;
                     const std::size_t di = (static_cast<std::size_t>(oy) * out_w + ox) * 4u;
-                    rgba[di + 0u] = item.is_bgra ? src[si + 2u] : src[si + 0u];
-                    rgba[di + 1u] = src[si + 1u];
-                    rgba[di + 2u] = item.is_bgra ? src[si + 0u] : src[si + 2u];
-                    rgba[di + 3u] = (src[si + 3u] == 0u) ? 255u : src[si + 3u];
+                    if (already_srgb) {
+                        rgba[di + 0u] = src[si + 2u];
+                        rgba[di + 1u] = src[si + 1u];
+                        rgba[di + 2u] = src[si + 0u];
+                        rgba[di + 3u] = (src[si + 3u] == 0u) ? 255u : src[si + 3u];
+                    } else {
+                        float lin[4]{};
+                        decode_pixel_to_linear_rgba(src + si, item.src_format, lin);
+                        const std::uint8_t a_u8 = static_cast<std::uint8_t>(
+                            std::lround(std::clamp(std::isfinite(lin[3]) ? lin[3] : 1.0f, 0.0f, 1.0f) * 255.0f));
+                        rgba[di + 0u] = linear_to_srgb_u8(lin[0]);
+                        rgba[di + 1u] = linear_to_srgb_u8(lin[1]);
+                        rgba[di + 2u] = linear_to_srgb_u8(lin[2]);
+                        rgba[di + 3u] = (a_u8 == 0u) ? 255u : a_u8;
+                    }
                 }
             }
             write_rgba8_png(trace_dir_ + "\\" + item.png_name, out_w, out_h, rgba);
             const double inv = (sampled > 0) ? (1.0 / static_cast<double>(sampled)) : 0.0;
             if (jf.is_open()) {
                 jf << "{" << item.json_meta
+                   << ",\"vk_fmt\":\"" << vk_format_short_name(item.src_format) << "\""
                    << ",\"mean\":[" << std::fixed << std::setprecision(2)
                    << (sr * inv) << "," << (sg * inv) << "," << (sb * inv) << "," << (sa * inv) << "]"
                    << ",\"min\":[" << int(minv[0]) << "," << int(minv[1]) << "," << int(minv[2]) << "," << int(minv[3]) << "]"
                    << ",\"max\":[" << int(maxv[0]) << "," << int(maxv[1]) << "," << int(maxv[2]) << "," << int(maxv[3]) << "]"
+                   << ",\"min_lin\":[" << std::setprecision(6) << min_lin[0] << "," << min_lin[1] << "," << min_lin[2] << "]"
+                   << ",\"max_lin\":[" << std::setprecision(6) << max_lin[0] << "," << max_lin[1] << "," << max_lin[2] << "]"
+                   << ",\"lin_nz\":" << lin_nz
                    << ",\"nz\":[" << nzr << "," << nzg << "," << nzb << "," << nza << "]"
                    << ",\"sampled\":" << sampled
                    << ",\"uniq_rgb\":" << uniq.size()
@@ -4326,9 +4418,12 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             }
             if (tf.is_open()) {
                 tf << item.txt_meta
+                   << " fmt=" << vk_format_short_name(item.src_format)
                    << " | mean=(" << std::fixed << std::setprecision(1)
                    << (sr * inv) << "," << (sg * inv) << "," << (sb * inv) << "," << (sa * inv) << ")"
                    << " max=(" << int(maxv[0]) << "," << int(maxv[1]) << "," << int(maxv[2]) << "," << int(maxv[3]) << ")"
+                   << " lin_max=(" << std::setprecision(5) << max_lin[0] << "," << max_lin[1] << "," << max_lin[2] << ")"
+                   << " lin_nz=" << lin_nz
                    << " nz=(" << nzr << "," << nzg << "," << nzb << ")/" << sampled
                    << " uniq=" << uniq.size()
                    << " -> " << item.png_name << "\n";
@@ -4362,28 +4457,45 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
 VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     std::uint64_t guest_va,
     std::uint32_t width,
-    std::uint32_t height) {
+    std::uint32_t height,
+    VkFormat requested_format) {
     if (ctx_ == nullptr || ctx_->allocator_handle() == nullptr || guest_va == 0 || width == 0 || height == 0) {
         return nullptr;
     }
+    const VkFormat safe_req_fmt = (requested_format == VK_FORMAT_UNDEFINED)
+        ? VK_FORMAT_UNDEFINED
+        : cb_format_caps_.safe_or_hdr(requested_format);
     std::uint32_t target_w = width;
     std::uint32_t target_h = height;
+    VkFormat target_fmt = (safe_req_fmt != VK_FORMAT_UNDEFINED) ? safe_req_fmt : cb_format_caps_.hdr_f16;
     if (auto it = cb0_surface_cache_.find(guest_va); it != cb0_surface_cache_.end()) {
         if (it->second.is_3d) {
             return nullptr;
         }
-        // Fase 22 (Bloque 2): todas las superficies 2D son dual-uso (RT sRGB + UAV UNORM).
-        // Si ya tiene tamano suficiente y ambas vistas, reutilizar sin retirar ni limpiar.
+        // Fase 22/23: todas las superficies 2D son dual-uso (RT + UAV) con promocion monotona de formato.
+        const VkFormat joined_fmt = join_surface_vk_format(it->second.format, safe_req_fmt, cb_format_caps_);
         if (it->second.is_storage_uav && it->second.view != VK_NULL_HANDLE &&
             it->second.uav_view != VK_NULL_HANDLE &&
-            it->second.width >= width && it->second.height >= height) {
+            it->second.width >= width && it->second.height >= height &&
+            it->second.format == joined_fmt) {
             return &it->second;
         }
         target_w = std::max(it->second.width, width);
         target_h = std::max(it->second.height, height);
+        target_fmt = (joined_fmt != VK_FORMAT_UNDEFINED) ? joined_fmt : cb_format_caps_.hdr_f16;
         // Marcar todos los slots como potencialmente custom para resetear vistas `uav_view` retiradas.
         for (std::uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
             rdna2_slot_has_custom_uav2d_[fi].fill(true);
+        }
+        // Invalidar cualquier snapshot GPU->T# cacheado que apunte a la superficie retirada.
+        // Usar centinela `1ULL` (< 0x10000) para que no haga cache-hit y `clear_tex_slot_if_dirty`
+        // si limpie el slot con `vkCmdClearColorImage` si la superficie nueva aun no fue escrita.
+        for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
+            if (rdna2_tex_cached_addrs_[t] == guest_va) {
+                rdna2_tex_cached_addrs_[t] = 1ULL;
+                rdna2_tex_cached_hashes_[t] = 0;
+                rdna2_tex_cached_gens_[t] = 0;
+            }
         }
         // Fase 15: nunca destruir VkImage/VkImageView durante la grabacion del VkCommandBuffer;
         // retirar la superficie anterior para liberarla tras kMaxFramesInFlight frames completados.
@@ -4397,13 +4509,13 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
         return nullptr;
     }
 
-    // Fase 22 (Bloque 2, Opcion A): superficie 2D dual-uso lineal `VK_FORMAT_R8G8B8A8_UNORM`
-    // con dos vistas separadas para evitar doble codificacion sRGB en blits RT->RT y presentacion:
-    // - `view` (`R8G8B8A8_UNORM`, sin `STORAGE_BIT`) para render target / MRT.
-    // - `uav_view` (`R8G8B8A8_UNORM`, con `STORAGE_BIT`) para compute UAV en `GENERAL`.
+    // Fase 22/23: superficie 2D dual-uso con formato real RDNA2 mapeado (o FP16 ante promocion/UAV-only):
+    // - `view` (sin `STORAGE_BIT`) para render target / MRT.
+    // - `uav_view` (con `STORAGE_BIT`) para compute UAV en `GENERAL` (SPIV ImageFormat Unknown).
     Cb0Surface surf{};
     surf.width = target_w;
     surf.height = target_h;
+    surf.format = target_fmt;
     surf.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     surf.initialized = false;
     surf.is_storage_uav = true;
@@ -4412,7 +4524,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.format = target_fmt;
     ici.extent = {target_w, target_h, 1};
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
@@ -4440,7 +4552,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     rt_vci.pNext = &rt_usage;
     rt_vci.image = surf.image;
     rt_vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    rt_vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    rt_vci.format = target_fmt;
     rt_vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (vkCreateImageView(ctx_->device(), &rt_vci, nullptr, &surf.view) != VK_SUCCESS) {
         vmaDestroyImage(ctx_->allocator_handle(), surf.image, surf.alloc);
@@ -4457,7 +4569,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     uav_vci.pNext = &uav_usage;
     uav_vci.image = surf.image;
     uav_vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    uav_vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    uav_vci.format = target_fmt;
     uav_vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (vkCreateImageView(ctx_->device(), &uav_vci, nullptr, &surf.uav_view) != VK_SUCCESS) {
         vkDestroyImageView(ctx_->device(), surf.view, nullptr);
@@ -4472,9 +4584,10 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
 VkSwapchain::Cb0Surface* VkSwapchain::ensure_uav_surface(
     std::uint64_t guest_va,
     std::uint32_t width,
-    std::uint32_t height) {
-    // Fase 22 (Bloque 2): unificado con `ensure_cb0_surface` (superficie 2D dual-uso RT+UAV).
-    return ensure_cb0_surface(guest_va, width, height);
+    std::uint32_t height,
+    VkFormat requested_format) {
+    // Fase 22/23: unificado con `ensure_cb0_surface` (superficie 2D dual-uso RT+UAV).
+    return ensure_cb0_surface(guest_va, width, height, requested_format);
 }
 
 VkSwapchain::Cb0Surface* VkSwapchain::ensure_uav3d_surface(
@@ -4632,7 +4745,8 @@ bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
     ctx_->wait_idle();
     Cb0Surface& cb0 = it->second;
     const std::size_t total_px = static_cast<std::size_t>(cb0.width) * static_cast<std::size_t>(cb0.height);
-    const VkDeviceSize byte_size = static_cast<VkDeviceSize>(total_px * 4u);
+    const std::uint32_t bpp = vk_format_bytes_per_pixel(cb0.format);
+    const VkDeviceSize byte_size = static_cast<VkDeviceSize>(total_px * bpp);
 
     VkBuffer staging = VK_NULL_HANDLE;
     VmaAllocation staging_alloc = nullptr;
@@ -4698,24 +4812,55 @@ bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
     vmaInvalidateAllocation(ctx_->allocator_handle(), staging_alloc, 0, VK_WHOLE_SIZE);
 
     const auto* src_bytes = static_cast<const std::uint8_t*>(staging_info.pMappedData);
-    // Fase 22 (Bloque 2, Opcion A): las superficies CB0/MRT dual-uso son `VK_FORMAT_R8G8B8A8_UNORM`,
-    // nunca BGRA.
-    const bool is_bgra = false;
+    const bool already_srgb = (cb0.format == VK_FORMAT_B8G8R8A8_SRGB);
     std::vector<std::uint8_t> rgba(total_px * 4u);
     std::uint64_t nonzero = 0;
+    std::uint64_t lin_nonzero = 0;
     Cb0CaptureMetrics metrics{};
     metrics.total_pixels = static_cast<std::uint64_t>(total_px);
+    metrics.surface_format = cb0.format;
+    metrics.min_linear_rgb[0] = metrics.min_linear_rgb[1] = metrics.min_linear_rgb[2] =
+        std::numeric_limits<float>::max();
+    metrics.max_linear_rgb[0] = metrics.max_linear_rgb[1] = metrics.max_linear_rgb[2] =
+        -std::numeric_limits<float>::max();
+    bool any_finite[3] = {false, false, false};
     std::unordered_map<std::uint32_t, std::uint64_t> rgb_hist;
     rgb_hist.reserve(1024);
     for (std::size_t i = 0; i < total_px; ++i) {
-        const std::uint8_t c0 = src_bytes[i * 4u + 0u];
-        const std::uint8_t c1 = src_bytes[i * 4u + 1u];
-        const std::uint8_t c2 = src_bytes[i * 4u + 2u];
-        const std::uint8_t c3 = src_bytes[i * 4u + 3u];
-        const std::uint8_t r = is_bgra ? c2 : c0;
-        const std::uint8_t g = c1;
-        const std::uint8_t b = is_bgra ? c0 : c2;
-        const std::uint8_t a = (c3 == 0u) ? 255u : c3;
+        std::uint8_t r = 0, g = 0, b = 0, a = 255;
+        if (already_srgb) {
+            r = src_bytes[i * bpp + 2u];
+            g = src_bytes[i * bpp + 1u];
+            b = src_bytes[i * bpp + 0u];
+            const std::uint8_t c3 = src_bytes[i * bpp + 3u];
+            a = (c3 == 0u) ? 255u : c3;
+            if (r != 0u || g != 0u || b != 0u) {
+                ++lin_nonzero;
+            }
+        } else {
+            float lin[4]{};
+            decode_pixel_to_linear_rgba(src_bytes + i * bpp, cb0.format, lin);
+            bool px_nz = false;
+            for (int c = 0; c < 3; ++c) {
+                if (std::isfinite(lin[c])) {
+                    any_finite[c] = true;
+                    metrics.min_linear_rgb[c] = std::min(metrics.min_linear_rgb[c], lin[c]);
+                    metrics.max_linear_rgb[c] = std::max(metrics.max_linear_rgb[c], lin[c]);
+                    if (lin[c] != 0.0f) {
+                        px_nz = true;
+                    }
+                }
+            }
+            if (px_nz) {
+                ++lin_nonzero;
+            }
+            r = linear_to_srgb_u8(lin[0]);
+            g = linear_to_srgb_u8(lin[1]);
+            b = linear_to_srgb_u8(lin[2]);
+            const std::uint8_t a_u8 = static_cast<std::uint8_t>(
+                std::lround(std::clamp(std::isfinite(lin[3]) ? lin[3] : 1.0f, 0.0f, 1.0f) * 255.0f));
+            a = (a_u8 == 0u) ? 255u : a_u8;
+        }
         rgba[i * 4u + 0u] = r;
         rgba[i * 4u + 1u] = g;
         rgba[i * 4u + 2u] = b;
@@ -4736,6 +4881,13 @@ bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
                                 | static_cast<std::uint32_t>(b);
         ++rgb_hist[key];
     }
+    for (int c = 0; c < 3; ++c) {
+        if (!any_finite[c]) {
+            metrics.min_linear_rgb[c] = 0.0f;
+            metrics.max_linear_rgb[c] = 0.0f;
+        }
+    }
+    metrics.linear_nonzero_pixels = lin_nonzero;
     vmaDestroyBuffer(ctx_->allocator_handle(), staging, staging_alloc);
 
     std::uint32_t dom_key = 0;

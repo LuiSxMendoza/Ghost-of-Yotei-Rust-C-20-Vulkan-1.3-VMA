@@ -13,6 +13,7 @@
 
 #include <volk.h>
 
+#include "gpu-vk/vk_cb_format.hpp"
 #include "gpu-vk/vk_context.hpp"
 #include "gpu-vk/vk_lifted_pipeline.hpp"
 #include "gpu-vk/win32_window.hpp"
@@ -199,6 +200,10 @@ struct GuestFramePresentData {
         /// `cb_target_mask`/`cb_shader_mask` (4 bits por target) habilita el target `CBi`.
         std::array<std::uint64_t, 8> cb_bases{};
         std::array<std::uint32_t, 8> cb_infos{};
+        std::array<VkFormat, 8> cb_vk_formats{
+            VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED,
+            VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED,
+        };
         std::array<std::uint32_t, 8> cb_widths{};
         std::array<std::uint32_t, 8> cb_heights{};
         std::uint32_t cb_target_mask = 0xF;
@@ -255,6 +260,11 @@ struct Cb0CaptureMetrics {
     std::uint8_t min_rgba[4] = {255, 255, 255, 255};
     std::uint8_t max_rgba[4] = {0, 0, 0, 0};
     std::uint8_t dominant_rgb[3] = {0, 0, 0};
+    // Fase 23: formato real y estadisticas lineales (pre-sRGB) para evitar ocultar señal HDR/sub-8-bit.
+    VkFormat surface_format = VK_FORMAT_UNDEFINED;
+    std::uint64_t linear_nonzero_pixels = 0;
+    float min_linear_rgb[3] = {0.0f, 0.0f, 0.0f};
+    float max_linear_rgb[3] = {0.0f, 0.0f, 0.0f};
 };
 
 class VkSwapchain {
@@ -321,6 +331,11 @@ public:
         return guest_va != 0 && it != cb0_surface_cache_.end() && (it->second.initialized || it->second.gpu_written);
     }
     [[nodiscard]] std::uint64_t cb0_surfaces_cached() const noexcept { return static_cast<std::uint64_t>(cb0_surface_cache_.size()); }
+    [[nodiscard]] const CbFormatCaps& cb_format_caps() const noexcept { return cb_format_caps_; }
+    [[nodiscard]] VkFormat surface_format_or_undefined(std::uint64_t guest_va) const noexcept {
+        const auto it = cb0_surface_cache_.find(guest_va);
+        return (it != cb0_surface_cache_.end() && !it->second.is_3d) ? it->second.format : VK_FORMAT_UNDEFINED;
+    }
     [[nodiscard]] std::uint64_t cb0_blits_presented() const noexcept { return cb0_blit_counter_; }
     /// Fase 14/15: captura la ultima superficie CB0 renderizada en un PNG RGBA8 y reporta
     /// estadisticas de pixeles no nulos y metricas detalladas de variacion/bounding box.
@@ -363,6 +378,7 @@ private:
         VkImageView uav_view = VK_NULL_HANDLE;
         std::uint32_t width = 0;
         std::uint32_t height = 0;
+        VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
         /// Fase 22 (Bloque 2): sub-rectangulo activo escrito por el ultimo draw con VA explicita.
         std::uint32_t active_w = 0;
         std::uint32_t active_h = 0;
@@ -387,9 +403,17 @@ private:
         Cb0Surface surface{};
         std::uint64_t retire_after_frame = 0;
     };
-    Cb0Surface* ensure_cb0_surface(std::uint64_t guest_va, std::uint32_t width, std::uint32_t height);
-    /// Fase 16: obtiene o crea una superficie UAV (`R8G8B8A8_UNORM`, `STORAGE_BIT`) en el GPU Surface Cache.
-    Cb0Surface* ensure_uav_surface(std::uint64_t guest_va, std::uint32_t width, std::uint32_t height);
+    Cb0Surface* ensure_cb0_surface(
+        std::uint64_t guest_va,
+        std::uint32_t width,
+        std::uint32_t height,
+        VkFormat requested_format = VK_FORMAT_UNDEFINED);
+    /// Fase 16/23: obtiene o crea una superficie UAV (`STORAGE_BIT`, por defecto HDR FP16 si es nueva).
+    Cb0Surface* ensure_uav_surface(
+        std::uint64_t guest_va,
+        std::uint32_t width,
+        std::uint32_t height,
+        VkFormat requested_format = VK_FORMAT_UNDEFINED);
     /// Fase 19 (ABI v18): obtiene o crea una superficie UAV 3D (`VK_IMAGE_TYPE_3D`, `R16G16B16A16_SFLOAT`).
     Cb0Surface* ensure_uav3d_surface(
         std::uint64_t guest_va,
@@ -461,11 +485,13 @@ private:
     std::unordered_map<std::uint64_t, std::uint32_t> rdna2_indirect_va_to_off_{};
     std::array<std::uint64_t, kRdna2IndirectSlots> rdna2_indirect_slot_va_{};
     std::uint32_t rdna2_indirect_next_slot_ = 0;
-    /// Fase 17: banco residente de 8 texturas `256x256 RGBA8` (`Set 0` binding 1 `[0..7]`) para
-    /// separar multiples texturas `T#` (p. ej. escena/UI vs blue-noise `0x9000020000`) sin colision.
+    /// Fase 17/23: banco residente de 16 texturas `256x256` (`Set 0` binding 1 `[0..15]`) en
+    /// `RGBA16_SFLOAT` (cuando la GPU lo soporta) para no re-cuantizar snapshots HDR GPU->T#.
     std::array<VkImage, kMaxSampledTexSlots> rdna2_tex_images_{};
     std::array<VmaAllocation, kMaxSampledTexSlots> rdna2_tex_allocs_{};
     std::array<VkImageView, kMaxSampledTexSlots> rdna2_tex_views_{};
+    VkFormat rdna2_tex_format_ = VK_FORMAT_R8G8B8A8_UNORM;
+    CbFormatCaps cb_format_caps_{};
     /// Fase 16: imagen UAV de respaldo (`R8G8B8A8_UNORM`, `STORAGE_BIT`) para Set 0 binding 3.
     VkImage rdna2_uav_image_ = VK_NULL_HANDLE;
     VmaAllocation rdna2_uav_alloc_ = nullptr;

@@ -86,7 +86,8 @@ public:
         std::uint32_t full_cb_target_mask = 0xFu,
         std::uint8_t color_attachment_count = 1u,
         std::uint8_t bound_mrt_mask = 0xFFu,
-        std::uint8_t* out_render_att_count = nullptr);
+        std::uint8_t* out_render_att_count = nullptr,
+        const VkFormat* mrt_formats = nullptr);
 
     /// Fase 14/16/17/18: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
     /// SPIR-V 1.6 via FFI inyectando el `LocalSize` real (`threads_x/y/z`) y `COMPUTE_PGM_RSRC2`.
@@ -152,6 +153,7 @@ private:
         std::uint32_t cb_target_mask = 0xFu;
         std::uint8_t color_attachment_count = 1u;
         std::uint8_t bound_mrt_mask = 0xFFu;
+        std::array<VkFormat, 8> color_formats{};
         std::uint8_t cull_mode = 0;
         std::uint8_t topology_key = 0;
         bool front_face_cw = false;
@@ -161,6 +163,7 @@ private:
                    cb_target_mask == o.cb_target_mask &&
                    color_attachment_count == o.color_attachment_count &&
                    bound_mrt_mask == o.bound_mrt_mask &&
+                   color_formats == o.color_formats &&
                    cull_mode == o.cull_mode &&
                    topology_key == o.topology_key && front_face_cw == o.front_face_cw;
         }
@@ -176,6 +179,10 @@ private:
                | (static_cast<std::uint64_t>(k.bound_mrt_mask) << 14)
                ^ (static_cast<std::uint64_t>(k.blend_control) * 0xD6E8FEB86659FD93ULL)
                ^ (static_cast<std::uint64_t>(k.cb_target_mask) * 0xA24BAED4963EE407ULL);
+            for (std::size_t i = 0; i < k.color_formats.size(); ++i) {
+                h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.color_formats[i])) +
+                     0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+            }
             return static_cast<std::size_t>(h);
         }
     };

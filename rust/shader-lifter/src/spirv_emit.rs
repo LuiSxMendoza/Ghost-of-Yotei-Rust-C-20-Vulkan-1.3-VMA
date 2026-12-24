@@ -120,6 +120,7 @@ mod spv {
 
     pub const CAPABILITY_SHADER: u32 = 1;
     pub const CAPABILITY_IMAGE_QUERY: u32 = 50;
+    pub const CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
     pub const ADDRESSING_LOGICAL: u32 = 0;
     pub const MEMORY_MODEL_GLSL450: u32 = 1;
 
@@ -183,7 +184,6 @@ mod spv {
     pub const DIM_3D: u32 = 2;
     pub const IMAGE_FORMAT_UNKNOWN: u32 = 0;
     pub const IMAGE_FORMAT_RGBA16F: u32 = 2;
-    pub const IMAGE_FORMAT_RGBA8: u32 = 4;
     pub const IMAGE_OPERAND_LOD: u32 = 0x2;
 }
 
@@ -535,6 +535,13 @@ pub fn emit_spirv_from_ir_with_mrt(
     if uses_image_query || uses_image_query_3d {
         push_inst(&mut e.capabilities, spv::OP_CAPABILITY, &[spv::CAPABILITY_IMAGE_QUERY]);
     }
+    if ir.uses_storage_image {
+        push_inst(
+            &mut e.capabilities,
+            spv::OP_CAPABILITY,
+            &[spv::CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT],
+        );
+    }
     // Fase 19: `UnpackHalf2x16` devuelve un `vec2<f32>` aunque el shader no use texturas
     // (p. ej. PS `0x8000418200` con `exp compr` sin MIMG); declaramos `vec2f32` de forma
     // perezosa para no depender de `ir.uses_sampled_image`.
@@ -738,9 +745,9 @@ pub fn emit_spirv_from_ir_with_mrt(
         interface_vars.push(tv3);
     }
 
-    // Fase 16/19 (ABI v10): declaracion de arreglo de 8 imagenes UAV (Set 0 binding 3, RGBA8, Sampled=2)
-    // para soportar `MimgOp::Store` multi-UAV (`OpImageWrite`) con indice constante sin requerir
-    // `StorageImageWriteWithoutFormat` ni `StorageImageArrayDynamicIndexing`.
+    // Fase 16/19/23 (ABI v22): arreglo de 8 imagenes UAV 2D (Set 0 binding 3, Unknown, Sampled=2)
+    // para soportar `MimgOp::Store` multi-UAV sobre superficies con formato real (R8/R16/B10G11R11/RGBA8/RGBA16F)
+    // mediante `StorageImageWriteWithoutFormat` sin errores VUID-07027.
     if ir.uses_storage_image {
         if ty_vec2u32_id.is_none() {
             let vec2u_id = e.alloc_id();
@@ -752,7 +759,7 @@ pub fn emit_spirv_from_ir_with_mrt(
         push_inst(
             &mut e.types_consts_vars,
             spv::OP_TYPE_IMAGE,
-            &[simg_ty, e.ty_f32, spv::DIM_2D, 0, 0, 0, 2, spv::IMAGE_FORMAT_RGBA8],
+            &[simg_ty, e.ty_f32, spv::DIM_2D, 0, 0, 0, 2, spv::IMAGE_FORMAT_UNKNOWN],
         );
         ty_storage_image_id = Some(simg_ty);
 

@@ -2471,7 +2471,7 @@ impl Pm4QueueState {
         0
     }
 
-    /// Fase 22: `CB_COLOR<idx>_INFO` crudo (bits [7:0] = formato; `0` = target inactivo).
+    /// Fase 22/23: `CB_COLOR<idx>_INFO` crudo en GFX10/GFX10.3 (bits [6:2] = formato, [10:8] = number_type, [12:11] = comp_swap; `0` = target inactivo).
     pub fn cb_color_info(&self, idx: usize) -> u32 {
         if idx >= MAX_CB_COLOR_TARGETS {
             return 0;
@@ -3064,6 +3064,29 @@ pub struct Pm4Tracker {
     /// Fase 19: pools circulares de snapshots inmutables (SRT/`V#`) capturados antes de EOP/RELEASE_MEM.
     pub draw_snaps: Option<Box<Pm4DrawSnapPool>>,
     pub dispatch_snaps: Option<Box<Pm4DispatchSnapPool>>,
+}
+
+/// Datos decodificados de `CB_COLOR<idx>_INFO` en GFX10/GFX10.3 (RDNA2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CbColorInfoDecoded {
+    /// Bits [6:2]: formato de color (0 = invalido, 1 = 8, 2 = 16, ..., 9 = 2_10_10_10, 10 = 8_8_8_8, 12 = 16_16_16_16).
+    pub format: u8,
+    /// Bits [10:8]: tipo numerico (0 = UNORM, 1 = SNORM, 4 = UINT, 5 = SINT, 6 = SRGB, 7 = FLOAT).
+    pub number_type: u8,
+    /// Bits [12:11]: permutacion de componentes (0 = STD, 1 = ALT, 2 = STD_REV, 3 = ALT_REV).
+    pub comp_swap: u8,
+    /// Valor crudo original de 32 bits.
+    pub raw: u32,
+}
+
+/// Decodifica `CB_COLOR<idx>_INFO` segun el layout GFX10/GFX10.3 (bits [6:2] formato, [10:8] tipo numerico, [12:11] comp_swap).
+pub fn decode_cb_color_info(raw: u32) -> CbColorInfoDecoded {
+    CbColorInfoDecoded {
+        format: ((raw >> 2) & 0x1F) as u8,
+        number_type: ((raw >> 8) & 0x07) as u8,
+        comp_swap: ((raw >> 11) & 0x03) as u8,
+        raw,
+    }
 }
 
 impl Pm4Tracker {
@@ -6055,5 +6078,38 @@ mod tests {
         assert!(tracker.recent_draws.last().unwrap().cb0_cleared_before);
         assert_eq!(tracker.pending_cb0_clear_addr, 0);
         assert!(tracker.gpu_written_surfaces.contains(&cb0));
+    }
+
+    #[test]
+    fn fase23_cb_color_info_decodes_observed_rdna2_formats_and_num_types() {
+        let cases: &[(u32, u8, u8, u8)] = &[
+            (0x0000_0000, 0, 0, 0),
+            (0x0000_8004, 1, 0, 0),  // R8_UNORM
+            (0x1000_8004, 1, 0, 0),  // R8_UNORM (DCC bit)
+            (0x0000_8008, 2, 0, 0),  // R16_UNORM
+            (0x0004_0708, 2, 7, 0),  // R16_SFLOAT
+            (0x0000_800C, 3, 0, 0),  // R8G8_UNORM
+            (0x0005_0410, 4, 4, 0),  // R32_UINT
+            (0x0000_8014, 5, 0, 0),  // R16G16_UNORM
+            (0x1004_0714, 5, 7, 0),  // R16G16_SFLOAT
+            (0x0004_0718, 6, 7, 0),  // B10G11R11_UFLOAT_PACK32
+            (0x0000_8018, 6, 0, 0),  // fmt=6 UNORM
+            (0x1000_8024, 9, 0, 0),  // COLOR_2_10_10_10 (VideoOut)
+            (0x0000_8028, 10, 0, 0), // R8G8B8A8_UNORM
+            (0x0004_0730, 12, 7, 0), // R16G16B16A16_SFLOAT
+            (0x1004_0730, 12, 7, 0), // R16G16B16A16_SFLOAT (DCC bit)
+        ];
+        for &(raw, fmt, num, swap) in cases {
+            let d = decode_cb_color_info(raw);
+            assert_eq!(d.format, fmt, "raw=0x{raw:08x} format");
+            assert_eq!(d.number_type, num, "raw=0x{raw:08x} number_type");
+            assert_eq!(d.comp_swap, swap, "raw=0x{raw:08x} comp_swap");
+            assert_eq!(d.raw, raw);
+        }
+        // Verifica extraccion de comp_swap en bits [12:11].
+        let swapped = decode_cb_color_info((2u32 << 11) | (6u32 << 8) | (10u32 << 2));
+        assert_eq!(swapped.format, 10);
+        assert_eq!(swapped.number_type, 6);
+        assert_eq!(swapped.comp_swap, 2);
     }
 }

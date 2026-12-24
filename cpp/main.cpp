@@ -39,6 +39,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -431,6 +432,25 @@ int main(int argc, char** argv) {
         vk.shutdown();
         return 1;
     }
+#if !defined(NDEBUG)
+    {
+        std::string cb_fmt_err;
+        if (!yotei::gpu::run_cb_format_self_check(swapchain.cb_format_caps(), cb_fmt_err)) {
+            std::cerr << "[ERROR] " << cb_fmt_err << "\n";
+            swapchain.shutdown();
+            window.destroy();
+            pipeline_cache.shutdown();
+            vk.shutdown();
+            return 1;
+        }
+        std::cout << "[SelfCheck] cb_format=OK (hdr_f16="
+                  << yotei::gpu::vk_format_short_name(swapchain.cb_format_caps().hdr_f16)
+                  << " b10g11r11=" << (swapchain.cb_format_caps().supports_b10g11r11_ufloat ? "yes" : "no")
+                  << " r16f=" << (swapchain.cb_format_caps().supports_r16_sfloat ? "yes" : "no")
+                  << " rg16f=" << (swapchain.cb_format_caps().supports_r16g16_sfloat ? "yes" : "no")
+                  << ")\n";
+    }
+#endif
 
     std::cout << "Swapchain: " << swapchain.extent().width << "x" << swapchain.extent().height
               << " images=" << swapchain.image_count()
@@ -1377,6 +1397,60 @@ int main(int argc, char** argv) {
                         static_cast<std::uint32_t>(drained_draws.size()),
                         &dr_count) == YoteiStatus::Ok &&
                     dr_count > 0) {
+                    // Fase 23: pre-pass de formatos por VA en todo el lote unido con el formato
+                    // residente en `cb0_surface_cache_` para evitar mismatch pipeline<->attachment.
+                    std::unordered_map<std::uint64_t, VkFormat> batch_va_fmt;
+                    const yotei::gpu::CbFormatCaps fmt_caps =
+                        (st->swapchain != nullptr) ? st->swapchain->cb_format_caps() : yotei::gpu::CbFormatCaps{};
+                    for (std::uint32_t i = 0; i < dr_count; ++i) {
+                        const auto& ev = drained_draws[i];
+                        if (ev.vs_pgm == 0 || ev.ps_pgm == 0) {
+                            continue;
+                        }
+                        const bool dims_match =
+                            (ev.cb0_width < 16u || ev.cb0_height < 16u) ||
+                            (ev.cb0_width == pm4.last_cb0_width && ev.cb0_height == pm4.last_cb0_height);
+                        const bool cb0_en =
+                            ((ev.cb_target_mask & 0xFu) != 0u) &&
+                            ((ev.cb_shader_mask & 0xFu) != 0u) &&
+                            (((ev.cb_color_control >> 4u) & 7u) != 0u);
+                        const std::uint64_t eff_cb0 = (ev.cb0_base != 0)
+                            ? ev.cb0_base
+                            : ((dims_match && cb0_en) ? pm4.last_cb0_base : 0);
+                        if (((ev.cb_color_control >> 4u) & 7u) == 0u) {
+                            continue;
+                        }
+                        std::array<std::uint64_t, 8> bound_vas{};
+                        for (std::uint8_t t = 0u; t < 8u; ++t) {
+                            const bool t_on = ((ev.cb_target_mask >> (4u * t)) & 0xFu) != 0u;
+                            const bool s_on = ((ev.cb_shader_mask >> (4u * t)) & 0xFu) != 0u;
+                            const std::uint64_t va = (t == 0u)
+                                ? ((ev.cb_bases[0] >= 0x10000ULL) ? ev.cb_bases[0] : eff_cb0)
+                                : ev.cb_bases[t];
+                            if (!t_on || !s_on || va < 0x10000ULL) {
+                                continue;
+                            }
+                            bool dup_va = false;
+                            for (std::uint8_t prev = 0u; prev < t; ++prev) {
+                                if (bound_vas[prev] == va) {
+                                    dup_va = true;
+                                    break;
+                                }
+                            }
+                            if (dup_va) {
+                                continue;
+                            }
+                            bound_vas[t] = va;
+                            const VkFormat cur_fmt = (st->swapchain != nullptr)
+                                ? st->swapchain->surface_format_or_undefined(va)
+                                : VK_FORMAT_UNDEFINED;
+                            const VkFormat req_fmt =
+                                yotei::gpu::map_cb_color_info_to_vk_format(ev.cb_infos[t], fmt_caps);
+                            auto& dst = batch_va_fmt[va];
+                            dst = yotei::gpu::join_surface_vk_format(dst, cur_fmt, fmt_caps);
+                            dst = yotei::gpu::join_surface_vk_format(dst, req_fmt, fmt_caps);
+                        }
+                    }
                     for (std::uint32_t i = 0; i < dr_count; ++i) {
                         const auto& ev = drained_draws[i];
                         if (ev.draw_seq > st->last_pm4_draw_seq) {
@@ -1418,6 +1492,8 @@ int main(int argc, char** argv) {
                         cmd_item.cb_color_control = ev.cb_color_control;
                         std::uint8_t att_count = 1u;
                         std::uint8_t bound_mrt_mask = 0u;
+                        std::array<VkFormat, 8> cb_vk_formats{};
+                        cb_vk_formats.fill(VK_FORMAT_UNDEFINED);
                         if (((ev.cb_color_control >> 4u) & 7u) != 0u) {
                             std::array<std::uint64_t, 8> bound_vas{};
                             for (std::uint8_t t = 0u; t < 8u; ++t) {
@@ -1442,9 +1518,13 @@ int main(int argc, char** argv) {
                                 bound_vas[t] = va;
                                 bound_mrt_mask = static_cast<std::uint8_t>(bound_mrt_mask | (1u << t));
                                 att_count = static_cast<std::uint8_t>(t + 1u);
+                                const auto fit = batch_va_fmt.find(va);
+                                const VkFormat joined = (fit != batch_va_fmt.end()) ? fit->second : VK_FORMAT_UNDEFINED;
+                                cb_vk_formats[t] = (joined != VK_FORMAT_UNDEFINED) ? joined : fmt_caps.hdr_f16;
                             }
                         }
                         cmd_item.color_attachment_count = att_count;
+                        cmd_item.cb_vk_formats = cb_vk_formats;
                         cmd_item.db_z_read_base = ev.db_z_read_base;
                         cmd_item.db_z_write_base = ev.db_z_write_base;
                         cmd_item.db_htile_base = ev.db_htile_base;
@@ -1485,7 +1565,8 @@ int main(int argc, char** argv) {
                                 ev.cb_target_mask,
                                 att_count,
                                 bound_mrt_mask,
-                                &render_att_count);
+                                &render_att_count,
+                                cb_vk_formats.data());
                             cmd_item.color_attachment_count = std::max(att_count, render_att_count);
                         }
                         // Fase 19 (ABI v14/v19): seleccionar el V# exacto indicado por `srsrc`/`sbase` del VS
@@ -1858,7 +1939,9 @@ int main(int argc, char** argv) {
                     ? (100.0 * static_cast<double>(cm.non_clear_pixels) / static_cast<double>(cm.total_pixels))
                     : 0.0;
                 std::cout << "[BootWindow] Captura CB0 guardada: " << cap_path.string()
-                          << " (nonzero_pixels=" << nz_px << "/" << tot_px
+                          << " (fmt=" << yotei::gpu::vk_format_short_name(cm.surface_format)
+                          << ", nonzero_pixels=" << nz_px << "/" << tot_px
+                          << ", linear_nonzero=" << cm.linear_nonzero_pixels
                           << ", non_dominant=" << cm.non_clear_pixels << " [" << non_dom_pct << "%]"
                           << ", unique_rgb=" << cm.unique_rgb_count
                           << ", dom_rgb=(" << static_cast<int>(cm.dominant_rgb[0]) << ","
@@ -1872,6 +1955,10 @@ int main(int argc, char** argv) {
                           << static_cast<int>(cm.max_rgba[1]) << ","
                           << static_cast<int>(cm.max_rgba[2]) << ","
                           << static_cast<int>(cm.max_rgba[3]) << ")"
+                          << ", min_lin=(" << cm.min_linear_rgb[0] << ","
+                          << cm.min_linear_rgb[1] << "," << cm.min_linear_rgb[2] << ")"
+                          << ", max_lin=(" << cm.max_linear_rgb[0] << ","
+                          << cm.max_linear_rgb[1] << "," << cm.max_linear_rgb[2] << ")"
                           << ", bbox=[" << cm.bbox_min_x << "," << cm.bbox_min_y
                           << ".." << cm.bbox_max_x << "," << cm.bbox_max_y << "])\n";
             }
