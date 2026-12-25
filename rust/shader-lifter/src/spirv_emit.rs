@@ -129,6 +129,7 @@ mod spv {
     pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
 
     pub const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+    pub const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
     pub const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
     pub const SCOPE_DEVICE: u32 = 1;
@@ -155,6 +156,7 @@ mod spv {
     pub const DEC_OFFSET: u32 = 35;
 
     pub const BUILTIN_POSITION: u32 = 0;
+    pub const BUILTIN_FRAG_DEPTH: u32 = 22;
     pub const BUILTIN_WORKGROUP_ID: u32 = 26;
     pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
     pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
@@ -231,6 +233,7 @@ struct SpirvEmitter {
     ptr_in_vec3u32: Option<u32>,
     ptr_in_vec4f32: Option<u32>,
     ptr_out_vec4f32: Option<u32>,
+    ptr_out_f32: Option<u32>,
     ptr_push_struct: Option<u32>,
     ptr_push_f32: Option<u32>,
 
@@ -263,6 +266,7 @@ impl SpirvEmitter {
             ptr_in_vec3u32: None,
             ptr_in_vec4f32: None,
             ptr_out_vec4f32: None,
+            ptr_out_f32: None,
             ptr_push_struct: None,
             ptr_push_f32: None,
             const_cache: HashMap::new(),
@@ -420,6 +424,20 @@ impl SpirvEmitter {
             &[id, spv::STORAGE_OUTPUT, self.ty_vec4f32],
         );
         self.ptr_out_vec4f32 = Some(id);
+        id
+    }
+
+    fn ptr_out_f32(&mut self) -> u32 {
+        if let Some(id) = self.ptr_out_f32 {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_vars,
+            spv::OP_TYPE_POINTER,
+            &[id, spv::STORAGE_OUTPUT, self.ty_f32],
+        );
+        self.ptr_out_f32 = Some(id);
         id
     }
 
@@ -932,8 +950,9 @@ pub fn emit_spirv_from_ir_with_mrt(
         _ => {}
     }
 
-    // Salidas por etapa (Vertex siempre declara Position; Fragment siempre declara Color(0)).
+    // Salidas por etapa (Vertex siempre declara Position; Fragment declara Color y opcionalmente FragDepth).
     let mut var_out_pos: Option<u32> = None;
+    let mut var_out_depth: Option<u32> = None;
     let mut out_param_vars: HashMap<u8, u32> = HashMap::new();
     let mut out_color_vars: HashMap<u8, u32> = HashMap::new();
 
@@ -977,22 +996,30 @@ pub fn emit_spirv_from_ir_with_mrt(
     } else if ir.stage == ShaderStage::Fragment {
         // Fase 22 (ABI v21): declarar Location 0 siempre y Location k para cada
         // ExportTargetIr::Color(k) presente en `ir.exports` o `StoreOutput` (0..=7).
+        // Fase 25 (ABI v24): si el PS emite `exp mrtz`, declarar `BuiltIn FragDepth` (`f32`).
         let mut color_mask: u8 = 0x01;
+        let mut has_depth_export = false;
         for exp in &ir.exports {
-            if let ExportTargetIr::Color(idx) = exp.target {
-                if idx < 8 {
+            match exp.target {
+                ExportTargetIr::Color(idx) if idx < 8 => {
                     color_mask |= 1u8 << idx;
                 }
+                ExportTargetIr::Depth => {
+                    has_depth_export = true;
+                }
+                _ => {}
             }
         }
         for inst in &ir.insts {
-            if let IrOp::StoreOutput {
-                target: ExportTargetIr::Color(idx),
-                ..
-            } = inst.op
-            {
-                if idx < 8 {
-                    color_mask |= 1u8 << idx;
+            if let IrOp::StoreOutput { target, .. } = inst.op {
+                match target {
+                    ExportTargetIr::Color(idx) if idx < 8 => {
+                        color_mask |= 1u8 << idx;
+                    }
+                    ExportTargetIr::Depth => {
+                        has_depth_export = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1009,6 +1036,17 @@ pub fn emit_spirv_from_ir_with_mrt(
                 out_color_vars.insert(idx, cv);
                 interface_vars.push(cv);
             }
+        }
+        if has_depth_export {
+            let ptr_z = e.ptr_out_f32();
+            let zv = e.declare_global_var(ptr_z, spv::STORAGE_OUTPUT);
+            push_inst(
+                &mut e.annotations,
+                spv::OP_DECORATE,
+                &[zv, spv::DEC_BUILT_IN, spv::BUILTIN_FRAG_DEPTH],
+            );
+            var_out_depth = Some(zv);
+            interface_vars.push(zv);
         }
     }
 
@@ -1049,6 +1087,13 @@ pub fn emit_spirv_from_ir_with_mrt(
                 spv::OP_EXECUTION_MODE,
                 &[main_fn_id, spv::EXEC_MODE_ORIGIN_UPPER_LEFT],
             );
+            if var_out_depth.is_some() {
+                push_inst(
+                    &mut e.exec_modes,
+                    spv::OP_EXECUTION_MODE,
+                    &[main_fn_id, spv::EXEC_MODE_DEPTH_REPLACING],
+                );
+            }
         }
         ShaderStage::Compute => {
             // Fase 17: emitir el tamaño de workgroup real (acotado a limites Vulkan 1.3).
@@ -1212,6 +1257,9 @@ pub fn emit_spirv_from_ir_with_mrt(
                     &[e.ty_vec4f32, vec_id, c_f32_zero, c_f32_zero, c_f32_zero, c_f32_one],
                 );
                 push_inst(&mut e.functions, spv::OP_STORE, &[col_var, vec_id]);
+            }
+            if let Some(depth_var) = var_out_depth {
+                push_inst(&mut e.functions, spv::OP_STORE, &[depth_var, c_f32_zero]);
             }
         }
 
@@ -1683,10 +1731,21 @@ pub fn emit_spirv_from_ir_with_mrt(
                 continue;
             }
             IrOp::StoreOutput { target, c0, c1, c2, c3 } => {
+                if target == ExportTargetIr::Depth {
+                    if let Some(depth_var) = var_out_depth {
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_STORE,
+                            &[depth_var, spv_ids[c0.0 as usize]],
+                        );
+                    }
+                    continue;
+                }
                 let target_var = match target {
                     ExportTargetIr::Position => var_out_pos,
                     ExportTargetIr::Param(idx) => out_param_vars.get(&idx).copied(),
                     ExportTargetIr::Color(idx) => out_color_vars.get(&idx).copied(),
+                    ExportTargetIr::Depth => None,
                 };
                 if let Some(out_var) = target_var {
                     let vec_id = e.alloc_id();
@@ -2608,8 +2667,17 @@ pub fn emit_spirv_from_ir_with_mrt(
     let mut wrote_pos = false;
     let mut wrote_color0 = false;
     let mut wrote_params: [bool; 4] = [false; 4];
+    let mut wrote_depth = false;
 
     for exp in &ir.exports {
+        if exp.target == ExportTargetIr::Depth {
+            if let Some(depth_var) = var_out_depth {
+                let c0 = exp.components[0].map(|v| spv_ids[v.0 as usize]).unwrap_or(c_f32_zero);
+                push_inst(&mut e.functions, spv::OP_STORE, &[depth_var, c0]);
+                wrote_depth = true;
+            }
+            continue;
+        }
         let target_var = match exp.target {
             ExportTargetIr::Position => {
                 wrote_pos = true;
@@ -2627,6 +2695,7 @@ pub fn emit_spirv_from_ir_with_mrt(
                 }
                 out_color_vars.get(&idx).copied()
             }
+            ExportTargetIr::Depth => None,
         };
         let Some(out_var) = target_var else {
             continue;
@@ -2672,15 +2741,22 @@ pub fn emit_spirv_from_ir_with_mrt(
                 }
             }
         }
-    } else if ir.stage == ShaderStage::Fragment && !wrote_color0 {
-        if let Some(&col0_var) = out_color_vars.get(&0) {
-            let vec_id = e.alloc_id();
-            push_inst(
-                &mut e.functions,
-                spv::OP_COMPOSITE_CONSTRUCT,
-                &[e.ty_vec4f32, vec_id, c_f32_zero, c_f32_zero, c_f32_zero, c_f32_one],
-            );
-            push_inst(&mut e.functions, spv::OP_STORE, &[col0_var, vec_id]);
+    } else if ir.stage == ShaderStage::Fragment {
+        if !wrote_color0 {
+            if let Some(&col0_var) = out_color_vars.get(&0) {
+                let vec_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[e.ty_vec4f32, vec_id, c_f32_zero, c_f32_zero, c_f32_zero, c_f32_one],
+                );
+                push_inst(&mut e.functions, spv::OP_STORE, &[col0_var, vec_id]);
+            }
+        }
+        if !wrote_depth {
+            if let Some(depth_var) = var_out_depth {
+                push_inst(&mut e.functions, spv::OP_STORE, &[depth_var, c_f32_zero]);
+            }
         }
     }
 

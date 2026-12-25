@@ -52,36 +52,27 @@ FetchContent_Declare(
   GIT_SHALLOW TRUE
   GIT_PROGRESS TRUE
 )
-FetchContent_Declare(
-  libatrac9
-  GIT_REPOSITORY https://github.com/Thealexbarney/LibAtrac9.git
-  GIT_TAG efca2e3af35562a09a9bb6deed90e45b4b824dc4
-  GIT_SHALLOW TRUE
-  GIT_PROGRESS TRUE
-)
 FetchContent_MakeAvailable(volk vulkan_memory_allocator)
-FetchContent_GetProperties(libatrac9)
-if(NOT libatrac9_POPULATED)
-  FetchContent_Populate(libatrac9)
-endif()
 
-# Libreria estatica C de LibAtrac9 (MIT) para decodificacion ATRAC9 exacta bit a bit.
+# Libreria estatica C de LibAtrac9 (MIT, vendored y endurecida contra OOB en bitstreams PS5)
+# para decodificacion ATRAC9 exacta bit a bit.
+set(YOTEI_LIBATRAC9_DIR "${CMAKE_SOURCE_DIR}/third_party/libatrac9")
 add_library(libatrac9_static STATIC
-  "${libatrac9_SOURCE_DIR}/C/src/band_extension.c"
-  "${libatrac9_SOURCE_DIR}/C/src/bit_allocation.c"
-  "${libatrac9_SOURCE_DIR}/C/src/bit_reader.c"
-  "${libatrac9_SOURCE_DIR}/C/src/decinit.c"
-  "${libatrac9_SOURCE_DIR}/C/src/decoder.c"
-  "${libatrac9_SOURCE_DIR}/C/src/huffCodes.c"
-  "${libatrac9_SOURCE_DIR}/C/src/imdct.c"
-  "${libatrac9_SOURCE_DIR}/C/src/libatrac9.c"
-  "${libatrac9_SOURCE_DIR}/C/src/quantization.c"
-  "${libatrac9_SOURCE_DIR}/C/src/scale_factors.c"
-  "${libatrac9_SOURCE_DIR}/C/src/tables.c"
-  "${libatrac9_SOURCE_DIR}/C/src/unpack.c"
-  "${libatrac9_SOURCE_DIR}/C/src/utility.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/band_extension.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/bit_allocation.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/bit_reader.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/decinit.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/decoder.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/huffCodes.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/imdct.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/libatrac9.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/quantization.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/scale_factors.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/tables.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/unpack.c"
+  "${YOTEI_LIBATRAC9_DIR}/C/src/utility.c"
 )
-target_include_directories(libatrac9_static PUBLIC "${libatrac9_SOURCE_DIR}/C/src")
+target_include_directories(libatrac9_static PUBLIC "${YOTEI_LIBATRAC9_DIR}/C/src")
 target_compile_definitions(libatrac9_static PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS COMPILING_DLL)
 if(MSVC)
   target_compile_options(libatrac9_static PRIVATE /w)

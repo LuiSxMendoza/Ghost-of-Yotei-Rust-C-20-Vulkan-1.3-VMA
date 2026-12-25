@@ -135,16 +135,26 @@ pub const REG_DB_HTILE_DATA_BASE_EXT: u32 = 0xA01E;
 /// PS5 Oberon / GFX10.3 `DB_DEPTH_SIZE_XY` (`0x0007` en `AGC_V11_BANK0_REGS`):
 /// `X_MAX[14:0]` y `Y_MAX[30:16]` (ambos menos 1).
 pub const REG_DB_DEPTH_SIZE_XY_OBERON: u32 = 0xA007;
+pub const REG_DB_STENCIL_CLEAR: u32 = 0xA00A;
+pub const REG_DB_DEPTH_CLEAR: u32 = 0xA00B;
 pub const REG_DB_DEPTH_SIZE_XY: u32 = 0xA00F;
 pub const REG_DB_Z_INFO: u32 = 0xA010;
 pub const REG_DB_STENCIL_INFO: u32 = 0xA011;
 pub const REG_DB_Z_READ_BASE: u32 = 0xA012;
+pub const REG_DB_STENCIL_READ_BASE: u32 = 0xA013;
 pub const REG_DB_Z_WRITE_BASE: u32 = 0xA014;
+pub const REG_DB_STENCIL_WRITE_BASE: u32 = 0xA015;
 pub const REG_DB_Z_READ_BASE_EXT: u32 = 0xA01A;
+pub const REG_DB_STENCIL_READ_BASE_EXT: u32 = 0xA01B;
 pub const REG_DB_Z_WRITE_BASE_EXT: u32 = 0xA01C;
+pub const REG_DB_STENCIL_WRITE_BASE_EXT: u32 = 0xA01D;
 pub const REG_DB_DEPTH_SIZE: u32 = 0xA016;
 pub const REG_DB_DEPTH_SLICE: u32 = 0xA017;
+pub const REG_DB_STENCIL_CONTROL: u32 = 0xA10B;
+pub const REG_DB_STENCILREFMASK: u32 = 0xA10C;
+pub const REG_DB_STENCILREFMASK_BF: u32 = 0xA10D;
 pub const REG_DB_DEPTH_CONTROL: u32 = 0xA200;
+pub const REG_DB_SHADER_CONTROL: u32 = 0xA203;
 // Fase 22 (Bloque 1): familia MRT `CB_COLOR0..7` (stride `0x0F` en GFX10.3; `BASE_EXT`,
 // `ATTRIB2` y `ATTRIB2_LEGACY` usan stride 1). El respaldo Oberon solo cubre `CB0..2`.
 pub const REG_CB_COLOR_STRIDE: u32 = 0x0F;
@@ -2223,6 +2233,11 @@ pub struct Pm4DrawEvent {
     pub opcode: u8,
     pub count: u32,
     pub instance_count: u32,
+    /// Fase 25: metadatos de index buffer para `DRAW_INDEX_2` (`0x27`) / `DRAW_INDEX_OFFSET_2` (`0x35`).
+    pub is_indexed: bool,
+    /// `0` = `u16` (`VGT_INDEX_16`), `1` = `u32` (`VGT_INDEX_32`).
+    pub index_type: u8,
+    pub index_base: u64,
     pub cb0_base: u64,
     pub cb0_width: u32,
     pub cb0_height: u32,
@@ -2281,9 +2296,18 @@ pub struct Pm4DrawEvent {
     pub cb_color_control: u32,
     pub db_z_read_base: u64,
     pub db_z_write_base: u64,
+    pub db_stencil_read_base: u64,
+    pub db_stencil_write_base: u64,
     pub db_htile_base: u64,
     pub db_z_info: u32,
+    pub db_stencil_info: u32,
+    pub db_depth_clear: f32,
+    pub db_stencil_clear: u32,
     pub db_depth_control: u32,
+    pub db_stencil_control: u32,
+    pub db_stencil_ref_mask: u32,
+    pub db_stencil_ref_mask_bf: u32,
+    pub db_shader_control: u32,
     pub db_width: u32,
     pub db_height: u32,
 }
@@ -2590,6 +2614,76 @@ impl Pm4QueueState {
     pub fn db_depth_control(&self) -> u32 {
         self.context_regs
             .get(&REG_DB_DEPTH_CONTROL)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Fase 25: base `DB_STENCIL` de lectura (`0xA013` + `0xA01B`).
+    pub fn db_stencil_read_base_addr(&self) -> u64 {
+        self.db_base_from(REG_DB_STENCIL_READ_BASE, REG_DB_STENCIL_READ_BASE_EXT, 0)
+    }
+
+    /// Fase 25: base `DB_STENCIL` de escritura (`0xA015` + `0xA01D`).
+    pub fn db_stencil_write_base_addr(&self) -> u64 {
+        self.db_base_from(REG_DB_STENCIL_WRITE_BASE, REG_DB_STENCIL_WRITE_BASE_EXT, 0)
+    }
+
+    /// Fase 25: `DB_STENCIL_INFO` crudo (`0xA011`, bits `[2:0]` = `FORMAT`, `1` = `STENCIL_8`).
+    pub fn db_stencil_info(&self) -> u32 {
+        self.context_regs
+            .get(&REG_DB_STENCIL_INFO)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Fase 25: `DB_DEPTH_CLEAR` (`0xA00B`, IEEE f32). Default `0.0` (reversed-Z `GEQUAL`).
+    pub fn db_depth_clear(&self) -> f32 {
+        if let Some(&bits) = self.context_regs.get(&REG_DB_DEPTH_CLEAR) {
+            let v = f32::from_bits(bits);
+            if v.is_finite() {
+                return v.clamp(0.0, 1.0);
+            }
+        }
+        0.0
+    }
+
+    /// Fase 25: `DB_STENCIL_CLEAR` (`0xA00A`, byte bajo).
+    pub fn db_stencil_clear(&self) -> u32 {
+        self.context_regs
+            .get(&REG_DB_STENCIL_CLEAR)
+            .copied()
+            .unwrap_or(0)
+            & 0xFF
+    }
+
+    /// Fase 25: `DB_STENCIL_CONTROL` (`0xA10B`).
+    pub fn db_stencil_control(&self) -> u32 {
+        self.context_regs
+            .get(&REG_DB_STENCIL_CONTROL)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Fase 25: `DB_STENCILREFMASK` (`0xA10C`, front).
+    pub fn db_stencil_ref_mask(&self) -> u32 {
+        self.context_regs
+            .get(&REG_DB_STENCILREFMASK)
+            .copied()
+            .unwrap_or(0x00FF_FF00)
+    }
+
+    /// Fase 25: `DB_STENCILREFMASK_BF` (`0xA10D`, back).
+    pub fn db_stencil_ref_mask_bf(&self) -> u32 {
+        self.context_regs
+            .get(&REG_DB_STENCILREFMASK_BF)
+            .copied()
+            .unwrap_or(0x00FF_FF00)
+    }
+
+    /// Fase 25: `DB_SHADER_CONTROL` (`0xA203`, bit 0 = `Z_EXPORT_ENABLE`).
+    pub fn db_shader_control(&self) -> u32 {
+        self.context_regs
+            .get(&REG_DB_SHADER_CONTROL)
             .copied()
             .unwrap_or(0)
     }
@@ -2944,10 +3038,21 @@ enum Pm4RegSpace {
 }
 
 /// Maquina de estados y telemetria PM4 global compartida por DCB y ACB dentro de `AgcState`.
-/// Fase 19/20: tamano del pool circular de snapshots inmutables de SRT/`V#` por cola (draws/dispatches).
+/// Fase 19/20/25: tamano del pool circular de snapshots inmutables de SRT/`V#` para draws.
+/// En runtime se amplia a 4096 para absorber pausas de compilacion de shaders sin `snap_miss`.
+#[cfg(not(test))]
+pub const PM4_SNAPSHOT_POOL_LEN: usize = 4096;
+#[cfg(test)]
 pub const PM4_SNAPSHOT_POOL_LEN: usize = 1024;
+/// Fase 25: tamano ampliado del pool circular de snapshots para dispatches Compute
+/// (absorbe rafagas de compilacion de shaders sin provocar `undrained_dispatches_dropped`).
+#[cfg(not(test))]
+pub const PM4_DISPATCH_SNAPSHOT_POOL_LEN: usize = 16384;
+#[cfg(test)]
+pub const PM4_DISPATCH_SNAPSHOT_POOL_LEN: usize = 1024;
 pub const PM4_SRT_SNAP_MAX_BYTES: usize = 4096;
 pub const PM4_VSHARP_SNAP_MAX_BYTES: usize = 8192;
+pub const PM4_INDEX_SNAP_MAX_BYTES: usize = 16384;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Pm4DrawSnapMeta {
@@ -2955,6 +3060,7 @@ struct Pm4DrawSnapMeta {
     srt_len: u32,
     primary_vsharp_len: u32,
     vs_vsharp_lens: [u32; 4],
+    index_len: u32,
 }
 
 pub struct Pm4DrawSnapPool {
@@ -2962,6 +3068,7 @@ pub struct Pm4DrawSnapPool {
     srt: Vec<u8>,
     primary_v: Vec<u8>,
     vs_v: Vec<u8>,
+    index_buf: Vec<u8>,
 }
 
 impl std::fmt::Debug for Pm4DrawSnapPool {
@@ -2979,6 +3086,7 @@ impl Pm4DrawSnapPool {
             srt: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_SRT_SNAP_MAX_BYTES],
             primary_v: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_VSHARP_SNAP_MAX_BYTES],
             vs_v: vec![0u8; PM4_SNAPSHOT_POOL_LEN * 4 * PM4_VSHARP_SNAP_MAX_BYTES],
+            index_buf: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_INDEX_SNAP_MAX_BYTES],
         }
     }
 }
@@ -3007,9 +3115,9 @@ impl std::fmt::Debug for Pm4DispatchSnapPool {
 impl Pm4DispatchSnapPool {
     fn new() -> Self {
         Self {
-            metas: vec![Pm4DispatchSnapMeta::default(); PM4_SNAPSHOT_POOL_LEN],
-            srt: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_SRT_SNAP_MAX_BYTES],
-            v: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_VSHARP_SNAP_MAX_BYTES],
+            metas: vec![Pm4DispatchSnapMeta::default(); PM4_DISPATCH_SNAPSHOT_POOL_LEN],
+            srt: vec![0u8; PM4_DISPATCH_SNAPSHOT_POOL_LEN * PM4_SRT_SNAP_MAX_BYTES],
+            v: vec![0u8; PM4_DISPATCH_SNAPSHOT_POOL_LEN * PM4_VSHARP_SNAP_MAX_BYTES],
         }
     }
 }
@@ -3044,8 +3152,8 @@ pub struct Pm4Tracker {
     pub matched_shader_draws: u64,
     pub matched_shader_dispatches: u64,
     pub opcode_histogram: BTreeMap<u8, u64>,
-    pub recent_draws: Vec<Pm4DrawEvent>,
-    pub recent_dispatches: Vec<Pm4DispatchEvent>,
+    pub recent_draws: VecDeque<Pm4DrawEvent>,
+    pub recent_dispatches: VecDeque<Pm4DispatchEvent>,
     pub recent_dmas: Vec<Pm4DmaEvent>,
     /// Ultimo color de clear observado en `DMA_DATA` fill o `CB_COLOR0_CLEAR_WORD0`.
     pub last_clear_rgba: Option<[f32; 4]>,
@@ -3098,6 +3206,9 @@ pub struct Pm4Tracker {
     pub last_drained_draw_seq: u64,
     pub last_drained_dispatch_seq: u64,
     pub last_drained_gds_op_seq: u64,
+    /// Fase 25: frontera `op_seq` comun tras cualquier eviccion no drenada para evitar
+    /// starvation asimetrica entre colas de distinto tamano (`4096` vs `16384` vs `2048`).
+    pub min_live_op_seq: u64,
     /// Fase 19: pools circulares de snapshots inmutables (SRT/`V#`) capturados antes de EOP/RELEASE_MEM.
     pub draw_snaps: Option<Box<Pm4DrawSnapPool>>,
     pub dispatch_snaps: Option<Box<Pm4DispatchSnapPool>>,
@@ -3127,6 +3238,7 @@ pub fn decode_cb_color_info(raw: u32) -> CbColorInfoDecoded {
 }
 
 impl Pm4Tracker {
+    #[allow(clippy::too_many_arguments)]
     fn capture_draw_snapshot(
         &mut self,
         draw_seq: u64,
@@ -3134,6 +3246,8 @@ impl Pm4Tracker {
         fallback_ud: &[u32; USER_DATA_REG_COUNT],
         primary_vsharp: Option<Rdna2BufferDesc>,
         vs_ud_vsharps: &[Option<Rdna2BufferDesc>; 4],
+        index_base: u64,
+        index_bytes_want: usize,
     ) {
         let pool = self
             .draw_snaps
@@ -3166,11 +3280,22 @@ impl Pm4Tracker {
                 ) as u32;
             }
         }
+        let idx_len = if index_base >= 0x10000 && index_bytes_want > 0 {
+            let idx_off = slot * PM4_INDEX_SNAP_MAX_BYTES;
+            copy_guest_vsharp_bytes(
+                index_base,
+                index_bytes_want as u64,
+                &mut pool.index_buf[idx_off..idx_off + PM4_INDEX_SNAP_MAX_BYTES],
+            )
+        } else {
+            0
+        };
         pool.metas[slot] = Pm4DrawSnapMeta {
             seq: draw_seq,
             srt_len: srt_len as u32,
             primary_vsharp_len: pv_len as u32,
             vs_vsharp_lens: vs_lens,
+            index_len: idx_len as u32,
         };
     }
 
@@ -3184,7 +3309,7 @@ impl Pm4Tracker {
         let pool = self
             .dispatch_snaps
             .get_or_insert_with(|| Box::new(Pm4DispatchSnapPool::new()));
-        let slot = (dispatch_seq as usize) % PM4_SNAPSHOT_POOL_LEN;
+        let slot = (dispatch_seq as usize) % PM4_DISPATCH_SNAPSHOT_POOL_LEN;
         let srt_base = slot * PM4_SRT_SNAP_MAX_BYTES;
         let srt_len = capture_srt_snapshot_bytes(
             srt_ptr,
@@ -3256,6 +3381,68 @@ impl Pm4Tracker {
         Some((srt_len, v_len, vs_smem_len))
     }
 
+    /// Fase 25: copia el snapshot inmutable del index buffer capturado para un `DRAW_INDEX_*`.
+    pub fn copy_draw_index_snapshot(&self, draw_seq: u64, dst_index: &mut [u8]) -> Option<usize> {
+        let pool = self.draw_snaps.as_ref()?;
+        let slot = (draw_seq as usize) % PM4_SNAPSHOT_POOL_LEN;
+        let meta = pool.metas[slot];
+        if meta.seq != draw_seq || draw_seq == 0 {
+            return None;
+        }
+        let idx_len = (meta.index_len as usize).min(dst_index.len());
+        if idx_len > 0 {
+            let idx_off = slot * PM4_INDEX_SNAP_MAX_BYTES;
+            dst_index[..idx_len].copy_from_slice(&pool.index_buf[idx_off..idx_off + idx_len]);
+        }
+        Some(idx_len)
+    }
+
+    /// Fase 25: copia bajo el mismo lock de drenaje todos los buffers del snapshot de un `DRAW`
+    /// (`srt`, `primary_v`, los 4 slots `vs_v` activos e `index_buf`) para evitar `snap_miss`
+    /// entre el drenaje de eventos y la compilacion de pipelines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_draw_snapshot_all(
+        &self,
+        draw_seq: u64,
+        dst_srt: &mut [u8],
+        dst_primary_v: &mut [u8],
+        dst_vs_v: &mut [&mut [u8]; 4],
+        dst_index: &mut [u8],
+    ) -> Option<(usize, usize, [usize; 4], usize)> {
+        let pool = self.draw_snaps.as_ref()?;
+        let slot = (draw_seq as usize) % PM4_SNAPSHOT_POOL_LEN;
+        let meta = pool.metas[slot];
+        if meta.seq != draw_seq || draw_seq == 0 {
+            return None;
+        }
+        let srt_len = (meta.srt_len as usize).min(dst_srt.len());
+        if srt_len > 0 {
+            let srt_base = slot * PM4_SRT_SNAP_MAX_BYTES;
+            dst_srt[..srt_len].copy_from_slice(&pool.srt[srt_base..srt_base + srt_len]);
+        }
+        let pv_len = (meta.primary_vsharp_len as usize).min(dst_primary_v.len());
+        if pv_len > 0 {
+            let pv_base = slot * PM4_VSHARP_SNAP_MAX_BYTES;
+            dst_primary_v[..pv_len].copy_from_slice(&pool.primary_v[pv_base..pv_base + pv_len]);
+        }
+        let mut vs_lens = [0usize; 4];
+        for (k, dst_k) in dst_vs_v.iter_mut().enumerate() {
+            let raw_len = meta.vs_vsharp_lens[k] as usize;
+            let n = raw_len.min(dst_k.len());
+            if n > 0 {
+                let off = (slot * 4 + k) * PM4_VSHARP_SNAP_MAX_BYTES;
+                dst_k[..n].copy_from_slice(&pool.vs_v[off..off + n]);
+                vs_lens[k] = n;
+            }
+        }
+        let idx_len = (meta.index_len as usize).min(dst_index.len());
+        if idx_len > 0 {
+            let idx_off = slot * PM4_INDEX_SNAP_MAX_BYTES;
+            dst_index[..idx_len].copy_from_slice(&pool.index_buf[idx_off..idx_off + idx_len]);
+        }
+        Some((srt_len, pv_len, vs_lens, idx_len))
+    }
+
     /// Copia el snapshot inmutable de un `DISPATCH` si su `dispatch_seq` sigue vivo en el pool circular.
     pub fn copy_dispatch_snapshot(
         &self,
@@ -3264,7 +3451,7 @@ impl Pm4Tracker {
         dst_vsharp: &mut [u8],
     ) -> Option<(usize, usize)> {
         let pool = self.dispatch_snaps.as_ref()?;
-        let slot = (dispatch_seq as usize) % PM4_SNAPSHOT_POOL_LEN;
+        let slot = (dispatch_seq as usize) % PM4_DISPATCH_SNAPSHOT_POOL_LEN;
         let meta = pool.metas[slot];
         if meta.seq != dispatch_seq || dispatch_seq == 0 {
             return None;
@@ -3989,6 +4176,31 @@ impl Pm4Tracker {
         } else {
             (self.last_cb0_width, self.last_cb0_height)
         };
+        let index_type_raw = (q.index_type & 0x3) as u8;
+        let (is_indexed, index_base, index_bytes_want) = match opcode {
+            IT_DRAW_INDEX_2 => {
+                let max_sz = payload.first().copied().unwrap_or(0);
+                let ib = (u64::from(payload.get(2).copied().unwrap_or(0)) << 32)
+                    | u64::from(payload.get(1).copied().unwrap_or(0));
+                let elem_bytes: usize = if index_type_raw == 1 { 4 } else { 2 };
+                let eff_cnt = if max_sz > 0 { count.min(max_sz) } else { count };
+                let want = (eff_cnt as usize).saturating_mul(elem_bytes);
+                (ib >= 0x10000 && eff_cnt > 0, ib, want)
+            }
+            IT_DRAW_INDEX_OFFSET_2 => {
+                let max_sz = payload.first().copied().unwrap_or(0);
+                let idx_off = payload.get(1).copied().unwrap_or(0);
+                let elem_bytes: usize = if index_type_raw == 1 { 4 } else { 2 };
+                let ib = q
+                    .index_base
+                    .wrapping_add((idx_off as u64).saturating_mul(elem_bytes as u64));
+                let eff_cnt = if max_sz > 0 { count.min(max_sz) } else { count };
+                let want = (eff_cnt as usize).saturating_mul(elem_bytes);
+                (q.index_base >= 0x10000 && eff_cnt > 0, ib, want)
+            }
+            _ => (false, 0, 0),
+        };
+        let index_type = if index_type_raw == 1 { 1u8 } else { 0u8 };
         let vs_pgm = q.vs_pgm();
         let ps_pgm = q.ps_pgm();
         let gs_pgm = q.gs_pgm();
@@ -4023,13 +4235,24 @@ impl Pm4Tracker {
         }
         let db_z_read_base = q.db_z_read_base_addr();
         let db_z_write_base = q.db_z_write_base_addr();
+        let db_stencil_read_base = q.db_stencil_read_base_addr();
+        let db_stencil_write_base = q.db_stencil_write_base_addr();
         let db_htile_base = q.db_htile_base_addr();
         let db_z_info = q.db_z_info();
+        let db_stencil_info = q.db_stencil_info();
+        let db_depth_clear = q.db_depth_clear();
+        let db_stencil_clear = q.db_stencil_clear();
         let db_depth_control = q.db_depth_control();
-        // Fase 22/24: `0xA007` es pegajoso en `context_regs`; emitir `(0, 0)` cuando el draw no
-        // tiene depth activo (`DB_Z_INFO.FORMAT == 0` o sin bases read/write).
-        let (db_width, db_height) = if (db_z_info & 0x7) != 0
-            && (db_z_read_base != 0 || db_z_write_base != 0)
+        let db_stencil_control = q.db_stencil_control();
+        let db_stencil_ref_mask = q.db_stencil_ref_mask();
+        let db_stencil_ref_mask_bf = q.db_stencil_ref_mask_bf();
+        let db_shader_control = q.db_shader_control();
+        // Fase 22/24/25: `0xA007` es pegajoso en `context_regs`; emitir `(0, 0)` cuando el draw no
+        // tiene depth ni stencil activo.
+        let (db_width, db_height) = if ((db_z_info & 0x7) != 0
+            && (db_z_read_base != 0 || db_z_write_base != 0))
+            || ((db_stencil_info & 0x7) != 0
+                && (db_stencil_read_base != 0 || db_stencil_write_base != 0))
         {
             q.db_dimensions()
         } else {
@@ -4188,6 +4411,23 @@ impl Pm4Tracker {
                 }
             }
         }
+        // Fase 25: marcar depth/stencil escritos por GPU para que selecciones T# los prioricen.
+        let z_write_on = (db_depth_control & 0x6) == 0x6;
+        if z_write_on
+            && (db_z_info & 0x7) != 0
+            && db_z_write_base >= 0x10000
+            && self.gpu_written_surfaces.len() < 256
+        {
+            self.gpu_written_surfaces.insert(db_z_write_base);
+        }
+        let s_write_on = (db_depth_control & 0x1) != 0;
+        if s_write_on
+            && (db_stencil_info & 0x7) != 0
+            && db_stencil_write_base >= 0x10000
+            && self.gpu_written_surfaces.len() < 256
+        {
+            self.gpu_written_surfaces.insert(db_stencil_write_base);
+        }
         if cb0_w > 0 && cb0_h > 0 {
             self.last_cb0_width = cb0_w;
             self.last_cb0_height = cb0_h;
@@ -4213,11 +4453,14 @@ impl Pm4Tracker {
             self.pending_cb0_clear_addr = 0;
         }
         if self.recent_draws.len() >= PM4_SNAPSHOT_POOL_LEN {
-            let evicted = self.recent_draws.remove(0);
-            self.draws_dropped = self.draws_dropped.saturating_add(1);
-            // Fase 21: solo contar como perdida real si el evento nunca fue entregado al consumidor.
-            if evicted.draw_seq > self.last_drained_draw_seq {
-                self.undrained_draws_dropped = self.undrained_draws_dropped.saturating_add(1);
+            if let Some(evicted) = self.recent_draws.pop_front() {
+                self.draws_dropped = self.draws_dropped.saturating_add(1);
+                // Fase 21: solo contar como perdida real si el evento nunca fue entregado al consumidor.
+                if evicted.draw_seq > self.last_drained_draw_seq {
+                    self.undrained_draws_dropped = self.undrained_draws_dropped.saturating_add(1);
+                    self.min_live_op_seq =
+                        self.min_live_op_seq.max(evicted.op_seq.saturating_add(1));
+                }
             }
         }
         let draw_srt_ptr = if ps_srt_ptr != 0 {
@@ -4232,15 +4475,20 @@ impl Pm4Tracker {
             draw_srt_ud,
             primary_vsharp,
             &vs_ud_vsharps,
+            index_base,
+            index_bytes_want,
         );
         let op_seq = self.next_op_seq();
-        self.recent_draws.push(Pm4DrawEvent {
+        self.recent_draws.push_back(Pm4DrawEvent {
             draw_seq: self.draw_count,
             op_seq,
             submit_seq: self.submit_seq,
             opcode,
             count,
             instance_count,
+            is_indexed,
+            index_type,
+            index_base,
             cb0_base,
             cb0_width: cb0_w,
             cb0_height: cb0_h,
@@ -4280,9 +4528,18 @@ impl Pm4Tracker {
             cb_color_control,
             db_z_read_base,
             db_z_write_base,
+            db_stencil_read_base,
+            db_stencil_write_base,
             db_htile_base,
             db_z_info,
+            db_stencil_info,
+            db_depth_clear,
+            db_stencil_clear,
             db_depth_control,
+            db_stencil_control,
+            db_stencil_ref_mask,
+            db_stencil_ref_mask_bf,
+            db_shader_control,
             db_width,
             db_height,
         });
@@ -4454,13 +4711,16 @@ impl Pm4Tracker {
             self.last_cs_pgm = cs_pgm;
         }
         let op_seq = self.next_op_seq();
-        if self.recent_dispatches.len() >= PM4_SNAPSHOT_POOL_LEN {
-            let evicted = self.recent_dispatches.remove(0);
-            self.dispatches_dropped = self.dispatches_dropped.saturating_add(1);
-            // Fase 21: distinguir expulsiones historicas de dispatches realmente no drenados.
-            if evicted.dispatch_seq > self.last_drained_dispatch_seq {
-                self.undrained_dispatches_dropped =
-                    self.undrained_dispatches_dropped.saturating_add(1);
+        if self.recent_dispatches.len() >= PM4_DISPATCH_SNAPSHOT_POOL_LEN {
+            if let Some(evicted) = self.recent_dispatches.pop_front() {
+                self.dispatches_dropped = self.dispatches_dropped.saturating_add(1);
+                // Fase 21: distinguir expulsiones historicas de dispatches realmente no drenados.
+                if evicted.dispatch_seq > self.last_drained_dispatch_seq {
+                    self.undrained_dispatches_dropped =
+                        self.undrained_dispatches_dropped.saturating_add(1);
+                    self.min_live_op_seq =
+                        self.min_live_op_seq.max(evicted.op_seq.saturating_add(1));
+                }
             }
         }
         self.capture_dispatch_snapshot(
@@ -4469,7 +4729,7 @@ impl Pm4Tracker {
             &cs_ud,
             primary_vsharp,
         );
-        self.recent_dispatches.push(Pm4DispatchEvent {
+        self.recent_dispatches.push_back(Pm4DispatchEvent {
             dispatch_seq: self.dispatch_count,
             op_seq,
             submit_seq: self.submit_seq,
@@ -4683,6 +4943,8 @@ impl Pm4Tracker {
                 if evicted.op_seq > self.last_drained_gds_op_seq {
                     self.undrained_gds_ops_dropped =
                         self.undrained_gds_ops_dropped.saturating_add(1);
+                    self.min_live_op_seq =
+                        self.min_live_op_seq.max(evicted.op_seq.saturating_add(1));
                 }
             }
             self.gds_ops_dropped = self.gds_ops_dropped.saturating_add(1);
@@ -4921,11 +5183,12 @@ impl Pm4Tracker {
     ) -> Pm4BatchCutoff {
         let mut cutoff = u64::MAX;
         let mut has_more = false;
+        let floor_op = self.min_live_op_seq;
         if max_dispatches > 0 {
             let mut seen = 0usize;
             let mut cap_op = u64::MAX;
             for ev in &self.recent_dispatches {
-                if ev.dispatch_seq > after_dispatch_seq {
+                if ev.dispatch_seq > after_dispatch_seq && ev.op_seq >= floor_op {
                     if seen == max_dispatches - 1 {
                         cap_op = ev.op_seq;
                     } else if seen == max_dispatches {
@@ -4941,7 +5204,7 @@ impl Pm4Tracker {
             let mut seen = 0usize;
             let mut cap_op = u64::MAX;
             for op in &self.recent_gds_ops {
-                if op.op_seq > after_gds_op_seq {
+                if op.op_seq > after_gds_op_seq && op.op_seq >= floor_op {
                     if seen == max_gds_ops - 1 {
                         cap_op = op.op_seq;
                     } else if seen == max_gds_ops {
@@ -4957,7 +5220,7 @@ impl Pm4Tracker {
             let mut seen = 0usize;
             let mut cap_op = u64::MAX;
             for ev in &self.recent_draws {
-                if ev.draw_seq > after_draw_seq {
+                if ev.draw_seq > after_draw_seq && ev.op_seq >= floor_op {
                     if seen == max_draws - 1 {
                         cap_op = ev.op_seq;
                     } else if seen == max_draws {
@@ -4973,6 +5236,36 @@ impl Pm4Tracker {
             cutoff_op_seq: cutoff,
             has_more,
         }
+    }
+
+    /// Fase 25: avanza los cursores `last_drained_*` hasta el final actual de las 3 colas
+    /// (p. ej. mientras un video a pantalla completa de `Videodec2` cubre la ventana) y devuelve
+    /// `(last_dispatch_seq, last_gds_op_seq, last_draw_seq, dma_total_pkts)`.
+    pub fn advance_all_drained_to_latest(&mut self) -> (u64, u64, u64, u64) {
+        let last_d = self
+            .recent_dispatches
+            .back()
+            .map(|e| e.dispatch_seq)
+            .unwrap_or(self.last_drained_dispatch_seq);
+        let last_g = self
+            .recent_gds_ops
+            .back()
+            .map(|o| o.op_seq)
+            .unwrap_or(self.last_drained_gds_op_seq);
+        let last_dr = self
+            .recent_draws
+            .back()
+            .map(|e| e.draw_seq)
+            .unwrap_or(self.last_drained_draw_seq);
+        self.last_drained_dispatch_seq = self.last_drained_dispatch_seq.max(last_d);
+        self.last_drained_gds_op_seq = self.last_drained_gds_op_seq.max(last_g);
+        self.last_drained_draw_seq = self.last_drained_draw_seq.max(last_dr);
+        (
+            self.last_drained_dispatch_seq,
+            self.last_drained_gds_op_seq,
+            self.last_drained_draw_seq,
+            self.dma_fill_pkts.saturating_add(self.dma_copy_pkts),
+        )
     }
 }
 
@@ -6165,7 +6458,7 @@ mod tests {
         dcb1.extend_from_slice(&set_ps(ps_addr));
         dcb1.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
         tracker.process_words(&dcb1, false, 1, &|_| false);
-        assert_eq!(tracker.recent_draws.last().unwrap().cb0_base, cb0);
+        assert_eq!(tracker.recent_draws.back().unwrap().cb0_base, cb0);
 
         // Limpiar CB_COLOR0_BASE (0) y poner CB_TARGET_MASK=0 -> no debe heredar last_cb0_base
         // ni consumir pending_cb0_clear_addr.
@@ -6175,8 +6468,8 @@ mod tests {
         dcb2.extend_from_slice(&set_ctx(REG_CB_TARGET_MASK, 0));
         dcb2.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
         tracker.process_words(&dcb2, false, 2, &|_| false);
-        assert_eq!(tracker.recent_draws.last().unwrap().cb0_base, 0);
-        assert!(!tracker.recent_draws.last().unwrap().cb0_cleared_before);
+        assert_eq!(tracker.recent_draws.back().unwrap().cb0_base, 0);
+        assert!(!tracker.recent_draws.back().unwrap().cb0_cleared_before);
         assert_eq!(tracker.pending_cb0_clear_addr, cb0);
 
         // Con CB_TARGET_MASK=0xF pero CB_COLOR_CONTROL MODE=0 (CB_DISABLE) -> tampoco hereda ni consume clear.
@@ -6185,9 +6478,9 @@ mod tests {
         dcb3.extend_from_slice(&set_ctx(REG_CB_COLOR_CONTROL, 0x00CC_0000));
         dcb3.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
         tracker.process_words(&dcb3, false, 3, &|_| false);
-        assert_eq!(tracker.recent_draws.last().unwrap().cb0_base, 0);
-        assert_eq!(tracker.recent_draws.last().unwrap().cb_color_control, 0x00CC_0000);
-        assert!(!tracker.recent_draws.last().unwrap().cb0_cleared_before);
+        assert_eq!(tracker.recent_draws.back().unwrap().cb0_base, 0);
+        assert_eq!(tracker.recent_draws.back().unwrap().cb_color_control, 0x00CC_0000);
+        assert!(!tracker.recent_draws.back().unwrap().cb0_cleared_before);
         assert_eq!(tracker.pending_cb0_clear_addr, cb0);
 
         // Con CB_TARGET_MASK=0xF, CB_SHADER_MASK=0xF y MODE=1 -> herencia legitima activa y consume clear.
@@ -6196,8 +6489,8 @@ mod tests {
         dcb4.extend_from_slice(&set_ctx(REG_CB_COLOR_CONTROL, 0x00CC_0010));
         dcb4.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
         tracker.process_words(&dcb4, false, 4, &|_| false);
-        assert_eq!(tracker.recent_draws.last().unwrap().cb0_base, cb0);
-        assert!(tracker.recent_draws.last().unwrap().cb0_cleared_before);
+        assert_eq!(tracker.recent_draws.back().unwrap().cb0_base, cb0);
+        assert!(tracker.recent_draws.back().unwrap().cb0_cleared_before);
         assert_eq!(tracker.pending_cb0_clear_addr, 0);
         assert!(tracker.gpu_written_surfaces.contains(&cb0));
     }
@@ -6414,7 +6707,7 @@ mod tests {
         dcb2.extend_from_slice(&set_ctx(REG_DB_Z_INFO, 0x8000_0180));
         dcb2.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
         tr.process_words(&dcb2, false, 2, &|a| a == vs_addr || a == ps_addr);
-        assert_eq!((tr.recent_draws.last().unwrap().db_width, tr.recent_draws.last().unwrap().db_height), (0, 0));
+        assert_eq!((tr.recent_draws.back().unwrap().db_width, tr.recent_draws.back().unwrap().db_height), (0, 0));
 
         // 6) FORMAT != 0 pero zr==0 && zw==0 -> (0, 0); solo zr!=0 -> (3840, 2160).
         let mut dcb3: Vec<u32> = Vec::new();
@@ -6423,23 +6716,23 @@ mod tests {
         dcb3.extend_from_slice(&set_ctx(REG_DB_Z_WRITE_BASE, 0));
         dcb3.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
         tr.process_words(&dcb3, false, 3, &|a| a == vs_addr || a == ps_addr);
-        assert_eq!((tr.recent_draws.last().unwrap().db_width, tr.recent_draws.last().unwrap().db_height), (0, 0));
+        assert_eq!((tr.recent_draws.back().unwrap().db_width, tr.recent_draws.back().unwrap().db_height), (0, 0));
 
         let mut dcb4: Vec<u32> = Vec::new();
         dcb4.extend_from_slice(&set_ctx(REG_DB_Z_READ_BASE, 0x5002_8700));
         dcb4.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
         tr.process_words(&dcb4, false, 4, &|a| a == vs_addr || a == ps_addr);
-        assert_eq!((tr.recent_draws.last().unwrap().db_width, tr.recent_draws.last().unwrap().db_height), (3840, 2160));
+        assert_eq!((tr.recent_draws.back().unwrap().db_width, tr.recent_draws.back().unwrap().db_height), (3840, 2160));
     }
 
     #[test]
     fn fase24_compute_drain_batch_cutoff_ordena_y_respeta_max_cero() {
         let mut tr = Pm4Tracker::default();
-        tr.recent_dispatches.push(Pm4DispatchEvent { dispatch_seq: 1, op_seq: 1, ..Pm4DispatchEvent::default() });
+        tr.recent_dispatches.push_back(Pm4DispatchEvent { dispatch_seq: 1, op_seq: 1, ..Pm4DispatchEvent::default() });
         tr.recent_gds_ops.push_back(Pm4GdsOp { op_seq: 2, ..Pm4GdsOp::default() });
-        tr.recent_draws.push(Pm4DrawEvent { draw_seq: 1, op_seq: 3, ..Pm4DrawEvent::default() });
-        tr.recent_dispatches.push(Pm4DispatchEvent { dispatch_seq: 2, op_seq: 4, ..Pm4DispatchEvent::default() });
-        tr.recent_draws.push(Pm4DrawEvent { draw_seq: 2, op_seq: 5, ..Pm4DrawEvent::default() });
+        tr.recent_draws.push_back(Pm4DrawEvent { draw_seq: 1, op_seq: 3, ..Pm4DrawEvent::default() });
+        tr.recent_dispatches.push_back(Pm4DispatchEvent { dispatch_seq: 2, op_seq: 4, ..Pm4DispatchEvent::default() });
+        tr.recent_draws.push_back(Pm4DrawEvent { draw_seq: 2, op_seq: 5, ..Pm4DrawEvent::default() });
 
         let c_full = tr.compute_drain_batch_cutoff(0, 10, 0, 10, 0, 10);
         assert_eq!(c_full, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false });
@@ -6459,5 +6752,65 @@ mod tests {
 
         let c_skip_disp = tr.compute_drain_batch_cutoff(0, 0, 0, 10, 0, 10);
         assert_eq!(c_skip_disp, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false });
+    }
+
+    #[test]
+    fn fase25_min_live_op_seq_evita_starvation_asimetrica() {
+        let mut tr = Pm4Tracker::default();
+        tr.recent_dispatches.push_back(Pm4DispatchEvent { dispatch_seq: 1, op_seq: 10, ..Pm4DispatchEvent::default() });
+        tr.recent_dispatches.push_back(Pm4DispatchEvent { dispatch_seq: 2, op_seq: 11, ..Pm4DispatchEvent::default() });
+        tr.recent_dispatches.push_back(Pm4DispatchEvent { dispatch_seq: 3, op_seq: 50, ..Pm4DispatchEvent::default() });
+        tr.recent_draws.push_back(Pm4DrawEvent { draw_seq: 1, op_seq: 51, ..Pm4DrawEvent::default() });
+        tr.recent_dispatches.push_back(Pm4DispatchEvent { dispatch_seq: 4, op_seq: 52, ..Pm4DispatchEvent::default() });
+
+        // Sin frontera comun, el cutoff queda retenido en los dispatches viejos (op_seq=10).
+        let c_before = tr.compute_drain_batch_cutoff(0, 1, 0, 10, 0, 10);
+        assert_eq!(c_before, Pm4BatchCutoff { cutoff_op_seq: 10, has_more: true });
+
+        // Tras una eviccion no drenada hasta op_seq=49, la frontera avanza a 50 y libera los draws.
+        tr.min_live_op_seq = 50;
+        let c_after = tr.compute_drain_batch_cutoff(0, 1, 0, 10, 0, 10);
+        assert_eq!(c_after, Pm4BatchCutoff { cutoff_op_seq: 50, has_more: true });
+
+        // advance_all_drained_to_latest sincroniza los 3 cursores sin perder la coherencia de dma_total.
+        tr.dma_fill_pkts = 3;
+        tr.dma_copy_pkts = 4;
+        assert_eq!(tr.advance_all_drained_to_latest(), (4, 0, 1, 7));
+        assert_eq!((tr.last_drained_dispatch_seq, tr.last_drained_draw_seq), (4, 1));
+    }
+
+    #[test]
+    fn fase25_db_stencil_clear_and_gpu_written_tracking() {
+        let mut tr = Pm4Tracker::default();
+        tr.dcb_state.context_regs.insert(REG_DB_Z_INFO, 0xA000_0183);
+        tr.dcb_state.context_regs.insert(REG_DB_STENCIL_INFO, 0x2000_0181);
+        tr.dcb_state.context_regs.insert(REG_DB_Z_READ_BASE, 0x5002_8700);
+        tr.dcb_state.context_regs.insert(REG_DB_Z_WRITE_BASE, 0x5002_8700);
+        tr.dcb_state.context_regs.insert(REG_DB_STENCIL_READ_BASE, 0x5004_8500);
+        tr.dcb_state.context_regs.insert(REG_DB_STENCIL_WRITE_BASE, 0x5004_8500);
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_SIZE_XY_OBERON, 0x086F_0EFF);
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_CONTROL, 0x77);
+        tr.dcb_state.context_regs.insert(REG_DB_STENCILREFMASK, 0x00FF_FFAA);
+        tr.dcb_state.context_regs.insert(REG_DB_STENCILREFMASK_BF, 0x00FF_EEBB);
+        tr.dcb_state.context_regs.insert(REG_DB_SHADER_CONTROL, 0x1);
+        // Default reversed-Z clear = 0.0 cuando 0xA00B no esta escrito.
+        assert_eq!(tr.dcb_state.db_depth_clear(), 0.0);
+        tr.dcb_state.context_regs.insert(REG_DB_DEPTH_CLEAR, 0.25f32.to_bits());
+        assert!((tr.dcb_state.db_depth_clear() - 0.25).abs() < 1e-6);
+        assert_eq!(tr.dcb_state.db_stencil_read_base_addr(), 0x50_0485_0000);
+        assert_eq!(tr.dcb_state.db_stencil_write_base_addr(), 0x50_0485_0000);
+        assert_eq!(tr.dcb_state.db_stencil_ref_mask(), 0x00FF_FFAA);
+        assert_eq!(tr.dcb_state.db_stencil_ref_mask_bf(), 0x00FF_EEBB);
+        assert_eq!(tr.dcb_state.db_shader_control(), 0x1);
+
+        let mut summary = Pm4SubmitSummary::default();
+        tr.record_draw(IT_DRAW_INDEX_AUTO, &[3, 0], false, &mut summary, &|_| false);
+        let ev = tr.recent_draws.back().expect("draw event");
+        assert_eq!(ev.db_width, 3840);
+        assert_eq!(ev.db_height, 2160);
+        assert_eq!(ev.db_stencil_write_base, 0x50_0485_0000);
+        assert!((ev.db_depth_clear - 0.25).abs() < 1e-6);
+        assert!(tr.gpu_written_surfaces.contains(&0x50_0287_0000));
+        assert!(tr.gpu_written_surfaces.contains(&0x50_0485_0000));
     }
 }

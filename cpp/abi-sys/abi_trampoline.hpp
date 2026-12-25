@@ -60,6 +60,9 @@ public:
     /// Libera las paginas reservadas mediante `VirtualFree(..., MEM_RELEASE)`.
     void shutdown();
 
+    /// Omite la liberacion en el destructor cuando quedaron hilos invitados sin unir (anti-UAF).
+    void set_skip_shutdown_on_destroy(bool skip) noexcept { skip_shutdown_on_destroy_ = skip; }
+
     /// Invoca `sysv_target` respetando la ABI System V AMD64 desde codigo Win64,
     /// preservando RDI, RSI, RBX, RBP, R12..R15 y XMM6..XMM15 del llamador Win64.
     std::uint64_t call_sysv(const void* sysv_target, const SysvCallArgs& args) const;
@@ -95,6 +98,7 @@ private:
     Win64ToSysvThunkFn win64_to_sysv_fn_ = nullptr;
     Win64ToSysvStackThunkFn win64_to_sysv_stack_fn_ = nullptr;
     std::uint8_t* slot_table_base_ = nullptr;
+    bool skip_shutdown_on_destroy_ = false;
 };
 
 } // namespace yotei::abi

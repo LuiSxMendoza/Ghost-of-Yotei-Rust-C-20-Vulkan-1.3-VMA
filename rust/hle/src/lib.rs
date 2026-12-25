@@ -573,11 +573,12 @@ mod tests {
             .dispatch_nid(
                 "libc",
                 "lbB+UlZqVG0",
-                &[fbuf.as_mut_ptr() as usize as u64, 1, payload.len() as u64, fp],
+                &[fbuf.as_mut_ptr() as usize as u64, 1, (payload.len() + 1) as u64, fp],
             )
             .value;
         assert_eq!(fitems as usize, payload.len());
         assert_eq!(&fbuf[..payload.len()], payload);
+        assert_eq!(disp.dispatch_nid("libc", "LxcEU+ICu8U", &[fp]).value, 1);
         assert_eq!(disp.dispatch_nid("libc", "uodLYyUip20", &[fp]).value, 0);
 
         // API directa ReadOnlyVfs: lectura, seek, fstat, rechazo EROFS y bloqueo de escape `..`.
@@ -656,6 +657,72 @@ mod tests {
             disp.dispatch_nid("libkernel", "UK2Tl2DWUns", &[kfd as u64]).value,
             0
         );
+
+        // 5. st_mtim no nulo (+0x28/+0x30) en sceKernelStat, sceKernelFstat y sceKernelAprGetFileStat.
+        let assert_nonzero_stat = |sb: &[u8; 120], expected_size: i64| {
+            let st_size = i64::from_le_bytes(sb[0x48..0x50].try_into().unwrap());
+            let mt_sec = i64::from_le_bytes(sb[0x28..0x30].try_into().unwrap());
+            let mt_nsec = i64::from_le_bytes(sb[0x30..0x38].try_into().unwrap());
+            let bt_sec = i64::from_le_bytes(sb[0x68..0x70].try_into().unwrap());
+            assert_eq!(st_size, expected_size);
+            assert!(mt_sec != 0 || mt_nsec != 0, "st_mtim no debe ser 0");
+            assert_eq!(bt_sec, mt_sec);
+        };
+        let mut sb_stat = [0u8; 120];
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "eV9wAD2riIA",
+                &[
+                    path_c.as_ptr() as usize as u64,
+                    sb_stat.as_mut_ptr() as usize as u64,
+                ],
+            )
+            .value,
+            0
+        );
+        assert_nonzero_stat(&sb_stat, payload.len() as i64);
+
+        let kfd2 = disp
+            .dispatch_nid(
+                "libkernel",
+                "1G3lF1Gg1k8",
+                &[path_c.as_ptr() as usize as u64, 0, 0],
+            )
+            .value;
+        let mut sb_fstat = [0u8; 120];
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "kBwCPsYX-m4",
+                &[kfd2, sb_fstat.as_mut_ptr() as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_nonzero_stat(&sb_fstat, payload.len() as i64);
+        assert_eq!(
+            disp.dispatch_nid("libkernel", "UK2Tl2DWUns", &[kfd2]).value,
+            0
+        );
+
+        let (apr_id, apr_sz) = disp
+            .state
+            .vfs
+            .apr_resolve_path("/app0/cache_ps5/sample.bin")
+            .expect("apr_resolve_path ok");
+        assert_eq!(apr_sz, payload.len() as u64);
+        let mut sb_apr = [0u8; 120];
+        assert_eq!(
+            disp.dispatch_nid(
+                "libkernel",
+                "ApkYaHb8Sek",
+                &[u64::from(apr_id), sb_apr.as_mut_ptr() as usize as u64],
+            )
+            .value,
+            0
+        );
+        assert_nonzero_stat(&sb_apr, payload.len() as i64);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
@@ -1087,6 +1154,58 @@ mod tests {
         // Direccion nula o no mapeada debe ser rechazada por ensure_guest_range_writable.
         assert!(!guest_heap::ensure_guest_range_writable(0, 64));
         assert!(!guest_heap::ensure_guest_range_writable(0x1000, 64));
+    }
+
+    #[test]
+    fn fase25_batch_map_supports_over_64_entries() {
+        let mut disp = dispatcher::HleDispatcher::with_default_tables();
+        const N: usize = 80;
+        const CHUNK: u64 = 0x1_0000;
+        let base: u64 = 0x0000_00A0_0000_0000;
+
+        let mut entries = vec![0u8; N * 32];
+        for i in 0..N {
+            let e = &mut entries[i * 32..(i + 1) * 32];
+            e[0x00..0x08].copy_from_slice(&(base + (i as u64) * CHUNK).to_le_bytes());
+            e[0x10..0x18].copy_from_slice(&CHUNK.to_le_bytes());
+            e[0x1C..0x20].copy_from_slice(&0u32.to_le_bytes()); // MAP_DIRECT
+        }
+        let mut processed: i32 = -1;
+        let rc = disp
+            .dispatch_nid(
+                "libkernel",
+                "2SKEx6bSq-4",
+                &[
+                    entries.as_ptr() as usize as u64,
+                    N as u64,
+                    &mut processed as *mut i32 as usize as u64,
+                ],
+            )
+            .value;
+        assert_eq!(rc, 0);
+        assert_eq!(processed, N as i32);
+        // Entradas mas alla del antiguo tope de 64 deben estar mapeadas y escribibles.
+        assert!(guest_heap::ensure_guest_range_writable(base + 64 * CHUNK, CHUNK as usize));
+        assert!(guest_heap::ensure_guest_range_writable(base + 79 * CHUNK, CHUNK as usize));
+
+        for i in 0..N {
+            let e = &mut entries[i * 32..(i + 1) * 32];
+            e[0x1C..0x20].copy_from_slice(&1u32.to_le_bytes()); // UNMAP
+        }
+        let mut unmapped: i32 = -1;
+        let rc_unmap = disp
+            .dispatch_nid(
+                "libkernel",
+                "2SKEx6bSq-4",
+                &[
+                    entries.as_ptr() as usize as u64,
+                    N as u64,
+                    &mut unmapped as *mut i32 as usize as u64,
+                ],
+            )
+            .value;
+        assert_eq!(rc_unmap, 0);
+        assert_eq!(unmapped, N as i32);
     }
 
     #[test]
@@ -2127,9 +2246,9 @@ mod tests {
         assert_eq!(tracker.last_cb0_base, 0x0050_56B9_0000);
         assert_eq!((tracker.last_cb0_width, tracker.last_cb0_height), (3840, 2160));
         assert!(tracker.dcb_state.uconfig_regs.contains_key(&(pm4::PM4_UCONFIG_REG_BASE + 0x10)));
-        let last_d = tracker.recent_draws.last().expect("draw registrado");
+        let last_d = tracker.recent_draws.back().expect("draw registrado");
         assert_eq!(last_d.count, 3);
-        let last_c = tracker.recent_dispatches.last().expect("dispatch registrado");
+        let last_c = tracker.recent_dispatches.back().expect("dispatch registrado");
         assert_eq!((last_c.groups_x, last_c.groups_y, last_c.groups_z), (8, 4, 1));
     }
 }

@@ -1643,6 +1643,12 @@ pub enum PendingBlockingOp {
     AjmDecode(crate::ajm::AjmDecodeJob),
     /// Fase 20: ejecucion de lecturas y marcadores APR fuera de `Mutex<HleDispatcher>`.
     AprExecute(crate::vfs::AprExecuteJob),
+    /// Fase 25: operaciones de E/S y metadatos VFS fuera de `Mutex<HleDispatcher>`.
+    VfsOpen(crate::vfs::VfsOpenJob),
+    VfsRead(crate::vfs::VfsReadJob),
+    VfsStat(crate::vfs::VfsStatJob),
+    AprResolve(crate::vfs::AprResolveJob),
+    VfsAioRead(crate::vfs::VfsAioReadJob),
 }
 
 impl PendingBlockingOp {
@@ -1794,6 +1800,11 @@ impl PendingBlockingOp {
             Self::AudioOut2Push(job) => job.execute(),
             Self::AjmDecode(job) => job.execute(),
             Self::AprExecute(job) => job.execute(),
+            Self::VfsOpen(job) => job.execute(),
+            Self::VfsRead(job) => job.execute(),
+            Self::VfsStat(job) => job.execute(),
+            Self::AprResolve(job) => job.execute(),
+            Self::VfsAioRead(job) => job.execute(),
         }
     }
 }

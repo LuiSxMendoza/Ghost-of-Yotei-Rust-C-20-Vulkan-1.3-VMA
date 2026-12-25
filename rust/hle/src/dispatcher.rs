@@ -159,6 +159,8 @@ pub struct HleRuntimeState {
     pub vfs: ReadOnlyVfs,
     /// Fase 6: estado de inicializacion de subsistemas `libSce*` de alto nivel.
     pub common_dialog_initialized: bool,
+    pub save_data_dialog_status: u32,
+    pub save_data_dialog_mode: i32,
     pub user_service_initialized: bool,
     pub initial_user_id: u32,
     pub pad_initialized: bool,
@@ -221,6 +223,8 @@ impl Default for HleRuntimeState {
             loaded_sysmodules: BTreeSet::new(),
             vfs: ReadOnlyVfs::default(),
             common_dialog_initialized: false,
+            save_data_dialog_status: 0,
+            save_data_dialog_mode: 0,
             user_service_initialized: false,
             initial_user_id: 0x1000_0001,
             pad_initialized: false,
@@ -914,11 +918,16 @@ impl HleDispatcher {
         if !sync.fast_path_allowed() || sync.should_stop() {
             return None;
         }
+        let nid = normalize_nid(nid_or_full);
+        if module == "libSceAgc" {
+            let value = crate::agc::try_fast_path_agc(nid, args)?;
+            sync.fast_dispatches_total.fetch_add(1, Ordering::Relaxed);
+            return Some(value);
+        }
         if !matches!(module, "libkernel" | "libkernel_sys" | "libkernel_web" | "libc") {
             return None;
         }
         const MAIN_TID_FALLBACK: u64 = 0x5053_3500_0000_0001;
-        let nid = normalize_nid(nid_or_full);
         let value = match nid {
             // `scePthreadMutexLock` / `pthread_mutex_lock`
             "9UK1vLZQft4" | "7H0iTOciTLo" => {

@@ -10,12 +10,13 @@
 //!   `EROFS` (30) / `SCE_KERNEL_ERROR_EROFS` (`0x8002001E`).
 //! - Se sanitizan componentes `..` y prefijos para impedir salir de `game_root_dir`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 /// Codigos errno POSIX/FreeBSD relevantes para el VFS.
 pub const ERRNO_ENOENT: i32 = 2;
@@ -58,13 +59,495 @@ pub struct VfsStats {
     pub unique_opened_paths: Vec<String>,
 }
 
+/// Metadatos basicos de archivo/directorio para `SceKernelStat` (incluye `mtime`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VfsStatMeta {
+    pub size: u64,
+    pub is_dir: bool,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+}
+
+const FALLBACK_MTIME_SEC: i64 = 1_700_000_000;
+
+/// Extrae `timespec` `(tv_sec, tv_nsec)` de `fs::Metadata::modified()`, garantizando
+/// un valor no nulo para evitar cortocircuitos de cache `mtime == 0` en el invitado.
+fn meta_mtime_timespec(meta: &fs::Metadata) -> (i64, i64) {
+    if let Ok(mtime) = meta.modified() {
+        if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
+            let sec = dur.as_secs().min(i64::MAX as u64) as i64;
+            let nsec = i64::from(dur.subsec_nanos());
+            if sec != 0 || nsec != 0 {
+                return (sec, nsec);
+            }
+        }
+    }
+    (FALLBACK_MTIME_SEC, 0)
+}
+
 #[derive(Debug)]
-struct OpenVfsFile {
+struct OpenFileHandle {
     file: File,
-    size: u64,
     pos: u64,
     eof: bool,
+}
+
+#[derive(Debug)]
+struct OpenVfsFile {
+    handle: Arc<Mutex<OpenFileHandle>>,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
     guest_path: String,
+}
+
+const VFS_META_CACHE_MAX_ENTRIES: usize = 32768;
+
+#[derive(Debug, Default)]
+struct VfsPathTracker {
+    unique_opened_paths: Vec<String>,
+    unique_opened_paths_set: HashSet<String>,
+    last_opened_guest_path: Option<String>,
+}
+
+/// Estado compartido del VFS para operaciones split-lock fuera de `Mutex<HleDispatcher>`.
+#[derive(Debug, Default)]
+pub struct VfsShared {
+    meta_cache: Mutex<HashMap<String, Option<VfsStatMeta>>>,
+    path_tracker: Mutex<VfsPathTracker>,
+    opens_ok: AtomicU64,
+    opens_not_found: AtomicU64,
+    bytes_read: AtomicU64,
+}
+
+impl VfsShared {
+    fn get_cached_meta(&self, normalized_guest_path: &str) -> Option<Option<VfsStatMeta>> {
+        let cache = self.meta_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(normalized_guest_path).copied()
+    }
+
+    fn insert_cached_meta(&self, normalized_guest_path: String, meta: Option<VfsStatMeta>) {
+        let mut cache = self.meta_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < VFS_META_CACHE_MAX_ENTRIES || cache.contains_key(&normalized_guest_path) {
+            cache.insert(normalized_guest_path, meta);
+        }
+    }
+
+    fn clear_meta_cache(&self) {
+        let mut cache = self.meta_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+    }
+
+    fn record_opened_path(&self, guest_path: &str) {
+        let normalized = guest_path.trim().replace('\\', "/");
+        let mut tracker = self.path_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        if !normalized.is_empty() && tracker.unique_opened_paths_set.insert(normalized.clone()) {
+            tracker.unique_opened_paths.push(normalized.clone());
+        }
+        tracker.last_opened_guest_path = Some(normalized);
+    }
+
+    fn stat_meta_cached_or_fs(
+        &self,
+        normalized_guest_path: &str,
+        host_path: &Path,
+    ) -> Option<VfsStatMeta> {
+        if let Some(cached) = self.get_cached_meta(normalized_guest_path) {
+            return cached;
+        }
+        let fetched = fs::metadata(host_path).ok().map(|meta| {
+            let (mtime_sec, mtime_nsec) = meta_mtime_timespec(&meta);
+            VfsStatMeta {
+                size: meta.len(),
+                is_dir: meta.is_dir(),
+                mtime_sec,
+                mtime_nsec,
+            }
+        });
+        self.insert_cached_meta(normalized_guest_path.to_owned(), fetched);
+        fetched
+    }
+}
+
+#[derive(Debug)]
+struct AprRegistry {
+    next_apr_id: u32,
+    apr_files: BTreeMap<u32, AprFileEntry>,
+    apr_path_to_id: BTreeMap<String, u32>,
+}
+
+impl Default for AprRegistry {
+    fn default() -> Self {
+        Self {
+            next_apr_id: 1,
+            apr_files: BTreeMap::new(),
+            apr_path_to_id: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct VfsOpenJob {
+    shared: Arc<VfsShared>,
+    fds: Arc<Mutex<BTreeMap<i32, OpenVfsFile>>>,
+    streams: Arc<Mutex<BTreeMap<u64, i32>>>,
+    fd: i32,
+    stream_id: Option<u64>,
+    guest_path: String,
+    normalized_path: String,
+    host_path: PathBuf,
+    is_posix: bool,
+    errno_addr: u64,
+}
+
+impl VfsOpenJob {
+    pub fn execute(self) -> u64 {
+        let Some(meta) = self
+            .shared
+            .stat_meta_cached_or_fs(&self.normalized_path, &self.host_path)
+        else {
+            self.shared.opens_not_found.fetch_add(1, Ordering::Relaxed);
+            return self.fail(ERRNO_ENOENT);
+        };
+        if meta.is_dir {
+            self.shared.opens_not_found.fetch_add(1, Ordering::Relaxed);
+            return self.fail(ERRNO_EACCES);
+        }
+        let Ok(file) = File::open(&self.host_path) else {
+            self.shared.opens_not_found.fetch_add(1, Ordering::Relaxed);
+            return self.fail(ERRNO_ENOENT);
+        };
+        let entry = OpenVfsFile {
+            handle: Arc::new(Mutex::new(OpenFileHandle {
+                file,
+                pos: 0,
+                eof: false,
+            })),
+            size: meta.size,
+            mtime_sec: meta.mtime_sec,
+            mtime_nsec: meta.mtime_nsec,
+            guest_path: self.guest_path.clone(),
+        };
+        {
+            let mut fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+            fds.insert(self.fd, entry);
+        }
+        if let Some(stream_id) = self.stream_id {
+            let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            streams.insert(stream_id, self.fd);
+        }
+        self.shared.opens_ok.fetch_add(1, Ordering::Relaxed);
+        self.shared.record_opened_path(&self.normalized_path);
+        self.stream_id.unwrap_or(self.fd as u64)
+    }
+
+    fn fail(&self, errno: i32) -> u64 {
+        if self.stream_id.is_some() {
+            write_errno(self.errno_addr, errno);
+            0
+        } else if self.is_posix {
+            write_errno(self.errno_addr, errno);
+            u64::MAX
+        } else {
+            errno_to_sce(errno)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct VfsReadJob {
+    shared: Arc<VfsShared>,
+    handle: Arc<Mutex<OpenFileHandle>>,
+    file_size: u64,
+    dst_addr: u64,
+    total_bytes: usize,
+    elem_size: usize,
+    is_fread: bool,
+    is_posix: bool,
+    errno_addr: u64,
+}
+
+impl VfsReadJob {
+    pub fn execute(self) -> u64 {
+        if self.total_bytes == 0 {
+            return 0;
+        }
+        if self.dst_addr == 0
+            || !crate::guest_heap::ensure_guest_range_writable(self.dst_addr, self.total_bytes)
+        {
+            return self.fail(if self.is_fread {
+                ERRNO_EBADF
+            } else {
+                ERRNO_EINVAL
+            });
+        }
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.dst_addr as usize as *mut u8, self.total_bytes)
+        };
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_fread {
+            let mut read_total = 0usize;
+            while read_total < self.total_bytes {
+                match guard.file.read(&mut dst[read_total..]) {
+                    Ok(0) => {
+                        guard.eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        read_total += n;
+                        guard.pos = guard.pos.saturating_add(n as u64);
+                    }
+                    Err(_) => {
+                        write_errno(self.errno_addr, ERRNO_EINVAL);
+                        break;
+                    }
+                }
+            }
+            if read_total > 0 {
+                self.shared
+                    .bytes_read
+                    .fetch_add(read_total as u64, Ordering::Relaxed);
+            }
+            (read_total / self.elem_size.max(1)) as u64
+        } else {
+            match guard.file.read(dst) {
+                Ok(n) => {
+                    guard.pos = guard.pos.saturating_add(n as u64);
+                    if n == 0 && guard.pos >= self.file_size {
+                        guard.eof = true;
+                    }
+                    if n > 0 {
+                        self.shared
+                            .bytes_read
+                            .fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    n as u64
+                }
+                Err(_) => self.fail(ERRNO_EINVAL),
+            }
+        }
+    }
+
+    fn fail(&self, errno: i32) -> u64 {
+        if self.is_fread {
+            write_errno(self.errno_addr, errno);
+            0
+        } else if self.is_posix {
+            write_errno(self.errno_addr, errno);
+            u64::MAX
+        } else {
+            errno_to_sce(errno)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct VfsStatJob {
+    shared: Arc<VfsShared>,
+    normalized_path: String,
+    host_path: PathBuf,
+    sb_addr: u64,
+}
+
+impl VfsStatJob {
+    pub fn execute(self) -> u64 {
+        let Some(meta) = self
+            .shared
+            .stat_meta_cached_or_fs(&self.normalized_path, &self.host_path)
+        else {
+            return errno_to_sce(ERRNO_ENOENT);
+        };
+        unsafe {
+            write_orbis_stat(
+                self.sb_addr,
+                meta.size,
+                meta.is_dir,
+                meta.mtime_sec,
+                meta.mtime_nsec,
+            );
+        }
+        0
+    }
+}
+
+#[derive(Debug)]
+pub struct AprResolveItem {
+    pub index: usize,
+    pub normalized_path: String,
+    pub host_path: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct AprResolveJob {
+    shared: Arc<VfsShared>,
+    apr_registry: Arc<Mutex<AprRegistry>>,
+    items: Vec<AprResolveItem>,
+    ids_ptr: u64,
+    sizes_ptr: u64,
+    error_num_ptr: u64,
+    initial_errors: u32,
+}
+
+impl AprResolveJob {
+    pub fn execute(self) -> u64 {
+        let mut errors = self.initial_errors;
+        for item in self.items {
+            let cached_id_size = {
+                let reg = self.apr_registry.lock().unwrap_or_else(|e| e.into_inner());
+                reg.apr_path_to_id
+                    .get(&item.normalized_path)
+                    .and_then(|&id| reg.apr_files.get(&id).map(|e| (id, e.size)))
+            };
+            let resolved = if let Some(pair) = cached_id_size {
+                Ok(pair)
+            } else if let Some(meta) = self
+                .shared
+                .stat_meta_cached_or_fs(&item.normalized_path, &item.host_path)
+            {
+                let mut reg = self.apr_registry.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(&existing_id) = reg.apr_path_to_id.get(&item.normalized_path) {
+                    Ok((existing_id, meta.size))
+                } else {
+                    let id = reg.next_apr_id;
+                    reg.next_apr_id = reg.next_apr_id.saturating_add(1);
+                    reg.apr_files.insert(
+                        id,
+                        AprFileEntry {
+                            guest_path: item.normalized_path.clone(),
+                            host_path: item.host_path,
+                            size: meta.size,
+                            is_dir: meta.is_dir,
+                            mtime_sec: meta.mtime_sec,
+                            mtime_nsec: meta.mtime_nsec,
+                        },
+                    );
+                    reg.apr_path_to_id.insert(item.normalized_path.clone(), id);
+                    Ok((id, meta.size))
+                }
+            } else {
+                Err(ERRNO_ENOENT)
+            };
+
+            match resolved {
+                Ok((id, size)) => {
+                    self.shared.opens_ok.fetch_add(1, Ordering::Relaxed);
+                    self.shared.record_opened_path(&item.normalized_path);
+                    unsafe {
+                        std::ptr::write_unaligned(
+                            (self.ids_ptr as usize as *mut u32).add(item.index),
+                            id,
+                        );
+                        if self.sizes_ptr != 0 {
+                            std::ptr::write_unaligned(
+                                (self.sizes_ptr as usize as *mut u64).add(item.index),
+                                size,
+                            );
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.shared.opens_not_found.fetch_add(1, Ordering::Relaxed);
+                    errors = errors.saturating_add(1);
+                    unsafe {
+                        std::ptr::write_unaligned(
+                            (self.ids_ptr as usize as *mut u32).add(item.index),
+                            u32::MAX,
+                        );
+                        if self.sizes_ptr != 0 {
+                            std::ptr::write_unaligned(
+                                (self.sizes_ptr as usize as *mut u64).add(item.index),
+                                0u64,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if self.error_num_ptr != 0 {
+            unsafe {
+                std::ptr::write_unaligned(self.error_num_ptr as usize as *mut u32, errors);
+            }
+        }
+        if errors == 0 {
+            0
+        } else {
+            SCE_KERNEL_ERROR_ENOENT
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct VfsAioReadItem {
+    handle: Option<Arc<Mutex<OpenFileHandle>>>,
+    pub offset: i64,
+    pub nbyte: usize,
+    pub buf_ptr: u64,
+    pub result_ptr: u64,
+    pub pre_error: Option<i64>,
+}
+
+#[derive(Debug)]
+pub struct VfsAioReadJob {
+    shared: Arc<VfsShared>,
+    items: Vec<VfsAioReadItem>,
+}
+
+impl VfsAioReadJob {
+    pub fn execute(self) -> u64 {
+        const AIO_STATE_COMPLETED: u32 = 3;
+        const SCE_KERNEL_ERROR_EFAULT_I64: i64 = 0x8002_000E_u32 as i32 as i64;
+        for item in self.items {
+            let ret: i64 = if let Some(err) = item.pre_error {
+                err
+            } else if item.nbyte == 0 {
+                0
+            } else if item.buf_ptr == 0
+                || item.offset < 0
+                || !crate::guest_heap::ensure_guest_range_writable(item.buf_ptr, item.nbyte)
+            {
+                SCE_KERNEL_ERROR_EFAULT_I64
+            } else if let Some(handle) = item.handle {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(item.buf_ptr as usize as *mut u8, item.nbyte)
+                };
+                let mut guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let saved = guard.pos;
+                let res = guard
+                    .file
+                    .seek(SeekFrom::Start(item.offset as u64))
+                    .and_then(|_| guard.file.read(dst));
+                let _ = guard.file.seek(SeekFrom::Start(saved));
+                match res {
+                    Ok(n) => {
+                        if n > 0 {
+                            self.shared
+                                .bytes_read
+                                .fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        n as i64
+                    }
+                    Err(_) => errno_to_sce(ERRNO_EINVAL) as u32 as i32 as i64,
+                }
+            } else {
+                errno_to_sce(ERRNO_EBADF) as u32 as i32 as i64
+            };
+            unsafe {
+                let result = item.result_ptr as usize as *mut u8;
+                std::ptr::write_unaligned(result as *mut i64, ret);
+                std::ptr::write_unaligned(result.add(8) as *mut u32, AIO_STATE_COMPLETED);
+            }
+        }
+        0
+    }
+}
+
+#[inline]
+fn write_errno(errno_addr: u64, errno: i32) {
+    if errno_addr != 0 {
+        unsafe {
+            std::ptr::write_unaligned(errno_addr as usize as *mut i32, errno);
+        }
+    }
 }
 
 /// Entrada registrada para la API SSD nativa de PS5 (`sceKernelApr*`), solo lectura.
@@ -74,6 +557,8 @@ pub struct AprFileEntry {
     pub host_path: PathBuf,
     pub size: u64,
     pub is_dir: bool,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
 }
 
 /// Comando de lectura solo lectura encolado en un `SceAmprAprCommandBuffer`.
@@ -106,18 +591,18 @@ pub struct AprCommandBufferState {
 pub struct ReadOnlyVfs {
     root_dir: Option<PathBuf>,
     next_fd: i32,
-    fds: BTreeMap<i32, OpenVfsFile>,
+    fds: Arc<Mutex<BTreeMap<i32, OpenVfsFile>>>,
     /// Streams `FILE*` gestionados por `libc` HLE (identificados por handle >= 0x10000).
     next_stream_id: u64,
-    streams: BTreeMap<u64, i32>,
+    streams: Arc<Mutex<BTreeMap<u64, i32>>>,
     /// Identificadores `SceAprFileId` (PS5 APR) mapeados en modo solo lectura.
-    next_apr_id: u32,
-    apr_files: BTreeMap<u32, AprFileEntry>,
-    apr_path_to_id: BTreeMap<String, u32>,
+    apr_registry: Arc<Mutex<AprRegistry>>,
     /// Colas de comandos `libSceAmpr` pendientes por direccion del objeto invitado.
     apr_cmd_buffers: BTreeMap<u64, AprCommandBufferState>,
     /// Fase 20: bytes leidos desde trabajos APR ejecutados fuera de `Mutex<HleDispatcher>`.
     apr_bytes_read: Arc<AtomicU64>,
+    /// Fase 25: cache de metadatos solo lectura, rutas unicas O(1) y contadores atomicos.
+    shared: Arc<VfsShared>,
     pub stats: VfsStats,
 }
 
@@ -126,14 +611,13 @@ impl Default for ReadOnlyVfs {
         Self {
             root_dir: None,
             next_fd: 100,
-            fds: BTreeMap::new(),
+            fds: Arc::new(Mutex::new(BTreeMap::new())),
             next_stream_id: 0x0001_0000,
-            streams: BTreeMap::new(),
-            next_apr_id: 1,
-            apr_files: BTreeMap::new(),
-            apr_path_to_id: BTreeMap::new(),
+            streams: Arc::new(Mutex::new(BTreeMap::new())),
+            apr_registry: Arc::new(Mutex::new(AprRegistry::default())),
             apr_cmd_buffers: BTreeMap::new(),
             apr_bytes_read: Arc::new(AtomicU64::new(0)),
+            shared: Arc::new(VfsShared::default()),
             stats: VfsStats::default(),
         }
     }
@@ -292,26 +776,55 @@ impl AprExecuteJob {
 impl ReadOnlyVfs {
     pub fn set_root_dir(&mut self, root: PathBuf) {
         self.root_dir = Some(root);
+        self.shared.clear_meta_cache();
     }
 
     pub fn root_dir(&self) -> Option<&Path> {
         self.root_dir.as_deref()
     }
 
-    /// Registra una ruta invitada abierta/resuelta con exito en el historial unico.
-    fn record_opened_path(&mut self, guest_path: &str) {
-        let normalized = guest_path.trim().replace('\\', "/");
-        if !normalized.is_empty()
-            && !self.stats.unique_opened_paths.iter().any(|p| p == &normalized)
-        {
-            self.stats.unique_opened_paths.push(normalized.clone());
-        }
-        self.stats.last_opened_guest_path = Some(normalized);
+    /// Registra una ruta invitada abierta/resuelta con exito en el historial unico (O(1)).
+    fn record_opened_path(&self, guest_path: &str) {
+        self.shared.record_opened_path(guest_path);
     }
 
-    /// Devuelve la lista unica de rutas invitadas abiertas durante la sesion.
-    pub fn unique_opened_paths(&self) -> &[String] {
-        &self.stats.unique_opened_paths
+    pub fn opens_ok(&self) -> u64 {
+        self.stats
+            .opens_ok
+            .saturating_add(self.shared.opens_ok.load(Ordering::Relaxed))
+    }
+
+    pub fn opens_not_found(&self) -> u64 {
+        self.stats
+            .opens_not_found
+            .saturating_add(self.shared.opens_not_found.load(Ordering::Relaxed))
+    }
+
+    pub fn last_opened_guest_path(&self) -> Option<String> {
+        let tracker = self
+            .shared
+            .path_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tracker.last_opened_guest_path.clone()
+    }
+
+    pub fn unique_opened_paths_len(&self) -> usize {
+        let tracker = self
+            .shared
+            .path_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tracker.unique_opened_paths.len()
+    }
+
+    pub fn unique_opened_path_at(&self, index: usize) -> Option<String> {
+        let tracker = self
+            .shared
+            .path_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tracker.unique_opened_paths.get(index).cloned()
     }
 
     /// Comprueba si los flags POSIX/PS5 de `open()` solicitan acceso de escritura.
@@ -365,18 +878,16 @@ impl ReadOnlyVfs {
             self.stats.writes_rejected = self.stats.writes_rejected.saturating_add(1);
             return Err(ERRNO_EROFS);
         }
-        let Some(host_path) = self.resolve_guest_path(guest_path) else {
+        let normalized = guest_path.trim().replace('\\', "/");
+        let Some(host_path) = self.resolve_guest_path(&normalized) else {
             self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
             return Err(ERRNO_ENOENT);
         };
-        let meta = match fs::metadata(&host_path) {
-            Ok(m) => m,
-            Err(_) => {
-                self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
-                return Err(ERRNO_ENOENT);
-            }
+        let Some(meta) = self.shared.stat_meta_cached_or_fs(&normalized, &host_path) else {
+            self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
+            return Err(ERRNO_ENOENT);
         };
-        if meta.is_dir() {
+        if meta.is_dir {
             self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
             return Err(ERRNO_EACCES);
         }
@@ -389,24 +900,167 @@ impl ReadOnlyVfs {
         };
         let fd = self.next_fd;
         self.next_fd = self.next_fd.saturating_add(1);
-        self.fds.insert(
-            fd,
-            OpenVfsFile {
-                file,
-                size: meta.len(),
-                pos: 0,
-                eof: false,
-                guest_path: guest_path.to_owned(),
-            },
-        );
+        {
+            let mut fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+            fds.insert(
+                fd,
+                OpenVfsFile {
+                    handle: Arc::new(Mutex::new(OpenFileHandle {
+                        file,
+                        pos: 0,
+                        eof: false,
+                    })),
+                    size: meta.size,
+                    mtime_sec: meta.mtime_sec,
+                    mtime_nsec: meta.mtime_nsec,
+                    guest_path: guest_path.to_owned(),
+                },
+            );
+        }
         self.stats.opens_ok = self.stats.opens_ok.saturating_add(1);
-        self.record_opened_path(guest_path);
+        self.record_opened_path(&normalized);
         Ok(fd)
+    }
+
+    /// Prepara un trabajo `VfsOpenJob` para abrir un archivo solo lectura fuera de `Mutex<HleDispatcher>`.
+    pub fn prepare_open_job(
+        &mut self,
+        guest_path: &str,
+        flags: u32,
+        is_posix: bool,
+        is_fopen: bool,
+        errno_addr: u64,
+    ) -> Result<VfsOpenJob, i32> {
+        if Self::flags_request_write(flags) {
+            self.stats.writes_rejected = self.stats.writes_rejected.saturating_add(1);
+            return Err(ERRNO_EROFS);
+        }
+        let normalized = guest_path.trim().replace('\\', "/");
+        let Some(host_path) = self.resolve_guest_path(&normalized) else {
+            self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
+            return Err(ERRNO_ENOENT);
+        };
+        if let Some(cached) = self.shared.get_cached_meta(&normalized) {
+            match cached {
+                None => {
+                    self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
+                    return Err(ERRNO_ENOENT);
+                }
+                Some(m) if m.is_dir => {
+                    self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
+                    return Err(ERRNO_EACCES);
+                }
+                Some(_) => {}
+            }
+        }
+        let fd = self.next_fd;
+        self.next_fd = self.next_fd.saturating_add(1);
+        let stream_id = if is_fopen {
+            let sid = self.next_stream_id;
+            self.next_stream_id = self.next_stream_id.saturating_add(8);
+            Some(sid)
+        } else {
+            None
+        };
+        Ok(VfsOpenJob {
+            shared: Arc::clone(&self.shared),
+            fds: Arc::clone(&self.fds),
+            streams: Arc::clone(&self.streams),
+            fd,
+            stream_id,
+            guest_path: guest_path.to_owned(),
+            normalized_path: normalized,
+            host_path,
+            is_posix,
+            errno_addr,
+        })
+    }
+
+    /// Prepara un trabajo `VfsReadJob` para leer fuera de `Mutex<HleDispatcher>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_read_job(
+        &self,
+        fd: i32,
+        dst_addr: u64,
+        total_bytes: usize,
+        elem_size: usize,
+        is_fread: bool,
+        is_posix: bool,
+        errno_addr: u64,
+    ) -> Result<VfsReadJob, i32> {
+        let (handle, file_size) = {
+            let fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = fds.get(&fd).ok_or(ERRNO_EBADF)?;
+            (Arc::clone(&entry.handle), entry.size)
+        };
+        Ok(VfsReadJob {
+            shared: Arc::clone(&self.shared),
+            handle,
+            file_size,
+            dst_addr,
+            total_bytes,
+            elem_size,
+            is_fread,
+            is_posix,
+            errno_addr,
+        })
+    }
+
+    /// Consulta cache de metadatos bajo lock; si hay miss prepara `VfsStatJob`.
+    pub fn stat_meta_cached_or_job(
+        &self,
+        guest_path: &str,
+        sb_addr: u64,
+    ) -> Result<Option<VfsStatMeta>, VfsStatJob> {
+        let normalized = guest_path.trim().replace('\\', "/");
+        let Some(host_path) = self.resolve_guest_path(&normalized) else {
+            return Ok(None);
+        };
+        if let Some(cached) = self.shared.get_cached_meta(&normalized) {
+            return Ok(cached);
+        }
+        Err(VfsStatJob {
+            shared: Arc::clone(&self.shared),
+            normalized_path: normalized,
+            host_path,
+            sb_addr,
+        })
+    }
+
+    /// Construye un `VfsAioReadJob` con handles clonados para ejecutar `pread` fuera del lock global.
+    pub fn prepare_aio_read_job(
+        &self,
+        raw_items: Vec<(i32, i64, usize, u64, u64, Option<i64>)>,
+    ) -> VfsAioReadJob {
+        let fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+        let items = raw_items
+            .into_iter()
+            .map(|(fd, offset, nbyte, buf_ptr, result_ptr, pre_error)| {
+                let handle = if pre_error.is_none() && nbyte > 0 {
+                    fds.get(&fd).map(|e| Arc::clone(&e.handle))
+                } else {
+                    None
+                };
+                VfsAioReadItem {
+                    handle,
+                    offset,
+                    nbyte,
+                    buf_ptr,
+                    result_ptr,
+                    pre_error,
+                }
+            })
+            .collect();
+        VfsAioReadJob {
+            shared: Arc::clone(&self.shared),
+            items,
+        }
     }
 
     /// Cierra un descriptor abierto en el VFS.
     pub fn close(&mut self, fd: i32) -> Result<(), i32> {
-        if self.fds.remove(&fd).is_some() {
+        let mut fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+        if fds.remove(&fd).is_some() {
             Ok(())
         } else {
             Err(ERRNO_EBADF)
@@ -415,36 +1069,48 @@ impl ReadOnlyVfs {
 
     /// Lee hasta `buf.len()` bytes desde la posicion actual del descriptor.
     pub fn read(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
-        let entry = self.fds.get_mut(&fd).ok_or(ERRNO_EBADF)?;
+        let (handle, file_size) = {
+            let fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = fds.get(&fd).ok_or(ERRNO_EBADF)?;
+            (Arc::clone(&entry.handle), entry.size)
+        };
         if buf.is_empty() {
             return Ok(0);
         }
-        let n = entry.file.read(buf).map_err(|_| ERRNO_EINVAL)?;
-        entry.pos = entry.pos.saturating_add(n as u64);
-        if n == 0 && entry.pos >= entry.size {
-            entry.eof = true;
+        let mut guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let n = guard.file.read(buf).map_err(|_| ERRNO_EINVAL)?;
+        guard.pos = guard.pos.saturating_add(n as u64);
+        if n == 0 && guard.pos >= file_size {
+            guard.eof = true;
         }
-        self.stats.bytes_read = self.stats.bytes_read.saturating_add(n as u64);
+        self.shared.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
 
     /// Lee desde un desplazamiento absoluto sin alterar la posicion del descriptor (`pread`).
     pub fn pread(&mut self, fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, i32> {
-        let entry = self.fds.get_mut(&fd).ok_or(ERRNO_EBADF)?;
-        let saved = entry.pos;
-        entry
+        let handle = {
+            let fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&fds.get(&fd).ok_or(ERRNO_EBADF)?.handle)
+        };
+        let mut guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = guard.pos;
+        guard
             .file
             .seek(SeekFrom::Start(offset))
             .map_err(|_| ERRNO_EINVAL)?;
-        let n = entry.file.read(buf).map_err(|_| ERRNO_EINVAL)?;
-        let _ = entry.file.seek(SeekFrom::Start(saved));
-        self.stats.bytes_read = self.stats.bytes_read.saturating_add(n as u64);
+        let n = guard.file.read(buf).map_err(|_| ERRNO_EINVAL)?;
+        let _ = guard.file.seek(SeekFrom::Start(saved));
+        self.shared.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
 
     /// Reposiciona el cursor del descriptor (`lseek`/`fseek`).
     pub fn seek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<u64, i32> {
-        let entry = self.fds.get_mut(&fd).ok_or(ERRNO_EBADF)?;
+        let handle = {
+            let fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&fds.get(&fd).ok_or(ERRNO_EBADF)?.handle)
+        };
         let from = match whence {
             SEEK_SET => {
                 if offset < 0 {
@@ -456,32 +1122,65 @@ impl ReadOnlyVfs {
             SEEK_END => SeekFrom::End(offset),
             _ => return Err(ERRNO_EINVAL),
         };
-        let new_pos = entry.file.seek(from).map_err(|_| ERRNO_EINVAL)?;
-        entry.pos = new_pos;
-        entry.eof = false;
+        let mut guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let new_pos = guard.file.seek(from).map_err(|_| ERRNO_EINVAL)?;
+        guard.pos = new_pos;
+        guard.eof = false;
         Ok(new_pos)
     }
 
     pub fn tell(&self, fd: i32) -> Result<u64, i32> {
-        self.fds.get(&fd).map(|e| e.pos).ok_or(ERRNO_EBADF)
+        let handle = {
+            let fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&fds.get(&fd).ok_or(ERRNO_EBADF)?.handle)
+        };
+        let guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.pos)
     }
 
     pub fn is_eof(&self, fd: i32) -> bool {
-        self.fds.get(&fd).map(|e| e.eof).unwrap_or(true)
+        let handle = {
+            let fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+            fds.get(&fd).map(|e| Arc::clone(&e.handle))
+        };
+        match handle {
+            Some(h) => h.lock().unwrap_or_else(|e| e.into_inner()).eof,
+            None => true,
+        }
+    }
+
+    /// Obtiene `VfsStatMeta` (incluye `mtime`) para `stat` por ruta invitada.
+    pub fn stat_path_meta(&self, guest_path: &str) -> Result<VfsStatMeta, i32> {
+        let normalized = guest_path.trim().replace('\\', "/");
+        let host_path = self.resolve_guest_path(&normalized).ok_or(ERRNO_ENOENT)?;
+        self.shared
+            .stat_meta_cached_or_fs(&normalized, &host_path)
+            .ok_or(ERRNO_ENOENT)
     }
 
     /// Obtiene `(size, is_dir)` para `stat` por ruta invitada.
     pub fn stat_path(&self, guest_path: &str) -> Result<(u64, bool), i32> {
-        let host_path = self.resolve_guest_path(guest_path).ok_or(ERRNO_ENOENT)?;
-        let meta = fs::metadata(&host_path).map_err(|_| ERRNO_ENOENT)?;
-        Ok((meta.len(), meta.is_dir()))
+        let meta = self.stat_path_meta(guest_path)?;
+        Ok((meta.size, meta.is_dir))
+    }
+
+    /// Obtiene `VfsStatMeta` (incluye `mtime`) para `fstat` por descriptor abierto.
+    pub fn fstat_fd_meta(&self, fd: i32) -> Result<VfsStatMeta, i32> {
+        let fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = fds.get(&fd).ok_or(ERRNO_EBADF)?;
+        let _ = &entry.guest_path;
+        Ok(VfsStatMeta {
+            size: entry.size,
+            is_dir: false,
+            mtime_sec: entry.mtime_sec,
+            mtime_nsec: entry.mtime_nsec,
+        })
     }
 
     /// Obtiene `(size, is_dir)` para `fstat` por descriptor abierto.
     pub fn fstat_fd(&self, fd: i32) -> Result<(u64, bool), i32> {
-        let entry = self.fds.get(&fd).ok_or(ERRNO_EBADF)?;
-        let _ = &entry.guest_path;
-        Ok((entry.size, false))
+        let meta = self.fstat_fd_meta(fd)?;
+        Ok((meta.size, meta.is_dir))
     }
 
     /// Registra un intento de escritura rechazado y devuelve `EROFS`.
@@ -500,16 +1199,35 @@ impl ReadOnlyVfs {
         let fd = self.open_readonly(guest_path, O_RDONLY)?;
         let stream_id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.saturating_add(8);
-        self.streams.insert(stream_id, fd);
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        streams.insert(stream_id, fd);
         Ok(stream_id)
     }
 
+    pub fn prepare_fopen_job(
+        &mut self,
+        guest_path: &str,
+        mode: &str,
+        errno_addr: u64,
+    ) -> Result<VfsOpenJob, i32> {
+        if Self::mode_requests_write(mode) {
+            self.stats.writes_rejected = self.stats.writes_rejected.saturating_add(1);
+            return Err(ERRNO_EROFS);
+        }
+        self.prepare_open_job(guest_path, O_RDONLY, true, true, errno_addr)
+    }
+
     pub fn stream_fd(&self, stream_id: u64) -> Option<i32> {
-        self.streams.get(&stream_id).copied()
+        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        streams.get(&stream_id).copied()
     }
 
     pub fn fclose(&mut self, stream_id: u64) -> Result<(), i32> {
-        if let Some(fd) = self.streams.remove(&stream_id) {
+        let fd = {
+            let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            streams.remove(&stream_id)
+        };
+        if let Some(fd) = fd {
             self.close(fd)
         } else {
             Err(ERRNO_EBADF)
@@ -518,59 +1236,117 @@ impl ReadOnlyVfs {
 
     // --- API PS5 APR (`sceKernelApr*`, estrictamente solo lectura) ---
 
+    /// Busca un `SceAprFileId` ya resuelto en cache sin tocar disco.
+    pub fn apr_lookup_cached(&self, normalized_guest_path: &str) -> Option<(u32, u64)> {
+        let reg = self.apr_registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.apr_path_to_id
+            .get(normalized_guest_path)
+            .and_then(|&id| reg.apr_files.get(&id).map(|e| (id, e.size)))
+    }
+
+    /// Registra un hit APR resuelto desde cache.
+    pub fn apr_record_cached_hit(&self, normalized_guest_path: &str) {
+        self.shared.opens_ok.fetch_add(1, Ordering::Relaxed);
+        self.shared.record_opened_path(normalized_guest_path);
+    }
+
+    /// Registra un fallo APR resuelto sin tocar disco.
+    pub fn apr_record_not_found(&self) {
+        self.shared.opens_not_found.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Construye un `AprResolveJob` para resolver rutas no cacheadas fuera de `Mutex<HleDispatcher>`.
+    pub fn prepare_apr_resolve_job(
+        &self,
+        items: Vec<AprResolveItem>,
+        ids_ptr: u64,
+        sizes_ptr: u64,
+        error_num_ptr: u64,
+        initial_errors: u32,
+    ) -> AprResolveJob {
+        AprResolveJob {
+            shared: Arc::clone(&self.shared),
+            apr_registry: Arc::clone(&self.apr_registry),
+            items,
+            ids_ptr,
+            sizes_ptr,
+            error_num_ptr,
+            initial_errors,
+        }
+    }
+
     /// Resuelve una ruta invitada (`/app0/...`) a un `SceAprFileId` estable y su tamano.
     /// Nunca crea ni modifica archivos; devuelve `Err(ERRNO_ENOENT)` si no existe.
     pub fn apr_resolve_path(&mut self, guest_path: &str) -> Result<(u32, u64), i32> {
         let normalized = guest_path.trim().replace('\\', "/");
-        let Some(host_path) = self.resolve_guest_path(&normalized) else {
-            self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
-            return Err(ERRNO_ENOENT);
-        };
-        let meta = match fs::metadata(&host_path) {
-            Ok(m) => m,
-            Err(_) => {
-                self.stats.opens_not_found = self.stats.opens_not_found.saturating_add(1);
-                return Err(ERRNO_ENOENT);
-            }
-        };
-        let size = meta.len();
-        let is_dir = meta.is_dir();
-        if let Some(&existing_id) = self.apr_path_to_id.get(&normalized) {
-            self.stats.opens_ok = self.stats.opens_ok.saturating_add(1);
+        if let Some((existing_id, size)) = self.apr_lookup_cached(&normalized) {
+            self.shared.opens_ok.fetch_add(1, Ordering::Relaxed);
             self.record_opened_path(&normalized);
             return Ok((existing_id, size));
         }
-        let id = self.next_apr_id;
-        self.next_apr_id = self.next_apr_id.saturating_add(1);
-        self.apr_files.insert(
-            id,
-            AprFileEntry {
-                guest_path: normalized.clone(),
-                host_path,
-                size,
-                is_dir,
-            },
-        );
-        self.apr_path_to_id.insert(normalized.clone(), id);
-        self.stats.opens_ok = self.stats.opens_ok.saturating_add(1);
+        let Some(host_path) = self.resolve_guest_path(&normalized) else {
+            self.shared.opens_not_found.fetch_add(1, Ordering::Relaxed);
+            return Err(ERRNO_ENOENT);
+        };
+        let Some(meta) = self.shared.stat_meta_cached_or_fs(&normalized, &host_path) else {
+            self.shared.opens_not_found.fetch_add(1, Ordering::Relaxed);
+            return Err(ERRNO_ENOENT);
+        };
+        let id = {
+            let mut reg = self.apr_registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&existing_id) = reg.apr_path_to_id.get(&normalized) {
+                existing_id
+            } else {
+                let id = reg.next_apr_id;
+                reg.next_apr_id = reg.next_apr_id.saturating_add(1);
+                reg.apr_files.insert(
+                    id,
+                    AprFileEntry {
+                        guest_path: normalized.clone(),
+                        host_path,
+                        size: meta.size,
+                        is_dir: meta.is_dir,
+                        mtime_sec: meta.mtime_sec,
+                        mtime_nsec: meta.mtime_nsec,
+                    },
+                );
+                reg.apr_path_to_id.insert(normalized.clone(), id);
+                id
+            }
+        };
+        self.shared.opens_ok.fetch_add(1, Ordering::Relaxed);
         self.record_opened_path(&normalized);
-        Ok((id, size))
+        Ok((id, meta.size))
+    }
+
+    /// Consulta `VfsStatMeta` (incluye `mtime`) de un `SceAprFileId` resuelto.
+    pub fn apr_stat_meta(&self, id: u32) -> Result<VfsStatMeta, i32> {
+        let reg = self.apr_registry.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = reg.apr_files.get(&id).ok_or(ERRNO_ENOENT)?;
+        Ok(VfsStatMeta {
+            size: entry.size,
+            is_dir: entry.is_dir,
+            mtime_sec: entry.mtime_sec,
+            mtime_nsec: entry.mtime_nsec,
+        })
     }
 
     /// Consulta metadatos `(size, is_dir)` de un `SceAprFileId` resuelto.
     pub fn apr_stat(&self, id: u32) -> Result<(u64, bool), i32> {
-        let entry = self.apr_files.get(&id).ok_or(ERRNO_ENOENT)?;
-        Ok((entry.size, entry.is_dir))
+        let meta = self.apr_stat_meta(id)?;
+        Ok((meta.size, meta.is_dir))
     }
 
     /// Lee `buf.len()` bytes desde `offset` en un archivo APR (solo lectura).
     pub fn apr_read_at(&mut self, id: u32, offset: u64, buf: &mut [u8]) -> Result<usize, i32> {
-        let host_path = self
-            .apr_files
-            .get(&id)
-            .ok_or(ERRNO_ENOENT)?
-            .host_path
-            .clone();
+        let host_path = {
+            let reg = self.apr_registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.apr_files
+                .get(&id)
+                .ok_or(ERRNO_ENOENT)?
+                .host_path
+                .clone()
+        };
         let mut file = File::open(&host_path).map_err(|_| ERRNO_ENOENT)?;
         file.seek(SeekFrom::Start(offset)).map_err(|_| ERRNO_EINVAL)?;
         let mut total = 0usize;
@@ -581,7 +1357,9 @@ impl ReadOnlyVfs {
             }
             total += n;
         }
-        self.stats.bytes_read = self.stats.bytes_read.saturating_add(total as u64);
+        self.shared
+            .bytes_read
+            .fetch_add(total as u64, Ordering::Relaxed);
         Ok(total)
     }
 
@@ -649,6 +1427,7 @@ impl ReadOnlyVfs {
     pub fn total_bytes_read(&self) -> u64 {
         self.stats
             .bytes_read
+            .saturating_add(self.shared.bytes_read.load(Ordering::Relaxed))
             .saturating_add(self.apr_bytes_read.load(Ordering::Relaxed))
     }
 
@@ -669,11 +1448,12 @@ impl ReadOnlyVfs {
         if cmds.is_empty() {
             return None;
         }
+        let reg = self.apr_registry.lock().unwrap_or_else(|e| e.into_inner());
         let resolved = cmds
             .into_iter()
             .map(|item| match item {
                 AprCmd::Read(cmd) => ResolvedAprCmd::Read {
-                    host_path: self.apr_files.get(&cmd.file_id).map(|e| e.host_path.clone()),
+                    host_path: reg.apr_files.get(&cmd.file_id).map(|e| e.host_path.clone()),
                     dst_addr: cmd.dst_addr,
                     len: cmd.len,
                     file_offset: cmd.file_offset,
@@ -683,6 +1463,7 @@ impl ReadOnlyVfs {
                 }
             })
             .collect();
+        drop(reg);
         Some(AprExecuteJob {
             cmds: resolved,
             apr_bytes_read: Arc::clone(&self.apr_bytes_read),
@@ -714,10 +1495,21 @@ impl ReadOnlyVfs {
 ///
 /// # Safety
 /// `out_ptr` debe ser no nulo y apuntar a al menos 120 bytes escribibles.
-pub unsafe fn write_orbis_stat(out_ptr: u64, size: u64, is_dir: bool) {
-    if out_ptr == 0 {
+pub unsafe fn write_orbis_stat(
+    out_ptr: u64,
+    size: u64,
+    is_dir: bool,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+) {
+    if out_ptr == 0 || !crate::guest_heap::ensure_guest_range_writable(out_ptr, 120) {
         return;
     }
+    let (sec, nsec) = if mtime_sec == 0 && mtime_nsec == 0 {
+        (FALLBACK_MTIME_SEC, 0)
+    } else {
+        (mtime_sec, mtime_nsec)
+    };
     let base = out_ptr as usize as *mut u8;
     std::ptr::write_bytes(base, 0, 120);
     // st_mode en +0x08: S_IFDIR | 0555 o S_IFREG | 0444 (estrictamente solo lectura).
@@ -725,6 +1517,11 @@ pub unsafe fn write_orbis_stat(out_ptr: u64, size: u64, is_dir: bool) {
     std::ptr::write_unaligned(base.add(0x08) as *mut u16, mode);
     // st_nlink en +0x0A
     std::ptr::write_unaligned(base.add(0x0A) as *mut u16, 1u16);
+    // st_atim (+0x18/+0x20), st_mtim (+0x28/+0x30), st_ctim (+0x38/+0x40), st_birthtim (+0x68/+0x70)
+    for off in [0x18usize, 0x28, 0x38, 0x68] {
+        std::ptr::write_unaligned(base.add(off) as *mut i64, sec);
+        std::ptr::write_unaligned(base.add(off + 8) as *mut i64, nsec);
+    }
     // st_size en +0x48
     std::ptr::write_unaligned(base.add(0x48) as *mut i64, size as i64);
     // st_blocks en +0x50

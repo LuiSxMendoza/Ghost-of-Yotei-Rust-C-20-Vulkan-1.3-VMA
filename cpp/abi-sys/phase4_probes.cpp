@@ -16,6 +16,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -91,12 +92,20 @@ struct EntryCallCtx {
     std::uint64_t entry_abs = 0;
     std::uint64_t entry_params = 0;
     std::uint64_t stack_top = 0;
+    std::uint64_t libc_dt_init_abs = 0;
 };
 
 std::uint64_t __cdecl entry_call_callback(void* user_ctx) {
     auto* ec = static_cast<EntryCallCtx*>(user_ctx);
     if (ec == nullptr || ec->pool == nullptr || ec->entry_abs == 0) {
         return 0;
+    }
+    if (ec->libc_dt_init_abs != 0) {
+        // Inicializar libc.prx LLE (mspace global en .bss, .preinit_array y .ctors)
+        // antes de saltar a e_entry para que fopen()/malloc() esten disponibles.
+        SysvCallArgs init_args{};
+        (void)ec->pool->call_sysv_on_stack(
+            reinterpret_cast<const void*>(ec->libc_dt_init_abs), init_args, ec->stack_top);
     }
     SysvCallArgs a{};
     a.rdi = ec->entry_params; // RDI = puntero al bloque entryParams
@@ -578,6 +587,54 @@ bool run_phase4_abi_self_tests() {
             }
         }
 
+        // Fase 25: Autotest determinista de `int 0x41` (ignorado como no-op PS5 retail)
+        // y `int 0x42` (NO ignorado -> `VehStopReason::Fault`).
+        {
+            const std::vector<std::uint8_t> int41_code = {
+                0xCD, 0x41,                   // int 0x41 (SCE_BREAK / __builtin_debugtrap)
+                0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+                0xC3                          // ret
+            };
+            const std::vector<std::uint8_t> int42_code = {
+                0xB0, 0xF6, // mov al, 0xf6
+                0xCD, 0x42, // int 0x42 (overflow fatal NCA -> debe fallar)
+                0xC3        // ret
+            };
+            void* p41 = emit_exec_page(int41_code, err);
+            void* p42 = emit_exec_page(int42_code, err);
+            if (p41 == nullptr || p42 == nullptr) {
+                std::cerr << "[ERROR] emit_exec_page int41/int42: " << err << "\n";
+                ok = false;
+            } else {
+                guard.clear_guest_code_ranges();
+                guard.add_guest_code_range(reinterpret_cast<std::uint64_t>(p41), 4096);
+                guard.add_guest_code_range(reinterpret_cast<std::uint64_t>(p42), 4096);
+                guard.reset_report();
+                std::uint64_t r41 = 0;
+                const bool ok41 = guard.execute_guarded(&fs_canary_callback, p41, r41);
+                const std::uint64_t traps41 = guard.report().debug_traps_ignored;
+                guard.reset_report();
+                std::uint64_t r42 = 0;
+                const bool ok42 = guard.execute_guarded(&fs_canary_callback, p42, r42);
+                const auto rep42 = guard.report();
+                guard.clear_guest_code_ranges();
+                if (!ok41 || r41 != 42 || traps41 != 1 ||
+                    ok42 || rep42.stop_reason != VehStopReason::Fault ||
+                    rep42.fault_code != 0xC0000005u || rep42.fault_address != ~0ULL) {
+                    std::cerr << "[ERROR] int41/int42 autotest: ok41=" << ok41
+                              << " r41=" << r41 << " traps41=" << traps41
+                              << " ok42=" << ok42 << " stop42=" << static_cast<int>(rep42.stop_reason)
+                              << " code42=0x" << std::hex << rep42.fault_code
+                              << " addr42=0x" << rep42.fault_address << std::dec << "\n";
+                    ok = false;
+                } else {
+                    std::cout << "INT41/INT42: int41_noop=OK (ret=42, traps=1) | int42_fault=OK\n";
+                }
+            }
+            if (p41 != nullptr) free_exec_page(p41);
+            if (p42 != nullptr) free_exec_page(p42);
+        }
+
         free_exec_page(fs_page);
         guard.uninstall();
         tls.shutdown();
@@ -763,6 +820,58 @@ bool run_phase4_abi_self_tests() {
                       << shared_counter << "/" << (kItersPerThread * 2)
                       << ", fs_emul=" << mt_stats.total_fs_emulated
                       << ", ret=" << ret1 << "/" << ret2 << ")\n";
+        }
+
+        // 5) Fase 25: Autotest determinista del parche `fs:[0] -> gs:[0x1480 + idx*8]`
+        //    en hilo principal y 2 trabajadores concurrentes con 0 excepciones VEH.
+        {
+            const std::vector<std::uint8_t> fs_zero_fn = {
+                0x66, 0x66, 0x66, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+                0xC3,
+            };
+            void* fs0_page = emit_exec_page(fs_zero_fn, err);
+            if (fs0_page == nullptr) {
+                std::cerr << "[ERROR] Autotest Fase 25 emit_exec_page fallo: " << err << "\n";
+                ok = false;
+            } else {
+                const std::size_t patched = mt_guard.patch_fs_zero_loads(
+                    reinterpret_cast<std::uint64_t>(fs0_page), fs_zero_fn.size());
+                mt_guard.reset_report();
+                std::uint64_t main_tcb_ret = 0;
+                const bool main_ok = mt_guard.execute_guarded(&fs_canary_callback, fs0_page, main_tcb_ret);
+                const std::uint64_t main_fs = mt_guard.report().fs_emulated_count;
+
+                TlsContext t1;
+                TlsContext t2;
+                std::string t_err;
+                const bool c1 = master_tls.clone_for_thread(0x7101, t1, t_err);
+                const bool c2 = master_tls.clone_for_thread(0x7102, t2, t_err);
+                std::uint64_t r1 = 0;
+                std::uint64_t r2 = 0;
+                VehFaultReport rep1{};
+                VehFaultReport rep2{};
+                const bool w1 = c1 && mt_guard.execute_guarded_on_thread(&t1, 0x7101, &fs_canary_callback, fs0_page, r1, rep1);
+                const bool w2 = c2 && mt_guard.execute_guarded_on_thread(&t2, 0x7102, &fs_canary_callback, fs0_page, r2, rep2);
+
+                const bool fs0_ok =
+                    patched == 1 && main_ok && main_tcb_ret == master_tls.tcb_address() && main_fs == 0 &&
+                    w1 && w2 && r1 == t1.tcb_address() && r2 == t2.tcb_address() &&
+                    r1 != r2 && r1 != main_tcb_ret &&
+                    rep1.fs_emulated_count == 0 && rep2.fs_emulated_count == 0;
+                if (!fs0_ok) {
+                    std::cerr << "[ERROR] Autotest Fase 25 GS-TLS fallo: patched=" << patched
+                              << " main_ok=" << main_ok << " main_fs=" << main_fs
+                              << " w=" << w1 << "/" << w2
+                              << " w_fs=" << rep1.fs_emulated_count << "/" << rep2.fs_emulated_count << "\n";
+                    ok = false;
+                } else {
+                    std::cout << "TLS-GS: patch fs:[0] -> gs:[TEB+TLS] OK (patched=" << patched
+                              << ", main/w1/w2 TCB aislados, veh_fs=0)\n";
+                }
+                t1.shutdown();
+                t2.shutdown();
+                free_exec_page(fs0_page);
+            }
         }
 
         mt_pool.shutdown();
@@ -1175,15 +1284,21 @@ bool run_boot_probe(YoteiRuntime* runtime,
     }
     DWORD old_guard = 0;
     VirtualProtect(stack_raw, kPageSize, PAGE_NOACCESS, &old_guard);
+    const std::uint64_t main_stack_rw_base =
+        reinterpret_cast<std::uint64_t>(stack_raw) + kPageSize;
+    const std::size_t main_stack_rw_bytes = kGuestStackPages * kPageSize;
+    yotei_guest_range_register_rw(main_stack_rw_base, main_stack_rw_bytes);
     // Extremo alto de la pila invitada alineado a 16 B: el thunk empuja los dos
     // argumentos de pila SysV (16 B) y ejecuta `call`, de modo que `e_entry` entra
     // con RSP % 16 == 8 como exige la ABI System V AMD64.
     std::uint64_t stack_top = reinterpret_cast<std::uint64_t>(stack_raw + stack_total);
     stack_top &= ~static_cast<std::uint64_t>(0xF);
 
-    // Contexto para invocar `e_entry` con RDI=&entryParams, RSI=0 y pila dedicada.
+    // Contexto para invocar `libc.prx` DT_INIT (si LLE) y luego `e_entry` con
+    // RDI=&entryParams, RSI=0 y pila dedicada.
     EntryCallCtx entry_ctx{&pool, report.entry_point_absolute,
-                           reinterpret_cast<std::uint64_t>(ep_page), stack_top};
+                           reinterpret_cast<std::uint64_t>(ep_page), stack_top,
+                           lle_libc ? lle_report.dt_init_absolute : 0};
     // Fase 5: escanear todos los sitios `syscall` (`0F 05`) en segmentos ejecutables
     // de eboot.bin (y de libc.prx si `--lle-libc`), armar trampas `INT3` y activar
     // el despachador `sysvec` PS5/FreeBSD en `VehGuard`.
@@ -1293,7 +1408,10 @@ bool run_boot_probe(YoteiRuntime* runtime,
     guard.reset_report();
     guard.set_guest_base(base_abs);
     guard.clear_guest_code_ranges();
-    // Registramos el rango ejecutable de eboot.bin y libc.prx para el watchdog de `--timeout-ms`.
+    // Registramos el rango ejecutable de eboot.bin y libc.prx para el watchdog de `--timeout-ms`
+    // y aceleramos en RAM los accesos LLVM/PS5 `mov rax, fs:[0]` hacia el slot TLS nativo Win64.
+    std::size_t fs0_patched_eboot = 0;
+    std::size_t fs0_patched_libc = 0;
     if (base_abs != 0) {
         std::uint32_t seg_count_w = 0;
         std::uint64_t seg_span_w = 0;
@@ -1302,13 +1420,19 @@ bool run_boot_probe(YoteiRuntime* runtime,
                 YoteiLoadSegment sinfo{};
                 if (yotei_runtime_load_segment(runtime, si, &sinfo) == YoteiStatus::Ok && (sinfo.flags & 1u) != 0) {
                     guard.add_guest_code_range(base_abs + sinfo.vaddr, sinfo.memsz);
+                    fs0_patched_eboot += guard.patch_fs_zero_loads(
+                        base_abs + sinfo.vaddr, static_cast<std::size_t>(sinfo.memsz));
                 }
             }
         }
     }
     if (lle_libc && lle_report.mapped_base != 0 && lle_report.reserved_bytes != 0) {
         guard.add_guest_code_range(lle_report.mapped_base, lle_report.reserved_bytes);
+        fs0_patched_libc = guard.patch_fs_zero_loads(
+            lle_report.mapped_base, static_cast<std::size_t>(lle_report.reserved_bytes));
     }
+    std::cout << "  TLS-GS aceleracion en RAM: eboot_fs0=" << fs0_patched_eboot
+              << " libc_fs0=" << fs0_patched_libc << "\n";
 
     // Hilo watchdog cooperativo para `--timeout-ms`: despierta esperas en Rust y, si el
     // hilo principal queda en un spinlock puro sin llamadas HLE, lo recupera limpiamente.
@@ -1369,6 +1493,7 @@ bool run_boot_probe(YoteiRuntime* runtime,
 
     std::uint64_t entry_ret = 0;
     bool entry_returned = false;
+    bool guest_main_joined = true;
     if (use_window_bridge) {
         // Modo --boot-window (Fase 9): el codigo invitado (`e_entry`) corre en un hilo Win32
         // dedicado bajo el VEH unico del proceso, dejando libre el hilo principal del host
@@ -1405,6 +1530,7 @@ bool run_boot_probe(YoteiRuntime* runtime,
             yotei_runtime_set_videodec2_hooks(runtime, nullptr);
             mft_mgr.shutdown();
             yotei_runtime_set_thread_hooks(runtime, nullptr, false);
+            yotei_guest_range_unregister(main_stack_rw_base, main_stack_rw_bytes);
             VirtualFree(stack_raw, 0, MEM_RELEASE);
             VirtualFree(ep_page, 0, MEM_RELEASE);
             cleanup_pools();
@@ -1440,8 +1566,19 @@ bool run_boot_probe(YoteiRuntime* runtime,
             }
             Sleep(15);
         }
-        (void)WaitForSingleObject(guest_main_handle, 3000);
-        CloseHandle(guest_main_handle);
+        DWORD main_wait = WaitForSingleObject(guest_main_handle, 3000);
+        if (main_wait != WAIT_OBJECT_0) {
+            (void)guard.try_force_cooperative_stop_thread(guest_main_handle, guest_tid);
+            main_wait = WaitForSingleObject(guest_main_handle, 1000);
+        }
+        if (main_wait == WAIT_OBJECT_0) {
+            CloseHandle(guest_main_handle);
+        } else {
+            guest_main_joined = false;
+            std::cerr << "[WARN] boot-window: hilo invitado principal sin unir (win32_tid="
+                      << guest_tid << ", wait_res=" << main_wait << ")\n";
+            std::cerr.flush();
+        }
         entry_ret = launch.ret_val;
         entry_returned = launch.returned.load(std::memory_order_acquire);
     } else {
@@ -1785,6 +1922,7 @@ bool run_boot_probe(YoteiRuntime* runtime,
               << " stop_coop=" << thread_stats.stopped_cooperatively
               << " fallos=" << thread_stats.faulted
               << " pico_activos=" << thread_stats.active_peak
+              << " unjoined=" << thread_stats.unjoined
               << " joined_hle=" << post_report.real_threads_joined
               << " | fs_workers=" << thread_stats.total_fs_emulated
               << " syscalls_workers=" << thread_stats.total_syscalls_emulated << "\n";
@@ -1820,12 +1958,26 @@ bool run_boot_probe(YoteiRuntime* runtime,
                       << std::dec
                       << " stop=" << static_cast<int>(ts.veh_report.stop_reason)
                       << " fs=" << ts.veh_report.fs_emulated_count;
+            if (ts.veh_report.debug_traps_ignored > 0) {
+                std::cout << " int41=" << ts.veh_report.debug_traps_ignored
+                          << "(last_off=0x" << std::hex << ts.veh_report.last_debug_trap_offset << ")" << std::dec;
+            }
             if (ts.veh_report.stop_reason == VehStopReason::Fault) {
                 std::cout << " FAULT(code=0x" << std::hex << ts.veh_report.fault_code
+                          << ", rip=0x" << ts.veh_report.fault_rip
                           << ", off=0x" << ts.veh_report.fault_rip_offset
                           << ", caller=0x" << ts.veh_report.caller_rip_offset
-                          << ", addr=0x" << ts.veh_report.fault_address
-                          << ", rax=0x" << ts.veh_report.rax
+                          << ", acc=" << std::dec << ts.veh_report.access_type
+                          << ", addr=0x" << std::hex << ts.veh_report.fault_address
+                          << ", mbi(st=0x" << ts.veh_report.fault_mbi_state
+                          << ",prot=0x" << ts.veh_report.fault_mbi_protect
+                          << ",aprot=0x" << ts.veh_report.fault_mbi_alloc_protect
+                          << ",type=0x" << ts.veh_report.fault_mbi_type
+                          << ",sz=0x" << ts.veh_report.fault_mbi_region_size << ")";
+                if (ts.veh_report.fault_last_error != 0) {
+                    std::cout << ", gle=" << std::dec << ts.veh_report.fault_last_error << std::hex;
+                }
+                std::cout << ", rax=0x" << ts.veh_report.rax
                           << ", rdi=0x" << ts.veh_report.rdi
                           << ", rsi=0x" << ts.veh_report.rsi
                           << ", rbp=0x" << ts.veh_report.rbp
@@ -1860,7 +2012,8 @@ bool run_boot_probe(YoteiRuntime* runtime,
     std::cout << "  FS: emuladas=" << fr.fs_emulated_count
               << " (TCB positivos=" << fr.fs_emulated_tcb_count
               << ", PT_TLS negativos=" << fr.fs_emulated_tls_count
-              << ") | demand_commits=" << fr.demand_commits << "\n";
+              << ") | demand_commits=" << fr.demand_commits
+              << " | int41_traps=" << guard.total_debug_traps_ignored_all_threads() << "\n";
     std::cout << "  Punto de detencion: motivo=" << static_cast<int>(fr.stop_reason)
               << " code=0x" << std::hex << fr.fault_code
               << " rip=0x" << fr.fault_rip
@@ -1949,21 +2102,41 @@ bool run_boot_probe(YoteiRuntime* runtime,
                   << entry_ret << std::dec << ").\n";
     }
 
-    VirtualFree(stack_raw, 0, MEM_RELEASE);
-    VirtualFree(ep_page, 0, MEM_RELEASE);
+    std::cout.flush();
+
+    const bool has_unjoined_threads = (!guest_main_joined || thread_stats.unjoined > 0);
+    if (has_unjoined_threads) {
+        std::cerr << "[WARN] boot-probe: omitiendo liberacion de pilas/thunks/VEH por hilos invitados sin unir (main_joined="
+                  << (guest_main_joined ? "si" : "no")
+                  << ", workers_unjoined=" << thread_stats.unjoined << ")\n";
+        std::cerr.flush();
+        libc_pool.set_skip_shutdown_on_destroy(true);
+        pool.set_skip_shutdown_on_destroy(true);
+        guard.set_skip_uninstall_on_destroy(true);
+        tls.set_skip_shutdown_on_destroy(true);
+    } else {
+        yotei_guest_range_unregister(main_stack_rw_base, main_stack_rw_bytes);
+        VirtualFree(stack_raw, 0, MEM_RELEASE);
+        VirtualFree(ep_page, 0, MEM_RELEASE);
+    }
 
     const std::uint64_t total_bridge =
         bridge_ctx.dispatch_count.load(std::memory_order_relaxed) +
         libc_bridge_ctx.dispatch_count.load(std::memory_order_relaxed);
     if (post_report.hle_dispatches < 2 || total_bridge < 2) {
         std::cerr << "[ERROR] boot-probe: no se registraron despachos HLE vivos suficientes\n";
-        cleanup_pools();
+        if (!has_unjoined_threads) {
+            cleanup_pools();
+        }
         return false;
     }
 
-    cleanup_pools();
+    if (!has_unjoined_threads) {
+        cleanup_pools();
+    }
 
     std::cout << "BOOT PROBE OK\n";
+    std::cout.flush();
     return true;
 }
 

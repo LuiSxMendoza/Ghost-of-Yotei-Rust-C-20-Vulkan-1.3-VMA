@@ -3,7 +3,7 @@
 #include "audio/atrac9_host_decoder.hpp"
 
 #include <algorithm>
-#include <cstdio>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -16,6 +16,67 @@ extern "C" {
 namespace yotei::audio {
 
 namespace {
+
+constexpr std::size_t kAt9ScratchTailPadBytes = 16u;
+
+// Restablece unicamente los campos escalares/dinamicos de un `Atrac9Handle` tras un
+// error de decodificacion sin sobrescribir punteros internos (`Frame`, `Block`, `Config`,
+// `Channels[]`, `Mdct.Bits`, `BlockType`, `ChannelCount`).
+void reset_at9_dynamic_state(Atrac9Handle* at9) noexcept {
+    if (at9 == nullptr) {
+        return;
+    }
+    at9->Frame.IndexInSuperframe = 0;
+    const int block_count = std::clamp(
+        static_cast<int>(at9->Config.ChannelConfig.BlockCount), 0, MAX_BLOCK_COUNT);
+    for (int b = 0; b < block_count; ++b) {
+        Block& blk = at9->Frame.Blocks[b];
+        blk.FirstInSuperframe = 0;
+        blk.ReuseBandParams = 0;
+        blk.BandCount = 0;
+        blk.StereoBand = 0;
+        blk.ExtensionBand = 0;
+        blk.QuantizationUnitCount = 0;
+        blk.StereoQuantizationUnit = 0;
+        blk.ExtensionUnit = 0;
+        blk.QuantizationUnitsPrev = 0;
+        std::memset(blk.Gradient, 0, sizeof(blk.Gradient));
+        blk.GradientMode = 0;
+        blk.GradientStartUnit = 0;
+        blk.GradientStartValue = 0;
+        blk.GradientEndUnit = 0;
+        blk.GradientEndValue = 0;
+        blk.GradientBoundary = 0;
+        blk.PrimaryChannelIndex = 0;
+        blk.HasJointStereoSigns = 0;
+        std::memset(blk.JointStereoSigns, 0, sizeof(blk.JointStereoSigns));
+        blk.BandExtensionEnabled = 0;
+        blk.HasExtensionData = 0;
+        blk.BexDataLength = 0;
+        blk.BexMode = 0;
+        const int ch_count = std::clamp(blk.ChannelCount, 0, MAX_BLOCK_CHANNEL_COUNT);
+        for (int c = 0; c < ch_count; ++c) {
+            Channel& ch = blk.Channels[c];
+            std::memset(ch.Mdct.ImdctPrevious, 0, sizeof(ch.Mdct.ImdctPrevious));
+            std::memset(ch.Pcm, 0, sizeof(ch.Pcm));
+            std::memset(ch.Spectra, 0, sizeof(ch.Spectra));
+            ch.CodedQuantUnits = 0;
+            ch.ScaleFactorCodingMode = 0;
+            std::memset(ch.ScaleFactors, 0, sizeof(ch.ScaleFactors));
+            std::memset(ch.ScaleFactorsPrev, 0, sizeof(ch.ScaleFactorsPrev));
+            std::memset(ch.Precisions, 0, sizeof(ch.Precisions));
+            std::memset(ch.PrecisionsFine, 0, sizeof(ch.PrecisionsFine));
+            std::memset(ch.PrecisionMask, 0, sizeof(ch.PrecisionMask));
+            std::memset(ch.CodebookSet, 0, sizeof(ch.CodebookSet));
+            std::memset(ch.QuantizedSpectra, 0, sizeof(ch.QuantizedSpectra));
+            std::memset(ch.QuantizedSpectraFine, 0, sizeof(ch.QuantizedSpectraFine));
+            ch.BexMode = 0;
+            ch.BexValueCount = 0;
+            std::memset(ch.BexValues, 0, sizeof(ch.BexValues));
+            ch.Rng.Initialized = 0;
+        }
+    }
+}
 
 // Mutex global para serializar `InitDecoder` porque LibAtrac9 rellena tablas
 // estaticas compartidas (Huffman/MDCT/gradientes) durante la inicializacion.
@@ -159,6 +220,8 @@ std::uint64_t Atrac9HostDecoderManager::create_instance(const std::uint8_t* conf
     inst->frame_bytes = std::max(1, inst->superframe_bytes / inst->frames_in_superframe);
     inst->scratch_frame_pcm.resize(
         static_cast<std::size_t>(inst->frame_samples) * static_cast<std::size_t>(info.Channels));
+    inst->scratch_in_buf.resize(
+        static_cast<std::size_t>(inst->superframe_bytes) + kAt9ScratchTailPadBytes, 0u);
 
     // En `multi_mono_mode`, crear un `Atrac9Handle` independiente por cada canal adicional
     // (el canal 0 reutiliza `at9_handle` y los canales 1..N-1 tienen su propio estado IMDCT).
@@ -266,28 +329,32 @@ std::int32_t Atrac9HostDecoderManager::decode_superframes(std::uint64_t handle,
         return 0;
     }
 
+    if (inst->scratch_in_buf.size() < sf_bytes + kAt9ScratchTailPadBytes) {
+        inst->scratch_in_buf.resize(sf_bytes + kAt9ScratchTailPadBytes, 0u);
+    }
+
     std::size_t in_off = 0;
     std::size_t total_smp_out = 0;
 
     // Decodificamos superframe a superframe respetando el presupuesto de entrada y salida.
     while (in_off + sf_bytes <= in_len && total_smp_out + sf_samples <= out_cap_samples) {
-        const std::uint8_t* sf_ptr = in_ptr + in_off;
+        const std::uint8_t* raw_sf_ptr = in_ptr + in_off;
         std::size_t sf_pos = 0;
 
         // Comprobacion rapida de silencio todo-cero o patron de silencio PS5 `ch_cfg=7`
         // (`08 00 00 00 00 01 55 00` repetido en streams de silencio de 128 B).
         bool all_zero = true;
         for (std::size_t i = 0; i < sf_bytes; ++i) {
-            if (sf_ptr[i] != 0u) {
+            if (raw_sf_ptr[i] != 0u) {
                 all_zero = false;
                 break;
             }
         }
         bool is_ps5_ch7_silence = false;
         if (!all_zero && !inst->multi_mono_mode && sf_bytes >= 16u &&
-            sf_ptr[0] == 0x08u && sf_ptr[1] == 0x00u && sf_ptr[2] == 0x00u && sf_ptr[3] == 0x00u &&
-            sf_ptr[4] == 0x00u && sf_ptr[5] == 0x01u && sf_ptr[6] == 0x55u && sf_ptr[7] == 0x00u &&
-            sf_ptr[8] == 0x08u && sf_ptr[13] == 0x01u && sf_ptr[14] == 0x55u && sf_ptr[15] == 0x00u) {
+            raw_sf_ptr[0] == 0x08u && raw_sf_ptr[1] == 0x00u && raw_sf_ptr[2] == 0x00u && raw_sf_ptr[3] == 0x00u &&
+            raw_sf_ptr[4] == 0x00u && raw_sf_ptr[5] == 0x01u && raw_sf_ptr[6] == 0x55u && raw_sf_ptr[7] == 0x00u &&
+            raw_sf_ptr[8] == 0x08u && raw_sf_ptr[13] == 0x01u && raw_sf_ptr[14] == 0x55u && raw_sf_ptr[15] == 0x00u) {
             is_ps5_ch7_silence = true;
         }
 
@@ -302,6 +369,12 @@ std::int32_t Atrac9HostDecoderManager::decode_superframes(std::uint64_t handle,
             total_smp_out += sf_samples;
             continue;
         }
+
+        // Copiar el superframe a un buffer scratch con +16 B de relleno en cero para
+        // impedir cualquier sobrelectura de `BitReaderCxt` sobre el buffer invitado.
+        std::memcpy(inst->scratch_in_buf.data(), raw_sf_ptr, sf_bytes);
+        std::memset(inst->scratch_in_buf.data() + sf_bytes, 0, kAt9ScratchTailPadBytes);
+        const std::uint8_t* sf_ptr = inst->scratch_in_buf.data();
 
         bool sf_ok = true;
         if (inst->multi_mono_mode) {
@@ -331,14 +404,17 @@ std::int32_t Atrac9HostDecoderManager::decode_superframes(std::uint64_t handle,
                             sf_pos = skip_pos;
                         }
                     }
+                    const std::size_t rem = sf_bytes - sf_pos;
                     int bytes_used = 0;
                     ch_at9->Frame.IndexInSuperframe = static_cast<int>(f);
-                    const At9Status st = Decode(
+                    const At9Status st = DecodeBounded(
                         ch_at9,
                         sf_ptr + sf_pos,
+                        static_cast<int>(rem),
                         reinterpret_cast<unsigned char*>(inst->scratch_frame_pcm.data()),
                         &bytes_used);
-                    if (st != ERR_SUCCESS || bytes_used <= 0 || sf_pos + static_cast<std::size_t>(bytes_used) > sf_bytes) {
+                    if (st != ERR_SUCCESS || bytes_used <= 0 || static_cast<std::size_t>(bytes_used) > rem) {
+                        reset_at9_dynamic_state(ch_at9);
                         break;
                     }
                     sf_pos += static_cast<std::size_t>(bytes_used);
@@ -360,12 +436,13 @@ std::int32_t Atrac9HostDecoderManager::decode_superframes(std::uint64_t handle,
                     sf_ok = false;
                     break;
                 }
-                const At9Status st = Decode(
+                const At9Status st = DecodeBounded(
                     at9,
                     sf_ptr + sf_pos,
+                    static_cast<int>(rem),
                     reinterpret_cast<unsigned char*>(inst->scratch_frame_pcm.data()),
                     &bytes_used);
-                if (st != ERR_SUCCESS || bytes_used <= 0) {
+                if (st != ERR_SUCCESS || bytes_used <= 0 || static_cast<std::size_t>(bytes_used) > rem) {
                     sf_ok = false;
                     break;
                 }
@@ -397,7 +474,10 @@ std::int32_t Atrac9HostDecoderManager::decode_superframes(std::uint64_t handle,
             std::memset(out_s16 + total_smp_out * dst_ch,
                         0,
                         sf_samples * dst_ch * sizeof(std::int16_t));
-            at9->Frame.IndexInSuperframe = 0;
+            reset_at9_dynamic_state(at9);
+            for (void* mh : inst->mono_handles) {
+                reset_at9_dynamic_state(static_cast<Atrac9Handle*>(mh));
+            }
             superframes_failed_.fetch_add(1, std::memory_order_relaxed);
         } else {
             superframes_ok_.fetch_add(1, std::memory_order_relaxed);

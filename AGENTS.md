@@ -7,7 +7,8 @@
 > Rama: `master` · Remoto: `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`
 > Push y tags: solo gobernados con aprobación explícita (§5).
 > Juego (SOLO LECTURA ESTRICTA): `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\` + `SHA-256.txt` + `.pkg` original.
-> Cachés y temporales del proyecto: `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`runtime/`, `build_tmp/`, `cargo_target/`).
+> Caché de runtime (`pipelines.vkcache`, capturas): `G:\Ghost of Yotei\` (SSD autorizado por el usuario, solo caché de runtime).
+> Temporales y artefactos de compilación: `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`build_tmp/`, `cargo_target/`).
 > Logs y trazas temporales (NVMe): `C:\Users\juanl\AppData\Local\Temp\opencode\` (nunca dentro del repositorio).
 
 ---
@@ -52,7 +53,7 @@ Estas reglas no son negociables y prevalecen sobre cualquier atajo:
 
 - a) Solo lectura estricta sobre el juego en `H:\PC Ports Rooms\PS5\Ghost of Yotei\`:
   - PROHIBIDO modificar, escribir, crear, borrar, renombrar o mover nada dentro de `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\`, ni tocar `SHA-256.txt` ni el `.pkg` original.
-  - Única carpeta autorizada de escritura para cachés/temporales del runtime: `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`runtime/`, `build_tmp/`, `cargo_target/`). Logs y trazas van siempre en `C:\Users\juanl\AppData\Local\Temp\opencode\`.
+  - Carpetas autorizadas de escritura para cachés y temporales: `G:\Ghost of Yotei\` exclusivamente para la caché de runtime (`pipelines.vkcache`, capturas) y `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`build_tmp/`, `cargo_target/`) para temporales y compilación. Logs y trazas van siempre en `C:\Users\juanl\AppData\Local\Temp\opencode\`.
 - b) Ejecución estrictamente SECUENCIAL:
   - Nunca ejecutes `cargo test`, `scripts\build.cmd` ni corridas de `yotei_vk.exe` en paralelo (evita colisiones de temporales de `spirv-val` en `build_tmp`).
 - c) Prohibido colgar corridas con ventana (`--auto-close` obligatorio):

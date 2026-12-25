@@ -317,6 +317,7 @@ bool VkContext::pick_physical_device() {
     discrete_gpu_ = best->discrete;
     api_major_ = VK_API_VERSION_MAJOR(best->props.apiVersion);
     api_minor_ = VK_API_VERSION_MINOR(best->props.apiVersion);
+    non_coherent_atom_size_ = std::max<VkDeviceSize>(best->props.limits.nonCoherentAtomSize, 1u);
     swapchain_enabled_ = surface_enabled_ && best->supports_swapchain;
     descriptor_buffer_enabled_ = best->supports_descriptor_buffer;
     memory_budget_enabled_ = best->supports_memory_budget;

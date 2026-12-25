@@ -85,6 +85,12 @@
 | [BLK-075](#blk-075) | 2026-12-24 | FFI / PM4 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`) | Ventana teorica de torn snapshot entre 3 locks PM4 reemplazada por `yotei_runtime_pm4_drain_batch` + guarda `isize::MAX` y correccion de offsets SH en tests | (Fase 24 B1) |
 | [BLK-076](#blk-076) | 2026-12-24 | Vulkan 1.3 (`cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`) | Saturacion blanca uniforme `~0.998` en `CB0` por aliasing `T# 960x540` sobre `1920x1080` (`G=65024`) y `LOAD_OP_CLEAR` parcial en `res_changed` | (Fase 24 B2) |
 | [BLK-077](#blk-077) | 2026-12-24 | `shader-lifter` (`ABI v23`, `MIMG 0x37/0x4f/0x24/0x1f`, `DS 0xdf`) | Opcodes RDNA2 reales faltantes o ignorados en shaders de bloom/AO/compute (`PS_3ea900`/`3df400`, `CS_3d0000`/`3f5300`/`3ed300`/`3edb00`) | (Fase 24 B2) |
+| [BLK-078](#blk-078) | 2026-12-24 | `libScePad` ABI PS5 (`rust/hle/src/subsystems.rs`) | Offsets erroneos en `ScePadData` y `ScePadControllerInformation` hacian que `CJoy::UpdatePad` viera el mando desconectado | (Fase 25) |
+| [BLK-079](#blk-079) | 2026-12-25 | ABI/TLS/HLE (`veh_guard.cpp`, `guest_threads.cpp`, `rust/hle/`) | `CSwReqWarp` bloqueado antes del menu, UAF al cerrar hilos activos y lectura peligrosa en bordes de pagina | (Fase 25) |
+| [BLK-080](#blk-080) | 2026-12-25 | Audio `LibAtrac9` (`third_party/libatrac9/`, `atrac9_host_decoder.cpp`) | Stack/heap corruption `0xC0000409`/`0xC0000374` por OOB `BexGroupInfo[QU-13]` (80 B en `scales[6]`) y punteros HLE sin validar | (Fase 25) |
+| [BLK-081](#blk-081) | 2026-12-25 | Memoria virtual / VEH (`veh_guard.cpp`, `guest_heap.rs`, `kernel.rs`) | `FAULT(0xC0000005)` en `JobWorker9` (`0x50096c0290`) por carrera en `demand-commit` y `unmap_range` parcial con `MEM_RELEASE` | (Fase 25) |
+| [BLK-082](#blk-082) | 2026-12-25 | VEH PS5 retail (`veh_guard.{hpp,cpp}`, `phase4_probes.cpp`) | Aborto de `ScreamWorker1` en `int 0x41` (`curve.cpp`) provocando cascada de overflow de batch NCA (`int 0x42` en `0x33b8e2`) | (Fase 25) |
+| [BLK-083](#blk-083) | 2026-12-25 | VFS / PM4 / Cache SSD (`vfs.rs`, `pm4.rs`, `ffi/lib.rs`, `main.cpp`, `vk_swapchain.cpp`) | Tirones en intro (`guest_blits=122..164`), audio de menu cortado por contencion VFS/PM4 y regresion `snap_miss.draw=221218` entre drenaje y compilacion | (Fase 25) |
 
 ---
 
@@ -1013,3 +1019,99 @@
 - Solucion: agregados los variantes `MimgOp::{SampleL, SampleLzO, Gather4CLz, AtomicFmax}`, `IrOp::SampleTex2DLodComp` (`OpImageSampleExplicitLod`), lowering de `DS 0xdf` a 4 `LdsWriteU32`, bump `LIFTER_ABI_VERSION` `22 -> 23` (`abi=0x82a3d523e1a7acc0`) y 2 tests unitarios validados con `spirv-val.exe --target-env vulkan1.3`.
 - Archivos afectados: `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,cache_key,lib}.rs`.
 - Verificacion: `cargo test --workspace` `114/114` (`9+60+16+29`, `0` warnings); Debug Gates 1..4 con `Validation: ON` y `validation_msgs=0` (Gate 4 caliente `YVKC hit: 3834312 bytes`, `frames=714`, `guest_pipes=24/24+cs=87/87`, `undrained_drops=(0,0,0)`); Release build `0` warnings y Release 120 s sin traza `EXIT=0` (`guest_pipes=24/24+cs=95/95`, `validation_msgs=0`).
+
+### [BLK-078] Layout PS5 erroneo en `libScePad` (`ScePadData` y `ScePadControllerInformation`)
+
+- ID: `BLK-078`
+- Fecha: 2026-12-24
+- Categoria: `libScePad` ABI PS5 (`rust/hle/src/subsystems.rs`)
+- Commit: (Fase 25, sin commitear)
+- Sintoma: `CJoy::UpdatePad` (`eboot.bin @ 0x15a40a0..0x15a4b30`) veia el DualSense siempre desconectado y no consultaba `scePadGetControllerInformation`.
+- Causa raiz: `write_sce_pad_data` escribia `connected`/`timestamp`/`connectedCount` en `+0x40/+0x48/+0x50` en lugar de `+0x4C/+0x50/+0x68`, y `hle_pad_get_controller_info` usaba `u32` en `+0x04/+0x08` y `connected=1` en `+0x0C` en lugar de `u16` `resolution.{x,y}` en `+0x04/+0x06`, `deadZone{Left,Right}` en `+0x08/+0x09`, `connectionType` en `+0x0A` y `connectedCount` en `+0x0B` (sin guarda `ensure_guest_range_writable`).
+- Solucion: corregidos los offsets de ambos layouts PS5 en `write_sce_pad_data` y `hle_pad_get_controller_info` (con guarda de escritura de 64 bytes), actualizado `pad_shared_state_updates_and_writes_sce_pad_data` y anadido el test `pad_controller_info_uses_ps5_layout`.
+- Archivos afectados: `rust/hle/src/subsystems.rs`.
+- Verificacion: `cargo test --workspace` `117/117` (`0` warnings); Release 35 s (`p25d_rel_35.log`) y Release 50 s (`p25e_rel_50.log`): `EXIT=0`, `Fallbacks=0`, NIDs unicos `260 -> 261`, `validation_msgs=0`.
+
+### [BLK-079] Desbloqueo de `CSwReqWarp` (`TLS-GS`, fixes HLE/PM4/AudioOut2, `copy_readable_code_bytes` y guardia anti-UAF)
+
+- ID: `BLK-079`
+- Fecha: 2026-12-25
+- Categoria: ABI/TLS/HLE (`cpp/abi-sys/`, `rust/hle/`)
+- Commit: (Fase 25, sin commitear)
+- Sintoma: el arranque quedaba frenado en `CSwReqWarp` (`pending=Some(1)`) por miles de excepciones VEH de `mov rax, fs:[0]`, bloqueos en HLE (`stat`, `SceProcParam`/`SceLibcParam`, `PlayGo`, `SaveDataDialog`, `NpUniversalDataSystem`, `AudioOut2`), lecturas en borde de pagina de instrucciones y riesgo de UAF al destruir `VehGuard`/`TlsContext` con hilos sin unir.
+- Causa raiz: emulacion por excepcion de cada acceso `fs:[0]` en el camino caliente de workers, layouts/stubs PS5 incompletos en HLE, drenado/cola PM4 acotados, y destruccion de estado compartido cuando `unjoined > 0`.
+- Solucion:
+  - Parcheo en RAM `patch_fs_zero_loads` (`mov rax, fs:[0]` -> `gs:[TEB+TLS]`), `copy_readable_code_bytes` seguro en bordes de pagina y guardia anti-UAF al cerrar cuando `unjoined > 0`.
+  - Fixes HLE de Fase 25: `write_orbis_stat`, `SceProcParam`/`SceLibcParam` + `libc.prx` `DT_INIT` + `hle_fread` EOF, `SceLibcHeapTraceInfo`, `hle_playgo_get_chunk_id`, `OQ-dzhlnM28`, `hle_batch_map` cap `65_536`, `libSceSaveDataDialog.native`, 4 stubs `libSceNpUniversalDataSystem`, `AudioOut2` FIFO pacing, `try_fast_path_agc`, `GuestRangeCache` RW y pools PM4 `VecDeque` (`4096`/`16384`).
+- Archivos afectados: `cpp/abi-sys/{veh_guard,tls_context,abi_trampoline,guest_threads,phase4_probes}.{hpp,cpp}`, `rust/hle/src/{subsystems,kernel,libc,libc_internal,guest_heap,vfs,agc,agc_driver,audio_out2,pm4,dispatcher,lib}.rs`, `rust/ffi/src/lib.rs`.
+- Verificacion: `p25z11_rel_120_a.log`, `p25z11_rel_120_c.log` y `p25z11_rel_120_d.log` cruzaron `pending=Some(0)` y `VFS unique=6413..6424` con `veh_fs=0`, `unjoined=0` y sonido real del menu.
+
+### [BLK-080] Corrupcion de pila/heap `0xC0000409`/`0xC0000374` por OOB en `LibAtrac9` y punteros HLE sin validar
+
+- ID: `BLK-080`
+- Fecha: 2026-12-25
+- Categoria: Audio `LibAtrac9` + HLE (`third_party/libatrac9/`, `cpp/audio/atrac9_host_decoder.{hpp,cpp}`, `rust/hle/src/{subsystems,kernel,libc}.rs`)
+- Commit: (Fase 25, sin commitear)
+- Sintoma: tras cruzar `CSwReqWarp` y abrir streams de audio del menu (`VFS unique >= 6349`), el proceso crasheaba intermitentemente con `0xC0000409` (`STATUS_STACK_BUFFER_OVERRUN`) o `0xC0000374` (`STATUS_HEAP_CORRUPTION` en `ntdll.dll`).
+- Causa raiz: confirmado via `@arquitecto` (`ses_d52a55161ffeHA2fZAuToX0vio`) sobre `yotei_vk.exe.27256.dmp`: con superframes corruptos o `QU=12`, `BexGroupInfo[QU - 13]` leia fuera de limites y seleccionaba `BexMode=1`, escribiendo 80 bytes sobre `double scales[6]` en `ApplyBandExtensionChannel`; ademas `LibAtrac9` carecia de limites en `bit_reader`, `CreateGradient` (`Gradient[31]`), tablas Huffman y `scale_factors`, y varias funciones HLE escribian a punteros invitados sin validar rango.
+- Solucion:
+  - Vendored `LibAtrac9` (MIT, 28 archivos + `LICENSE`) en `third_party/libatrac9/` y sustituido `FetchContent` en `CMakeLists.txt`.
+  - Endurecidos `bit_reader.{h,c}` (`InitBitReaderCxtBounded`), `decoder.{h,c}` (`DecodeBounded`), `decinit.c`, `bit_allocation.c`, `quantization.c`, `huffCodes.c`, `scale_factors.c`, `unpack.c` y `band_extension.c` (`double scales[MAX_QUANT_UNITS]`).
+  - En `cpp/audio/atrac9_host_decoder.{hpp,cpp}`: `scratch_in_buf` con +16 B de padding cero, `DecodeBounded` comprobando `bytes_used <= rem`, `std::calloc`/`std::free` y `reset_at9_dynamic_state` tras `!sf_ok`.
+  - Endurecidas con `ensure_guest_range_writable`/`ensure_guest_range_readable` las rutas de escritura/lectura invitadas en `subsystems.rs`, `kernel.rs` y `libc.rs`.
+- Archivos afectados: `third_party/libatrac9/`, `CMakeLists.txt`, `cpp/audio/atrac9_host_decoder.{hpp,cpp}`, `rust/hle/src/{subsystems,kernel,libc}.rs`.
+- Verificacion: 0 apariciones de `0xC0000409` y `0xC0000374` en 6 corridas Release consecutivas de 120 s (`p25z11_rel_120_{a,b,c,d}.log` y `p25_final_rel_120{,_b}.log`), con `at9_sf_ok` hasta `110909`, `WASAPI drops=0` y audio real del menu.
+
+### [BLK-081] Carrera concurrente en `demand-commit` (`JobWorker9` `0xC0000005`) y `unmap_range` parcial
+
+- ID: `BLK-081`
+- Fecha: 2026-12-25
+- Categoria: Memoria virtual / VEH (`cpp/abi-sys/veh_guard.{hpp,cpp}`, `cpp/abi-sys/phase4_probes.cpp`, `rust/hle/src/{guest_heap,kernel}.rs`)
+- Commit: (Fase 25, sin commitear)
+- Sintoma: en `p25z11_rel_120_b.log`, `JobWorker9` sufrio `FAULT(0xC0000005)` escribiendo en `0x50096c0290` (`caller=0xbde4cd`, `vmovdqa [rdi], xmm0`), dejando al hilo principal en spin-wait en `flips=470`.
+- Causa raiz: diagnosticado via `@arquitecto` (`ses_d5275651cffeMJv1eN24OjXpG9`): multiples `JobWorker` compiten sobre la misma pagina en `0x50_xxxx_xxxx`, y el anillo `g_recent_demand_commits` (`kCap=32`) rechazaba paginas ya `MEM_COMMIT | PAGE_READWRITE` por desplazamiento de chunk, commits concurrentes en Rust o eviccion; en paralelo `hle_batch_map(op==1)` y `hle_munmap` ignoraban `length` llamando `free()` con `MEM_RELEASE` sobre reservas enteras.
+- Solucion:
+  - Eliminado `g_recent_demand_commits` en `cpp/abi-sys/veh_guard.cpp`; validacion directa de `MEM_COMMIT | MEM_PRIVATE` (sin `PAGE_GUARD` y con permisos compatibles) protegida por limite `thread_local` de 1 reintento por `(rip, fault_addr)` y mascara `& 0xFF` en `AllocationProtect`.
+  - Anadida telemetria forense permanente del `MEMORY_BASIC_INFORMATION` y `GetLastError` en `VehFaultReport` y en el reporte de `phase4_probes.cpp`.
+  - Implementados `unregister_guest_rw_only` y `GuestAllocator::unmap_range` en `rust/hle/src/guest_heap.rs` (usando `MEM_DECOMMIT` en desmapeos parciales y `MEM_RELEASE` solo en desmapeo completo), conectados a `hle_batch_map` y `hle_munmap` en `rust/hle/src/kernel.rs`, con test unitario `unmap_range_parcial_preserva_paginas_vecinas_y_recommit`.
+- Archivos afectados: `cpp/abi-sys/veh_guard.{hpp,cpp}`, `cpp/abi-sys/phase4_probes.cpp`, `rust/hle/src/guest_heap.rs`, `rust/hle/src/kernel.rs`.
+- Verificacion: `cargo test --workspace` `125/125` (`0` warnings); 0 fallos en `JobWorker1..10` en todas las corridas posteriores (`p25_gate_rel_120.log`, `p25_final_rel_120.log`, `p25_final_rel_120_b.log`).
+
+### [BLK-082] Aborto de `ScreamWorker1` por `int 0x41` (`SCE_BREAK`) provocando cascada `int 0x42` en NCA
+
+- ID: `BLK-082`
+- Fecha: 2026-12-25
+- Categoria: VEH PS5 retail (`cpp/abi-sys/veh_guard.{hpp,cpp}`, `cpp/abi-sys/phase4_probes.cpp`)
+- Commit: (Fase 25, sin commitear)
+- Sintoma: en `p25_gate_rel_120.log` la ejecucion corto a los 100 s con `ScreamWorker1` detenido en `0x26f799` (`cd 41`, `addr=0xffffffffffffffff`) y el hilo principal detenido en `0x33b8e2` (`b0 f6 cd 42 c3`, `RAX=0x594f5445495f47f6`).
+- Causa raiz: confirmado via `@arquitecto` (`ses_d52610261ffegjDU3WIJwd0uVf`): `0x26f799` es un assert de `curve.cpp` (`int 0x41` / `__builtin_debugtrap` seguido de `jmp 0x26f713`) que en PS5 retail sin debugger continua en `RIP + 2`; al matarlo `VehGuard` en `t ≈ 72 s`, `snd_SynthTick` dejo de drenar `s_clientBatchInfo[1].batch` (`0x4432c90`) hasta provocar el overflow fatal `int 0x42` en el hilo principal 28 s despues.
+- Solucion:
+  - Interceptado exclusivamente `int 0x41` (`cd 41`) en `VehGuard::vectored_handler` cuando `access_type == 0`, `fault_addr == ~0ULL` y `RIP` pertenece a `guest_code_ranges_` (protegido por `std::shared_mutex`), avanzando `RIP + 2` con guardia anti-bucle por hilo y contadores `debug_traps_ignored` / `total_debug_traps_ignored_`.
+  - `int 0x42` (`cd 42`) y `ud2` (`0f 0b`) se mantienen como `VehStopReason::Fault`.
+  - Agregado autotest determinista `INT41/INT42` en `run_phase4_abi_self_tests()` (`phase4_probes.cpp`).
+- Archivos afectados: `cpp/abi-sys/veh_guard.{hpp,cpp}`, `cpp/abi-sys/phase4_probes.cpp`.
+- Verificacion: `INT41/INT42: int41_noop=OK (ret=42, traps=1) | int42_fault=OK` en Debug `--run` y Release; 2/2 corridas Release finales de 120 s (`p25_final_rel_120.log`, `p25_final_rel_120_b.log`) terminaron con `EXIT=0`, `fallos=0`, `unjoined=0`, `WASAPI drops=0` y `validation_msgs=0`.
+
+### [BLK-083] Contencion VFS/PM4 en intro, falta de audio de menu y `snap_miss.draw` en drenado por lotes
+
+- ID: `BLK-083`
+- Fecha: 2026-12-25
+- Categoria: VFS / PM4 / FFI / Cache SSD (`rust/hle/src/{vfs,sync,libc,kernel,pm4}.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/{vk_context,vk_swapchain}.{hpp,cpp}`, `scripts/build.cmd`)
+- Commit: (Fase 25, sin commitear)
+- Sintoma:
+  - La cinematica inicial H.264 presentaba tirones severos (`guest_blits=122..164` en 120 s) y saltaba a pantalla negra.
+  - En las ultimas corridas pre-fix (`p25_final_rel_120{,_b}.log`) no se reproducia el audio del menu (`VFS unique=3779..4656`, `AudioOut2 nonzero=3067`, `WASAPI underruns=7..66`).
+  - Tras el primer lote de fixes (`p25_fix_rel_120_b.log`) la intro recupero fluidez (`guest_blits=2907`), pero surgio una regresion `snap_miss=(disp=0,draw=221218)`.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d523a1948ffe72Nq1mc1UoWjmn`): `H:` es un HDD SMR 5400 RPM (`ST2000LM007-1R8174`) donde `pipelines.vkcache` competia con las lecturas del juego; la contencion global de VFS sobre `Mutex<HleDispatcher>` serializaba operaciones bloqueantes de I/O con audio/PM4; el drenado/compilacion PM4 seguia corriendo mientras `has_valid_video_rgba == true`; y la asimetria 4:1 en `compute_drain_batch_cutoff` sin frontera `min_live_op_seq` provocaba starvation.
+  - Regresion intermedia `snap_miss.draw=221218`: `yotei_runtime_pm4_drain_batch` copiaba snapshots de dispatch bajo lock (`snap_miss.disp=0`), pero los draws llamaban a `yotei_runtime_pm4_copy_draw_snapshots_batch` despues de soltar el lock y compilar shaders, permitiendo que el ring de 4096 slots (`Pm4DrawSnapPool`) se sobrescribiera; ademas `drain_batch` no omitia eventos con `op_seq < min_live_op_seq`.
+- Solucion:
+  - Cache de runtime (`pipelines.vkcache`) migrada al SSD `G:\Ghost of Yotei` (`local_config.toml` y `scripts/build.cmd`); `vmaFlushAllocation` acotado al rango ocupado alineado a `non_coherent_atom_size_` en `cpp/gpu-vk/vk_swapchain.cpp`.
+  - Refactor split-lock de VFS (`VfsShared`, `VfsPathTracker`, cache de metadatos solo lectura, `AprRegistry`, `Vfs*Job`) en `rust/hle/src/{vfs,sync,libc,kernel}.rs`, eliminando `aio_complete_read` muerto y corrigiendo `SCE_KERNEL_ERROR_ENOENT`.
+  - Anadidos `min_live_op_seq` y `advance_all_drained_to_latest()` en `rust/hle/src/pm4.rs`, `yotei_runtime_pm4_advance_all_drained` en `rust/ffi/src/lib.rs`, skip de PM4 durante `has_valid_video_rgba && !has_valid_guest_rgba` y throttle `pm4_has_more_streak` en `cpp/main.cpp`.
+  - Implementado `Pm4Tracker::copy_draw_snapshot_all` (`rust/hle/src/pm4.rs`), integrando la copia de `srt`, `primary_v`, `vs_v[0..4]` e `index_buf` dentro de `yotei_runtime_pm4_drain_batch` bajo el mismo `Mutex<HleDispatcher>` y filtrando `op_seq < pm4.min_live_op_seq` (eliminando `yotei_runtime_pm4_copy_draw_snapshots_batch` en `rust/ffi/src/lib.rs` y el segundo lock en `cpp/main.cpp`).
+- Archivos afectados: `rust/hle/src/{vfs,sync,libc,kernel,pm4}.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`, `cpp/gpu-vk/vk_context.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.cpp`, `scripts/build.cmd`.
+- Verificacion:
+  - `cargo test --workspace`: `126/126` (`9+71+16+30`), `0` fallos, `0` warnings.
+  - Debug Gates 1..4 con `VK_LOADER_LAYERS_DISABLE=~implicit~` y `YOTEI_CACHE_DIR=G:\Ghost of Yotei`: `EXIT=0`, `Validation: ON`, `validation_msgs=0`, `snap_miss=(disp=0,draw=0)`.
+  - Release 120 s (`p25_fix2_rel_120.log`, `122.8 s`, `EXIT=0`): `guest_blits=3040`, `VFS opens_ok=14913 unique=6418` (`6.41 GB`), `AudioOut2 nonzero=17361` (`at9_sf_ok=89707`, `rms=0.004`), `WASAPI drops=0 underruns=2`, `snap_miss=(disp=0,draw=0)`, `fallos=0`, `unjoined=0`, `int41_traps=0`, `validation_msgs=0`.

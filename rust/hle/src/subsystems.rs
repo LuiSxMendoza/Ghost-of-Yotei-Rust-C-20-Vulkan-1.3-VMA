@@ -12,7 +12,7 @@
 //! Todos los NIDs han sido verificados por SHA-1 oficial de PS4/PS5 contra el catalogo de `eboot.bin`.
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_return_zero};
-use crate::guest_heap::ensure_guest_range_writable;
+use crate::guest_heap::{ensure_guest_range_readable, ensure_guest_range_writable};
 
 /// `SCE_USER_SERVICE_ERROR_NO_EVENT` (no hay eventos de login/logout pendientes).
 const SCE_USER_SERVICE_ERROR_NO_EVENT: u64 = 0x8096_0007;
@@ -45,6 +45,73 @@ fn hle_common_dialog_init(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     0
 }
 
+// --- libSceSaveDataDialog.native ---
+// Estados SceCommonDialogStatus: 0=NONE, 1=INITIALIZED, 2=RUNNING, 3=FINISHED.
+
+const SCE_COMMON_DIALOG_STATUS_NONE: u32 = 0;
+const SCE_COMMON_DIALOG_STATUS_INITIALIZED: u32 = 1;
+const SCE_COMMON_DIALOG_STATUS_RUNNING: u32 = 2;
+const SCE_COMMON_DIALOG_STATUS_FINISHED: u32 = 3;
+const SCE_SAVE_DATA_DIALOG_BUTTON_ID_OK: i32 = 1;
+
+fn hle_save_data_dialog_init(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    state.common_dialog_initialized = true;
+    state.save_data_dialog_status = SCE_COMMON_DIALOG_STATUS_INITIALIZED;
+    state.save_data_dialog_mode = 0;
+    0
+}
+
+fn hle_save_data_dialog_open(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let param_ptr = args.first().copied().unwrap_or(0);
+    let mut mode = 0i32;
+    if param_ptr != 0 && ensure_guest_range_readable(param_ptr, 0x38) {
+        unsafe {
+            mode = std::ptr::read_unaligned((param_ptr as usize as *const u8).add(0x34) as *const i32);
+        }
+    }
+    state.save_data_dialog_mode = mode;
+    state.save_data_dialog_status = SCE_COMMON_DIALOG_STATUS_RUNNING;
+    0
+}
+
+fn hle_save_data_dialog_update_status(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    let cur = state.save_data_dialog_status;
+    if cur == SCE_COMMON_DIALOG_STATUS_RUNNING {
+        state.save_data_dialog_status = SCE_COMMON_DIALOG_STATUS_FINISHED;
+    }
+    cur as u64
+}
+
+fn hle_save_data_dialog_get_result(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let out_ptr = args.first().copied().unwrap_or(0);
+    if out_ptr != 0 {
+        if ensure_guest_range_writable(out_ptr, 0x48) {
+            unsafe {
+                let p = out_ptr as usize as *mut u8;
+                std::ptr::write_bytes(p, 0, 0x48);
+                std::ptr::write_unaligned(p.add(0x00) as *mut i32, state.save_data_dialog_mode);
+                std::ptr::write_unaligned(p.add(0x04) as *mut i32, 0); // SCE_OK
+                std::ptr::write_unaligned(p.add(0x08) as *mut i32, SCE_SAVE_DATA_DIALOG_BUTTON_ID_OK);
+            }
+        } else if ensure_guest_range_writable(out_ptr, 0x10) {
+            unsafe {
+                let p = out_ptr as usize as *mut u8;
+                std::ptr::write_bytes(p, 0, 0x10);
+                std::ptr::write_unaligned(p.add(0x00) as *mut i32, state.save_data_dialog_mode);
+                std::ptr::write_unaligned(p.add(0x04) as *mut i32, 0);
+                std::ptr::write_unaligned(p.add(0x08) as *mut i32, SCE_SAVE_DATA_DIALOG_BUTTON_ID_OK);
+            }
+        }
+    }
+    0
+}
+
+fn hle_save_data_dialog_terminate(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
+    state.save_data_dialog_status = SCE_COMMON_DIALOG_STATUS_NONE;
+    state.save_data_dialog_mode = 0;
+    0
+}
+
 // --- libSceUserService ---
 
 fn hle_user_service_init(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
@@ -55,9 +122,9 @@ fn hle_user_service_init(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
 /// `sceUserServiceGetInitialUser(SceUserServiceUserId *userId)` -> escribe ID valido (`0x10000001`).
 fn hle_user_service_get_initial_user(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_ptr = args.first().copied().unwrap_or(0);
-    if out_ptr != 0 {
+    if out_ptr != 0 && ensure_guest_range_writable(out_ptr, 4) {
         unsafe {
-            *(out_ptr as usize as *mut i32) = state.initial_user_id as i32;
+            std::ptr::write_unaligned(out_ptr as usize as *mut i32, state.initial_user_id as i32);
         }
     }
     0
@@ -67,13 +134,13 @@ fn hle_user_service_get_initial_user(state: &mut HleRuntimeState, args: &[u64]) 
 /// Rellena 4 slots `[initial_user_id, -1, -1, -1]` (usuario unico conectado).
 fn hle_user_service_get_login_list(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_ptr = args.first().copied().unwrap_or(0);
-    if out_ptr != 0 {
+    if out_ptr != 0 && ensure_guest_range_writable(out_ptr, 16) {
         unsafe {
             let slots = out_ptr as usize as *mut i32;
-            *slots.add(0) = state.initial_user_id as i32;
-            *slots.add(1) = -1;
-            *slots.add(2) = -1;
-            *slots.add(3) = -1;
+            std::ptr::write_unaligned(slots.add(0), state.initial_user_id as i32);
+            std::ptr::write_unaligned(slots.add(1), -1);
+            std::ptr::write_unaligned(slots.add(2), -1);
+            std::ptr::write_unaligned(slots.add(3), -1);
         }
     }
     0
@@ -86,9 +153,11 @@ fn hle_user_service_get_user_name(_state: &mut HleRuntimeState, args: &[u64]) ->
     if buf != 0 && size > 0 {
         let name = b"YoteiPlayer";
         let n = name.len().min(size - 1);
-        unsafe {
-            std::ptr::copy_nonoverlapping(name.as_ptr(), buf as usize as *mut u8, n);
-            *(buf as usize as *mut u8).add(n) = 0;
+        if ensure_guest_range_writable(buf, n + 1) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(name.as_ptr(), buf as usize as *mut u8, n);
+                *(buf as usize as *mut u8).add(n) = 0;
+            }
         }
     }
     0
@@ -259,11 +328,11 @@ impl PadSharedState {
             *base.add(9) = snap.r2_analog;
             // +0x0C..+0x1B: orientation quaternion identidad (0, 0, 0, 1.0)
             std::ptr::write_unaligned(base.add(0x18) as *mut f32, 1.0f32);
-            // +0x40: connected (bool/u8), +0x48: timestamp (u64 us)
-            *base.add(0x40) = u8::from(snap.connected);
-            std::ptr::write_unaligned(base.add(0x48) as *mut u64, timestamp_us);
-            // +0x50: connectedCount (u8 = 1)
-            *base.add(0x50) = u8::from(snap.connected);
+            // +0x4C: connected (bool/u8), +0x50: timestamp (u64 us)
+            *base.add(0x4C) = u8::from(snap.connected);
+            std::ptr::write_unaligned(base.add(0x50) as *mut u64, timestamp_us);
+            // +0x68: connectedCount (u8 = 1)
+            *base.add(0x68) = u8::from(snap.connected);
         }
     }
 }
@@ -302,15 +371,22 @@ fn hle_pad_read(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 /// Rellena informacion basica de mando DualSense conectado.
 fn hle_pad_get_controller_info(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let info_ptr = args.get(1).copied().unwrap_or(0);
-    if info_ptr != 0 {
+    if info_ptr != 0 && crate::guest_heap::ensure_guest_range_writable(info_ptr, 64) {
         unsafe {
             let base = info_ptr as usize as *mut u8;
             std::ptr::write_bytes(base, 0, 64);
-            // touchpad pixel density (1920x943) y `connected = true`.
-            *(base as *mut f32) = 44.86;
-            *(base.add(4) as *mut u32) = 1920;
-            *(base.add(8) as *mut u32) = 943;
-            *base.add(12) = 1; // connected
+            // Layout PS5 verificado en eboot.bin @ 0x15a4362..0x15a44b0:
+            // +0x00: touchPadInfo.pixelDensity (f32 = 44.86)
+            // +0x04/+0x06: touchPadInfo.resolution.{x,y} (u16 = 1920, 943)
+            // +0x08/+0x09: stickInfo.deadZone{Left,Right} (u8 = 13, 13)
+            // +0x0A: connectionType (u8 = 0 LOCAL), +0x0B: connectedCount (u8 = 1)
+            std::ptr::write_unaligned(base as *mut f32, 44.86f32);
+            std::ptr::write_unaligned(base.add(0x04) as *mut u16, 1920);
+            std::ptr::write_unaligned(base.add(0x06) as *mut u16, 943);
+            *base.add(0x08) = 13;
+            *base.add(0x09) = 13;
+            *base.add(0x0A) = 0;
+            *base.add(0x0B) = 1;
         }
     }
     0
@@ -343,7 +419,7 @@ fn hle_sysservice_query_splash_status(_state: &mut HleRuntimeState, args: &[u64]
 /// Rellena la struct con la aplicacion en primer plano y sin eventos pendientes.
 fn hle_sysservice_get_status(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let ptr = args.first().copied().unwrap_or(0);
-    if ptr != 0 {
+    if ptr != 0 && ensure_guest_range_writable(ptr, 32) {
         unsafe {
             std::ptr::write_bytes(ptr as usize as *mut u8, 0, 32);
         }
@@ -360,7 +436,7 @@ fn hle_sysservice_receive_event(_state: &mut HleRuntimeState, _args: &[u64]) -> 
 fn hle_sysservice_param_get_int(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let param_id = args.first().copied().unwrap_or(0) as u32;
     let out_ptr = args.get(1).copied().unwrap_or(0);
-    if out_ptr != 0 {
+    if out_ptr != 0 && ensure_guest_range_writable(out_ptr, 4) {
         let val: i32 = match param_id {
             1 => 1, // SCE_SYSTEM_SERVICE_PARAM_ID_LANG (English US)
             2 => 0, // DATE_FORMAT
@@ -371,7 +447,7 @@ fn hle_sysservice_param_get_int(_state: &mut HleRuntimeState, args: &[u64]) -> u
             _ => 0,
         };
         unsafe {
-            *(out_ptr as usize as *mut i32) = val;
+            std::ptr::write_unaligned(out_ptr as usize as *mut i32, val);
         }
     }
     0
@@ -381,7 +457,7 @@ fn hle_sysservice_param_get_int(_state: &mut HleRuntimeState, args: &[u64]) -> u
 fn hle_sysservice_param_get_string(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let buf = args.get(1).copied().unwrap_or(0);
     let size = args.get(2).copied().unwrap_or(0) as usize;
-    if buf != 0 && size > 0 {
+    if buf != 0 && size > 0 && ensure_guest_range_writable(buf, 1) {
         unsafe {
             *(buf as usize as *mut u8) = 0;
         }
@@ -393,9 +469,9 @@ fn hle_sysservice_param_get_string(_state: &mut HleRuntimeState, args: &[u64]) -
 /// Escribe `ratio = 1.0f` (100% de area segura).
 fn hle_sysservice_get_safe_area(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let ptr = args.first().copied().unwrap_or(0);
-    if ptr != 0 {
+    if ptr != 0 && ensure_guest_range_writable(ptr, 4) {
         unsafe {
-            *(ptr as usize as *mut f32) = 1.0f32;
+            std::ptr::write_unaligned(ptr as usize as *mut f32, 1.0f32);
         }
     }
     0
@@ -408,7 +484,7 @@ fn hle_sysservice_get_safe_area(_state: &mut HleRuntimeState, args: &[u64]) -> u
 fn hle_playgo_open(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_handle = args.first().copied().unwrap_or(0);
     let handle = state.alloc_handle() as i32;
-    if out_handle != 0 {
+    if out_handle != 0 && ensure_guest_range_writable(out_handle, 4) {
         unsafe {
             std::ptr::write_unaligned(out_handle as usize as *mut i32, handle);
         }
@@ -421,7 +497,7 @@ fn hle_playgo_open(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 fn hle_playgo_get_locus(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let num_entries = (args.get(2).copied().unwrap_or(0) as usize).min(4096);
     let out_loci = args.get(3).copied().unwrap_or(0);
-    if out_loci != 0 && num_entries > 0 {
+    if out_loci != 0 && num_entries > 0 && ensure_guest_range_writable(out_loci, num_entries) {
         unsafe {
             std::ptr::write_bytes(out_loci as usize as *mut u8, 3, num_entries);
         }
@@ -429,13 +505,72 @@ fn hle_playgo_get_locus(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     0
 }
 
-/// `scePlayGoGetToDoList` / `scePlayGoGetChunkId` (handle, outList, maxEntries, outNumEntries):
+/// `scePlayGoGetToDoList` (handle, outList, maxEntries, outNumEntries):
 /// Informa `0` entradas pendientes para indicar instalacion completa sin bloqueos.
 fn hle_playgo_get_empty_list(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_num = args.get(3).copied().unwrap_or(0);
-    if out_num != 0 {
+    if out_num != 0 && ensure_guest_range_writable(out_num, 4) {
         unsafe {
             std::ptr::write_unaligned(out_num as usize as *mut u32, 0);
+        }
+    }
+    0
+}
+
+/// Lee el numero total de chunks desde `sce_sys/playgo-chunk.dat` (cabecera `plgx`, u16 en +0x0A).
+fn playgo_total_chunks(state: &HleRuntimeState) -> usize {
+    const DEFAULT_CHUNKS: usize = 100;
+    let Some(root) = state.vfs.root_dir() else {
+        return DEFAULT_CHUNKS;
+    };
+    let path = root.join("sce_sys").join("playgo-chunk.dat");
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return DEFAULT_CHUNKS;
+    };
+    let mut hdr = [0u8; 12];
+    if std::io::Read::read_exact(&mut file, &mut hdr).is_err() || &hdr[0..4] != b"plgx" {
+        return DEFAULT_CHUNKS;
+    }
+    let count = u16::from_le_bytes([hdr[0x0A], hdr[0x0B]]) as usize;
+    if count == 0 {
+        DEFAULT_CHUNKS
+    } else {
+        count.clamp(1, 1000)
+    }
+}
+
+/// `scePlayGoGetChunkId(handle, outChunkIdList: *mut u16, maxEntries: u32, outNumEntries: *mut u32)`:
+/// Enumera los IDs `0..total_chunks` para que `CPlayGo::UpdateChunkLoci` marque todos los chunks
+/// como disponibles (`LOCAL_FAST` via `scePlayGoGetLocus`).
+fn hle_playgo_get_chunk_id(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    let out_list = args.get(1).copied().unwrap_or(0);
+    let max_entries = args.get(2).copied().unwrap_or(0) as usize;
+    let out_num = args.get(3).copied().unwrap_or(0);
+    let total_chunks = playgo_total_chunks(state);
+
+    let written = if out_list == 0 || max_entries == 0 {
+        total_chunks
+    } else {
+        let count = total_chunks.min(max_entries).min(4096);
+        let byte_len = count * 2;
+        if crate::guest_heap::ensure_guest_range_writable(out_list, byte_len) {
+            let dst = out_list as usize as *mut u8;
+            for i in 0..count {
+                let id_bytes = (i as u16).to_le_bytes();
+                unsafe {
+                    std::ptr::write_unaligned(dst.add(i * 2), id_bytes[0]);
+                    std::ptr::write_unaligned(dst.add(i * 2 + 1), id_bytes[1]);
+                }
+            }
+            count
+        } else {
+            0
+        }
+    };
+
+    if out_num != 0 && crate::guest_heap::ensure_guest_range_writable(out_num, 4) {
+        unsafe {
+            std::ptr::write_unaligned(out_num as usize as *mut u32, written as u32);
         }
     }
     0
@@ -445,7 +580,7 @@ fn hle_playgo_get_empty_list(_state: &mut HleRuntimeState, args: &[u64]) -> u64 
 /// Informa 100% de progreso (`progressSize == totalSize`).
 fn hle_playgo_get_progress(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_progress = args.get(3).copied().unwrap_or(0);
-    if out_progress != 0 {
+    if out_progress != 0 && ensure_guest_range_writable(out_progress, 16) {
         unsafe {
             let p = out_progress as usize as *mut u64;
             std::ptr::write_unaligned(p.add(0), 100);
@@ -458,7 +593,7 @@ fn hle_playgo_get_progress(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 /// `scePlayGoGetEta(handle, chunkIds, numEntries, ScePlayGoEta *outEta)` -> `0` segundos.
 fn hle_playgo_get_eta(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_eta = args.get(3).copied().unwrap_or(0);
-    if out_eta != 0 {
+    if out_eta != 0 && ensure_guest_range_writable(out_eta, 4) {
         unsafe {
             std::ptr::write_unaligned(out_eta as usize as *mut u32, 0);
         }
@@ -470,7 +605,7 @@ fn hle_playgo_get_eta(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 
 fn hle_app_content_param_get_int(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let out_val = args.get(1).copied().unwrap_or(0);
-    if out_val != 0 {
+    if out_val != 0 && ensure_guest_range_writable(out_val, 4) {
         unsafe {
             std::ptr::write_unaligned(out_val as usize as *mut i32, 0);
         }
@@ -819,7 +954,7 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
     entry("libScePlayGo", "ts6GlZOKRrE", "scePlayGoInitialize", stub_return_zero),
     entry("libScePlayGo", "M1Gma1ocrGE", "scePlayGoOpen", hle_playgo_open),
     entry("libScePlayGo", "uWIYLFkkwqk", "scePlayGoGetLocus", hle_playgo_get_locus),
-    entry("libScePlayGo", "73fF1MFU8hA", "scePlayGoGetChunkId", hle_playgo_get_empty_list),
+    entry("libScePlayGo", "73fF1MFU8hA", "scePlayGoGetChunkId", hle_playgo_get_chunk_id),
     entry("libScePlayGo", "Nn7zKwnA5q0", "scePlayGoGetToDoList", hle_playgo_get_empty_list),
     entry("libScePlayGo", "gUPGiOQ1tmQ", "scePlayGoSetToDoList", stub_return_zero),
     entry("libScePlayGo", "-RJWNMK3fC8", "scePlayGoGetProgress", hle_playgo_get_progress),
@@ -889,6 +1024,12 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
     entry("libSceSaveData_native", "sDCBrmc61XU", "sceSaveDataAux2_hle", stub_return_zero),
     entry("libSceSaveData_native", "ie7qhZ4X0Cc", "sceSaveDataAux3_hle", stub_return_zero),
     entry("libSceSaveData_native", "lJUQuaKqoKY", "sceSaveDataAux4_hle", stub_return_zero),
+    // libSceSaveDataDialog.native (5 imports de eboot.bin; resuelve avisos/dialogos de guardado con OK)
+    entry("libSceSaveDataDialog.native", "s9e3+YpRnzw", "sceSaveDataDialogInitialize", hle_save_data_dialog_init),
+    entry("libSceSaveDataDialog.native", "4tPhsP6FpDI", "sceSaveDataDialogOpen", hle_save_data_dialog_open),
+    entry("libSceSaveDataDialog.native", "KK3Bdg1RWK0", "sceSaveDataDialogUpdateStatus", hle_save_data_dialog_update_status),
+    entry("libSceSaveDataDialog.native", "yEiJ-qqr6Cg", "sceSaveDataDialogGetResult", hle_save_data_dialog_get_result),
+    entry("libSceSaveDataDialog.native", "YuH2FA7azqQ", "sceSaveDataDialogTerminate", hle_save_data_dialog_terminate),
     // libSceShare
     entry(
         "libSceShare",
@@ -963,6 +1104,30 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
         "libSceNpUniversalDataSystem",
         "tpFJ8LIKvPw",
         "sceNpUniversalDataSystemRegisterContext",
+        stub_return_zero,
+    ),
+    entry(
+        "libSceNpUniversalDataSystem",
+        "p+GcLqwpL9M",
+        "sceNpUniversalDataSystemCreateEvent",
+        stub_return_zero,
+    ),
+    entry(
+        "libSceNpUniversalDataSystem",
+        "MfDb+4Nln64",
+        "sceNpUniversalDataSystemEventPropertyObjectSetString",
+        stub_return_zero,
+    ),
+    entry(
+        "libSceNpUniversalDataSystem",
+        "CzkKf7ahIyU",
+        "sceNpUniversalDataSystemPostEvent",
+        stub_return_zero,
+    ),
+    entry(
+        "libSceNpUniversalDataSystem",
+        "wG+84pnNIuo",
+        "sceNpUniversalDataSystemDestroyEvent",
         stub_return_zero,
     ),
     // libSceNet (25 imports de eboot.bin, modo offline coherente)
@@ -1054,9 +1219,94 @@ mod tests {
         assert_eq!(buf[7], 0x70);
         assert_eq!(buf[8], 0x20);
         assert_eq!(buf[9], 0xFF);
-        assert_eq!(buf[0x40], 1);
-        let ts = u64::from_le_bytes(buf[0x48..0x50].try_into().unwrap());
+        assert_eq!(buf[0x4C], 1);
+        let ts = u64::from_le_bytes(buf[0x50..0x58].try_into().unwrap());
         assert_eq!(ts, 123_456);
+        assert_eq!(buf[0x68], 1);
         assert_eq!(pad.snapshot().read_count, 1);
+    }
+
+    #[test]
+    fn pad_controller_info_uses_ps5_layout() {
+        let mut state = HleRuntimeState::default();
+        let mut info = [0xAAu8; 64];
+        let rc = hle_pad_get_controller_info(&mut state, &[1, info.as_mut_ptr() as usize as u64]);
+        assert_eq!(rc, 0);
+        let density = f32::from_le_bytes(info[0x00..0x04].try_into().unwrap());
+        assert!((density - 44.86).abs() < 1e-4);
+        assert_eq!(u16::from_le_bytes(info[0x04..0x06].try_into().unwrap()), 1920);
+        assert_eq!(u16::from_le_bytes(info[0x06..0x08].try_into().unwrap()), 943);
+        assert_eq!(info[0x08], 13);
+        assert_eq!(info[0x09], 13);
+        assert_eq!(info[0x0A], 0);
+        assert_eq!(info[0x0B], 1);
+    }
+
+    #[test]
+    fn playgo_get_chunk_id_reports_count_and_fills_u16_list() {
+        let mut state = HleRuntimeState::default();
+        let mut out_num: u32 = 0xFFFF_FFFF;
+
+        // Consulta de tamano sin buffer -> fallback 100.
+        let rc0 = hle_playgo_get_chunk_id(&mut state, &[1, 0, 0, &mut out_num as *mut u32 as u64]);
+        assert_eq!(rc0, 0);
+        assert_eq!(out_num, 100);
+
+        // Respeta maxEntries cuando es menor que total_chunks.
+        let mut small = [0xAA55u16; 8];
+        let rc1 = hle_playgo_get_chunk_id(
+            &mut state,
+            &[1, small.as_mut_ptr() as u64, 4, &mut out_num as *mut u32 as u64],
+        );
+        assert_eq!(rc1, 0);
+        assert_eq!(out_num, 4);
+        assert_eq!(&small[..4], &[0, 1, 2, 3]);
+        assert_eq!(small[4], 0xAA55);
+
+        // Llena usando sce_sys/playgo-chunk.dat (magic "plgx", u16 en +0x0A).
+        let temp_root = std::env::temp_dir().join(format!("yotei_playgo_test_{}", std::process::id()));
+        let sce_sys = temp_root.join("sce_sys");
+        let _ = std::fs::create_dir_all(&sce_sys);
+        let mut dat = [0u8; 16];
+        dat[0..4].copy_from_slice(b"plgx");
+        dat[0x0A..0x0C].copy_from_slice(&35u16.to_le_bytes());
+        std::fs::write(sce_sys.join("playgo-chunk.dat"), dat).unwrap();
+        state.vfs.set_root_dir(temp_root.clone());
+
+        let mut list = [0u16; 64];
+        let rc2 = hle_playgo_get_chunk_id(
+            &mut state,
+            &[1, list.as_mut_ptr() as u64, list.len() as u64, &mut out_num as *mut u32 as u64],
+        );
+        let _ = std::fs::remove_dir_all(&temp_root);
+        assert_eq!(rc2, 0);
+        assert_eq!(out_num, 35);
+        for i in 0..35usize {
+            assert_eq!(list[i], i as u16);
+        }
+    }
+
+    #[test]
+    fn save_data_dialog_completes_lifecycle_with_ok_result() {
+        let mut state = HleRuntimeState::default();
+        assert_eq!(hle_save_data_dialog_update_status(&mut state, &[]), 0);
+        assert_eq!(hle_save_data_dialog_init(&mut state, &[]), 0);
+        assert_eq!(hle_save_data_dialog_update_status(&mut state, &[]), 1);
+
+        let mut param = [0u8; 0x40];
+        param[0x34..0x38].copy_from_slice(&3i32.to_le_bytes()); // SYSTEM_MSG
+        assert_eq!(hle_save_data_dialog_open(&mut state, &[param.as_ptr() as u64]), 0);
+        assert_eq!(hle_save_data_dialog_update_status(&mut state, &[]), 2);
+        assert_eq!(hle_save_data_dialog_update_status(&mut state, &[]), 3);
+
+        let mut res = [0xAAu8; 0x48];
+        assert_eq!(hle_save_data_dialog_get_result(&mut state, &[res.as_mut_ptr() as u64]), 0);
+        assert_eq!(i32::from_le_bytes(res[0x00..0x04].try_into().unwrap()), 3);
+        assert_eq!(i32::from_le_bytes(res[0x04..0x08].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(res[0x08..0x0C].try_into().unwrap()), 1);
+        assert_eq!(res[0x47], 0);
+
+        assert_eq!(hle_save_data_dialog_terminate(&mut state, &[]), 0);
+        assert_eq!(hle_save_data_dialog_update_status(&mut state, &[]), 0);
     }
 }

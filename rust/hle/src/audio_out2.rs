@@ -404,8 +404,14 @@ pub struct AudioOut2Context {
     pub handle: u32,
     pub sample_rate: u32,
     pub grain_samples: u32,
-    /// Instante de creacion del contexto para computar granos consumidos en tiempo real.
-    pub created_at: Instant,
+    /// Profundidad nominal de cola en granos (`SceAudioOut2ContextParam+0x0c`, 1..=32).
+    pub queue_depth: u32,
+    /// Instante de referencia del drenaje FIFO activo (evita deriva acumulada a 48 kHz).
+    pub drain_origin: Instant,
+    /// Granos drenados desde `drain_origin` durante la rafaga activa actual.
+    pub drained_from_origin: u64,
+    /// Granos actualmente encolados en hardware (`0..=queue_depth`).
+    pub queued_grains: u32,
     /// Granos enviados por el motor mediante `sceAudioOut2ContextAdvance`.
     pub advances: u64,
 }
@@ -416,23 +422,68 @@ impl Default for AudioOut2Context {
             handle: 0,
             sample_rate: 48_000,
             grain_samples: 256,
-            created_at: Instant::now(),
+            queue_depth: AUDIO2_QUEUE_MAX_GRAINS,
+            drain_origin: Instant::now(),
+            drained_from_origin: 0,
+            queued_grains: 0,
             advances: 0,
         }
     }
 }
 
 impl AudioOut2Context {
-    /// Granos consumidos por el reloj hardware de 48 kHz (256 muestras = 5.333 ms/grano).
-    /// Devuelve `1` al crearse (`advances == 0`) para arrancar `NCA::PumpThread`, y una vez
-    /// activo aplica un colchon de 12 granos (~64 ms) para absorber jitter en WASAPI.
-    pub fn consumed_grains(&self) -> u32 {
-        let sr = u64::from(self.sample_rate.max(8_000));
-        let grain = u64::from(self.grain_samples.max(64));
-        let elapsed_us = self.created_at.elapsed().as_micros() as u64;
-        let grains = (elapsed_us.saturating_mul(sr)) / (1_000_000u64.saturating_mul(grain));
-        let lead = if self.advances > 0 { 12u64 } else { 1u64 };
-        grains.saturating_add(lead).min(u64::from(u32::MAX)) as u32
+    /// Actualiza el drenaje FIFO segun el reloj hardware real de `sample_rate / grain_samples`
+    /// (48 kHz / 256 muestras = 187.5 granos/s exactos) sin acumular credito cuando la cola
+    /// esta vacia.
+    pub fn update_drain(&mut self, now: Instant) {
+        if self.queued_grains == 0 {
+            self.drain_origin = now;
+            self.drained_from_origin = 0;
+            return;
+        }
+        let sr = u128::from(self.sample_rate.max(8_000));
+        let grain = u128::from(self.grain_samples.max(64));
+        let elapsed_ns = now.saturating_duration_since(self.drain_origin).as_nanos();
+        let total_due = (elapsed_ns.saturating_mul(sr)) / (1_000_000_000u128.saturating_mul(grain));
+        let delta = total_due.saturating_sub(u128::from(self.drained_from_origin));
+        if delta == 0 {
+            return;
+        }
+        if delta >= u128::from(self.queued_grains) {
+            self.queued_grains = 0;
+            self.drain_origin = now;
+            self.drained_from_origin = 0;
+        } else {
+            self.queued_grains = self.queued_grains.saturating_sub(delta as u32);
+            self.drained_from_origin = self.drained_from_origin.saturating_add(delta as u64);
+        }
+    }
+
+    /// Registra la entrada de 1 grano via `sceAudioOut2ContextAdvance`.
+    pub fn enqueue_grain(&mut self, now: Instant) {
+        self.update_drain(now);
+        if self.queued_grains == 0 {
+            self.drain_origin = now;
+            self.drained_from_origin = 0;
+        }
+        let cap = self.queue_depth.clamp(1, 32);
+        self.queued_grains = self.queued_grains.saturating_add(1).min(cap);
+        self.advances = self.advances.saturating_add(1);
+    }
+
+    /// Devuelve `(queued, available)` segun el contrato PS5 de `sceAudioOut2ContextGetQueueLevel`
+    /// verificado en `eboot.bin` (`0x344980`, `0x340bc4`, `0x3410b5`): `*outAvailable` es el numero
+    /// de huecos libres en cola (`queue_depth - queued`), nunca un contador monotono infinito.
+    /// Al crearse (`advances == 0`), devuelve `(0, 1)` para arrancar suavemente `NCA::PumpThread`.
+    pub fn queue_level(&mut self, now: Instant) -> (u32, u32) {
+        self.update_drain(now);
+        if self.advances == 0 {
+            return (0, 1);
+        }
+        let cap = self.queue_depth.clamp(1, 32);
+        let queued = self.queued_grains.min(cap);
+        let available = cap.saturating_sub(queued);
+        (queued, available)
     }
 }
 
@@ -504,6 +555,15 @@ fn hle_audio2_context_query_memory(_state: &mut HleRuntimeState, args: &[u64]) -
 /// `sceAudioOut2ContextCreate(const SceAudioOut2ContextParam *param, void *mem, size_t size, SceAudioOut2ContextHandle *outHandle)`.
 fn hle_audio2_context_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let handle = state.alloc_handle() as u32;
+    let param_ptr = args.first().copied().unwrap_or(0);
+    let mut queue_depth = AUDIO2_QUEUE_MAX_GRAINS;
+    if param_ptr >= 0x10000 && ensure_guest_range_readable(param_ptr, 24) {
+        // Layout verificado en `eboot.bin` (`0x342c55..0x342c60`): `param+0x0c` contiene `queueDepth` (`[obj+0x70]`).
+        let raw_depth = unsafe { std::ptr::read_unaligned((param_ptr + 0x0c) as usize as *const u32) };
+        if (1..=32).contains(&raw_depth) {
+            queue_depth = raw_depth;
+        }
+    }
     state.audio_out2.initialized = true;
     state.audio_out2.contexts_created_total = state.audio_out2.contexts_created_total.saturating_add(1);
     state.audio_out2.contexts.insert(
@@ -512,7 +572,10 @@ fn hle_audio2_context_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             handle,
             sample_rate: 48_000,
             grain_samples: 256,
-            created_at: Instant::now(),
+            queue_depth,
+            drain_origin: Instant::now(),
+            drained_from_origin: 0,
+            queued_grains: 0,
             advances: 0,
         },
     );
@@ -652,8 +715,9 @@ fn hle_audio2_context_push(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 fn hle_audio2_context_advance(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let handle = args.first().copied().unwrap_or(0) as u32;
     state.audio_out2.advances_total = state.audio_out2.advances_total.saturating_add(1);
+    let now = Instant::now();
     let (ctx_sr, ctx_grain) = if let Some(ctx) = state.audio_out2.contexts.get_mut(&handle) {
-        ctx.advances = ctx.advances.saturating_add(1);
+        ctx.enqueue_grain(now);
         (ctx.sample_rate, ctx.grain_samples)
     } else {
         (48_000, 256)
@@ -970,25 +1034,17 @@ fn hle_audio2_get_speaker_info(state: &mut HleRuntimeState, args: &[u64]) -> u64
     SCE_OK
 }
 
-/// `sceAudioOut2ContextGetQueueLevel(ctx, uint32_t *outQueued, uint32_t *outConsumedGrains)` (`R7d0F1g2qsU`).
+/// `sceAudioOut2ContextGetQueueLevel(ctx, uint32_t *outQueued, uint32_t *outAvailable)` (`R7d0F1g2qsU`).
 fn hle_audio2_context_get_queue_level(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let handle = args.first().copied().unwrap_or(0) as u32;
     let out_cur = args.get(1).copied().unwrap_or(0);
-    let out_consumed = args.get(2).copied().unwrap_or(0);
+    let out_avail = args.get(2).copied().unwrap_or(0);
 
-    let (queued, consumed) = if let Some(ctx) = state.audio_out2.contexts.get(&handle) {
-        let c = ctx.consumed_grains();
-        let q = ctx
-            .advances
-            .saturating_sub(u64::from(c.saturating_sub(1)))
-            .min(u64::from(AUDIO2_QUEUE_MAX_GRAINS)) as u32;
-        (q, c)
+    let now = Instant::now();
+    let (queued, available) = if let Some(ctx) = state.audio_out2.contexts.get_mut(&handle) {
+        ctx.queue_level(now)
     } else {
-        let elapsed_us = state.elapsed_micros();
-        let c = ((elapsed_us.saturating_mul(48_000)) / (1_000_000u64 * 256))
-            .saturating_add(1)
-            .min(u64::from(u32::MAX)) as u32;
-        (0, c)
+        (0, 1)
     };
 
     if ensure_guest_range_writable(out_cur, 4) {
@@ -996,9 +1052,9 @@ fn hle_audio2_context_get_queue_level(state: &mut HleRuntimeState, args: &[u64])
             std::ptr::write_unaligned(out_cur as usize as *mut u32, queued);
         }
     }
-    if ensure_guest_range_writable(out_consumed, 4) {
+    if ensure_guest_range_writable(out_avail, 4) {
         unsafe {
-            std::ptr::write_unaligned(out_consumed as usize as *mut u32, consumed);
+            std::ptr::write_unaligned(out_avail as usize as *mut u32, available);
         }
     }
     SCE_OK
@@ -1132,5 +1188,37 @@ mod tests {
         assert_eq!(decode_audio_out2_format(0xC00), (12, true));
         assert_eq!(decode_audio_out2_format(0x201), (2, false));
         assert_eq!(decode_audio_out2_format(0x801), (8, false));
+    }
+
+    #[test]
+    fn fase25_audio_out2_fifo_queue_level_pacing_is_bounded() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut ctx = AudioOut2Context {
+            handle: 1,
+            sample_rate: 48_000,
+            grain_samples: 256,
+            queue_depth: 4,
+            drain_origin: t0,
+            drained_from_origin: 0,
+            queued_grains: 0,
+            advances: 0,
+        };
+        // Antes del primer Advance arranca con (0, 1).
+        assert_eq!(ctx.queue_level(t0), (0, 1));
+
+        // Al empujar 4 granos consecutivos llena la cola y devuelve available=0.
+        for i in 1..=4u32 {
+            ctx.enqueue_grain(t0);
+            assert_eq!(ctx.queue_level(t0), (i, 4 - i));
+        }
+        // Tras 2 granos (2 * 5334 us = 10.67 ms) se liberan exactamente 2 huecos.
+        let t2 = t0 + Duration::from_micros(10_700);
+        assert_eq!(ctx.queue_level(t2), (2, 2));
+
+        // Tras 50 ms la cola se vacia pero available nunca excede queue_depth (4).
+        let t3 = t0 + Duration::from_millis(50);
+        assert_eq!(ctx.queue_level(t3), (0, 4));
     }
 }

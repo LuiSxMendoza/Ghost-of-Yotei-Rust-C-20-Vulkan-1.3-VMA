@@ -164,6 +164,12 @@ struct GuestFramePresentData {
         std::uint32_t cb0_height = 0;
         std::uint32_t vertex_count = 3;
         std::uint32_t instance_count = 1;
+        /// Fase 25: soporte real de `DRAW_INDEX_2` (`0x27`) / `DRAW_INDEX_OFFSET_2` (`0x35`).
+        bool is_indexed = false;
+        /// `0` = `VK_INDEX_TYPE_UINT16`, `1` = `VK_INDEX_TYPE_UINT32`.
+        std::uint8_t index_type = 0;
+        const std::uint8_t* index_bytes = nullptr;
+        std::size_t index_bytes_len = 0;
         /// Fase 18: topologia PM4 `VGT_PRIMITIVE_TYPE` (`0x11` = `DI_PT_RECTLIST`).
         std::uint32_t primitive_type = 4;
         bool clear_before = false;
@@ -217,11 +223,21 @@ struct GuestFramePresentData {
         std::uint8_t color_attachment_count = 1u;
         std::uint64_t db_z_read_base = 0;
         std::uint64_t db_z_write_base = 0;
+        std::uint64_t db_stencil_read_base = 0;
+        std::uint64_t db_stencil_write_base = 0;
         std::uint64_t db_htile_base = 0;
         std::uint32_t db_z_info = 0;
+        std::uint32_t db_stencil_info = 0;
+        float db_depth_clear = 0.0f;
+        std::uint32_t db_stencil_clear = 0;
         std::uint32_t db_depth_control = 0;
+        std::uint32_t db_stencil_control = 0;
+        std::uint32_t db_stencil_ref_mask = 0x00FFFF00u;
+        std::uint32_t db_stencil_ref_mask_bf = 0x00FFFF00u;
+        std::uint32_t db_shader_control = 0;
         std::uint32_t db_width = 0;
         std::uint32_t db_height = 0;
+        VkFormat db_vk_format = VK_FORMAT_UNDEFINED;
     };
 
     /// Fase 19: operacion GDS (`DMA_DATA` fill/copy) ordenada con `GuestDispatchCmd` por `op_seq`.
@@ -329,6 +345,14 @@ public:
     // Fase 22 (Bloque 1): eventos recortados por el tope de slots por frame (`128` disp / `256` total).
     [[nodiscard]] std::uint64_t pm4_dispatch_cap_drops() const noexcept { return pm4_dispatch_cap_drop_counter_; }
     [[nodiscard]] std::uint64_t pm4_draw_cap_drops() const noexcept { return pm4_draw_cap_drop_counter_; }
+    [[nodiscard]] std::uint64_t pm4_depth_only_draws() const noexcept { return pm4_depth_only_draw_counter_; }
+    [[nodiscard]] std::uint64_t pm4_depth_sample_convs() const noexcept { return pm4_depth_sample_conv_counter_; }
+    [[nodiscard]] std::uint64_t pm4_indexed_draws_executed() const noexcept { return pm4_indexed_draw_counter_; }
+    [[nodiscard]] std::uint64_t depth_surfaces_cached() const noexcept { return static_cast<std::uint64_t>(depth_surface_cache_.size()); }
+    [[nodiscard]] VkFormat depth_surface_format_or_undefined(std::uint64_t guest_va) const noexcept {
+        const auto it = depth_surface_cache_.find(guest_va);
+        return (it != depth_surface_cache_.end()) ? it->second.format : VK_FORMAT_UNDEFINED;
+    }
     // Fase 15/16: consulta si una direccion VRAM ya tiene una superficie renderizada o escrita
     // por GPU (CB0 o UAV) para encadenar GPU Surface Cache -> T# sin decodificar ceros desde RAM.
     [[nodiscard]] bool has_cb0_surface(std::uint64_t guest_va) const noexcept {
@@ -408,6 +432,44 @@ private:
         Cb0Surface surface{};
         std::uint64_t retire_after_frame = 0;
     };
+    /// Fase 25: cache separada de superficies Depth/Stencil (`D32_SFLOAT`, `D32_SFLOAT_S8_UINT`, `D16_UNORM`).
+    /// Sin `STORAGE_BIT` ni `COLOR_ATTACHMENT_BIT` (prohibidos por Vulkan sobre formatos D/S).
+    struct DepthSurface {
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation alloc = nullptr;
+        /// Vista attachment D/S (`DEPTH | STENCIL` si `has_stencil`, si no solo `DEPTH`).
+        VkImageView ds_view = VK_NULL_HANDLE;
+        /// Vista sampled solo-depth (`VK_IMAGE_ASPECT_DEPTH_BIT`).
+        VkImageView depth_view = VK_NULL_HANDLE;
+        /// Vista sampled solo-stencil (`VK_IMAGE_ASPECT_STENCIL_BIT`, solo si `has_stencil`).
+        VkImageView stencil_view = VK_NULL_HANDLE;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t active_w = 0;
+        std::uint32_t active_h = 0;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        bool has_stencil = false;
+        VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        bool initialized = false;
+        bool gpu_written = false;
+        std::uint64_t write_gen = 0;
+        std::uint64_t draw_count = 0;
+    };
+    struct RetiredDepthSurface {
+        DepthSurface surface{};
+        std::uint64_t retire_after_frame = 0;
+    };
+    static constexpr std::size_t kMaxDepthSurfaces = 64;
+    static constexpr std::uint32_t kMaxDepthConvSetsPerFrame = 128;
+    DepthSurface* ensure_depth_surface(
+        std::uint64_t depth_va,
+        std::uint32_t width,
+        std::uint32_t height,
+        VkFormat requested_format);
+    bool ensure_depth_conv_pipelines();
+    void destroy_depth_conv_pipelines() noexcept;
+    void collect_retired_depth_surfaces(bool force_all) noexcept;
+    void destroy_depth_surfaces() noexcept;
     Cb0Surface* ensure_cb0_surface(
         std::uint64_t guest_va,
         std::uint32_t width,
@@ -521,12 +583,29 @@ private:
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_tex3d_staging_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_tex3d_staging_allocs_{};
     std::array<void*, kMaxFramesInFlight> rdna2_tex3d_staging_mapped_{};
+    /// Fase 25: index buffer dinamico por frame para `DRAW_INDEX_2` / `DRAW_INDEX_OFFSET_2` (`256 KiB`/frame).
+    static constexpr VkDeviceSize kRdna2IndexBufferBytes = 256u * 1024u;
+    std::array<VkBuffer, kMaxFramesInFlight> rdna2_index_buffers_{};
+    std::array<VmaAllocation, kMaxFramesInFlight> rdna2_index_allocs_{};
+    std::array<void*, kMaxFramesInFlight> rdna2_index_mapped_{};
     bool rdna2_tex_layout_ready_ = false;
     std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_addrs_{};
     std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_hashes_{};
     std::array<std::uint64_t, kMaxSampledTexSlots> rdna2_tex_cached_gens_{};
     std::array<std::uint32_t, kMaxSampledTexSlots> rdna2_tex_cached_src_w_{};
     std::array<std::uint32_t, kMaxSampledTexSlots> rdna2_tex_cached_src_h_{};
+    /// Fase 25: 0=color/UAV, 1=depth, 2=stencil.
+    std::array<std::uint8_t, kMaxSampledTexSlots> rdna2_tex_cached_kind_{};
+    /// Fase 25: mini-compute interno para convertir Depth/Stencil a `rdna2_tex_images_[t]` (`RGBA16F`).
+    VkDescriptorSetLayout ds_conv_desc_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout ds_conv_layout_ = VK_NULL_HANDLE;
+    VkPipeline ds_conv_depth_pipe_ = VK_NULL_HANDLE;
+    VkPipeline ds_conv_stencil_pipe_ = VK_NULL_HANDLE;
+    VkSampler ds_conv_sampler_ = VK_NULL_HANDLE;
+    VkDescriptorPool ds_conv_desc_pool_ = VK_NULL_HANDLE;
+    std::array<std::array<VkDescriptorSet, kMaxDepthConvSetsPerFrame>, kMaxFramesInFlight> ds_conv_desc_sets_{};
+    std::uint32_t ds_conv_next_slot_ = 0;
+    bool ds_conv_init_attempted_ = false;
 
     std::uint32_t current_frame_ = 0;
     std::uint64_t frame_counter_ = 0;
@@ -545,10 +624,19 @@ private:
     std::uint64_t pm4_dispatch_indirect_miss_counter_ = 0;
     std::uint64_t pm4_dispatch_cap_drop_counter_ = 0;
     std::uint64_t pm4_draw_cap_drop_counter_ = 0;
+    std::uint64_t pm4_depth_only_draw_counter_ = 0;
+    std::uint64_t pm4_depth_sample_conv_counter_ = 0;
+    std::uint64_t pm4_indexed_draw_counter_ = 0;
     std::uint64_t pm4_surface_chain_hit_counter_ = 0;
+    /// Fase 25: generador monotono compartido entre `Cb0Surface::write_gen` y `DepthSurface::write_gen`
+    /// para desempatar VAs aliased (`0x5002870000`, `0x505c830000`).
+    std::uint64_t global_gpu_write_gen_ = 0;
     std::uint64_t cb0_blit_counter_ = 0;
     std::unordered_map<std::uint64_t, Cb0Surface> cb0_surface_cache_;
     std::vector<RetiredCb0Surface> retired_cb0_surfaces_;
+    std::unordered_map<std::uint64_t, DepthSurface> depth_surface_cache_;
+    std::unordered_map<std::uint64_t, std::uint64_t> stencil_va_to_depth_va_;
+    std::vector<RetiredDepthSurface> retired_depth_surfaces_;
     std::uint64_t last_cb0_rendered_va_ = 0;
     std::uint64_t primary_cb0_pixels_ = 0;
     std::uint64_t primary_cb0_draws_ = 0;

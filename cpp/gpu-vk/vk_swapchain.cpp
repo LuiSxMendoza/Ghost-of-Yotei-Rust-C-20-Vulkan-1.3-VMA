@@ -185,6 +185,7 @@ bool VkSwapchain::initialize(const VkContext& ctx, const Win32Window& window, co
     frame_counter_ = 0;
     guest_blit_counter_ = 0;
     pm4_draw_counter_ = 0;
+    pm4_indexed_draw_counter_ = 0;
     pm4_dispatch_counter_ = 0;
     pm4_descriptor_bind_counter_ = 0;
     pm4_dispatch_cap_drop_counter_ = 0;
@@ -500,6 +501,8 @@ bool VkSwapchain::render_frame(Win32Window& window, const VkLiftedPipeline* lift
     // retiradas cuyos command buffers en vuelo ya finalizaron.
     reset_custom_rdna2_slots();
     collect_retired_cb0_surfaces(false);
+    collect_retired_depth_surfaces(false);
+    ds_conv_next_slot_ = 0;
 
     std::uint32_t image_index = 0;
     const VkResult acq = vkAcquireNextImageKHR(
@@ -859,7 +862,8 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
     ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -1121,6 +1125,22 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
         std::memset(rdna2_smem_mapped_[i], 0, static_cast<std::size_t>(kSmemTotalBytes));
         vmaFlushAllocation(alloc, rdna2_smem_allocs_[i], 0, VK_WHOLE_SIZE);
 
+        VkBufferCreateInfo ibci{};
+        ibci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        ibci.size = kRdna2IndexBufferBytes;
+        ibci.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        ibci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationInfo ib_info{};
+        if (vmaCreateBuffer(alloc, &ibci, &b_alloc_ci, &rdna2_index_buffers_[i], &rdna2_index_allocs_[i], &ib_info) != VK_SUCCESS) {
+            last_error_ = "vmaCreateBuffer (RDNA2 Index Buffer) fallo";
+            destroy_rdna2_descriptors();
+            return false;
+        }
+        rdna2_index_mapped_[i] = ib_info.pMappedData;
+        std::memset(rdna2_index_mapped_[i], 0, static_cast<std::size_t>(kRdna2IndexBufferBytes));
+        vmaFlushAllocation(alloc, rdna2_index_allocs_[i], 0, VK_WHOLE_SIZE);
+
         std::array<VkDescriptorImageInfo, kMaxSampledTexSlots> img_infos{};
         for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
             img_infos[t].sampler = rdna2_sampler_;
@@ -1327,6 +1347,12 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
                 rdna2_smem_allocs_[i] = nullptr;
                 rdna2_smem_mapped_[i] = nullptr;
             }
+            if (rdna2_index_buffers_[i] != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(alloc, rdna2_index_buffers_[i], rdna2_index_allocs_[i]);
+                rdna2_index_buffers_[i] = VK_NULL_HANDLE;
+                rdna2_index_allocs_[i] = nullptr;
+                rdna2_index_mapped_[i] = nullptr;
+            }
         }
     }
     for (auto& arr : rdna2_desc_sets_) {
@@ -1339,6 +1365,8 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
     rdna2_tex_cached_gens_.fill(0);
     rdna2_tex_cached_src_w_.fill(0);
     rdna2_tex_cached_src_h_.fill(0);
+    rdna2_tex_cached_kind_.fill(0);
+    destroy_depth_conv_pipelines();
 }
 
 bool VkSwapchain::render_guest_frame(Win32Window& window,
@@ -1371,6 +1399,8 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
     // retiradas cuyos command buffers en vuelo ya finalizaron.
     reset_custom_rdna2_slots();
     collect_retired_cb0_surfaces(false);
+    collect_retired_depth_surfaces(false);
+    ds_conv_next_slot_ = 0;
 
     std::uint32_t image_index = 0;
     const VkResult acq = vkAcquireNextImageKHR(
@@ -2001,6 +2031,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             rdna2_tex_cached_gens_[tex_slot] = 0;
             rdna2_tex_cached_src_w_[tex_slot] = 0;
             rdna2_tex_cached_src_h_[tex_slot] = 0;
+            rdna2_tex_cached_kind_[tex_slot] = 0;
             ++pm4_tsharp_upload_counter_;
             return true;
         };
@@ -2063,6 +2094,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             rdna2_tex_cached_gens_[t] = 0;
             rdna2_tex_cached_src_w_[t] = 0;
             rdna2_tex_cached_src_h_[t] = 0;
+            rdna2_tex_cached_kind_[t] = 0;
         };
 
         // Helper local (Fase 17): enlaza todos los slots `T#` (`0..7`) de un draw o dispatch,
@@ -2110,23 +2142,205 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 // `rdna2_tex_images_[t]` es un `VkImage` separado y el blit ocurre ANTES de
                 // transicionar el destino a GENERAL/COLOR_ATTACHMENT_OPTIMAL, no hay hazard R/W.
                 if (ts.addr != 0) {
+                    Cb0Surface* cb_cand = nullptr;
                     auto src_it = cb0_surface_cache_.find(ts.addr);
                     if (src_it != cb0_surface_cache_.end() &&
                         !src_it->second.is_3d &&
                         (src_it->second.initialized || src_it->second.gpu_written) &&
                         src_it->second.image != VK_NULL_HANDLE &&
                         src_it->second.current_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
-                        Cb0Surface& src_cb0 = src_it->second;
+                        cb_cand = &src_it->second;
+                    }
+                    DepthSurface* ds_cand = nullptr;
+                    bool ds_is_stencil = false;
+                    auto d_it = depth_surface_cache_.find(ts.addr);
+                    if (d_it != depth_surface_cache_.end() &&
+                        (d_it->second.initialized || d_it->second.gpu_written) &&
+                        d_it->second.image != VK_NULL_HANDLE &&
+                        d_it->second.depth_view != VK_NULL_HANDLE &&
+                        d_it->second.current_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                        ds_cand = &d_it->second;
+                        ds_is_stencil = false;
+                    } else {
+                        auto s_map = stencil_va_to_depth_va_.find(ts.addr);
+                        if (s_map != stencil_va_to_depth_va_.end()) {
+                            auto d2_it = depth_surface_cache_.find(s_map->second);
+                            if (d2_it != depth_surface_cache_.end() &&
+                                d2_it->second.has_stencil &&
+                                (d2_it->second.initialized || d2_it->second.gpu_written) &&
+                                d2_it->second.image != VK_NULL_HANDLE &&
+                                d2_it->second.stencil_view != VK_NULL_HANDLE &&
+                                d2_it->second.current_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                                ds_cand = &d2_it->second;
+                                ds_is_stencil = true;
+                            }
+                        }
+                    }
+                    const bool pick_ds = (ds_cand != nullptr) &&
+                        (cb_cand == nullptr || ds_cand->write_gen > cb_cand->write_gen);
+                    if (pick_ds) {
+                        DepthSurface& src_ds = *ds_cand;
+                        const std::uint32_t base_w = (src_ds.active_w > 0u) ? std::min(src_ds.active_w, src_ds.width) : src_ds.width;
+                        const std::uint32_t base_h = (src_ds.active_h > 0u) ? std::min(src_ds.active_h, src_ds.height) : src_ds.height;
+                        const std::uint32_t src_w = (ts.req_w > 0u) ? std::min(base_w, ts.req_w) : base_w;
+                        const std::uint32_t src_h = (ts.req_h > 0u) ? std::min(base_h, ts.req_h) : base_h;
+                        const std::uint8_t cache_kind = ds_is_stencil ? 2u : 1u;
+                        if (rdna2_tex_cached_addrs_[t] == ts.addr &&
+                            rdna2_tex_cached_gens_[t] == src_ds.write_gen &&
+                            rdna2_tex_cached_src_w_[t] == src_w &&
+                            rdna2_tex_cached_src_h_[t] == src_h &&
+                            rdna2_tex_cached_kind_[t] == cache_kind &&
+                            src_ds.write_gen != 0) {
+                            bound_from_gpu = true;
+                            if (trace_enabled_) {
+                                trace_last_slots_[t].status = ds_is_stencil ? "GPU_HIT_STENCIL" : "GPU_HIT_DEPTH";
+                                trace_last_slots_[t].gen = src_ds.write_gen;
+                                trace_last_slots_[t].w = src_w;
+                                trace_last_slots_[t].h = src_h;
+                            }
+                            ++pm4_tsharp_cache_hit_counter_;
+                        } else if (ensure_depth_conv_pipelines() && ds_conv_next_slot_ < kMaxDepthConvSetsPerFrame) {
+                            const VkPipeline conv_pipe = ds_is_stencil ? ds_conv_stencil_pipe_ : ds_conv_depth_pipe_;
+                            const VkImageView conv_src_view = ds_is_stencil ? src_ds.stencil_view : src_ds.depth_view;
+                            const VkDescriptorSet conv_dset = ds_conv_desc_sets_[current_frame_][ds_conv_next_slot_];
+                            if (conv_pipe != VK_NULL_HANDLE && conv_src_view != VK_NULL_HANDLE && conv_dset != VK_NULL_HANDLE) {
+                                ++ds_conv_next_slot_;
+                                VkDescriptorImageInfo src_info{};
+                                src_info.sampler = ds_conv_sampler_;
+                                src_info.imageView = conv_src_view;
+                                src_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                VkDescriptorImageInfo dst_info{};
+                                dst_info.imageView = rdna2_tex_views_[t];
+                                dst_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                                VkWriteDescriptorSet wds[2]{};
+                                wds[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                                wds[0].dstSet = conv_dset;
+                                wds[0].dstBinding = 0;
+                                wds[0].descriptorCount = 1;
+                                wds[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                                wds[0].pImageInfo = &src_info;
+                                wds[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                                wds[1].dstSet = conv_dset;
+                                wds[1].dstBinding = 1;
+                                wds[1].descriptorCount = 1;
+                                wds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                                wds[1].pImageInfo = &dst_info;
+                                vkUpdateDescriptorSets(ctx_->device(), 2, wds, 0, nullptr);
+
+                                // Sin `separateDepthStencilLayouts`, transicionar siempre ambos aspectos si `has_stencil`.
+                                const VkImageAspectFlags ds_aspect = src_ds.has_stencil
+                                    ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                                    : VK_IMAGE_ASPECT_DEPTH_BIT;
+                                VkImageMemoryBarrier2 prep_ds[2]{};
+                                std::uint32_t prep_cnt = 0;
+                                if (src_ds.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                                    auto& b0 = prep_ds[prep_cnt++];
+                                    b0.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                                    if (src_ds.current_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+                                        b0.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+                                        b0.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                                    } else {
+                                        b0.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                                           VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                                        b0.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                                    }
+                                    b0.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                                    b0.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                                    b0.oldLayout = src_ds.current_layout;
+                                    b0.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                    b0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                    b0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                    b0.image = src_ds.image;
+                                    b0.subresourceRange = {ds_aspect, 0, 1, 0, 1};
+                                }
+                                {
+                                    auto& b1 = prep_ds[prep_cnt++];
+                                    b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                                    b1.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                                    b1.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                                    b1.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                                    b1.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                                    b1.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                    b1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                                    b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                    b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                    b1.image = rdna2_tex_images_[t];
+                                    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                                }
+                                VkDependencyInfo dep_ds{};
+                                dep_ds.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                                dep_ds.imageMemoryBarrierCount = prep_cnt;
+                                dep_ds.pImageMemoryBarriers = prep_ds;
+                                vkCmdPipelineBarrier2(cmd, &dep_ds);
+                                src_ds.current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+                                struct DsConvPush {
+                                    float scale_x;
+                                    float scale_y;
+                                    std::uint32_t dst_w;
+                                    std::uint32_t dst_h;
+                                };
+                                const DsConvPush push{
+                                    std::clamp(static_cast<float>(src_w) / static_cast<float>(std::max(1u, src_ds.width)), 0.001f, 1.0f),
+                                    std::clamp(static_cast<float>(src_h) / static_cast<float>(std::max(1u, src_ds.height)), 0.001f, 1.0f),
+                                    kRdna2TexWidth,
+                                    kRdna2TexHeight,
+                                };
+                                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, conv_pipe);
+                                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ds_conv_layout_, 0, 1, &conv_dset, 0, nullptr);
+                                vkCmdPushConstants(cmd, ds_conv_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+                                vkCmdDispatch(cmd, (kRdna2TexWidth + 7u) / 8u, (kRdna2TexHeight + 7u) / 8u, 1u);
+
+                                VkImageMemoryBarrier2 tex_to_read{};
+                                tex_to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                                tex_to_read.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                                tex_to_read.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                                tex_to_read.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                                tex_to_read.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                                tex_to_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                                tex_to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                tex_to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                tex_to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                tex_to_read.image = rdna2_tex_images_[t];
+                                tex_to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                                VkDependencyInfo dep_read{};
+                                dep_read.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                                dep_read.imageMemoryBarrierCount = 1;
+                                dep_read.pImageMemoryBarriers = &tex_to_read;
+                                vkCmdPipelineBarrier2(cmd, &dep_read);
+
+                                rdna2_tex_cached_addrs_[t] = ts.addr;
+                                rdna2_tex_cached_hashes_[t] = 0;
+                                rdna2_tex_cached_gens_[t] = src_ds.write_gen;
+                                rdna2_tex_cached_src_w_[t] = src_w;
+                                rdna2_tex_cached_src_h_[t] = src_h;
+                                rdna2_tex_cached_kind_[t] = cache_kind;
+                                bound_from_gpu = true;
+                                if (trace_enabled_) {
+                                    trace_last_slots_[t].status = ds_is_stencil ? "GPU_CONV_STENCIL" : "GPU_CONV_DEPTH";
+                                    trace_last_slots_[t].gen = src_ds.write_gen;
+                                    trace_last_slots_[t].w = src_w;
+                                    trace_last_slots_[t].h = src_h;
+                                }
+                                ++pm4_surface_chain_hit_counter_;
+                                ++pm4_depth_sample_conv_counter_;
+                            }
+                        }
+                    } else if (cb_cand != nullptr) {
+                        Cb0Surface& src_cb0 = *cb_cand;
                         const std::uint32_t base_w = (src_cb0.active_w > 0u) ? std::min(src_cb0.active_w, src_cb0.width) : src_cb0.width;
                         const std::uint32_t base_h = (src_cb0.active_h > 0u) ? std::min(src_cb0.active_h, src_cb0.height) : src_cb0.height;
                         const std::uint32_t src_w = (ts.req_w > 0u) ? std::min(base_w, ts.req_w) : base_w;
                         const std::uint32_t src_h = (ts.req_h > 0u) ? std::min(base_h, ts.req_h) : base_h;
-                        // Fase 17/24: si el slot `t` ya contiene la misma superficie GPU en la misma
-                        // generacion de escritura y region `T#` (`src_w`, `src_h`), omitir blit y barreras redundantes.
+                        // Fase 17/24/25: si el slot `t` ya contiene la misma superficie GPU en la misma
+                        // generacion global, region `T#` y tipo (`kind == 0`), omitir blit y barreras.
                         if (rdna2_tex_cached_addrs_[t] == ts.addr &&
                             rdna2_tex_cached_gens_[t] == src_cb0.write_gen &&
                             rdna2_tex_cached_src_w_[t] == src_w &&
                             rdna2_tex_cached_src_h_[t] == src_h &&
+                            rdna2_tex_cached_kind_[t] == 0u &&
                             src_cb0.write_gen != 0) {
                             bound_from_gpu = true;
                             if (trace_enabled_) {
@@ -2226,6 +2440,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         rdna2_tex_cached_gens_[t] = src_cb0.write_gen;
                         rdna2_tex_cached_src_w_[t] = src_w;
                         rdna2_tex_cached_src_h_[t] = src_h;
+                        rdna2_tex_cached_kind_[t] = 0u;
                         bound_from_gpu = true;
                         if (trace_enabled_) {
                             trace_last_slots_[t].status = excluded
@@ -2321,6 +2536,9 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         }
         std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> disp_slots{};
         std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> draw_slots{};
+        std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> draw_index_offsets{};
+        std::array<std::uint32_t, kMaxRdna2SlotsPerFrame> draw_index_counts{};
+        std::size_t index_write_cursor = 0;
         const std::size_t n_disp = has_batch_dispatches
             ? std::min(frame.pm4_dispatches_count, static_cast<std::size_t>(kMaxRdna2SlotsPerFrame / 2u))
             : 0u;
@@ -2729,6 +2947,25 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     frame.pm4_draws[i].smem_bytes_len,
                     frame.pm4_draws[i].vs_smem_bytes,
                     frame.pm4_draws[i].vs_smem_bytes_len);
+                if (frame.pm4_draws[i].is_indexed && frame.pm4_draws[i].index_bytes != nullptr &&
+                    frame.pm4_draws[i].index_bytes_len > 0 && rdna2_index_mapped_[current_frame_] != nullptr) {
+                    const std::size_t elem_sz = (frame.pm4_draws[i].index_type == 1u) ? 4u : 2u;
+                    const std::size_t aligned_off = (index_write_cursor + 3u) & ~static_cast<std::size_t>(3u);
+                    const std::size_t avail = (aligned_off < static_cast<std::size_t>(kRdna2IndexBufferBytes))
+                        ? (static_cast<std::size_t>(kRdna2IndexBufferBytes) - aligned_off)
+                        : 0u;
+                    const std::size_t copy_bytes =
+                        std::min(frame.pm4_draws[i].index_bytes_len, avail) & ~(elem_sz - 1u);
+                    if (copy_bytes >= elem_sz) {
+                        std::memcpy(
+                            static_cast<std::uint8_t*>(rdna2_index_mapped_[current_frame_]) + aligned_off,
+                            frame.pm4_draws[i].index_bytes,
+                            copy_bytes);
+                        draw_index_offsets[i] = static_cast<std::uint32_t>(aligned_off);
+                        draw_index_counts[i] = static_cast<std::uint32_t>(copy_bytes / elem_sz);
+                        index_write_cursor = aligned_off + copy_bytes;
+                    }
+                }
                 // Fase 19 (ABI v18): enlazar `binding 5` (`sampler3D[4]`) para Fragment Shaders con LUTs 3D.
                 if (have_rdna2_set && rdna2_3d_format_ok_ && frame.pm4_draws[i].tex3d_slot_count > 0) {
                     const auto& dc = frame.pm4_draws[i];
@@ -2773,9 +3010,36 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 frame.pm4_smem_bytes_len);
             wrote_any_slot = true;
         }
+        const VkDeviceSize atom = std::max<VkDeviceSize>(ctx_->non_coherent_atom_size(), 1u);
+        auto aligned_flush_size = [atom](VkDeviceSize used, VkDeviceSize cap) -> VkDeviceSize {
+            if (used >= cap) {
+                return VK_WHOLE_SIZE;
+            }
+            const VkDeviceSize rem = used % atom;
+            const VkDeviceSize rounded = (rem == 0) ? used : (used + (atom - rem));
+            return (rounded >= cap) ? VK_WHOLE_SIZE : rounded;
+        };
         if (wrote_any_slot) {
-            vmaFlushAllocation(ctx_->allocator_handle(), rdna2_ssbo_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
-            vmaFlushAllocation(ctx_->allocator_handle(), rdna2_smem_allocs_[current_frame_], 0, VK_WHOLE_SIZE);
+            const VkDeviceSize slots_used = static_cast<VkDeviceSize>(std::max<std::uint32_t>(next_slot, 1u));
+            const VkDeviceSize ssbo_cap = kRdna2SsboBytes * kMaxRdna2SlotsPerFrame;
+            const VkDeviceSize smem_cap = kRdna2SmemBytes * kMaxRdna2SlotsPerFrame;
+            vmaFlushAllocation(
+                ctx_->allocator_handle(),
+                rdna2_ssbo_allocs_[current_frame_],
+                0,
+                aligned_flush_size(slots_used * kRdna2SsboBytes, ssbo_cap));
+            vmaFlushAllocation(
+                ctx_->allocator_handle(),
+                rdna2_smem_allocs_[current_frame_],
+                0,
+                aligned_flush_size(slots_used * kRdna2SmemBytes, smem_cap));
+        }
+        if (index_write_cursor > 0 && rdna2_index_allocs_[current_frame_] != nullptr) {
+            vmaFlushAllocation(
+                ctx_->allocator_handle(),
+                rdna2_index_allocs_[current_frame_],
+                0,
+                aligned_flush_size(static_cast<VkDeviceSize>(index_write_cursor), kRdna2IndexBufferBytes));
         }
         // Fase 19: helper GPU para operaciones GDS (`DMA_DATA` fill/copy) y argumentos indirectos
         // sin pisar `rdna2_gds_buffer_` desde CPU ni sostener locks.
@@ -3219,7 +3483,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         uav->gpu_written = true;
                         uav->active_w = (d.uav_widths[u] > 0u) ? std::min(d.uav_widths[u], uav->width) : uav->width;
                         uav->active_h = (d.uav_heights[u] > 0u) ? std::min(d.uav_heights[u], uav->height) : uav->height;
-                        ++uav->write_gen;
+                        uav->write_gen = ++global_gpu_write_gen_;
                         ++pm4_uav_write_counter_;
                         any_uav_written = true;
                     }
@@ -3339,7 +3603,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         auto it3 = cb0_surface_cache_.find(uva);
                         if (it3 != cb0_surface_cache_.end() && it3->second.is_3d) {
                             it3->second.gpu_written = true;
-                            ++it3->second.write_gen;
+                            it3->second.write_gen = ++global_gpu_write_gen_;
                             ++pm4_uav_write_counter_;
                             any_uav_written = true;
                         }
@@ -3355,7 +3619,9 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         // uso de la superficie o cuando el juego emitio un clear explicito (`DMA_DATA` fill).
         // Retorna true si emitio `vkCmdDraw` para activar la barrera perezosa GFX->CS.
         auto execute_guest_draw_on_cb0 = [&](const GuestFramePresentData::GuestDrawCmd& dc,
-                                             std::uint32_t slot_idx) -> bool {
+                                             std::uint32_t slot_idx,
+                                             std::uint32_t idx_off,
+                                             std::uint32_t idx_cnt) -> bool {
             // Fase 22 (Bloque 1): telemetria de los productores MRT (`CB_COLOR0..7`) y depth (`DB_Z`)
             // ANTES de cualquier retorno temprano (pipeline nulo, CB0=0, filtro res-alias), para que
             // no queden invisibles los pases Z-only ni los targets MRT que hoy no se renderizan.
@@ -3483,19 +3749,33 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     emit_trace_meta(jm.str(), tm.str());
                 }
             }
+            const bool z_enable_dc = (dc.db_depth_control & 0x2u) != 0u;
+            const bool z_write_dc = z_enable_dc && ((dc.db_depth_control & 0x4u) != 0u);
+            const bool s_enable_dc = (dc.db_depth_control & 0x1u) != 0u;
+            const bool s_write_dc = s_enable_dc;
+            const bool z_fmt_valid = (dc.db_z_info & 0x7u) != 0u;
+            const bool s_fmt_valid = (dc.db_stencil_info & 0x7u) != 0u;
+            const std::uint64_t depth_va = (dc.db_z_write_base >= 0x10000ULL) ? dc.db_z_write_base : dc.db_z_read_base;
+            const std::uint64_t stencil_va = (dc.db_stencil_write_base >= 0x10000ULL) ? dc.db_stencil_write_base : dc.db_stencil_read_base;
+            const VkFormat req_ds_fmt = (dc.db_vk_format != VK_FORMAT_UNDEFINED)
+                ? dc.db_vk_format
+                : map_db_info_to_vk_format(dc.db_z_info, dc.db_stencil_info, cb_format_caps_);
+            const bool has_valid_ds = (depth_va >= 0x10000ULL) &&
+                                      (req_ds_fmt != VK_FORMAT_UNDEFINED) &&
+                                      ((z_fmt_valid && z_enable_dc) || (s_fmt_valid && s_enable_dc));
             const bool cb_color_enabled =
                 (dc.cb_target_mask != 0u) &&
                 (dc.cb_shader_mask != 0u) &&
                 (((dc.cb_color_control >> 4u) & 7u) != 0u);
-            if (dc.pipeline == VK_NULL_HANDLE || !cb_color_enabled ||
+            if (dc.pipeline == VK_NULL_HANDLE || (!cb_color_enabled && !has_valid_ds) ||
                 overlay_pipeline == nullptr || overlay_pipeline->layout() == VK_NULL_HANDLE) {
                 return false;
             }
-            const std::uint32_t att_count = std::clamp<std::uint32_t>(dc.color_attachment_count, 1u, 8u);
+            const std::uint32_t att_count = cb_color_enabled ? std::min<std::uint32_t>(dc.color_attachment_count, 8u) : 0u;
             std::array<std::uint64_t, 8> att_vas{};
             std::array<std::uint32_t, 8> att_req_w{};
             std::array<std::uint32_t, 8> att_req_h{};
-            std::array<std::uint64_t, 8> exclude_vas{};
+            std::array<std::uint64_t, 10> exclude_vas{};
             std::uint32_t exclude_count = 0u;
             bool any_att_va = false;
             for (std::uint32_t t = 0; t < att_count; ++t) {
@@ -3518,8 +3798,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 exclude_vas[exclude_count++] = va;
                 any_att_va = true;
             }
-            if (!any_att_va) {
+            if (!any_att_va && !has_valid_ds) {
                 return false;
+            }
+            const bool is_depth_only = !any_att_va && has_valid_ds;
+            if (has_valid_ds && exclude_count < exclude_vas.size()) {
+                exclude_vas[exclude_count++] = depth_va;
+            }
+            if (has_valid_ds && stencil_va >= 0x10000ULL && exclude_count < exclude_vas.size()) {
+                exclude_vas[exclude_count++] = stencil_va;
             }
             // Fase 15/17/22: encadenamiento multi-textura GPU Surface Cache -> `sampler2D[16]` -> VS/PS -> MRT.
             // Excluir todos los MRT activos del draw para evitar hazard read+write sobre la misma imagen.
@@ -3682,10 +3969,53 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     draw_h = std::min(draw_h, th);
                 }
             }
-            if (cb0 == nullptr || draw_w == 0u || draw_h == 0u) {
+            if (cb0 == nullptr && !has_valid_ds) {
                 return false;
             }
-            const bool need_clear = att_need_clear[primary_idx];
+            const bool need_clear = (cb0 != nullptr) ? att_need_clear[primary_idx] : false;
+
+            // Fase 25: materializar superficie Depth/Stencil en `depth_surface_cache_` (separada de CB0).
+            DepthSurface* ds = nullptr;
+            bool ds_need_clear = false;
+            bool ds_res_changed = false;
+            std::uint32_t ds_tw = 0u;
+            std::uint32_t ds_th = 0u;
+            VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (has_valid_ds) {
+                const std::uint32_t raw_dw = (dc.db_width >= 16u) ? dc.db_width : ((cb0 != nullptr) ? req_w : extent_.width);
+                const std::uint32_t raw_dh = (dc.db_height >= 16u) ? dc.db_height : ((cb0 != nullptr) ? req_h : extent_.height);
+                const std::uint32_t ds_req_w = std::min(raw_dw, 1920u);
+                const std::uint32_t ds_req_h = std::min(raw_dh, 1080u);
+                ds = ensure_depth_surface(depth_va, ds_req_w, ds_req_h, req_ds_fmt);
+                if (ds != nullptr && ds->ds_view != VK_NULL_HANDLE) {
+                    if (ds->has_stencil) {
+                        ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+                        if (stencil_va >= 0x10000ULL) {
+                            stencil_va_to_depth_va_[stencil_va] = depth_va;
+                        }
+                    }
+                    ds_tw = std::min(ds_req_w, ds->width);
+                    ds_th = std::min(ds_req_h, ds->height);
+                    ds_res_changed = ds->active_w > 0u && ds->active_h > 0u &&
+                                     (ds_tw != ds->active_w || ds_th != ds->active_h);
+                    ds_need_clear = (!ds->initialized || ds_res_changed);
+                    if (cb0 == nullptr) {
+                        draw_w = ds_tw;
+                        draw_h = ds_th;
+                    } else {
+                        draw_w = std::min(draw_w, ds_tw);
+                        draw_h = std::min(draw_h, ds_th);
+                    }
+                } else {
+                    ds = nullptr;
+                }
+            }
+            if ((cb0 == nullptr && ds == nullptr) || draw_w == 0u || draw_h == 0u) {
+                return false;
+            }
+            if (is_depth_only && ds == nullptr) {
+                return false;
+            }
 
             if (clear_prep_count > 0u) {
                 VkDependencyInfo dep_clr{};
@@ -3714,21 +4044,136 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 }
             }
 
-            VkDependencyInfo dep_cb0{};
-            dep_cb0.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-            dep_cb0.imageMemoryBarrierCount = barrier_count;
-            dep_cb0.pImageMemoryBarriers = barriers.data();
-            vkCmdPipelineBarrier2(cmd, &dep_cb0);
+            // Fase 25: limpiar Depth/Stencil completo cuando no esta inicializado o cambio resolucion,
+            // respetando `db_depth_clear` (default `0.0f` para reversed-Z `ZFUNC=6` `GEQUAL`).
+            if (ds != nullptr && ds_need_clear) {
+                VkImageMemoryBarrier2 ds_to_clr{};
+                ds_to_clr.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                if (ds->current_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                    ds_to_clr.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                    ds_to_clr.srcAccessMask = 0;
+                } else if (ds->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                    ds_to_clr.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                    ds_to_clr.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                } else if (ds->current_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+                    ds_to_clr.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+                    ds_to_clr.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                } else {
+                    ds_to_clr.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                             VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                    ds_to_clr.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                }
+                ds_to_clr.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+                ds_to_clr.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                ds_to_clr.oldLayout = ds->current_layout;
+                ds_to_clr.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                ds_to_clr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                ds_to_clr.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                ds_to_clr.image = ds->image;
+                ds_to_clr.subresourceRange = {ds_aspect, 0, 1, 0, 1};
+                VkDependencyInfo dep_ds_clr{};
+                dep_ds_clr.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_ds_clr.imageMemoryBarrierCount = 1;
+                dep_ds_clr.pImageMemoryBarriers = &ds_to_clr;
+                vkCmdPipelineBarrier2(cmd, &dep_ds_clr);
+
+                VkClearDepthStencilValue ds_clear_val{};
+                ds_clear_val.depth = std::clamp(dc.db_depth_clear, 0.0f, 1.0f);
+                ds_clear_val.stencil = dc.db_stencil_clear & 0xFFu;
+                const VkImageSubresourceRange ds_rng{ds_aspect, 0, 1, 0, 1};
+                vkCmdClearDepthStencilImage(
+                    cmd,
+                    ds->image,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    &ds_clear_val,
+                    1,
+                    &ds_rng);
+                ds->current_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                ds->initialized = true;
+            }
+
+            if (ds != nullptr) {
+                VkImageMemoryBarrier2 ds_to_att{};
+                ds_to_att.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                if (ds->current_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                    ds_to_att.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                    ds_to_att.srcAccessMask = 0;
+                } else if (ds->current_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+                    ds_to_att.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+                    ds_to_att.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                } else if (ds->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                    ds_to_att.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                    ds_to_att.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                } else {
+                    ds_to_att.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                             VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                    ds_to_att.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                }
+                ds_to_att.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                ds_to_att.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                ds_to_att.oldLayout = ds->current_layout;
+                ds_to_att.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                ds_to_att.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                ds_to_att.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                ds_to_att.image = ds->image;
+                ds_to_att.subresourceRange = {ds_aspect, 0, 1, 0, 1};
+                VkDependencyInfo dep_ds_att{};
+                dep_ds_att.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_ds_att.imageMemoryBarrierCount = 1;
+                dep_ds_att.pImageMemoryBarriers = &ds_to_att;
+                vkCmdPipelineBarrier2(cmd, &dep_ds_att);
+                ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            }
+
+            if (barrier_count > 0u) {
+                VkDependencyInfo dep_cb0{};
+                dep_cb0.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_cb0.imageMemoryBarrierCount = barrier_count;
+                dep_cb0.pImageMemoryBarriers = barriers.data();
+                vkCmdPipelineBarrier2(cmd, &dep_cb0);
+            }
+
+            VkRenderingAttachmentInfo depth_att_info{};
+            VkRenderingAttachmentInfo stencil_att_info{};
+            if (ds != nullptr) {
+                depth_att_info.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                depth_att_info.imageView = ds->ds_view;
+                depth_att_info.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                depth_att_info.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                depth_att_info.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                depth_att_info.clearValue.depthStencil.depth = std::clamp(dc.db_depth_clear, 0.0f, 1.0f);
+                depth_att_info.clearValue.depthStencil.stencil = dc.db_stencil_clear & 0xFFu;
+                if (ds->has_stencil) {
+                    stencil_att_info = depth_att_info;
+                }
+            }
 
             VkRenderingInfo cb0_ri{};
             cb0_ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
             cb0_ri.renderArea = {{0, 0}, {draw_w, draw_h}};
             cb0_ri.layerCount = 1;
             cb0_ri.colorAttachmentCount = att_count;
-            cb0_ri.pColorAttachments = att_infos.data();
+            cb0_ri.pColorAttachments = (att_count > 0u) ? att_infos.data() : nullptr;
+            cb0_ri.pDepthAttachment = (ds != nullptr) ? &depth_att_info : nullptr;
+            cb0_ri.pStencilAttachment = (ds != nullptr && ds->has_stencil) ? &stencil_att_info : nullptr;
 
             vkCmdBeginRendering(cmd, &cb0_ri);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dc.pipeline);
+            // Fase 25: estados dinamicos de stencil (`DB_STENCILREFMASK` / `DB_STENCILREFMASK_BF`).
+            const std::uint32_t sref_f = dc.db_stencil_ref_mask & 0xFFu;
+            const std::uint32_t smask_f = (dc.db_stencil_ref_mask >> 8u) & 0xFFu;
+            const std::uint32_t swmask_f = (dc.db_stencil_ref_mask >> 16u) & 0xFFu;
+            const std::uint32_t sref_b = dc.db_stencil_ref_mask_bf & 0xFFu;
+            const std::uint32_t smask_b = (dc.db_stencil_ref_mask_bf >> 8u) & 0xFFu;
+            const std::uint32_t swmask_b = (dc.db_stencil_ref_mask_bf >> 16u) & 0xFFu;
+            vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, sref_f);
+            vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, smask_f);
+            vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, swmask_f);
+            vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, sref_b);
+            vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, smask_b);
+            vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, swmask_b);
             const VkDescriptorSet dset = rdna2_desc_sets_[current_frame_][slot_idx];
             if (dset != VK_NULL_HANDLE) {
                 vkCmdBindDescriptorSets(
@@ -3764,7 +4209,19 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             }
             const std::uint32_t vcnt = std::clamp(raw_vcnt, 3u, 65536u);
             const std::uint32_t icnt = std::clamp(dc.instance_count, 1u, 64u);
-            vkCmdDraw(cmd, vcnt, icnt, 0, 0);
+            if (dc.is_indexed && idx_cnt > 0u && rdna2_index_buffers_[current_frame_] != VK_NULL_HANDLE) {
+                const VkIndexType vk_itype = (dc.index_type == 1u) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+                const std::uint32_t eff_ic = std::min(idx_cnt, std::clamp(dc.vertex_count, 1u, 65536u));
+                vkCmdBindIndexBuffer(
+                    cmd,
+                    rdna2_index_buffers_[current_frame_],
+                    static_cast<VkDeviceSize>(idx_off),
+                    vk_itype);
+                vkCmdDrawIndexed(cmd, eff_ic, icnt, 0u, 0, 0u);
+                ++pm4_indexed_draw_counter_;
+            } else {
+                vkCmdDraw(cmd, vcnt, icnt, 0, 0);
+            }
             vkCmdEndRendering(cmd);
 
             for (std::uint32_t t = 0; t < att_count; ++t) {
@@ -3775,38 +4232,53 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 surf->current_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 surf->initialized = true;
                 surf->gpu_written = true;
-                ++surf->write_gen;
+                surf->write_gen = ++global_gpu_write_gen_;
                 ++surf->draw_count;
                 if (dc.cb_bases[t] >= 0x10000ULL) {
                     surf->active_w = draw_w;
                     surf->active_h = draw_h;
                 }
             }
-            // Fase 15/17/19/22: priorizar el buffer presentable de `libSceVideoOut` (`preferred_cb0_va`)
-            // cuando exista en draws; en caso contrario seleccionar la superficie de maxima resolucion
-            // y mayor actividad de composicion (`draw_count`).
-            const std::uint64_t cb0_pixels = static_cast<std::uint64_t>(cb0->width) * static_cast<std::uint64_t>(cb0->height);
-            const bool is_pref = (frame.preferred_cb0_va != 0 && primary_va == frame.preferred_cb0_va);
-            const bool cur_is_pref = (frame.preferred_cb0_va != 0 && last_cb0_rendered_va_ == frame.preferred_cb0_va);
-            if (is_pref) {
-                last_cb0_rendered_va_ = primary_va;
-                primary_cb0_pixels_ = cb0_pixels;
-                primary_cb0_draws_ = cb0->draw_count;
-            } else if (!cur_is_pref &&
-                       (last_cb0_rendered_va_ == 0 || cb0_pixels > primary_cb0_pixels_ ||
-                        (cb0_pixels == primary_cb0_pixels_ && cb0->draw_count > primary_cb0_draws_))) {
-                last_cb0_rendered_va_ = primary_va;
-                primary_cb0_pixels_ = cb0_pixels;
-                primary_cb0_draws_ = cb0->draw_count;
-            } else if (primary_va == last_cb0_rendered_va_) {
-                primary_cb0_draws_ = cb0->draw_count;
+            if (ds != nullptr) {
+                ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                ds->initialized = true;
+                ds->active_w = ds_tw;
+                ds->active_h = ds_th;
+                if (ds_need_clear || z_write_dc || (s_write_dc && ds->has_stencil)) {
+                    ds->gpu_written = true;
+                    ds->write_gen = ++global_gpu_write_gen_;
+                }
+                ++ds->draw_count;
+            }
+            if (cb0 != nullptr) {
+                // Fase 15/17/19/22: priorizar el buffer presentable de `libSceVideoOut` (`preferred_cb0_va`)
+                // cuando exista en draws; en caso contrario seleccionar la superficie de maxima resolucion
+                // y mayor actividad de composicion (`draw_count`).
+                const std::uint64_t cb0_pixels = static_cast<std::uint64_t>(cb0->width) * static_cast<std::uint64_t>(cb0->height);
+                const bool is_pref = (frame.preferred_cb0_va != 0 && primary_va == frame.preferred_cb0_va);
+                const bool cur_is_pref = (frame.preferred_cb0_va != 0 && last_cb0_rendered_va_ == frame.preferred_cb0_va);
+                if (is_pref) {
+                    last_cb0_rendered_va_ = primary_va;
+                    primary_cb0_pixels_ = cb0_pixels;
+                    primary_cb0_draws_ = cb0->draw_count;
+                } else if (!cur_is_pref &&
+                           (last_cb0_rendered_va_ == 0 || cb0_pixels > primary_cb0_pixels_ ||
+                            (cb0_pixels == primary_cb0_pixels_ && cb0->draw_count > primary_cb0_draws_))) {
+                    last_cb0_rendered_va_ = primary_va;
+                    primary_cb0_pixels_ = cb0_pixels;
+                    primary_cb0_draws_ = cb0->draw_count;
+                } else if (primary_va == last_cb0_rendered_va_) {
+                    primary_cb0_draws_ = cb0->draw_count;
+                }
+            } else {
+                ++pm4_depth_only_draw_counter_;
             }
             ++pm4_guest_draw_counter_;
             ++pm4_draw_counter_;
 
             // Fase 22: mismo `trace_frame_active_` que los dispatches (draws y dispatches del
             // mismo frame comparten ventana); se conserva el umbral original por contador de draws.
-            if (trace_frame_active_ &&
+            if (cb0 != nullptr && trace_frame_active_ &&
                 pm4_guest_draw_counter_ > trace_after_draw_ &&
                 trace_draws_dumped_ < trace_max_draws_) {
                 const std::uint64_t didx = trace_draws_dumped_++;
@@ -3993,8 +4465,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     if (gfx_reads_shared_pending) {
                         to_cs.srcStageMask |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
                                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
                                               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-                        to_cs.srcAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                        to_cs.srcAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
                     }
                     to_cs.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
                     to_cs.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
@@ -4035,7 +4510,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     vkCmdPipelineBarrier2(cmd, &dep_gfx);
                     cs_writes_pending_gfx = false;
                 }
-                if (execute_guest_draw_on_cb0(frame.pm4_draws[ri], draw_slots[ri])) {
+                if (execute_guest_draw_on_cb0(frame.pm4_draws[ri], draw_slots[ri], draw_index_offsets[ri], draw_index_counts[ri])) {
                     gfx_reads_shared_pending = true;
                 }
                 ++ri;
@@ -4074,7 +4549,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             single.instance_count = frame.pm4_draw_instance_count;
             single.cb_vk_formats[0] = VK_FORMAT_R8G8B8A8_UNORM;
             single.clear_before = false;
-            execute_guest_draw_on_cb0(single, 0u);
+            execute_guest_draw_on_cb0(single, 0u, 0u, 0u);
         }
     }
 
@@ -4646,6 +5121,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
                 rdna2_tex_cached_gens_[t] = 0;
                 rdna2_tex_cached_src_w_[t] = 0;
                 rdna2_tex_cached_src_h_[t] = 0;
+                rdna2_tex_cached_kind_[t] = 0;
             }
         }
         // Fase 15: nunca destruir VkImage/VkImageView durante la grabacion del VkCommandBuffer;
@@ -4941,6 +5417,434 @@ void VkSwapchain::destroy_cb0_surfaces() noexcept {
     primary_cb0_draws_ = 0;
 }
 
+namespace {
+
+static constexpr std::uint32_t kDepthToRgba16fSpv[425] = {
+    0x07230203u, 0x00010600u, 0x000d000bu, 0x00000060u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u,
+    0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0009000fu, 0x00000005u, 0x00000004u, 0x6e69616du,
+    0x00000000u, 0x0000000cu, 0x00000017u, 0x0000004bu, 0x00000054u, 0x00060010u, 0x00000004u, 0x00000011u, 0x00000008u, 0x00000008u,
+    0x00000001u, 0x00040047u, 0x0000000cu, 0x0000000bu, 0x0000001cu, 0x00030047u, 0x00000015u, 0x00000002u, 0x00050048u, 0x00000015u,
+    0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000015u, 0x00000001u, 0x00000023u, 0x00000004u, 0x00050048u, 0x00000015u,
+    0x00000002u, 0x00000023u, 0x00000008u, 0x00050048u, 0x00000015u, 0x00000003u, 0x00000023u, 0x0000000cu, 0x00040047u, 0x0000004bu,
+    0x00000021u, 0x00000000u, 0x00040047u, 0x0000004bu, 0x00000022u, 0x00000000u, 0x00030047u, 0x00000054u, 0x00000019u, 0x00040047u,
+    0x00000054u, 0x00000021u, 0x00000001u, 0x00040047u, 0x00000054u, 0x00000022u, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u,
+    0x00000003u, 0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000002u,
+    0x00040017u, 0x0000000au, 0x00000006u, 0x00000003u, 0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu,
+    0x0000000cu, 0x00000001u, 0x00020014u, 0x0000000fu, 0x0004002bu, 0x00000006u, 0x00000010u, 0x00000000u, 0x00030016u, 0x00000014u,
+    0x00000020u, 0x0006001eu, 0x00000015u, 0x00000014u, 0x00000014u, 0x00000006u, 0x00000006u, 0x00040020u, 0x00000016u, 0x00000009u,
+    0x00000015u, 0x0004003bu, 0x00000016u, 0x00000017u, 0x00000009u, 0x00040015u, 0x00000018u, 0x00000020u, 0x00000001u, 0x0004002bu,
+    0x00000018u, 0x00000019u, 0x00000002u, 0x00040020u, 0x0000001au, 0x00000009u, 0x00000006u, 0x0004002bu, 0x00000018u, 0x00000024u,
+    0x00000003u, 0x00040017u, 0x0000002cu, 0x00000014u, 0x00000002u, 0x0004002bu, 0x00000014u, 0x00000031u, 0x3f000000u, 0x0005002cu,
+    0x0000002cu, 0x00000032u, 0x00000031u, 0x00000031u, 0x0004002bu, 0x00000018u, 0x0000003cu, 0x00000000u, 0x00040020u, 0x0000003du,
+    0x00000009u, 0x00000014u, 0x0004002bu, 0x00000018u, 0x00000040u, 0x00000001u, 0x00090019u, 0x00000048u, 0x00000014u, 0x00000001u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x0003001bu, 0x00000049u, 0x00000048u, 0x00040020u, 0x0000004au,
+    0x00000000u, 0x00000049u, 0x0004003bu, 0x0000004au, 0x0000004bu, 0x00000000u, 0x0004002bu, 0x00000014u, 0x0000004eu, 0x00000000u,
+    0x00040017u, 0x0000004fu, 0x00000014u, 0x00000004u, 0x00090019u, 0x00000052u, 0x00000014u, 0x00000001u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000002u, 0x00000002u, 0x00040020u, 0x00000053u, 0x00000000u, 0x00000052u, 0x0004003bu, 0x00000053u, 0x00000054u,
+    0x00000000u, 0x00040017u, 0x00000057u, 0x00000018u, 0x00000002u, 0x0004002bu, 0x00000014u, 0x0000005au, 0x3f800000u, 0x00050036u,
+    0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x000300f7u, 0x0000005eu, 0x00000000u, 0x000300fbu,
+    0x00000010u, 0x0000005fu, 0x000200f8u, 0x0000005fu, 0x0004003du, 0x0000000au, 0x0000000du, 0x0000000cu, 0x0007004fu, 0x00000007u,
+    0x0000000eu, 0x0000000du, 0x0000000du, 0x00000000u, 0x00000001u, 0x00050051u, 0x00000006u, 0x00000013u, 0x0000000du, 0x00000000u,
+    0x00050041u, 0x0000001au, 0x0000001bu, 0x00000017u, 0x00000019u, 0x0004003du, 0x00000006u, 0x0000001cu, 0x0000001bu, 0x000500aeu,
+    0x0000000fu, 0x0000001du, 0x00000013u, 0x0000001cu, 0x000400a8u, 0x0000000fu, 0x0000001eu, 0x0000001du, 0x000300f7u, 0x00000020u,
+    0x00000000u, 0x000400fau, 0x0000001eu, 0x0000001fu, 0x00000020u, 0x000200f8u, 0x0000001fu, 0x00050051u, 0x00000006u, 0x00000023u,
+    0x0000000du, 0x00000001u, 0x00050041u, 0x0000001au, 0x00000025u, 0x00000017u, 0x00000024u, 0x0004003du, 0x00000006u, 0x00000026u,
+    0x00000025u, 0x000500aeu, 0x0000000fu, 0x00000027u, 0x00000023u, 0x00000026u, 0x000200f9u, 0x00000020u, 0x000200f8u, 0x00000020u,
+    0x000700f5u, 0x0000000fu, 0x00000028u, 0x0000001du, 0x0000005fu, 0x00000027u, 0x0000001fu, 0x000300f7u, 0x0000002au, 0x00000000u,
+    0x000400fau, 0x00000028u, 0x00000029u, 0x0000002au, 0x000200f8u, 0x00000029u, 0x000200f9u, 0x0000005eu, 0x000200f8u, 0x0000002au,
+    0x00040070u, 0x0000002cu, 0x00000030u, 0x0000000eu, 0x00050081u, 0x0000002cu, 0x00000033u, 0x00000030u, 0x00000032u, 0x00040070u,
+    0x00000014u, 0x00000036u, 0x0000001cu, 0x00050041u, 0x0000001au, 0x00000037u, 0x00000017u, 0x00000024u, 0x0004003du, 0x00000006u,
+    0x00000038u, 0x00000037u, 0x00040070u, 0x00000014u, 0x00000039u, 0x00000038u, 0x00050050u, 0x0000002cu, 0x0000003au, 0x00000036u,
+    0x00000039u, 0x00050088u, 0x0000002cu, 0x0000003bu, 0x00000033u, 0x0000003au, 0x00050041u, 0x0000003du, 0x0000003eu, 0x00000017u,
+    0x0000003cu, 0x0004003du, 0x00000014u, 0x0000003fu, 0x0000003eu, 0x00050041u, 0x0000003du, 0x00000041u, 0x00000017u, 0x00000040u,
+    0x0004003du, 0x00000014u, 0x00000042u, 0x00000041u, 0x00050050u, 0x0000002cu, 0x00000043u, 0x0000003fu, 0x00000042u, 0x00050085u,
+    0x0000002cu, 0x00000045u, 0x0000003bu, 0x00000043u, 0x0004003du, 0x00000049u, 0x0000004cu, 0x0000004bu, 0x00070058u, 0x0000004fu,
+    0x00000050u, 0x0000004cu, 0x00000045u, 0x00000002u, 0x0000004eu, 0x00050051u, 0x00000014u, 0x00000051u, 0x00000050u, 0x00000000u,
+    0x0004003du, 0x00000052u, 0x00000055u, 0x00000054u, 0x0004007cu, 0x00000057u, 0x00000058u, 0x0000000eu, 0x00070050u, 0x0000004fu,
+    0x0000005bu, 0x00000051u, 0x00000051u, 0x00000051u, 0x0000005au, 0x00040063u, 0x00000055u, 0x00000058u, 0x0000005bu, 0x000200f9u,
+    0x0000005eu, 0x000200f8u, 0x0000005eu, 0x000100fdu, 0x00010038u,
+};
+
+static constexpr std::uint32_t kStencilToRgba16fSpv[442] = {
+    0x07230203u, 0x00010600u, 0x000d000bu, 0x00000066u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u,
+    0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0009000fu, 0x00000005u, 0x00000004u, 0x6e69616du,
+    0x00000000u, 0x0000000cu, 0x00000017u, 0x0000004au, 0x00000059u, 0x00060010u, 0x00000004u, 0x00000011u, 0x00000008u, 0x00000008u,
+    0x00000001u, 0x00040047u, 0x0000000cu, 0x0000000bu, 0x0000001cu, 0x00030047u, 0x00000015u, 0x00000002u, 0x00050048u, 0x00000015u,
+    0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000015u, 0x00000001u, 0x00000023u, 0x00000004u, 0x00050048u, 0x00000015u,
+    0x00000002u, 0x00000023u, 0x00000008u, 0x00050048u, 0x00000015u, 0x00000003u, 0x00000023u, 0x0000000cu, 0x00040047u, 0x0000004au,
+    0x00000021u, 0x00000000u, 0x00040047u, 0x0000004au, 0x00000022u, 0x00000000u, 0x00030047u, 0x00000059u, 0x00000019u, 0x00040047u,
+    0x00000059u, 0x00000021u, 0x00000001u, 0x00040047u, 0x00000059u, 0x00000022u, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u,
+    0x00000003u, 0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000002u,
+    0x00040017u, 0x0000000au, 0x00000006u, 0x00000003u, 0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu,
+    0x0000000cu, 0x00000001u, 0x00020014u, 0x0000000fu, 0x0004002bu, 0x00000006u, 0x00000010u, 0x00000000u, 0x00030016u, 0x00000014u,
+    0x00000020u, 0x0006001eu, 0x00000015u, 0x00000014u, 0x00000014u, 0x00000006u, 0x00000006u, 0x00040020u, 0x00000016u, 0x00000009u,
+    0x00000015u, 0x0004003bu, 0x00000016u, 0x00000017u, 0x00000009u, 0x00040015u, 0x00000018u, 0x00000020u, 0x00000001u, 0x0004002bu,
+    0x00000018u, 0x00000019u, 0x00000002u, 0x00040020u, 0x0000001au, 0x00000009u, 0x00000006u, 0x0004002bu, 0x00000018u, 0x00000024u,
+    0x00000003u, 0x00040017u, 0x0000002cu, 0x00000014u, 0x00000002u, 0x0004002bu, 0x00000014u, 0x00000031u, 0x3f000000u, 0x0005002cu,
+    0x0000002cu, 0x00000032u, 0x00000031u, 0x00000031u, 0x0004002bu, 0x00000018u, 0x0000003cu, 0x00000000u, 0x00040020u, 0x0000003du,
+    0x00000009u, 0x00000014u, 0x0004002bu, 0x00000018u, 0x00000040u, 0x00000001u, 0x00090019u, 0x00000047u, 0x00000006u, 0x00000001u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x0003001bu, 0x00000048u, 0x00000047u, 0x00040020u, 0x00000049u,
+    0x00000000u, 0x00000048u, 0x0004003bu, 0x00000049u, 0x0000004au, 0x00000000u, 0x0004002bu, 0x00000014u, 0x0000004du, 0x00000000u,
+    0x00040017u, 0x0000004eu, 0x00000006u, 0x00000004u, 0x0004002bu, 0x00000014u, 0x00000055u, 0x3b808081u, 0x00090019u, 0x00000057u,
+    0x00000014u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u, 0x00000002u, 0x00040020u, 0x00000058u, 0x00000000u,
+    0x00000057u, 0x0004003bu, 0x00000058u, 0x00000059u, 0x00000000u, 0x00040017u, 0x0000005cu, 0x00000018u, 0x00000002u, 0x0004002bu,
+    0x00000014u, 0x0000005fu, 0x3f800000u, 0x00040017u, 0x00000060u, 0x00000014u, 0x00000004u, 0x00050036u, 0x00000002u, 0x00000004u,
+    0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x000300f7u, 0x00000064u, 0x00000000u, 0x000300fbu, 0x00000010u, 0x00000065u,
+    0x000200f8u, 0x00000065u, 0x0004003du, 0x0000000au, 0x0000000du, 0x0000000cu, 0x0007004fu, 0x00000007u, 0x0000000eu, 0x0000000du,
+    0x0000000du, 0x00000000u, 0x00000001u, 0x00050051u, 0x00000006u, 0x00000013u, 0x0000000du, 0x00000000u, 0x00050041u, 0x0000001au,
+    0x0000001bu, 0x00000017u, 0x00000019u, 0x0004003du, 0x00000006u, 0x0000001cu, 0x0000001bu, 0x000500aeu, 0x0000000fu, 0x0000001du,
+    0x00000013u, 0x0000001cu, 0x000400a8u, 0x0000000fu, 0x0000001eu, 0x0000001du, 0x000300f7u, 0x00000020u, 0x00000000u, 0x000400fau,
+    0x0000001eu, 0x0000001fu, 0x00000020u, 0x000200f8u, 0x0000001fu, 0x00050051u, 0x00000006u, 0x00000023u, 0x0000000du, 0x00000001u,
+    0x00050041u, 0x0000001au, 0x00000025u, 0x00000017u, 0x00000024u, 0x0004003du, 0x00000006u, 0x00000026u, 0x00000025u, 0x000500aeu,
+    0x0000000fu, 0x00000027u, 0x00000023u, 0x00000026u, 0x000200f9u, 0x00000020u, 0x000200f8u, 0x00000020u, 0x000700f5u, 0x0000000fu,
+    0x00000028u, 0x0000001du, 0x00000065u, 0x00000027u, 0x0000001fu, 0x000300f7u, 0x0000002au, 0x00000000u, 0x000400fau, 0x00000028u,
+    0x00000029u, 0x0000002au, 0x000200f8u, 0x00000029u, 0x000200f9u, 0x00000064u, 0x000200f8u, 0x0000002au, 0x00040070u, 0x0000002cu,
+    0x00000030u, 0x0000000eu, 0x00050081u, 0x0000002cu, 0x00000033u, 0x00000030u, 0x00000032u, 0x00040070u, 0x00000014u, 0x00000036u,
+    0x0000001cu, 0x00050041u, 0x0000001au, 0x00000037u, 0x00000017u, 0x00000024u, 0x0004003du, 0x00000006u, 0x00000038u, 0x00000037u,
+    0x00040070u, 0x00000014u, 0x00000039u, 0x00000038u, 0x00050050u, 0x0000002cu, 0x0000003au, 0x00000036u, 0x00000039u, 0x00050088u,
+    0x0000002cu, 0x0000003bu, 0x00000033u, 0x0000003au, 0x00050041u, 0x0000003du, 0x0000003eu, 0x00000017u, 0x0000003cu, 0x0004003du,
+    0x00000014u, 0x0000003fu, 0x0000003eu, 0x00050041u, 0x0000003du, 0x00000041u, 0x00000017u, 0x00000040u, 0x0004003du, 0x00000014u,
+    0x00000042u, 0x00000041u, 0x00050050u, 0x0000002cu, 0x00000043u, 0x0000003fu, 0x00000042u, 0x00050085u, 0x0000002cu, 0x00000045u,
+    0x0000003bu, 0x00000043u, 0x0004003du, 0x00000048u, 0x0000004bu, 0x0000004au, 0x00070058u, 0x0000004eu, 0x0000004fu, 0x0000004bu,
+    0x00000045u, 0x00002002u, 0x0000004du, 0x00050051u, 0x00000006u, 0x00000050u, 0x0000004fu, 0x00000000u, 0x00040070u, 0x00000014u,
+    0x00000054u, 0x00000050u, 0x00050085u, 0x00000014u, 0x00000056u, 0x00000054u, 0x00000055u, 0x0004003du, 0x00000057u, 0x0000005au,
+    0x00000059u, 0x0004007cu, 0x0000005cu, 0x0000005du, 0x0000000eu, 0x00070050u, 0x00000060u, 0x00000061u, 0x00000056u, 0x00000056u,
+    0x00000056u, 0x0000005fu, 0x00040063u, 0x0000005au, 0x0000005du, 0x00000061u, 0x000200f9u, 0x00000064u, 0x000200f8u, 0x00000064u,
+    0x000100fdu, 0x00010038u,
+};
+
+} // namespace
+
+VkSwapchain::DepthSurface* VkSwapchain::ensure_depth_surface(
+    std::uint64_t depth_va,
+    std::uint32_t width,
+    std::uint32_t height,
+    VkFormat requested_format) {
+    if (ctx_ == nullptr || depth_va < 0x10000ULL || width == 0u || height == 0u ||
+        requested_format == VK_FORMAT_UNDEFINED || !vk_format_is_depth_stencil(requested_format)) {
+        return nullptr;
+    }
+    const bool req_has_stencil = vk_format_has_stencil(requested_format);
+    auto it = depth_surface_cache_.find(depth_va);
+    if (it != depth_surface_cache_.end()) {
+        const bool same_fmt = (it->second.format == requested_format) ||
+                              (it->second.has_stencil && !req_has_stencil);
+        if (same_fmt && it->second.width >= width && it->second.height >= height) {
+            return &it->second;
+        }
+        const std::uint32_t next_w = std::max(width, it->second.width);
+        const std::uint32_t next_h = std::max(height, it->second.height);
+        const VkFormat next_fmt = (it->second.has_stencil && !req_has_stencil)
+            ? it->second.format
+            : requested_format;
+        for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
+            if (rdna2_tex_cached_addrs_[t] == depth_va) {
+                rdna2_tex_cached_addrs_[t] = 1ULL;
+                rdna2_tex_cached_hashes_[t] = 0;
+                rdna2_tex_cached_gens_[t] = 0;
+                rdna2_tex_cached_src_w_[t] = 0;
+                rdna2_tex_cached_src_h_[t] = 0;
+                rdna2_tex_cached_kind_[t] = 0;
+            }
+        }
+        for (auto sit = stencil_va_to_depth_va_.begin(); sit != stencil_va_to_depth_va_.end();) {
+            if (sit->second == depth_va) {
+                for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
+                    if (rdna2_tex_cached_addrs_[t] == sit->first) {
+                        rdna2_tex_cached_addrs_[t] = 1ULL;
+                        rdna2_tex_cached_hashes_[t] = 0;
+                        rdna2_tex_cached_gens_[t] = 0;
+                        rdna2_tex_cached_src_w_[t] = 0;
+                        rdna2_tex_cached_src_h_[t] = 0;
+                        rdna2_tex_cached_kind_[t] = 0;
+                    }
+                }
+                sit = stencil_va_to_depth_va_.erase(sit);
+            } else {
+                ++sit;
+            }
+        }
+        retired_depth_surfaces_.push_back(RetiredDepthSurface{
+            it->second,
+            frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight),
+        });
+        depth_surface_cache_.erase(it);
+        width = next_w;
+        height = next_h;
+        requested_format = next_fmt;
+    } else if (depth_surface_cache_.size() >= kMaxDepthSurfaces) {
+        return nullptr;
+    }
+
+    DepthSurface surf{};
+    surf.width = std::clamp(width, 16u, 1920u);
+    surf.height = std::clamp(height, 16u, 1080u);
+    surf.active_w = surf.width;
+    surf.active_h = surf.height;
+    surf.format = requested_format;
+    surf.has_stencil = vk_format_has_stencil(requested_format);
+    surf.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = surf.format;
+    ici.extent = {surf.width, surf.height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(ctx_->allocator_handle(), &ici, &aci, &surf.image, &surf.alloc, nullptr) != VK_SUCCESS) {
+        return nullptr;
+    }
+
+    const VkDevice dev = ctx_->device();
+    auto fail_cleanup = [&]() -> DepthSurface* {
+        if (surf.stencil_view != VK_NULL_HANDLE) vkDestroyImageView(dev, surf.stencil_view, nullptr);
+        if (surf.depth_view != VK_NULL_HANDLE) vkDestroyImageView(dev, surf.depth_view, nullptr);
+        if (surf.ds_view != VK_NULL_HANDLE) vkDestroyImageView(dev, surf.ds_view, nullptr);
+        if (surf.image != VK_NULL_HANDLE) vmaDestroyImage(ctx_->allocator_handle(), surf.image, surf.alloc);
+        return nullptr;
+    };
+
+    VkImageViewCreateInfo ds_vci{};
+    ds_vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ds_vci.image = surf.image;
+    ds_vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ds_vci.format = surf.format;
+    ds_vci.subresourceRange = {
+        static_cast<VkImageAspectFlags>(
+            surf.has_stencil ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                             : VK_IMAGE_ASPECT_DEPTH_BIT),
+        0, 1, 0, 1};
+    if (vkCreateImageView(dev, &ds_vci, nullptr, &surf.ds_view) != VK_SUCCESS) {
+        return fail_cleanup();
+    }
+
+    VkImageViewCreateInfo d_vci = ds_vci;
+    d_vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (vkCreateImageView(dev, &d_vci, nullptr, &surf.depth_view) != VK_SUCCESS) {
+        return fail_cleanup();
+    }
+
+    if (surf.has_stencil) {
+        VkImageViewCreateInfo s_vci = ds_vci;
+        s_vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (vkCreateImageView(dev, &s_vci, nullptr, &surf.stencil_view) != VK_SUCCESS) {
+            return fail_cleanup();
+        }
+    }
+
+    auto [inserted_it, ok] = depth_surface_cache_.emplace(depth_va, surf);
+    return ok ? &inserted_it->second : fail_cleanup();
+}
+
+bool VkSwapchain::ensure_depth_conv_pipelines() {
+    if (ds_conv_depth_pipe_ != VK_NULL_HANDLE && ds_conv_stencil_pipe_ != VK_NULL_HANDLE) {
+        return true;
+    }
+    if (ds_conv_init_attempted_ || ctx_ == nullptr || ctx_->device() == VK_NULL_HANDLE) {
+        return false;
+    }
+    ds_conv_init_attempted_ = true;
+    if (rdna2_tex_format_ != VK_FORMAT_R16G16B16A16_SFLOAT) {
+        return false;
+    }
+    const VkDevice dev = ctx_->device();
+    auto fail_init = [this]() noexcept -> bool {
+        destroy_depth_conv_pipelines();
+        ds_conv_init_attempted_ = true;
+        return false;
+    };
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkDescriptorSetLayoutCreateInfo dsl_ci{};
+    dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dsl_ci.bindingCount = 2;
+    dsl_ci.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(dev, &dsl_ci, nullptr, &ds_conv_desc_layout_) != VK_SUCCESS) {
+        return fail_init();
+    }
+
+    VkPushConstantRange pc{};
+    pc.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pc.offset = 0;
+    pc.size = 16;
+
+    VkPipelineLayoutCreateInfo pl_ci{};
+    pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pl_ci.setLayoutCount = 1;
+    pl_ci.pSetLayouts = &ds_conv_desc_layout_;
+    pl_ci.pushConstantRangeCount = 1;
+    pl_ci.pPushConstantRanges = &pc;
+    if (vkCreatePipelineLayout(dev, &pl_ci, nullptr, &ds_conv_layout_) != VK_SUCCESS) {
+        return fail_init();
+    }
+
+    VkSamplerCreateInfo samp_ci{};
+    samp_ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samp_ci.magFilter = VK_FILTER_NEAREST;
+    samp_ci.minFilter = VK_FILTER_NEAREST;
+    samp_ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samp_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (vkCreateSampler(dev, &samp_ci, nullptr, &ds_conv_sampler_) != VK_SUCCESS) {
+        return fail_init();
+    }
+
+    auto make_pipe = [&](const std::uint32_t* words, std::size_t count, VkPipeline* out_pipe) -> bool {
+        VkShaderModuleCreateInfo sm_ci{};
+        sm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        sm_ci.codeSize = count * sizeof(std::uint32_t);
+        sm_ci.pCode = words;
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(dev, &sm_ci, nullptr, &mod) != VK_SUCCESS) {
+            return false;
+        }
+        VkComputePipelineCreateInfo cp_ci{};
+        cp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cp_ci.stage.module = mod;
+        cp_ci.stage.pName = "main";
+        cp_ci.layout = ds_conv_layout_;
+        const VkResult cr = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp_ci, nullptr, out_pipe);
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return cr == VK_SUCCESS;
+    };
+
+    if (!make_pipe(kDepthToRgba16fSpv, sizeof(kDepthToRgba16fSpv) / sizeof(std::uint32_t), &ds_conv_depth_pipe_) ||
+        !make_pipe(kStencilToRgba16fSpv, sizeof(kStencilToRgba16fSpv) / sizeof(std::uint32_t), &ds_conv_stencil_pipe_)) {
+        return fail_init();
+    }
+
+    const std::uint32_t total_sets = kMaxDepthConvSetsPerFrame * static_cast<std::uint32_t>(kMaxFramesInFlight);
+    VkDescriptorPoolSize pool_sizes[2]{};
+    pool_sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    pool_sizes[0].descriptorCount = total_sets;
+    pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    pool_sizes[1].descriptorCount = total_sets;
+    VkDescriptorPoolCreateInfo dp_ci{};
+    dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dp_ci.maxSets = total_sets;
+    dp_ci.poolSizeCount = 2;
+    dp_ci.pPoolSizes = pool_sizes;
+    if (vkCreateDescriptorPool(dev, &dp_ci, nullptr, &ds_conv_desc_pool_) != VK_SUCCESS) {
+        return fail_init();
+    }
+
+    for (std::size_t f = 0; f < kMaxFramesInFlight; ++f) {
+        std::array<VkDescriptorSetLayout, kMaxDepthConvSetsPerFrame> layouts{};
+        layouts.fill(ds_conv_desc_layout_);
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = ds_conv_desc_pool_;
+        ai.descriptorSetCount = kMaxDepthConvSetsPerFrame;
+        ai.pSetLayouts = layouts.data();
+        if (vkAllocateDescriptorSets(dev, &ai, ds_conv_desc_sets_[f].data()) != VK_SUCCESS) {
+            return fail_init();
+        }
+    }
+    return true;
+}
+
+void VkSwapchain::destroy_depth_conv_pipelines() noexcept {
+    if (ctx_ != nullptr && ctx_->device() != VK_NULL_HANDLE) {
+        const VkDevice dev = ctx_->device();
+        if (ds_conv_desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, ds_conv_desc_pool_, nullptr);
+        if (ds_conv_stencil_pipe_ != VK_NULL_HANDLE) vkDestroyPipeline(dev, ds_conv_stencil_pipe_, nullptr);
+        if (ds_conv_depth_pipe_ != VK_NULL_HANDLE) vkDestroyPipeline(dev, ds_conv_depth_pipe_, nullptr);
+        if (ds_conv_sampler_ != VK_NULL_HANDLE) vkDestroySampler(dev, ds_conv_sampler_, nullptr);
+        if (ds_conv_layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, ds_conv_layout_, nullptr);
+        if (ds_conv_desc_layout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev, ds_conv_desc_layout_, nullptr);
+    }
+    ds_conv_desc_pool_ = VK_NULL_HANDLE;
+    ds_conv_stencil_pipe_ = VK_NULL_HANDLE;
+    ds_conv_depth_pipe_ = VK_NULL_HANDLE;
+    ds_conv_sampler_ = VK_NULL_HANDLE;
+    ds_conv_layout_ = VK_NULL_HANDLE;
+    ds_conv_desc_layout_ = VK_NULL_HANDLE;
+    for (auto& arr : ds_conv_desc_sets_) {
+        arr.fill(VK_NULL_HANDLE);
+    }
+    ds_conv_next_slot_ = 0;
+    ds_conv_init_attempted_ = false;
+}
+
+void VkSwapchain::collect_retired_depth_surfaces(bool force_all) noexcept {
+    if (retired_depth_surfaces_.empty()) {
+        return;
+    }
+    if (ctx_ == nullptr) {
+        retired_depth_surfaces_.clear();
+        return;
+    }
+    const VkDevice dev = ctx_->device();
+    VmaAllocator alloc = ctx_->allocator_handle();
+    auto it = retired_depth_surfaces_.begin();
+    while (it != retired_depth_surfaces_.end()) {
+        if (force_all || frame_counter_ >= it->retire_after_frame) {
+            if (dev != VK_NULL_HANDLE && it->surface.stencil_view != VK_NULL_HANDLE) {
+                vkDestroyImageView(dev, it->surface.stencil_view, nullptr);
+            }
+            if (dev != VK_NULL_HANDLE && it->surface.depth_view != VK_NULL_HANDLE) {
+                vkDestroyImageView(dev, it->surface.depth_view, nullptr);
+            }
+            if (dev != VK_NULL_HANDLE && it->surface.ds_view != VK_NULL_HANDLE) {
+                vkDestroyImageView(dev, it->surface.ds_view, nullptr);
+            }
+            if (alloc != nullptr && it->surface.image != VK_NULL_HANDLE) {
+                vmaDestroyImage(alloc, it->surface.image, it->surface.alloc);
+            }
+            it = retired_depth_surfaces_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void VkSwapchain::destroy_depth_surfaces() noexcept {
+    collect_retired_depth_surfaces(true);
+    if (ctx_ != nullptr) {
+        const VkDevice dev = ctx_->device();
+        VmaAllocator alloc = ctx_->allocator_handle();
+        for (auto& [va, surf] : depth_surface_cache_) {
+            if (dev != VK_NULL_HANDLE && surf.stencil_view != VK_NULL_HANDLE) {
+                vkDestroyImageView(dev, surf.stencil_view, nullptr);
+            }
+            if (dev != VK_NULL_HANDLE && surf.depth_view != VK_NULL_HANDLE) {
+                vkDestroyImageView(dev, surf.depth_view, nullptr);
+            }
+            if (dev != VK_NULL_HANDLE && surf.ds_view != VK_NULL_HANDLE) {
+                vkDestroyImageView(dev, surf.ds_view, nullptr);
+            }
+            if (alloc != nullptr && surf.image != VK_NULL_HANDLE) {
+                vmaDestroyImage(alloc, surf.image, surf.alloc);
+            }
+        }
+    }
+    depth_surface_cache_.clear();
+    stencil_va_to_depth_va_.clear();
+}
+
 bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
                                           std::uint64_t* out_nonzero_pixels,
                                           std::uint64_t* out_total_pixels,
@@ -5167,6 +6071,7 @@ void VkSwapchain::shutdown() noexcept {
         return;
     }
     ctx_->wait_idle();
+    destroy_depth_surfaces();
     destroy_cb0_surfaces();
     destroy_rdna2_descriptors();
     destroy_upload_resources();

@@ -18,7 +18,7 @@
 //! en lugar de `0xffffffff`, de modo que `0x16cbf10` inicialice todos los globales AGC sin
 //! centinelas invalidos y `0x16c2884` acceda siempre dentro del array sombra del contexto.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_return_zero};
@@ -90,6 +90,9 @@ pub struct AgcState {
     pub recent_submits: Vec<AgcCommandSubmitRecord>,
     /// Catalogo de shaders `sce::Agc::Shader` creados por el motor (capado a 4096 entradas).
     pub shader_catalog: Vec<AgcShaderRecord>,
+    /// Fase 25: mapa sin tope `code_ptr -> code_size` (exacto y alineado a 256 B) para evitar
+    /// truncamiento a 4096 B al levantar shaders creados mas alla de la entrada #4096.
+    pub shader_code_sizes: HashMap<u64, u32>,
     /// Conjunto de direcciones de codigo de shader (exactas y alineadas a 256 B) para cruce O(log n) con PM4.
     pub shader_code_addrs: BTreeSet<u64>,
     /// Decodificador y maquina de estados PM4 Type-3 RDNA2 (Fase 9).
@@ -700,6 +703,8 @@ fn hle_agc_create_shader(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         if code_ptr >= 0x10000 {
             state.agc.shader_code_addrs.insert(code_ptr);
             state.agc.shader_code_addrs.insert(code_ptr & !0xFFu64);
+            state.agc.shader_code_sizes.insert(code_ptr, code_size);
+            state.agc.shader_code_sizes.entry(code_ptr & !0xFFu64).or_insert(code_size);
         }
         return 0;
     }
@@ -761,6 +766,8 @@ fn hle_agc_create_shader(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     if code_ptr >= 0x10000 {
         state.agc.shader_code_addrs.insert(code_ptr);
         state.agc.shader_code_addrs.insert(code_ptr & !0xFFu64);
+        state.agc.shader_code_sizes.insert(code_ptr, code_size);
+        state.agc.shader_code_sizes.entry(code_ptr & !0xFFu64).or_insert(code_size);
     }
     0
 }
@@ -2137,6 +2144,259 @@ pub const AGC_ENTRIES: &[HleStubEntry] = &[
     ),
 ];
 
+/// Fase 25: camino rapido lock-free (sin `Mutex<HleDispatcher>`) para los parcheadores y emisores
+/// PM4 directos mas calientes de `libSceAgc` cuando `fast_path_allowed()` esta activo.
+/// Si un emisor no cabe en el chunk actual del `CommandBuffer` (`try_emit_pm4_dwords_direct == 0`),
+/// devuelve `None` para que el despachador normal ejecute `emit_pm4_or_expand` con el expansor.
+pub fn try_fast_path_agc(nid: &str, args: &[u64]) -> Option<u64> {
+    let try_emit = |cmdbuf_ptr: u64, dwords: &[u32]| -> Option<u64> {
+        let emitted = try_emit_pm4_dwords_direct(cmdbuf_ptr, dwords, true);
+        if emitted != 0 {
+            Some(emitted)
+        } else {
+            None
+        }
+    };
+    match nid {
+        // Parcheadores puros y getters constantes (nunca expanden ni tocan `HleRuntimeState`).
+        "d-6uF9sZDIU" => Some(patch_load_reg_index_count(
+            args.first().copied().unwrap_or(0),
+            args.get(1).copied().unwrap_or(0) as u32,
+            crate::pm4::IT_LOAD_CONTEXT_REG_INDEX,
+        )),
+        "z2duB-hHQSM" => Some(patch_load_reg_index_count(
+            args.first().copied().unwrap_or(0),
+            args.get(1).copied().unwrap_or(0) as u32,
+            crate::pm4::IT_LOAD_SH_REG_INDEX,
+        )),
+        "vRoArM9zaIk" => Some(patch_load_reg_index_count(
+            args.first().copied().unwrap_or(0),
+            args.get(1).copied().unwrap_or(0) as u32,
+            crate::pm4::IT_LOAD_UCONFIG_REG_INDEX,
+        )),
+        "vcmNN+AAXnY" => Some(patch_load_reg_index_addr(
+            args.first().copied().unwrap_or(0),
+            args.get(1).copied().unwrap_or(0),
+            crate::pm4::IT_LOAD_CONTEXT_REG_INDEX,
+        )),
+        "Qrj4c+61z4A" => Some(patch_load_reg_index_addr(
+            args.first().copied().unwrap_or(0),
+            args.get(1).copied().unwrap_or(0),
+            crate::pm4::IT_LOAD_SH_REG_INDEX,
+        )),
+        "6lNcCp+fxi4" => Some(patch_load_reg_index_addr(
+            args.first().copied().unwrap_or(0),
+            args.get(1).copied().unwrap_or(0),
+            crate::pm4::IT_LOAD_UCONFIG_REG_INDEX,
+        )),
+        "VEGu4dixjUg" => Some(16),
+        "V++UgBtQhn0" => {
+            let out_ptr = args.first().copied().unwrap_or(0);
+            let nop_ptr = args.get(1).copied().unwrap_or(0);
+            let align_flag = args.get(2).copied().unwrap_or(0) as u32;
+            if !ensure_guest_range_writable(out_ptr, 8) {
+                return Some(SCE_AGC_ERROR_INVALID_PACKET);
+            }
+            let resolved = if align_flag != 0 {
+                nop_ptr.wrapping_add(8)
+            } else if nop_ptr >= 0x10000 && ensure_guest_range_readable(nop_ptr, 4) {
+                let hdr = unsafe { std::ptr::read_unaligned(nop_ptr as usize as *const u32) };
+                if (hdr & 0x3FFF_0000) == 0x3FFF_0000 {
+                    0
+                } else {
+                    nop_ptr.wrapping_add(4)
+                }
+            } else {
+                0
+            };
+            unsafe {
+                std::ptr::write_unaligned(out_ptr as usize as *mut u64, resolved);
+            }
+            Some(0)
+        }
+        // Emisores PM4 directos (si el chunk esta lleno, cae a la ruta con expansor).
+        "aJf+j5yntiU" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let event_type = args.get(1).copied().unwrap_or(0) as u32;
+            let addr = args.get(2).copied().unwrap_or(0);
+            let is_ext = (event_type & 0xFE) == 0x38;
+            let event_index = if event_type <= 0x39 && ((0x18080u64 >> event_type) & 1) != 0 {
+                (event_type & 0xFF) | 0x400
+            } else if event_type <= 0x39 && ((0x0300_0000_0000_0000u64 >> event_type) & 1) != 0 {
+                (event_type & 0xFF) | 0x100
+            } else {
+                event_type & 0x3F
+            };
+            if is_ext {
+                let pkt: [u32; 4] = [
+                    0xC002_4600,
+                    event_index,
+                    (addr as u32) & !7u32,
+                    (addr >> 32) as u32,
+                ];
+                try_emit(cmdbuf_ptr, &pkt)
+            } else {
+                let pkt: [u32; 2] = [0xC000_4600, event_index];
+                try_emit(cmdbuf_ptr, &pkt)
+            }
+        }
+        "cFazmnXpJOE" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let event_type = args.get(1).copied().unwrap_or(0) as u32;
+            let event_index = if event_type == 7 { 1u32 << 10 } else { 0 };
+            let pkt: [u32; 2] = [0xC000_4600, event_index | (event_type & 0x3F)];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "57labkp+rSQ" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let gcr_flag = args.get(1).copied().unwrap_or(0) as u32;
+            let cohe_cntl = args.get(2).copied().unwrap_or(0) as u32;
+            let base_addr = args.get(4).copied().unwrap_or(0);
+            let byte_size = args.get(5).copied().unwrap_or(0);
+            let poll_interval = args.get(6).copied().unwrap_or(0) as u32;
+            let pkt = build_acquire_mem_pkt(gcr_flag, cohe_cntl, base_addr, byte_size, poll_interval);
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "KT-hTp-Ch14" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let base_addr = args.get(2).copied().unwrap_or(0);
+            let byte_size = args.get(3).copied().unwrap_or(0);
+            let poll_interval = args.get(4).copied().unwrap_or(0) as u32;
+            let pkt = build_acquire_mem_pkt(0, 0, base_addr, byte_size, poll_interval);
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "k3GhuSNmBLU" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let dim_x = args.get(1).copied().unwrap_or(0) as u32;
+            let dim_y = args.get(2).copied().unwrap_or(0) as u32;
+            let dim_z = args.get(3).copied().unwrap_or(0) as u32;
+            let initiator = ((args.get(4).copied().unwrap_or(0) as u32) & 0x0000_A038) | 0x41;
+            let pkt: [u32; 5] = [0xC003_1500, dim_x, dim_y, dim_z, initiator];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "Yw0jKSqop+E" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let index_count = args.get(1).copied().unwrap_or(0) as u32;
+            let mode = args.get(2).copied().unwrap_or(0) as u32;
+            let initiator = 0x2 | ((mode >> 3) & 0x20);
+            let pkt: [u32; 3] = [0xC001_2D00, index_count, initiator];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "q88lQ+GP5Yk" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let index_count = args.get(1).copied().unwrap_or(0) as u32;
+            let index_base = args.get(2).copied().unwrap_or(0);
+            let mode = args.get(3).copied().unwrap_or(0) as u32;
+            let max_size = index_count.max(1);
+            let initiator = (mode >> 3) & 0x20;
+            let pkt: [u32; 6] = [
+                0xC004_2700,
+                max_size,
+                index_base as u32,
+                (index_base >> 32) as u32,
+                index_count,
+                initiator,
+            ];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "n2fD4A+pb+g" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let reg_off = (args.get(1).copied().unwrap_or(0) as u32) & 0xFFFF;
+            let values_ptr = args.get(2).copied().unwrap_or(0);
+            let count = (args.get(3).copied().unwrap_or(0) as usize).min(256);
+            if count == 0 {
+                return Some(0);
+            }
+            let mut pkt = [0u32; 258];
+            pkt[0] = 0xC000_7600 | (((count as u32) & 0x3FFF) << 16);
+            pkt[1] = reg_off;
+            if values_ptr >= 0x10000 && ensure_guest_range_readable(values_ptr, count * 4) {
+                unsafe {
+                    let src = values_ptr as usize as *const u32;
+                    for i in 0..count {
+                        pkt[2 + i] = std::ptr::read_unaligned(src.add(i));
+                    }
+                }
+            }
+            try_emit(cmdbuf_ptr, &pkt[..2 + count])
+        }
+        "UZbQjYAwwXM" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let regs_ptr = args.get(1).copied().unwrap_or(0);
+            let num_regs = (args.get(2).copied().unwrap_or(0) as usize).min(256);
+            if num_regs == 0 || regs_ptr < 0x10000 {
+                return Some(0);
+            }
+            let bytes = num_regs.saturating_mul(8);
+            if !ensure_guest_range_readable(regs_ptr, bytes) {
+                return Some(0);
+            }
+            let mut pairs = [(0u32, 0u32); 256];
+            unsafe {
+                let src = regs_ptr as usize as *const u32;
+                for (i, slot) in pairs[..num_regs].iter_mut().enumerate() {
+                    let off = std::ptr::read_unaligned(src.add(i * 2));
+                    let val = std::ptr::read_unaligned(src.add(i * 2 + 1));
+                    *slot = (off, val);
+                }
+            }
+            let mut combined = [0u32; 768];
+            let mut out_len = 0usize;
+            let mut idx = 0usize;
+            while idx < num_regs {
+                let base_off = pairs[idx].0;
+                let mut run_end = idx + 1;
+                while run_end < num_regs
+                    && pairs[run_end].0 == base_off.wrapping_add((run_end - idx) as u32)
+                {
+                    run_end += 1;
+                }
+                let run_len = run_end - idx;
+                combined[out_len] = 0xC000_7600 | (((run_len as u32) & 0x3FFF) << 16);
+                combined[out_len + 1] = base_off & 0xFFFF;
+                out_len += 2;
+                for &(_, v) in &pairs[idx..run_end] {
+                    combined[out_len] = v;
+                    out_len += 1;
+                }
+                idx = run_end;
+            }
+            try_emit(cmdbuf_ptr, &combined[..out_len])
+        }
+        "H7uZqCoNuWk" | "6mFxkVqdmbQ" | "MWiElSNE8j8" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let pkt: [u32; 3] = [0xC001_1000, 0x0000_0342, 0];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "BIPexNBSGog" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let cond_addr = args.get(1).copied().unwrap_or(0);
+            let exec_count = (args.get(2).copied().unwrap_or(0) as u32) & 0x3FFF;
+            let pkt: [u32; 5] = [
+                0xC003_2200,
+                (cond_addr as u32) & !3u32,
+                (cond_addr >> 32) as u32,
+                0,
+                exec_count,
+            ];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "e1DFTg+Sd8U" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let target_addr = args.get(2).copied().unwrap_or(0);
+            let target_dwords = args.get(3).copied().unwrap_or(0) as u32;
+            let pkt: [u32; 4] = [
+                0xC002_3F00,
+                (target_addr & 0xFFFF_FFFC) as u32,
+                (target_addr >> 32) as u32,
+                target_dwords & 0x000F_FFFF,
+            ];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        _ => None,
+    }
+}
+
 /// Registra los 71 NIDs de `libSceAgc` en el despachador HLE.
 pub fn register(dispatcher: &mut HleDispatcher) {
     dispatcher.register_entries(AGC_ENTRIES);
@@ -2162,5 +2422,26 @@ mod tests {
                 "slot {i} no debe pisar 0xA001..=0xA020 (DB_Z_* / 0xA00D)"
             );
         }
+    }
+
+    #[test]
+    fn fase25_agc_fast_path_matches_direct_emit_and_patch() {
+        let mut buf = [0u32; 64];
+        let begin = buf.as_mut_ptr() as u64;
+        let end = begin + (buf.len() * 4) as u64;
+        let mut cmdbuf: [u64; 7] = [begin, end, begin, end, 0, 0, 0];
+        let cb_ptr = cmdbuf.as_mut_ptr() as u64;
+        // Emitir DISPATCH_DIRECT via fast-path.
+        let emitted = try_fast_path_agc("k3GhuSNmBLU", &[cb_ptr, 8, 4, 1, 0]).expect("fast emit");
+        assert_eq!(emitted, begin);
+        assert_eq!(buf[0], 0xC003_1500);
+        assert_eq!((buf[1], buf[2], buf[3]), (8, 4, 1));
+        assert_eq!(cmdbuf[2], begin + 20);
+        // GetChainPacketSize constante.
+        assert_eq!(try_fast_path_agc("VEGu4dixjUg", &[]), Some(16));
+        // PatchShRegCount sobre paquete LOAD_CONTEXT_REG_INDEX (0x9F).
+        let mut pkt = [0xC003_9F00u32, 0, 0, 0x8000_0000, 2];
+        assert_eq!(try_fast_path_agc("d-6uF9sZDIU", &[pkt.as_mut_ptr() as u64, 3]), Some(0));
+        assert_eq!(pkt[4], 5);
     }
 }

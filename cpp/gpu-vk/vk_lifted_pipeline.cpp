@@ -433,9 +433,19 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     std::uint8_t bound_mrt_mask,
     std::uint8_t* out_render_att_count,
     const VkFormat* mrt_formats,
-    const std::uint32_t* mrt_blend_controls) {
+    const std::uint32_t* mrt_blend_controls,
+    VkFormat depth_format,
+    std::uint32_t db_depth_control,
+    std::uint32_t db_stencil_control) {
+    const bool has_depth_att = (depth_format != VK_FORMAT_UNDEFINED);
+    const bool has_stencil_att =
+        (depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+         depth_format == VK_FORMAT_D24_UNORM_S8_UINT ||
+         depth_format == VK_FORMAT_D16_UNORM_S8_UINT);
     if (out_render_att_count != nullptr) {
-        *out_render_att_count = std::clamp<std::uint8_t>(color_attachment_count, 1u, 8u);
+        *out_render_att_count = has_depth_att
+            ? std::min<std::uint8_t>(color_attachment_count, 8u)
+            : std::clamp<std::uint8_t>(color_attachment_count, 1u, 8u);
     }
     if (out_sampled_tex_slots != nullptr) {
         *out_sampled_tex_slots = 0;
@@ -494,13 +504,32 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         effective_cull = 0u;
     }
     (void)color_write_mask;
-    const std::uint8_t att_count = std::clamp<std::uint8_t>(color_attachment_count, 1u, 8u);
+    const std::uint8_t att_count = has_depth_att
+        ? std::min<std::uint8_t>(color_attachment_count, 8u)
+        : std::clamp<std::uint8_t>(color_attachment_count, 1u, 8u);
     const std::uint32_t att_mask_bits =
-        (att_count >= 8u) ? 0xFFFFFFFFu : ((1u << (4u * att_count)) - 1u);
+        (att_count == 0u) ? 0u : ((att_count >= 8u) ? 0xFFFFFFFFu : ((1u << (4u * att_count)) - 1u));
     const std::uint32_t effective_target_mask = full_cb_target_mask & att_mask_bits;
     const std::uint8_t att_mrt_bits =
-        (att_count >= 8u) ? 0xFFu : static_cast<std::uint8_t>((1u << att_count) - 1u);
+        (att_count == 0u) ? 0u : ((att_count >= 8u) ? 0xFFu : static_cast<std::uint8_t>((1u << att_count) - 1u));
     const std::uint8_t effective_bound_mrt_mask = static_cast<std::uint8_t>(bound_mrt_mask & att_mrt_bits);
+    const bool z_enable = has_depth_att && ((db_depth_control & 0x2u) != 0u);
+    const bool z_write = z_enable && ((db_depth_control & 0x4u) != 0u);
+    const bool s_enable = has_stencil_att && ((db_depth_control & 0x1u) != 0u);
+    const bool s_backface = s_enable && ((db_depth_control & 0x80u) != 0u);
+    std::uint32_t norm_depth_ctrl = 0u;
+    std::uint32_t norm_stencil_ctrl = 0u;
+    if (z_enable) {
+        norm_depth_ctrl |= (db_depth_control & 0x76u); // Z_ENABLE | Z_WRITE_ENABLE | ZFUNC
+    }
+    if (s_enable) {
+        norm_depth_ctrl |= 0x1u | (db_depth_control & 0x0700u); // STENCIL_ENABLE | STENCILFUNC
+        norm_stencil_ctrl |= (db_stencil_control & 0x000FFFu);
+        if (s_backface) {
+            norm_depth_ctrl |= 0x80u | (db_depth_control & 0x00700000u); // BACKFACE | STENCILFUNC_BF
+            norm_stencil_ctrl |= (db_stencil_control & 0x00FFF000u);
+        }
+    }
     std::array<VkFormat, 8> key_color_formats{};
     key_color_formats.fill(VK_FORMAT_UNDEFINED);
     auto normalize_pm4_blend_control = [](std::uint32_t ctrl) -> std::uint32_t {
@@ -544,6 +573,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         effective_cull,
         topo_key,
         front_face_cw,
+        depth_format,
+        norm_depth_ctrl,
+        norm_stencil_ctrl,
     };
     if (const auto it = guest_gfx_cache_.find(key); it != guest_gfx_cache_.end()) {
         ++guest_cache_hits_;
@@ -700,7 +732,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     std::array<VkPipelineColorBlendAttachmentState, 8> blend_atts{};
     std::array<VkFormat, 8> color_formats{};
     const std::uint8_t ps_color_mask =
-        (fs_st.color_export_mask != 0u) ? fs_st.color_export_mask : ((fs_st.export_count > 0u) ? 0x01u : 0x00u);
+        (fs_st.color_export_mask != 0u) ? fs_st.color_export_mask : ((!fs_st.exports_depth && fs_st.export_count > 0u) ? 0x01u : 0x00u);
     const std::uint8_t active_ps_color_mask = static_cast<std::uint8_t>(ps_color_mask & effective_bound_mrt_mask);
     std::uint8_t render_att_count = att_count;
     for (std::uint8_t i = 0u; i < 8u; ++i) {
@@ -708,7 +740,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
             render_att_count = std::max<std::uint8_t>(render_att_count, static_cast<std::uint8_t>(i + 1u));
         }
     }
-    render_att_count = std::clamp<std::uint8_t>(render_att_count, 1u, 8u);
+    render_att_count = has_depth_att
+        ? std::min<std::uint8_t>(render_att_count, 8u)
+        : std::clamp<std::uint8_t>(render_att_count, 1u, 8u);
     for (std::uint8_t i = 0u; i < render_att_count; ++i) {
         const bool bound_i = (effective_bound_mrt_mask & (1u << i)) != 0u;
         if (!bound_i) {
@@ -751,13 +785,70 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     blend.attachmentCount = render_att_count;
-    blend.pAttachments = blend_atts.data();
+    blend.pAttachments = (render_att_count > 0u) ? blend_atts.data() : nullptr;
 
-    // Fase 21: habilitar estado dinamico de blendConstants para soportar factores CONSTANT_COLOR/ALPHA.
-    const std::array<VkDynamicState, 3> dyn_states = {
+    auto decode_pm4_compare_op = [](std::uint32_t value) -> VkCompareOp {
+        switch (value & 0x7u) {
+            case 0u: return VK_COMPARE_OP_NEVER;
+            case 1u: return VK_COMPARE_OP_LESS;
+            case 2u: return VK_COMPARE_OP_EQUAL;
+            case 3u: return VK_COMPARE_OP_LESS_OR_EQUAL;
+            case 4u: return VK_COMPARE_OP_GREATER;
+            case 5u: return VK_COMPARE_OP_NOT_EQUAL;
+            case 6u: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+            case 7u: return VK_COMPARE_OP_ALWAYS;
+            default: return VK_COMPARE_OP_ALWAYS;
+        }
+    };
+    auto decode_pm4_stencil_op = [](std::uint32_t value) -> VkStencilOp {
+        switch (value & 0xFu) {
+            case 0u: return VK_STENCIL_OP_KEEP;
+            case 1u: return VK_STENCIL_OP_ZERO;
+            case 2u:
+            case 3u:
+            case 4u: return VK_STENCIL_OP_REPLACE;
+            case 5u: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+            case 6u: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+            case 7u: return VK_STENCIL_OP_INVERT;
+            case 8u: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+            case 9u: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+            default: return VK_STENCIL_OP_KEEP;
+        }
+    };
+    VkPipelineDepthStencilStateCreateInfo depth_stencil{};
+    depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth_stencil.depthTestEnable = z_enable ? VK_TRUE : VK_FALSE;
+    depth_stencil.depthWriteEnable = z_write ? VK_TRUE : VK_FALSE;
+    depth_stencil.depthCompareOp = decode_pm4_compare_op((norm_depth_ctrl >> 4u) & 0x7u);
+    depth_stencil.depthBoundsTestEnable = VK_FALSE;
+    depth_stencil.stencilTestEnable = s_enable ? VK_TRUE : VK_FALSE;
+    depth_stencil.front.failOp = decode_pm4_stencil_op(norm_stencil_ctrl & 0xFu);
+    depth_stencil.front.passOp = decode_pm4_stencil_op((norm_stencil_ctrl >> 4u) & 0xFu);
+    depth_stencil.front.depthFailOp = decode_pm4_stencil_op((norm_stencil_ctrl >> 8u) & 0xFu);
+    depth_stencil.front.compareOp = decode_pm4_compare_op((norm_depth_ctrl >> 8u) & 0x7u);
+    depth_stencil.front.compareMask = 0xFFu;
+    depth_stencil.front.writeMask = 0xFFu;
+    depth_stencil.front.reference = 0u;
+    if (s_backface) {
+        depth_stencil.back.failOp = decode_pm4_stencil_op((norm_stencil_ctrl >> 12u) & 0xFu);
+        depth_stencil.back.passOp = decode_pm4_stencil_op((norm_stencil_ctrl >> 16u) & 0xFu);
+        depth_stencil.back.depthFailOp = decode_pm4_stencil_op((norm_stencil_ctrl >> 20u) & 0xFu);
+        depth_stencil.back.compareOp = decode_pm4_compare_op((norm_depth_ctrl >> 20u) & 0x7u);
+        depth_stencil.back.compareMask = 0xFFu;
+        depth_stencil.back.writeMask = 0xFFu;
+        depth_stencil.back.reference = 0u;
+    } else {
+        depth_stencil.back = depth_stencil.front;
+    }
+
+    // Fase 21/25: habilitar blendConstants y mascaras/referencia dinamicas de Stencil.
+    const std::array<VkDynamicState, 6> dyn_states = {
         VK_DYNAMIC_STATE_VIEWPORT,
         VK_DYNAMIC_STATE_SCISSOR,
         VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+        VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_REFERENCE,
     };
     VkPipelineDynamicStateCreateInfo dyn_ci{};
     dyn_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
@@ -767,7 +858,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     VkPipelineRenderingCreateInfo rendering_ci{};
     rendering_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rendering_ci.colorAttachmentCount = render_att_count;
-    rendering_ci.pColorAttachmentFormats = color_formats.data();
+    rendering_ci.pColorAttachmentFormats = (render_att_count > 0u) ? color_formats.data() : nullptr;
+    rendering_ci.depthAttachmentFormat = depth_format;
+    rendering_ci.stencilAttachmentFormat = has_stencil_att ? depth_format : VK_FORMAT_UNDEFINED;
 
     VkGraphicsPipelineCreateInfo gp_ci{};
     gp_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -779,6 +872,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     gp_ci.pViewportState = &viewport_state;
     gp_ci.pRasterizationState = &raster;
     gp_ci.pMultisampleState = &msaa;
+    gp_ci.pDepthStencilState = &depth_stencil;
     gp_ci.pColorBlendState = &blend;
     gp_ci.pDynamicState = &dyn_ci;
     gp_ci.layout = layout_;

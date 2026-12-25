@@ -76,6 +76,8 @@ public:
 
     /// Libera el bloque TLS principal y todos los bloques de modulos dinamicos.
     void shutdown();
+    /// Omite `shutdown()` en el destructor cuando quedaron hilos invitados sin unir (anti-UAF).
+    void set_skip_shutdown_on_destroy(bool skip) noexcept { skip_shutdown_on_destroy_ = skip; }
 
     /// Resuelve `tcb_addr + disp` verificando estrictamente que caiga dentro
     /// de `[block_base, block_base + block_size)` para `access_bytes` bytes.
@@ -139,6 +141,7 @@ private:
     std::vector<DynamicTlsModule> dynamic_modules_;
     static constexpr std::size_t kTcbReserveBytes = 512;
     static constexpr std::size_t kDtvReserveBytes = 256; // 32 entradas u64: gen + dtv[1..31]
+    bool skip_shutdown_on_destroy_ = false;
 };
 
 } // namespace yotei::abi

@@ -91,6 +91,7 @@ public:
     [[nodiscard]] bool is_discrete_gpu() const noexcept { return discrete_gpu_; }
     [[nodiscard]] std::uint32_t api_version_major() const noexcept { return api_major_; }
     [[nodiscard]] std::uint32_t api_version_minor() const noexcept { return api_minor_; }
+    [[nodiscard]] VkDeviceSize non_coherent_atom_size() const noexcept { return non_coherent_atom_size_; }
     [[nodiscard]] bool validation_enabled() const noexcept { return validation_enabled_; }
     [[nodiscard]] std::uint32_t validation_message_count() const noexcept { return validation_message_count_; }
     [[nodiscard]] bool surface_enabled() const noexcept { return surface_enabled_; }
@@ -145,6 +146,7 @@ private:
     bool discrete_gpu_ = false;
     std::uint32_t api_major_ = 1;
     std::uint32_t api_minor_ = 0;
+    VkDeviceSize non_coherent_atom_size_ = 1;
 
     bool validation_enabled_ = false;
     bool surface_enabled_ = false;

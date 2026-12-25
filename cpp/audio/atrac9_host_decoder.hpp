@@ -87,6 +87,7 @@ private:
         int superframe_bytes = 512;
         int frame_bytes = 128;
         std::vector<std::int16_t> scratch_frame_pcm;
+        std::vector<std::uint8_t> scratch_in_buf;
     };
 
     std::mutex map_mutex_;

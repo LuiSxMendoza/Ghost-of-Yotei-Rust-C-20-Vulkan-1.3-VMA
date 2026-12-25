@@ -16,6 +16,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_return_zero};
+use crate::guest_heap::{ensure_guest_range_readable, ensure_guest_range_writable};
 use crate::vfs::{ERRNO_EBADF, ERRNO_EROFS};
 
 const MODULE: &str = "libc";
@@ -283,7 +284,12 @@ fn hle_memcpy(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let dst = args.first().copied().unwrap_or(0);
     let src = args.get(1).copied().unwrap_or(0);
     let n = args.get(2).copied().unwrap_or(0) as usize;
-    if dst != 0 && src != 0 && n > 0 {
+    if dst != 0
+        && src != 0
+        && n > 0
+        && ensure_guest_range_readable(src, n)
+        && ensure_guest_range_writable(dst, n)
+    {
         unsafe {
             std::ptr::copy(src as usize as *const u8, dst as usize as *mut u8, n);
         }
@@ -295,7 +301,12 @@ fn hle_memmove(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let dst = args.first().copied().unwrap_or(0);
     let src = args.get(1).copied().unwrap_or(0);
     let n = args.get(2).copied().unwrap_or(0) as usize;
-    if dst != 0 && src != 0 && n > 0 {
+    if dst != 0
+        && src != 0
+        && n > 0
+        && ensure_guest_range_readable(src, n)
+        && ensure_guest_range_writable(dst, n)
+    {
         unsafe {
             std::ptr::copy(src as usize as *const u8, dst as usize as *mut u8, n);
         }
@@ -307,7 +318,7 @@ fn hle_memset(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let dst = args.first().copied().unwrap_or(0);
     let val = args.get(1).copied().unwrap_or(0) as u8;
     let n = args.get(2).copied().unwrap_or(0) as usize;
-    if dst != 0 && n > 0 {
+    if dst != 0 && n > 0 && ensure_guest_range_writable(dst, n) {
         unsafe {
             std::ptr::write_bytes(dst as usize as *mut u8, val, n);
         }
@@ -320,7 +331,7 @@ fn hle_memset_s(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let dstsz = args.get(1).copied().unwrap_or(0) as usize;
     let val = args.get(2).copied().unwrap_or(0) as u8;
     let n = (args.get(3).copied().unwrap_or(0) as usize).min(dstsz);
-    if dst != 0 && n > 0 {
+    if dst != 0 && n > 0 && ensure_guest_range_writable(dst, n) {
         unsafe {
             std::ptr::write_bytes(dst as usize as *mut u8, val, n);
         }
@@ -795,9 +806,11 @@ fn hle_snprintf(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let rendered = format_c_string(&fmt, if args.len() > 3 { &args[3..] } else { &[] });
     if dst != 0 && size > 0 {
         let n = rendered.len().min(size - 1);
-        unsafe {
-            std::ptr::copy_nonoverlapping(rendered.as_ptr(), dst as usize as *mut u8, n);
-            *(dst as usize as *mut u8).add(n) = 0;
+        if ensure_guest_range_writable(dst, n + 1) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(rendered.as_ptr(), dst as usize as *mut u8, n);
+                *(dst as usize as *mut u8).add(n) = 0;
+            }
         }
     }
     rendered.len() as u64
@@ -812,7 +825,7 @@ fn hle_sprintf(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     }
     let fmt = unsafe { read_cstr(fmt_ptr) };
     let rendered = format_c_string(&fmt, if args.len() > 2 { &args[2..] } else { &[] });
-    if dst != 0 {
+    if dst != 0 && ensure_guest_range_writable(dst, rendered.len() + 1) {
         unsafe {
             std::ptr::copy_nonoverlapping(
                 rendered.as_ptr(),
@@ -851,8 +864,12 @@ fn hle_fopen(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     } else {
         "rb".to_owned()
     };
-    match state.vfs.fopen_readonly(&path_str, &mode_str) {
-        Ok(stream) => stream,
+    let errno_addr = state.current_errno_addr();
+    match state.vfs.prepare_fopen_job(&path_str, &mode_str, errno_addr) {
+        Ok(job) => {
+            state.pending_blocking_op = Some(crate::sync::PendingBlockingOp::VfsOpen(job));
+            0
+        }
         Err(errno) => {
             state.set_errno(errno);
             0
@@ -889,9 +906,15 @@ fn hle_fread(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         return 0;
     };
     let total = elem_size.saturating_mul(nmemb);
-    let slice = unsafe { std::slice::from_raw_parts_mut(dst as usize as *mut u8, total) };
-    match state.vfs.read(fd, slice) {
-        Ok(bytes) => (bytes / elem_size) as u64,
+    let errno_addr = state.current_errno_addr();
+    match state
+        .vfs
+        .prepare_read_job(fd, dst, total, elem_size, true, true, errno_addr)
+    {
+        Ok(job) => {
+            state.pending_blocking_op = Some(crate::sync::PendingBlockingOp::VfsRead(job));
+            0
+        }
         Err(errno) => {
             state.set_errno(errno);
             0

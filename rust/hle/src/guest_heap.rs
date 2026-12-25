@@ -25,6 +25,7 @@ use std::sync::{OnceLock, RwLock};
 
 const MEM_COMMIT: u32 = 0x0000_1000;
 const MEM_RESERVE: u32 = 0x0000_2000;
+const MEM_DECOMMIT: u32 = 0x0000_4000;
 const MEM_RELEASE: u32 = 0x0000_8000;
 const MEM_FREE: u32 = 0x0001_0000;
 const MEM_PRIVATE: u32 = 0x0002_0000;
@@ -194,6 +195,21 @@ pub fn unregister_guest_range(start: u64, len: usize) {
         GuestRangeCache::remove_range(&mut guard.readable, start, end);
         GuestRangeCache::remove_range(&mut guard.writable, start, end);
         GuestRangeCache::remove_range(&mut guard.reserved, start, end);
+    }
+}
+
+/// Desregistra solo `readable`/`writable` antes de un `MEM_DECOMMIT` parcial,
+/// manteniendo la reserva viva en `reserved`.
+pub fn unregister_guest_rw_only(start: u64, len: usize) {
+    if start < 0x10000 || len == 0 {
+        return;
+    }
+    let Some(end) = start.checked_add(len as u64) else {
+        return;
+    };
+    if let Ok(mut guard) = range_cache().write() {
+        GuestRangeCache::remove_range(&mut guard.readable, start, end);
+        GuestRangeCache::remove_range(&mut guard.writable, start, end);
     }
 }
 
@@ -395,6 +411,8 @@ impl GuestAllocator {
     const OFF_HEAP_SIZE: usize = 0x1C0;
     const OFF_MAX_HEAP_SIZE: usize = 0x1C8;
     const OFF_STD_FILES: usize = 0x200;
+    const OFF_LIBC_TRACE_MASK: usize = 0x400; // 8 B: bitmap u64 de slots mspace (libc+0x198960)
+    const OFF_LIBC_TRACE_TABLE: usize = 0x440; // 1024 B: 128 punteros mspace (libc+0x1988e0)
 
     /// Crea un asignador vacio; las arenas y la pagina de globals se reservan bajo demanda.
     pub fn new() -> Self {
@@ -428,32 +446,33 @@ impl GuestAllocator {
             ptr::write_unaligned(heap_sz_ptr, 512 * 1024 * 1024);
             ptr::write_unaligned(max_heap_ptr, 1024 * 1024 * 1024);
 
-            // `_sceLibcParam` (layout PS4/PS5 SceLibcParam simplificado y seguro):
-            //   +0x00: size (0x60)
-            //   +0x08: magic (0x00000001_00000000)
+            // `_sceLibcParam` (layout PS5 SceLibcParam compatible con libc.prx version=1):
+            //   +0x00: size (0xA8)
+            //   +0x08: version (1u32), +0x0C: magic (0u32)
             //   +0x10: sceLibcHeapSize* (puntero a u64)
-            //   +0x18: sceLibcHeapDelayedAlloc*
-            //   +0x20: sceLibcHeapExtendedAlloc*
             //   +0x28: sceLibcHeapInitialSize*
+            //   +0x30..+0xA8: 0 (no colisionar con SceLibcMallocReplace*/NewReplace* en PS5)
             let lp = page.add(Self::OFF_LIBC_PARAM);
-            ptr::write_unaligned(lp.add(0x00).cast::<u64>(), 0x60);
-            ptr::write_unaligned(lp.add(0x08).cast::<u64>(), 1);
+            ptr::write_unaligned(lp.add(0x00).cast::<u64>(), 0xA8);
+            ptr::write_unaligned(lp.add(0x08).cast::<u32>(), 1);
+            ptr::write_unaligned(lp.add(0x0C).cast::<u32>(), 0);
             ptr::write_unaligned(lp.add(0x10).cast::<u64>(), base + Self::OFF_HEAP_SIZE as u64);
             ptr::write_unaligned(lp.add(0x28).cast::<u64>(), base + Self::OFF_HEAP_SIZE as u64);
-            ptr::write_unaligned(lp.add(0x30).cast::<u64>(), base + Self::OFF_MAX_HEAP_SIZE as u64);
 
             // `SceProcParam` (layout PS4/PS5):
-            //   +0x00: size (0x50)
+            //   +0x00: size (0x60)
             //   +0x08: magic (0x4942524F = "ORBI")
             //   +0x0C: entry_count (1)
             //   +0x10: sdk_version (0x09000040)
-            //   +0x28: sceLibcParam*
+            //   +0x28: sceLibcParam* (PS4)
+            //   +0x38: sceLibcParam* (PS5, leido por libc.prx DT_INIT)
             let pp = page.add(Self::OFF_PROC_PARAM);
-            ptr::write_unaligned(pp.add(0x00).cast::<u64>(), 0x50);
+            ptr::write_unaligned(pp.add(0x00).cast::<u64>(), 0x60);
             ptr::write_unaligned(pp.add(0x08).cast::<u32>(), 0x4942_524F);
             ptr::write_unaligned(pp.add(0x0C).cast::<u32>(), 1);
             ptr::write_unaligned(pp.add(0x10).cast::<u32>(), 0x0900_0040);
             ptr::write_unaligned(pp.add(0x28).cast::<u64>(), base + Self::OFF_LIBC_PARAM as u64);
+            ptr::write_unaligned(pp.add(0x38).cast::<u64>(), base + Self::OFF_LIBC_PARAM as u64);
         }
         page
     }
@@ -495,6 +514,21 @@ impl GuestAllocator {
             0
         } else {
             page as usize as u64 + (Self::OFF_STD_FILES + (idx.min(3)) * 0x80) as u64
+        }
+    }
+
+    /// Direcciones persistentes `(mask_ptr, table_ptr)` para `SceLibcHeapTraceInfo`
+    /// (`libc.prx`: bitmap `u64` en `+0x198960` y tabla `[u64; 128]` en `+0x1988e0`).
+    pub fn libc_trace_addrs(&mut self) -> (u64, u64) {
+        let page = self.ensure_globals_page();
+        if page.is_null() {
+            (0, 0)
+        } else {
+            let base = page as usize as u64;
+            (
+                base + Self::OFF_LIBC_TRACE_MASK as u64,
+                base + Self::OFF_LIBC_TRACE_TABLE as u64,
+            )
         }
     }
 
@@ -867,6 +901,71 @@ impl GuestAllocator {
         true
     }
 
+    /// Desmapea `[addr, addr + len)` para `munmap` / `sceKernelBatchMap(UNMAP)`.
+    /// Solo libera con `MEM_RELEASE` cuando el rango cubre completamente el bloque reservado;
+    /// si es un desmapeo parcial aplica `MEM_DECOMMIT` preservando el resto de la region.
+    pub fn unmap_range(&mut self, addr: u64, len: usize) -> bool {
+        if addr == 0 {
+            return true;
+        }
+        if let Some(rec) = self.records.get(&addr) {
+            if !rec.freed && rec.is_direct && rec.raw_base != 0 {
+                let raw_base = rec.raw_base;
+                let raw_size = rec.raw_size;
+                let aligned_len = if len == 0 {
+                    raw_size
+                } else {
+                    align_up(len, PAGE_SIZE).unwrap_or(raw_size)
+                };
+                if addr == raw_base as u64 && (len == 0 || aligned_len >= raw_size) {
+                    return self.free(addr);
+                }
+                let page_start = (addr as usize) & !(PAGE_SIZE - 1);
+                let region_end = raw_base.saturating_add(raw_size);
+                let sub_end = page_start.saturating_add(aligned_len).min(region_end);
+                let sub_len = sub_end.saturating_sub(page_start);
+                if sub_len > 0 {
+                    unregister_guest_rw_only(page_start as u64, sub_len);
+                    #[cfg(windows)]
+                    unsafe {
+                        let _ = VirtualFree(page_start as *mut c_void, sub_len, MEM_DECOMMIT);
+                    }
+                }
+                return true;
+            }
+        }
+        if len > 0 {
+            let page_start = (addr as usize) & !(PAGE_SIZE - 1);
+            let Some(page_end) = align_up((addr as usize).saturating_add(len), PAGE_SIZE) else {
+                return false;
+            };
+            let mut covering: Option<(usize, usize)> = None;
+            for rec in self.records.values() {
+                if !rec.freed && rec.is_direct && rec.raw_base != 0 {
+                    let r_start = rec.raw_base;
+                    let r_end = r_start.saturating_add(rec.raw_size);
+                    if page_start >= r_start && page_start < r_end {
+                        covering = Some((r_start, r_end));
+                        break;
+                    }
+                }
+            }
+            if let Some((_r_start, r_end)) = covering {
+                let sub_end = page_end.min(r_end);
+                let sub_len = sub_end.saturating_sub(page_start);
+                if sub_len > 0 {
+                    unregister_guest_rw_only(page_start as u64, sub_len);
+                    #[cfg(windows)]
+                    unsafe {
+                        let _ = VirtualFree(page_start as *mut c_void, sub_len, MEM_DECOMMIT);
+                    }
+                }
+                return true;
+            }
+        }
+        self.free(addr)
+    }
+
     /// Devuelve el tamano util registrado de un bloque activo (0 si no existe).
     pub fn usable_size(&self, ptr_addr: u64) -> usize {
         self.records
@@ -951,6 +1050,12 @@ pub fn ensure_guest_range_writable(addr: u64, len: usize) -> bool {
                 if prot != PAGE_READWRITE && prot != PAGE_EXECUTE_READWRITE {
                     return false;
                 }
+                // Si la pagina pertenece a una region `reserved` del invitado (p. ej. comprometida
+                // bajo demanda por VehGuard en bloques de 64 KiB), la promovemos al cache RW.
+                let base_u64 = mbi.base_address as usize as u64;
+                if is_guest_mapped_address(base_u64, mbi.region_size) {
+                    register_guest_rw_range(base_u64, mbi.region_size);
+                }
             } else if mbi.state == MEM_RESERVE
                 && mbi.mem_type == MEM_PRIVATE
                 && (mbi.allocation_protect & 0xFF) == PAGE_READWRITE
@@ -1019,6 +1124,14 @@ pub fn ensure_guest_range_readable(addr: u64, len: usize) -> bool {
                 && prot != PAGE_EXECUTE_READWRITE
             {
                 return false;
+            }
+            let base_u64 = mbi.base_address as usize as u64;
+            if is_guest_mapped_address(base_u64, mbi.region_size) {
+                if prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE {
+                    register_guest_rw_range(base_u64, mbi.region_size);
+                } else {
+                    register_guest_readable_range(base_u64, mbi.region_size);
+                }
             }
             let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
             let seg_end = end.min(region_end);
@@ -1224,5 +1337,54 @@ mod tests {
         assert!(!is_guest_mapped_address(fake_base + fake_len as u64 + 65536, 256));
         unregister_guest_range(fake_base, fake_len);
         assert!(!is_guest_mapped_address(fake_base + 4096, 256));
+    }
+
+    #[test]
+    fn proc_param_exposes_ps5_libc_param_layout() {
+        let mut heap = GuestAllocator::new();
+        let pp = heap.proc_param_addr();
+        let lp = heap.libc_param_addr();
+        assert_ne!(pp, 0);
+        assert_ne!(lp, 0);
+        unsafe {
+            assert_eq!(ptr::read_unaligned(pp as usize as *const u64), 0x60);
+            assert_eq!(ptr::read_unaligned((pp + 0x28) as usize as *const u64), lp);
+            assert_eq!(ptr::read_unaligned((pp + 0x38) as usize as *const u64), lp);
+            assert_eq!(ptr::read_unaligned(lp as usize as *const u64), 0xA8);
+            assert_eq!(ptr::read_unaligned((lp + 0x08) as usize as *const u32), 1);
+            assert_eq!(ptr::read_unaligned((lp + 0x0C) as usize as *const u32), 0);
+            assert_eq!(ptr::read_unaligned((lp + 0x30) as usize as *const u64), 0);
+        }
+        let std3_end = heap.std_file_addr(3) + 0x80;
+        let (mask_ptr, table_ptr) = heap.libc_trace_addrs();
+        assert!(mask_ptr >= std3_end);
+        assert!(table_ptr >= mask_ptr + 8);
+        assert!(ensure_guest_range_writable(mask_ptr, 8));
+        assert!(ensure_guest_range_writable(table_ptr, 128 * 8));
+    }
+
+    #[test]
+    fn unmap_range_parcial_preserva_paginas_vecinas_y_recommit() {
+        let mut heap = GuestAllocator::new();
+        let base: u64 = 0x0000_5678_1000_0000;
+        let mapped = heap.map_fixed_region(base, 64 * 1024);
+        assert_eq!(mapped, base);
+        assert!(ensure_guest_range_writable(base, 64 * 1024));
+        unsafe {
+            ptr::write_unaligned((base + 16 * 1024) as usize as *mut u64, 0xCAFE_BABE_1234_5678);
+        }
+        assert!(heap.unmap_range(base, 16 * 1024));
+        assert!(!is_guest_readable_cached(base, 4096));
+        assert!(is_guest_mapped_address(base, 4096));
+        assert!(ensure_guest_range_readable(base + 16 * 1024, 4096));
+        unsafe {
+            assert_eq!(
+                ptr::read_unaligned((base + 16 * 1024) as usize as *const u64),
+                0xCAFE_BABE_1234_5678
+            );
+        }
+        assert!(ensure_guest_range_writable(base, 16 * 1024));
+        assert!(heap.unmap_range(base, 64 * 1024));
+        assert!(!is_guest_mapped_address(base, 64 * 1024));
     }
 }

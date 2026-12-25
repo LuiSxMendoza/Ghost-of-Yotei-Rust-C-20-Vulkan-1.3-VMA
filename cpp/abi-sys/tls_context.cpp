@@ -34,7 +34,9 @@ std::uint64_t read_u64(const std::uint8_t* ptr) noexcept {
 } // namespace
 
 TlsContext::~TlsContext() {
-    shutdown();
+    if (!skip_shutdown_on_destroy_) {
+        shutdown();
+    }
 }
 
 bool TlsContext::initialize(

@@ -2,6 +2,29 @@
 
 Todos los cambios notables de `yotei-vk` se documentan en este archivo. El proyecto usa versionado progresivo (`pre-v0.01`, `pre-v0.02`, `pre-v0.03`, ...) y cada corte se autoriza y publica según la política de `AGENTS.md` §5.
 
+## [pre-v0.26] - 2026-12-25
+
+Vigesimo sexto corte (cierre completo de Fase 25): materializacion real de Depth/Stencil Vulkan con `LIFTER_ABI_VERSION=24` (`abi=0xfd1e998f6932ac8c`), aceleracion en RAM `TLS-GS` y correcciones de ABI PS5 que permiten cruzar `CSwReqWarp` (`pending=Some(0)`), carga de `6418` archivos unicos (`6.41 GB`), audio de menu en tiempo real (`AudioOut2 nonzero=17361`, `WASAPI drops=0`, `underruns=2`), vendoring endurecido de `LibAtrac9` en `third_party/libatrac9/`, endurecimiento VEH (`demand-commit`, `unmap_range` parcial e `int 0x41` retail), refactor split-lock de VFS, skip PM4 durante video y copia atomica de snapshots de draw dentro de `yotei_runtime_pm4_drain_batch` (`snap_miss=(disp=0,draw=0)`), `126/126` tests Rust en verde, 4 puertas Debug secuenciales con `Validation: ON` y `validation_msgs=0`, y Release 120 s con `flips=5023` y `guest_blits=3040`.
+
+### GPU Vulkan, Depth/Stencil y `LIFTER_ABI_VERSION=24`
+
+- `rust/shader-lifter/src/{cache_key,ir,lib,spirv_emit}.rs`: soporte de `FragDepth` y bump a `LIFTER_ABI_VERSION=24` (`abi=0xfd1e998f6932ac8c`), con `30` tests validados con `spirv-val.exe --target-env vulkan1.3`.
+- `cpp/gpu-vk/vk_cb_format.hpp`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}` y `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`: cache de superficies Depth/Stencil (`depth_surface_cache_`, cap `64`), pases `z_only`, conversion `ds_conv` a `RGBA16_SFLOAT`+`STORAGE`, estado dinamico de stencil, reversed-Z (`db_depth_clear=0.0f`), sincronizacion por `global_gpu_write_gen_` y `vmaFlushAllocation` acotado al rango alineado a `non_coherent_atom_size_`.
+- `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs` y `cpp/main.cpp`: soporte de `DRAW_INDEX_2`/`DRAW_INDEX_OFFSET_2`, `shader_code_sizes` sin truncado y pools PM4 sobre `VecDeque`.
+
+### Cruce de `CSwReqWarp`, `LibAtrac9` endurecido y estabilidad VEH
+
+- `BLK-078`..`BLK-080`: correccion de layouts PS5 en `libScePad`, `SceProcParam`/`SceLibcParam`, `libc.prx` `DT_INIT`, `write_orbis_stat`, `PlayGo`, `SaveDataDialog`, `NpUniversalDataSystem`, `AudioOut2` FIFO, `try_fast_path_agc` y validacion de rangos escribibles en funciones HLE de usuario, sistema y `libc`.
+- `third_party/libatrac9/` y `CMakeLists.txt`: vendoring local de `LibAtrac9` (MIT, 28 archivos `.c`/`.h` + `LICENSE`) con comprobaciones estrictas de limites (`InitBitReaderCxtBounded`, `DecodeBounded`, clamps en decodificacion) y `scratch_in_buf` +16 B en `cpp/audio/atrac9_host_decoder.{hpp,cpp}`, eliminando los crashes `0xC0000409`/`0xC0000374`.
+- `BLK-081` y `BLK-082`: eliminacion de la carrera concurrente de `demand-commit`, `GuestAllocator::unmap_range` parcial con `MEM_DECOMMIT`, emulacion fiel de `int 0x41` en modo PS5 retail manteniendo `int 0x42` como fallo fatal, aceleracion `TLS-GS` en RAM (`patch_fs_zero_loads`, `FS: emuladas=0`) y guardia anti-UAF en apagado.
+
+### VFS split-lock, PM4 atomico y verificacion (`BLK-083`)
+
+- Refactor split-lock de VFS (`VfsShared`, `VfsPathTracker`, cache de metadatos solo lectura, `AprRegistry`, `Vfs*Job`) en `rust/hle/src/{vfs,sync,libc,kernel}.rs`, limpieza de `aio_complete_read` muerto y correccion de `SCE_KERNEL_ERROR_ENOENT`.
+- `min_live_op_seq`, `advance_all_drained_to_latest()` y `copy_draw_snapshot_all()` en `rust/hle/src/pm4.rs`; copia atomica de snapshots de draw dentro de `yotei_runtime_pm4_drain_batch` (eliminando `yotei_runtime_pm4_copy_draw_snapshots_batch`), filtro `op_seq < pm4.min_live_op_seq`, skip PM4 durante `has_valid_video_rgba && !has_valid_guest_rgba` y throttle `pm4_has_more_streak` en `cpp/main.cpp`.
+- `scripts/build.cmd` mantiene passthrough portable de `YOTEI_CACHE_DIR` sin ruta personal hardcodeada a `G:\Ghost of Yotei`; el enrutado al SSD para `pipelines.vkcache` (`38,713,893` B) se configura via `local_config.toml` o variable de entorno.
+- Verificacion (`p25_fix2_*`): `cargo test --workspace` `126/126` (`9+71+16+30`, `0` warnings); Debug Gates 1..4 con `VK_LOADER_LAYERS_DISABLE=~implicit~` en `EXIT=0` (`Validation: ON`, `INT41/INT42: OK`, `snap_miss=(disp=0,draw=0)`, `undrained_drops=(0,0,0)`, `validation_msgs=0`); Release build en `EXIT=0` (`0` warnings, `3,767,296` B); Release 120 s (`p25_fix2_rel_120.log`, `EXIT=0`) con `flips=5023` (`VideoOut flips=7670`), `guest_blits=3040`, `cb0_blits=1955`, `cb0_surfaces=256`, `ds_surfaces=9`, `VFS opens_ok=14913 unique=6418 not_found=1 writes_rejected=0` (`6410396135` B), `Videodec2 frames_decoded=582` (`1920x1080`), `AudioOut2 nonzero=17361` (`peak=0.533`, `rms=0.004`, `at9_sf_ok=89707`, `at9_sf_fail=21468`), `WASAPI drops=0 underruns=2`, `pm4_draws_vk=68626` (`z_only=28616`, `ds_conv=18736`, `idx=21381`), `pm4_dispatches_vk=240471` (`ind_vk=11304`, `ind_miss=3442`), `guest_pipes=122/122+cs=168/168`, `snap_miss=(disp=0,draw=0)`, `HLE fallbacks=2` (`libSceNpUniversalDataSystem::YE4dbtbz6OE`), `fallos=0`, `unjoined=0`, `int41_traps=0`, `validation_msgs=0` y `RESIDUAL_HITS=0`.
+
 ## [pre-v0.25] - 2026-12-24
 
 Vigesimo quinto corte (cierre completo de Fase 24): diagnostico causal por evento `op_seq` del frame final `CB0` saturado en `~0.998`, registro Oberon `REG_DB_DEPTH_SIZE_XY_OBERON = 0xA007` (`3840x2160`) con guarda `zvalid`, drenado atomico FFI PM4 `yotei_runtime_pm4_drain_batch`, eliminacion confirmada de la saturacion blanca `~0.998` mediante crop `T#` (`req_w`/`req_h`) y clear completo `vkCmdClearColorImage` en `res_changed`, `LIFTER_ABI_VERSION=23` (`abi=0x82a3d523e1a7acc0`) con `MIMG 0x37/0x24/0x4f/0x1f` y `DS 0xdf` validados con `spirv-val.exe`, auditoria `WASAPI drops` sin contencion de lock, `114/114` tests Rust en verde, 4 puertas Debug secuenciales con `Validation: ON` y `validation_msgs=0`, y Release 120 s sin traza con `577` flips.

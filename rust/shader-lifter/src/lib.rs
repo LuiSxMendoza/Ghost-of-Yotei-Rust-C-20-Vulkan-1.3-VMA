@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 23);
+        assert_eq!(LIFTER_ABI_VERSION, 24);
 
         // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
         // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
@@ -1750,5 +1750,61 @@ mod tests {
         let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift ds 0xdf");
         assert_valid_spirv_header(&lifted.spirv_words);
         validate_with_spirv_val("p24_ds_write_b128", &lifted.spirv_words);
+    }
+
+    #[test]
+    fn fase25_exp_mrtz_emits_frag_depth_and_validates() {
+        // v_mov_b32 v0, 0x3f000000 (0.5) ; exp mrtz v0, v0, v0, v0 en=1 done ; s_endpgm
+        // EXP encoding RDNA2: 0xF800_0000 | (done<<11) | (target<<4) | en_mask
+        // target=8 (MrtZ) -> 0x80, done=1 -> 0x800, en_mask=1 -> 0xF800_0881
+        let words: [u32; 5] = [
+            0x7E00_02FF,
+            0x3F00_0000,
+            0xF800_0881,
+            0x0000_0000,
+            0xBF81_0000,
+        ];
+        let mut bytes = Vec::new();
+        push_words_le(&mut bytes, &words);
+
+        let dec = rdna2_decode::decode_rdna2(&bytes);
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Exp {
+                target: rdna2_decode::ExportTarget::MrtZ,
+                ..
+            }
+        )));
+        let lifted = lift_rdna2_stage_with_mrt_mask(
+            ShaderStage::Fragment,
+            &bytes,
+            LiftOptions::default(),
+            0x00,
+        )
+        .expect("lift ps mrtz");
+        assert!(lifted.stats.exports_depth, "exp mrtz debe activar exports_depth");
+        assert_eq!(lifted.stats.color_export_mask, 0, "depth-only no debe exportar color");
+        // OpExecutionMode (16) DepthReplacing (12) y OpDecorate (71) BuiltIn (11) FragDepth (22)
+        let mut has_depth_replacing = false;
+        let mut has_frag_depth_builtin = false;
+        let mut pc = SPIRV_HEADER_WORDS;
+        while pc < lifted.spirv_words.len() {
+            let wc = (lifted.spirv_words[pc] >> 16) as usize;
+            let op = lifted.spirv_words[pc] & 0xFFFF;
+            if wc == 0 || pc + wc > lifted.spirv_words.len() {
+                break;
+            }
+            if op == 16 && wc >= 3 && lifted.spirv_words[pc + 2] == 12 {
+                has_depth_replacing = true;
+            }
+            if op == 71 && wc >= 4 && lifted.spirv_words[pc + 2] == 11 && lifted.spirv_words[pc + 3] == 22 {
+                has_frag_depth_builtin = true;
+            }
+            pc += wc;
+        }
+        assert!(has_depth_replacing, "debe emitir ExecutionMode DepthReplacing");
+        assert!(has_frag_depth_builtin, "debe decorar BuiltIn FragDepth");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        validate_with_spirv_val("p25_ps_mrtz", &lifted.spirv_words);
     }
 }

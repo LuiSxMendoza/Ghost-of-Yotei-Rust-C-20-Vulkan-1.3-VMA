@@ -88,7 +88,10 @@ public:
         std::uint8_t bound_mrt_mask = 0xFFu,
         std::uint8_t* out_render_att_count = nullptr,
         const VkFormat* mrt_formats = nullptr,
-        const std::uint32_t* mrt_blend_controls = nullptr);
+        const std::uint32_t* mrt_blend_controls = nullptr,
+        VkFormat depth_format = VK_FORMAT_UNDEFINED,
+        std::uint32_t db_depth_control = 0u,
+        std::uint32_t db_stencil_control = 0u);
 
     /// Fase 14/16/17/18: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
     /// SPIR-V 1.6 via FFI inyectando el `LocalSize` real (`threads_x/y/z`) y `COMPUTE_PGM_RSRC2`.
@@ -157,6 +160,9 @@ private:
         std::uint8_t cull_mode = 0;
         std::uint8_t topology_key = 0;
         bool front_face_cw = false;
+        VkFormat depth_format = VK_FORMAT_UNDEFINED;
+        std::uint32_t db_depth_control = 0u;
+        std::uint32_t db_stencil_control = 0u;
         bool operator==(const GfxKey& o) const noexcept {
             return vs_addr == o.vs_addr && ps_addr == o.ps_addr &&
                    blend_controls == o.blend_controls &&
@@ -165,7 +171,10 @@ private:
                    bound_mrt_mask == o.bound_mrt_mask &&
                    color_formats == o.color_formats &&
                    cull_mode == o.cull_mode &&
-                   topology_key == o.topology_key && front_face_cw == o.front_face_cw;
+                   topology_key == o.topology_key && front_face_cw == o.front_face_cw &&
+                   depth_format == o.depth_format &&
+                   db_depth_control == o.db_depth_control &&
+                   db_stencil_control == o.db_stencil_control;
         }
     };
     struct GfxKeyHash {
@@ -177,6 +186,9 @@ private:
                | (static_cast<std::uint64_t>(k.color_attachment_count) << 10)
                | (static_cast<std::uint64_t>(k.bound_mrt_mask) << 14)
                ^ (static_cast<std::uint64_t>(k.cb_target_mask) * 0xA24BAED4963EE407ULL);
+            h ^= (static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.depth_format)) * 0xBF58476D1CE4E5B9ULL);
+            h ^= (static_cast<std::uint64_t>(k.db_depth_control) * 0x94D049BB133111EBULL)
+               ^ (static_cast<std::uint64_t>(k.db_stencil_control) << 17);
             for (std::size_t i = 0; i < k.blend_controls.size(); ++i) {
                 h ^= static_cast<std::uint64_t>(k.blend_controls[i]) +
                      0xD6E8FEB86659FD93ULL + (h << 6) + (h >> 2);

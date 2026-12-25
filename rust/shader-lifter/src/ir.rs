@@ -124,6 +124,8 @@ pub enum ExportTargetIr {
     Param(u8),
     /// Render target de color en Fragment (`Location(index)`, `vec4<f32>`).
     Color(u8),
+    /// Fase 25: profundidad explícita en Fragment (`exp mrtz`, `BuiltIn FragDepth`, `f32`).
+    Depth,
 }
 
 /// Operación comparativa unificada para `SOPC` y `VOPC`.
@@ -403,8 +405,10 @@ pub struct IrStats {
     /// Fase 19 (ABI v16): slots `s_buffer_load*` indirectos en Fragment (`srt_dw`, `byte_offset`).
     pub ind_smem_srt_dwords: [i32; MAX_INDIRECT_SMEM_SLOTS],
     pub ind_smem_byte_offsets: [i32; MAX_INDIRECT_SMEM_SLOTS],
-    /// Fase 22 (ABI v21): mascara de salidas de color MRT (`bit k` = `Location k` presente en PS).
+    /// Fase 22 (ABI v21): máscara de salidas de color MRT (`bit k` = `Location k` presente en PS).
     pub color_export_mask: u8,
+    /// Fase 25 (ABI v24): `true` si el Fragment Shader emite `exp mrtz` (`BuiltIn FragDepth`).
+    pub exports_depth: bool,
 }
 
 /// Módulo IR completo listo para ser emitido a SPIR-V 1.6.
@@ -3974,6 +3978,7 @@ pub fn lower_decoded_to_ir_with_options(
                     ExportTarget::Pos(0) => ExportTargetIr::Position,
                     ExportTarget::Param(idx) => ExportTargetIr::Param(idx),
                     ExportTarget::Mrt(idx) => ExportTargetIr::Color(idx),
+                    ExportTarget::MrtZ => ExportTargetIr::Depth,
                     _ => continue,
                 };
                 let mut components = [None; 4];
@@ -4434,22 +4439,29 @@ pub fn lower_decoded_to_ir_with_options(
     }
 
     let mut color_export_mask = 0u8;
+    let mut exports_depth = false;
     if stage == ShaderStage::Fragment {
         for exp in &ctx.exports {
-            if let ExportTargetIr::Color(idx) = exp.target {
-                if idx < 8 {
+            match exp.target {
+                ExportTargetIr::Color(idx) if idx < 8 => {
                     color_export_mask |= 1u8 << idx;
                 }
+                ExportTargetIr::Depth => {
+                    exports_depth = true;
+                }
+                _ => {}
             }
         }
         for inst in &ctx.insts {
-            if let IrOp::StoreOutput {
-                target: ExportTargetIr::Color(idx),
-                ..
-            } = inst.op
-            {
-                if idx < 8 {
-                    color_export_mask |= 1u8 << idx;
+            if let IrOp::StoreOutput { target, .. } = inst.op {
+                match target {
+                    ExportTargetIr::Color(idx) if idx < 8 => {
+                        color_export_mask |= 1u8 << idx;
+                    }
+                    ExportTargetIr::Depth => {
+                        exports_depth = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -4480,6 +4492,7 @@ pub fn lower_decoded_to_ir_with_options(
         ind_smem_srt_dwords,
         ind_smem_byte_offsets,
         color_export_mask,
+        exports_depth,
     };
 
     Ok(IrModule {

@@ -13,7 +13,7 @@
 
 use crate::agc::{AgcCommandSubmitRecord, AgcEqEventBinding, AgcState};
 use crate::dispatcher::{HleDispatcher, HleRuntimeState, HleStubEntry, stub_return_zero};
-use crate::guest_heap::ensure_guest_range_writable;
+use crate::guest_heap::{ensure_guest_range_readable, ensure_guest_range_writable};
 use crate::sync::GuestEqueue;
 
 const MODULE: &str = "libSceAgcDriver";
@@ -110,7 +110,7 @@ fn hle_agc_driver_add_eq_event(state: &mut HleRuntimeState, args: &[u64]) -> u64
 /// - `UglJIZjGssM` / `AhGvpITrf4M` (`SubmitDcb`): `RDI = &desc`, donde `desc = { u64 cmd_ptr; u32 size_dwords; u8 flag; }`.
 /// - `gSRnr79F8tQ` (`SubmitAcb`): `RDI = queue_flags`, `RSI = &desc` con el mismo layout.
 fn read_agc_submit_desc(desc_ptr: u64, fallback_size: u64) -> (u64, u32) {
-    if ensure_guest_range_writable(desc_ptr, 16) {
+    if ensure_guest_range_readable(desc_ptr, 16) {
         let cmd_ptr = unsafe { std::ptr::read_unaligned(desc_ptr as usize as *const u64) };
         let size_dwords = unsafe { std::ptr::read_unaligned((desc_ptr + 8) as usize as *const u32) };
         // Si `cmd_ptr` parece direccion valida de usuario (> 64 KiB) y `size_dwords` es razonable,

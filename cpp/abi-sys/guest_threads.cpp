@@ -1,4 +1,5 @@
 #include "guest_threads.hpp"
+#include "yotei_core.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -73,6 +74,7 @@ bool GuestThreadManager::initialize(const TlsContext* master_tls,
     faulted_count_.store(0, std::memory_order_relaxed);
     stopped_count_.store(0, std::memory_order_relaxed);
     rejected_count_.store(0, std::memory_order_relaxed);
+    unjoined_count_.store(0, std::memory_order_relaxed);
     initialized_.store(true, std::memory_order_release);
     return true;
 }
@@ -101,9 +103,14 @@ bool GuestThreadManager::is_stop_requested() const noexcept {
 
 void GuestThreadManager::free_guest_stack(ThreadEntry& entry) noexcept {
     if (entry.guest_stack_raw != nullptr) {
+        if (entry.guest_stack_bytes > 0) {
+            const auto rw_base = reinterpret_cast<std::uint64_t>(entry.guest_stack_raw) + 4096ULL;
+            yotei_guest_range_unregister(rw_base, entry.guest_stack_bytes);
+        }
         VirtualFree(entry.guest_stack_raw, 0, MEM_RELEASE);
         entry.guest_stack_raw = nullptr;
         entry.guest_stack_alloc = 0;
+        entry.guest_stack_bytes = 0;
         entry.guest_stack_top = 0;
     }
 }
@@ -161,6 +168,8 @@ bool GuestThreadManager::spawn_thread(std::uint64_t guest_tid,
     }
     DWORD old_prot = 0;
     VirtualProtect(stack_mem, guard_bytes, PAGE_NOACCESS, &old_prot);
+    yotei_guest_range_register_rw(
+        reinterpret_cast<std::uint64_t>(stack_mem) + guard_bytes, stack_bytes);
     entry->guest_stack_raw = stack_mem;
     entry->guest_stack_alloc = total_alloc;
     entry->guest_stack_bytes = stack_bytes;
@@ -373,7 +382,26 @@ void GuestThreadManager::shutdown_and_join_all(std::uint32_t per_thread_timeout_
                 }
             }
             joined[i] = (wait_res == WAIT_OBJECT_0);
-            CloseHandle(h);
+            if (joined[i]) {
+                CloseHandle(h);
+            } else {
+                unjoined_count_.fetch_add(1, std::memory_order_acq_rel);
+                std::uint64_t gtid = 0;
+                std::string tname;
+                {
+                    std::lock_guard<std::mutex> st(entry->state_mutex);
+                    gtid = entry->guest_tid;
+                    tname = entry->name;
+                }
+                std::fprintf(
+                    stderr,
+                    "[WARN] GuestThreadManager::shutdown_and_join_all: hilo sin unir guest_tid=0x%llx win32_tid=%lu name=\"%s\" wait_res=%lu\n",
+                    static_cast<unsigned long long>(gtid),
+                    static_cast<unsigned long>(worker_tid),
+                    tname.c_str(),
+                    static_cast<unsigned long>(wait_res));
+                std::fflush(stderr);
+            }
             std::lock_guard<std::mutex> st(entry->state_mutex);
             entry->os_handle = nullptr;
         }
@@ -427,6 +455,7 @@ GuestThreadStats GuestThreadManager::stats() const {
     s.spawn_rejected = rejected_count_.load(std::memory_order_relaxed);
     s.active_now = active_count_.load(std::memory_order_relaxed);
     s.active_peak = active_peak_.load(std::memory_order_relaxed);
+    s.unjoined = unjoined_count_.load(std::memory_order_acquire);
     const auto list = snapshots();
     for (const auto& t : list) {
         s.total_fs_emulated += t.veh_report.fs_emulated_count;

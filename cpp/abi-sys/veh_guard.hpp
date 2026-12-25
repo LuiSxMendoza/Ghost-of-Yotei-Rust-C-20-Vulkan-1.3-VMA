@@ -47,6 +47,14 @@ struct VehFaultReport {
     std::uint64_t fault_rip_offset = 0; // RIP - guest_base (solo si RIP cae en la imagen)
     std::uint64_t fault_address = 0;
     std::uint64_t access_type = 0; // 0=read, 1=write, 8=execute
+    // Metadatos VirtualQuery / GetLastError del fallo AV para diagnostico forense.
+    std::uint32_t fault_mbi_state = 0;
+    std::uint32_t fault_mbi_protect = 0;
+    std::uint32_t fault_mbi_alloc_protect = 0;
+    std::uint32_t fault_mbi_type = 0;
+    std::uint64_t fault_mbi_region_size = 0;
+    std::uint32_t fault_last_error = 0;
+    std::uint32_t fault_mbi_pad = 0;
     // Contexto forense alrededor de RIP (validando previamente legibilidad con VirtualQuery):
     std::uint8_t pre_rip_bytes[32] = {};
     std::uint8_t pre_rip_bytes_valid = 0;
@@ -78,6 +86,9 @@ struct VehFaultReport {
     std::uint64_t last_syscall_ret = 0;
     // Paginas comprometidas bajo demanda sobre rangos `MEM_RESERVE` (DirectMemory/BatchMap).
     std::uint64_t demand_commits = 0;
+    // Traps de depuracion PS5 (`int 0x41` / `SCE_BREAK`) ignorados como no-op en modo retail.
+    std::uint64_t debug_traps_ignored = 0;
+    std::uint64_t last_debug_trap_offset = 0;
     // Valor de retorno capturado cuando `stop_reason == ThreadExit`.
     std::uint64_t thread_exit_value = 0;
     VehStopReason stop_reason = VehStopReason::None;
@@ -129,6 +140,8 @@ public:
     /// IMPORTANTE (anti-UAF): todos los hilos trabajadores deben haberse unido (`join()`)
     /// antes de llamar a `uninstall()`.
     void uninstall();
+    /// Omite `uninstall()` en el destructor cuando quedaron hilos invitados sin unir (anti-UAF).
+    void set_skip_uninstall_on_destroy(bool skip) noexcept { skip_uninstall_on_destroy_ = skip; }
 
     /// Ejecuta `fn(user_ctx)` bajo proteccion VEH en el hilo principal propietario.
     /// Devuelve `true` si `fn` retorno normalmente (`out_result` recibe el retorno) o
@@ -194,6 +207,13 @@ public:
     /// Numero de trampas `syscall` armadas en el invitado.
     std::size_t syscall_trap_count() const noexcept;
 
+    /// Fase 25: reescribe en RAM (sin tocar disco) la secuencia LLVM/PS5 TLS de 12 bytes
+    /// `66 66 66 64 48 8b 04 25 00 00 00 00` (`mov rax, fs:[0]`) a una lectura directa del slot
+    /// TLS nativo Win64 (`gs:[0x1480 + idx * 8]`), eliminando excepciones VEH en rutas calientes.
+    /// Solo actua tras superar el self-check en runtime de `TlsAlloc() < 64`.
+    std::size_t patch_fs_zero_loads(std::uint64_t code_base, std::size_t code_size);
+    std::size_t fs_zero_patch_count() const noexcept;
+
     /// Configura el despachador `sysvec` para emular trampas `syscall` (`0F 05`).
     void set_syscall_dispatcher(SyscallDispatchFn fn, void* user_ctx) noexcept {
         std::unique_lock<std::shared_mutex> lock(traps_mutex_);
@@ -226,6 +246,9 @@ public:
     std::uint64_t total_demand_commits_all_threads() const noexcept {
         return total_demand_commits_.load(std::memory_order_relaxed);
     }
+    std::uint64_t total_debug_traps_ignored_all_threads() const noexcept {
+        return total_debug_traps_ignored_.load(std::memory_order_relaxed);
+    }
 
 private:
     static long __stdcall vectored_handler(void* exception_pointers);
@@ -234,6 +257,7 @@ private:
     void register_active_thread(std::uint32_t win32_tid, GuestThreadVehState* state);
     void unregister_active_thread(std::uint32_t win32_tid);
     bool is_in_guest_code_range_locked(std::uint64_t rip) const noexcept;
+    bool is_in_guest_code_range(std::uint64_t rip) const noexcept;
 
     void* veh_handle_ = nullptr;
     void* recovery_stub_page_ = nullptr;
@@ -247,6 +271,7 @@ private:
     std::atomic<std::uint64_t> total_fs_tls_{0};
     std::atomic<std::uint64_t> total_syscalls_emulated_{0};
     std::atomic<std::uint64_t> total_demand_commits_{0};
+    std::atomic<std::uint64_t> total_debug_traps_ignored_{0};
 
     // Acceso concurrente seguro a trampas `syscall`, despachador `sysvec`, `demand_commit`
     // y vector de fallos aislados de hilos trabajadores.
@@ -254,13 +279,16 @@ private:
     SyscallDispatchFn syscall_dispatcher_ = nullptr;
     void* syscall_user_ctx_ = nullptr;
     std::vector<std::pair<std::uint64_t, std::uint8_t>> syscall_traps_;
+    std::vector<std::uint64_t> fs_zero_patches_;
 
     std::mutex demand_commit_mutex_;
     mutable std::mutex worker_faults_mutex_;
     std::vector<VehFaultReport> worker_faults_;
     mutable std::mutex active_threads_mutex_;
     std::vector<std::pair<std::uint32_t, GuestThreadVehState*>> active_threads_;
+    mutable std::shared_mutex guest_code_ranges_mutex_;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guest_code_ranges_;
+    bool skip_uninstall_on_destroy_ = false;
 };
 
 } // namespace yotei::abi

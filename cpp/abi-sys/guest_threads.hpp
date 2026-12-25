@@ -57,6 +57,7 @@ struct GuestThreadStats {
     std::uint64_t spawn_rejected = 0;
     std::uint64_t active_now = 0;
     std::uint64_t active_peak = 0;
+    std::uint64_t unjoined = 0;
     std::uint64_t total_fs_emulated = 0;
     std::uint64_t total_syscalls_emulated = 0;
 };
@@ -182,6 +183,7 @@ private:
     std::atomic<std::uint64_t> faulted_count_{0};
     std::atomic<std::uint64_t> stopped_count_{0};
     std::atomic<std::uint64_t> rejected_count_{0};
+    std::atomic<std::uint64_t> unjoined_count_{0};
 
     mutable std::mutex threads_mutex_;
     std::vector<std::shared_ptr<ThreadEntry>> threads_;

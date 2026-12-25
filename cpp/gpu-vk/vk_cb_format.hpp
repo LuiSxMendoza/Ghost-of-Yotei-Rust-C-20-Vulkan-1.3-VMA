@@ -46,6 +46,13 @@ inline constexpr VkFormatFeatureFlags kRequiredDualCbFeatures =
     VK_FORMAT_FEATURE_BLIT_SRC_BIT |
     VK_FORMAT_FEATURE_BLIT_DST_BIT;
 
+/// Fase 25: flags minimos para superficies Depth/Stencil en `depth_surface_cache_` (sin STORAGE_BIT).
+inline constexpr VkFormatFeatureFlags kRequiredDepthFeatures =
+    VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+
 struct CbFormatCaps {
     VkPhysicalDevice physical_device = VK_NULL_HANDLE;
     VkFormat fallback_unorm = VK_FORMAT_R8G8B8A8_UNORM;
@@ -69,6 +76,10 @@ struct CbFormatCaps {
     bool supports_r32_sfloat = false;
     bool supports_r32g32_sfloat = false;
     bool supports_r32g32b32a32_sfloat = false;
+    /// Fase 25: formatos depth/stencil soportados por el dispositivo fisico.
+    VkFormat depth_f32 = VK_FORMAT_UNDEFINED;
+    VkFormat depth_f32_s8 = VK_FORMAT_UNDEFINED;
+    VkFormat depth_u16 = VK_FORMAT_UNDEFINED;
 
     static bool check_dual(VkPhysicalDevice phys, VkFormat fmt) noexcept {
         if (phys == VK_NULL_HANDLE || fmt == VK_FORMAT_UNDEFINED) {
@@ -77,6 +88,15 @@ struct CbFormatCaps {
         VkFormatProperties props{};
         vkGetPhysicalDeviceFormatProperties(phys, fmt, &props);
         return (props.optimalTilingFeatures & kRequiredDualCbFeatures) == kRequiredDualCbFeatures;
+    }
+
+    static bool check_depth(VkPhysicalDevice phys, VkFormat fmt) noexcept {
+        if (phys == VK_NULL_HANDLE || fmt == VK_FORMAT_UNDEFINED) {
+            return false;
+        }
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(phys, fmt, &props);
+        return (props.optimalTilingFeatures & kRequiredDepthFeatures) == kRequiredDepthFeatures;
     }
 
     static CbFormatCaps query(VkPhysicalDevice phys) noexcept {
@@ -102,6 +122,15 @@ struct CbFormatCaps {
         c.supports_r32g32_sfloat = check_dual(phys, VK_FORMAT_R32G32_SFLOAT);
         c.supports_r32g32b32a32_sfloat = check_dual(phys, VK_FORMAT_R32G32B32A32_SFLOAT);
         c.hdr_f16 = c.supports_hdr_f16 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+        c.depth_f32 = check_depth(phys, VK_FORMAT_D32_SFLOAT) ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED;
+        c.depth_f32_s8 = check_depth(phys, VK_FORMAT_D32_SFLOAT_S8_UINT) ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_UNDEFINED;
+        c.depth_u16 = check_depth(phys, VK_FORMAT_D16_UNORM) ? VK_FORMAT_D16_UNORM : VK_FORMAT_UNDEFINED;
+        if (c.depth_f32 == VK_FORMAT_UNDEFINED && c.depth_f32_s8 != VK_FORMAT_UNDEFINED) {
+            c.depth_f32 = c.depth_f32_s8;
+        }
+        if (c.depth_u16 == VK_FORMAT_UNDEFINED) {
+            c.depth_u16 = c.depth_f32;
+        }
         return c;
     }
 
@@ -209,6 +238,54 @@ inline VkFormat join_surface_vk_format(VkFormat a, VkFormat b, const CbFormatCap
     if (b == VK_FORMAT_UNDEFINED) return a;
     if (a == b) return a;
     return caps.hdr_f16;
+}
+
+inline bool vk_format_is_depth_stencil(VkFormat fmt) noexcept {
+    switch (fmt) {
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_D32_SFLOAT:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool vk_format_has_stencil(VkFormat fmt) noexcept {
+    switch (fmt) {
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Fase 25: mapea `DB_Z_INFO` + `DB_STENCIL_INFO` crudos RDNA2/GFX10.3 a un `VkFormat` depth/stencil.
+/// `DB_Z_INFO[2:0]`: `1=Z_16`, `2=Z_24`, `3=Z_32_FLOAT`, `4=Z_16_FLOAT`. `DB_STENCIL_INFO[2:0]`: `1=STENCIL_8`.
+inline VkFormat map_db_info_to_vk_format(
+    std::uint32_t db_z_info,
+    std::uint32_t db_stencil_info,
+    const CbFormatCaps& caps) noexcept {
+    const std::uint32_t z_fmt = db_z_info & 0x7u;
+    const std::uint32_t s_fmt = db_stencil_info & 0x7u;
+    if (s_fmt != 0u) {
+        return (caps.depth_f32_s8 != VK_FORMAT_UNDEFINED) ? caps.depth_f32_s8 : caps.depth_f32;
+    }
+    switch (z_fmt) {
+        case 1u: // Z_16
+        case 4u: // Z_16_FLOAT
+            return caps.depth_u16;
+        case 2u: // Z_24
+            return (caps.depth_f32_s8 != VK_FORMAT_UNDEFINED) ? caps.depth_f32_s8 : caps.depth_f32;
+        case 3u: // Z_32_FLOAT
+            return caps.depth_f32;
+        default:
+            return VK_FORMAT_UNDEFINED;
+    }
 }
 
 inline std::uint32_t vk_format_bytes_per_pixel(VkFormat fmt) noexcept {
@@ -524,6 +601,17 @@ inline bool run_cb_format_self_check(const CbFormatCaps& caps, std::string& out_
         vk_format_bytes_per_pixel(VK_FORMAT_B10G11R11_UFLOAT_PACK32) != 4u ||
         vk_format_bytes_per_pixel(VK_FORMAT_R8_UNORM) != 1u) {
         return fail("cb_format self-check: BPP inconsistente");
+    }
+    if (caps.depth_f32 != VK_FORMAT_UNDEFINED &&
+        map_db_info_to_vk_format(0x80000183u, 0x20000180u, caps) != caps.depth_f32) {
+        return fail("cb_format self-check: Z_32_FLOAT sin stencil no mapeo a depth_f32");
+    }
+    if (caps.depth_f32_s8 != VK_FORMAT_UNDEFINED &&
+        map_db_info_to_vk_format(0xA0000183u, 0x20000181u, caps) != caps.depth_f32_s8) {
+        return fail("cb_format self-check: Z_32_FLOAT + STENCIL_8 no mapeo a depth_f32_s8");
+    }
+    if (map_db_info_to_vk_format(0u, 0u, caps) != VK_FORMAT_UNDEFINED) {
+        return fail("cb_format self-check: DB vacio debe ser VK_FORMAT_UNDEFINED");
     }
     return true;
 }

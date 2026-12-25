@@ -231,7 +231,9 @@ std::size_t emit_common_sysv_to_win64_dispatcher(
 } // namespace
 
 AbiTrampolinePool::~AbiTrampolinePool() {
-    shutdown();
+    if (!skip_shutdown_on_destroy_) {
+        shutdown();
+    }
 }
 
 bool AbiTrampolinePool::initialize(

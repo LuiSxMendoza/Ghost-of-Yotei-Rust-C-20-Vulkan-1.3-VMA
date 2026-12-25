@@ -7,10 +7,10 @@
 ## Identidad y corte actual
 
 - Proyecto: `yotei-vk` — runtime híbrido Rust + C++20 + Vulkan 1.3 + VMA (Windows x64) para investigación de compatibilidad.
-- Versión publicada: `pre-v0.25` (Fase 24 cerrada; Fase 25 siguiente rumbo a `v0.1`).
+- Versión publicada: `pre-v0.26` (Fase 25 cerrada; Fase 26 siguiente rumbo a `v0.1`).
 - Rama: `master` · Remoto: `https://github.com/LuiSxMendoza/Ghost-of-Yotei-Rust-C-20-Vulkan-1.3-VMA.git`.
 - Juego de prueba (SOLO LECTURA ESTRICTA): `H:\PC Ports Rooms\PS5\Ghost of Yotei\Data\` (`eboot.bin` = 39.327.606 B + módulos `.prx`/`.sprx` locales + 8.956 `.xpps`; nunca se modifica).
-- Cachés y artefactos de compilación aislados: `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`runtime\pipelines.vkcache`, `build_tmp\`, `cargo_target\`).
+- Cachés y artefactos de compilación: caché de runtime (`pipelines.vkcache`, capturas) configurable vía `YOTEI_CACHE_DIR` / `local_config.toml` (SSD `G:\Ghost of Yotei\` en esta máquina); temporales y compilación en `H:\PC Ports Rooms\PS5\Ghost of Yotei\_yotei_vk_cache\` (`build_tmp\`, `cargo_target\`).
 
 ---
 
@@ -21,7 +21,7 @@
 - Dependencias C++ vía CMake `FetchContent`:
   - `volk` (`https://github.com/zeux/volk.git`, tag `vulkan-sdk-1.4.363.0`, MIT): despacho dinámico Vulkan sin enlazar `vulkan-1.lib` (`VK_NO_PROTOTYPES`).
   - `VulkanMemoryAllocator` (`GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator`, `v3.3.0`, MIT) configurado con `VMA_STATIC_VULKAN_FUNCTIONS=0` y `VMA_DYNAMIC_VULKAN_FUNCTIONS=1`.
-  - `LibAtrac9` (`https://github.com/Thealexbarney/LibAtrac9.git`, commit `efca2e3af35562a09a9bb6deed90e45b4b824dc4`, MIT) como librería estática `libatrac9_static` para decodificación ATRAC9 exacta en `libSceAjm`.
+  - `LibAtrac9` (vendoreado localmente en `third_party/libatrac9/`, basado en `Thealexbarney/LibAtrac9`, commit `efca2e3af35562a09a9bb6deed90e45b4b824dc4`, MIT) como librería estática `libatrac9_static` endurecida con comprobaciones de límites para decodificación ATRAC9 exacta en `libSceAjm`.
 
 ---
 
@@ -112,14 +112,22 @@
 
 ---
 
+## Hallazgos permanentes de Fase 25
+
+- Depth/Stencil Vulkan y `LIFTER_ABI_VERSION=24` (`abi=0xfd1e998f6932ac8c`): `depth_surface_cache_` (cap `64`), pases `z_only`, conversión `ds_conv` a `RGBA16_SFLOAT`+`STORAGE`, estado dinámico de stencil, reversed-Z (`db_depth_clear=0.0f`), `FragDepth`, sincronización por `global_gpu_write_gen_` y `DRAW_INDEX_2`/`DRAW_INDEX_OFFSET_2` sobre pools PM4 `VecDeque`.
+- Cruce de `CSwReqWarp` y endurecimiento `LibAtrac9`/VEH (`BLK-078`..`BLK-082`): aceleración `TLS-GS` en RAM (`patch_fs_zero_loads`, `FS: emuladas=0`), layouts PS5 en `libScePad`/`SceProcParam`/`SceLibcParam`/`stat`/`PlayGo`/`SaveDataDialog`/`NpUniversalDataSystem`, vendoring endurecido de `LibAtrac9` en `third_party/libatrac9/` (eliminando `0xC0000409`/`0xC0000374`), carrera `demand-commit` corregida, `GuestAllocator::unmap_range` parcial con `MEM_DECOMMIT` y emulación fiel de `int 0x41` retail (`int 0x42` fatal).
+- VFS split-lock, contención PM4 y snapshots atómicos (`BLK-083`): `H:` es HDD SMR 5400 RPM (`ST2000LM007-1R8174`), por lo que la caché de runtime `pipelines.vkcache` (`38,713,893` B) se enruta por configuración local (`YOTEI_CACHE_DIR`) al SSD; `scripts/build.cmd` permanece portable sin ruta hardcodeada a `G:\Ghost of Yotei`. El split-lock VFS (`VfsShared`, `VfsPathTracker`, caché de metadatos solo lectura, `AprRegistry`, `Vfs*Job`), el skip PM4 durante `Videodec2`, `min_live_op_seq` y la copia atómica de snapshots de draw dentro de `yotei_runtime_pm4_drain_batch` (eliminando `yotei_runtime_pm4_copy_draw_snapshots_batch`) recuperan la fluidez de intro (`guest_blits=3040`), cargan `6418` archivos únicos (`6.41 GB`) y reproducen audio de menú (`AudioOut2 nonzero=17361`, `WASAPI drops=0`, `underruns=2`, `snap_miss=(disp=0,draw=0)`).
+- Frontera abierta para Fase 26: el frame `CB0` HDR final permanece casi negro (`unique_rgb=2`, `dom_rgb=(1,1,1)`, rango lineal `[-0.000349..0.000395]`). Quedan para Fase 26 (`LIFTER_ABI_VERSION=25`): traza acotada `YOTEI_TRACE_FRAME` del menú vivo, `MUBUF raw_op 0..7`, Compute `idxen=1`, reducción de `ind_miss=3442` y `undrained_drops`, política LRU en `cb0_surface_cache_` (`256/256`) y dimensionamiento del anillo `WasapiAudioOut`.
+
+---
+
 ## Verificación vigente (puertas de calidad)
 
-- `cargo test --workspace`: 114 tests pasando (`9` en `yotei-ffi`, `60` en `yotei-hle`, `16` en `yotei-loader`, `29` en `yotei-shader-lifter`), 0 warnings.
-- ABI de shaders vigente: `LIFTER_ABI_VERSION=23` (`abi=0x82a3d523e1a7acc0`).
-- Puerta 1 (Debug): `scripts\build.cmd --run` con `VK_LOADER_LAYERS_DISABLE=~implicit~` (`p24_b2_gate1_run.log`) -> `Validation: ON (VK_LAYER_KHRONOS_validation)`, `[SelfCheck] cb_format=OK`, `abi=0x82a3d523e1a7acc0`, `SMOKE TEST OK`, exit `0`, 0 warnings.
-- Puerta 2 (Debug): `build\yotei_vk.exe --boot-probe` (`p24_b2_gate2.log`) -> `BOOT PROBE OK`, `total_global=1026`, `fallbacks=0`, `writes_rejected=0`, exit `0`.
-- Puerta 3 (Debug): `build\yotei_vk.exe --boot-probe --lle-libc --threads` (`p24_b2_gate3.log`) -> `BOOT PROBE OK`, `total_global=1026`, `fallbacks=0`, `writes_rejected=0`, exit `0`.
-- Puerta 4 frío (Debug): `build\yotei_vk.exe --boot-window-smoke --lle-libc --threads --max-hle-calls 0 --auto-close --timeout-ms=45000 --target-flips 20` (`p24_b2_gate4.log`) -> `Validation: ON`, `frames=252`, `guest_pipes=24/24+cs=87/87`, `undrained_drops=(0,1343,0)` (rebuild caché ABI 23), `validation_msgs=0`, exit `0`.
-- Puerta 4 caliente (Debug): `p24_b2_gate4_warm.log` -> `Validation: ON`, `YVKC hit: 3834312 bytes`, `frames=714`, `guest_blits=370`, `cb0_blits=71`, `cb0_surfaces=108`, `pm4_draws_vk=394`, `pm4_dispatches_vk=2397 [ind_vk=334, ind_miss=76]`, `guest_pipes=24/24+cs=87/87 hits=2851`, `gds_vk=(fill=88, copy=315)`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)`, `cap_drops=(0,0)`, `at9_sf_ok=252`, `at9_sf_fail=0`, `fallbacks=0`, `writes_rejected=0`, `validation_msgs=0`, exit `0`.
-- Release build (`p24_b2_rel_build.log`): `scripts\build.cmd --release` -> exit `0`, 0 warnings (`build-release\yotei_vk.exe`, `3613184 B`).
-- Release 120 s sin traza (`p24_b2_rel_notrace_120.log`): `BOOT PROBE OK`, `BOOT WINDOW OK`, `frames=11795`, `guest_blits=2032`, `cb0_blits=9539`, `cb0_surfaces=117/256`, `pm4_draws_vk=12494`, `pm4_dispatches_vk=86306 [ind_vk=10762, ind_miss=2308]`, `guest_pipes=24/24+cs=95/95 hits=103874`, `pm4_desc_binds=101108`, `uav_writes=73029`, `chain_hits=139638`, `tsharp_uploads=4990`, `tsharp_cache_hits=39689`, `gds_vk=(fill=2820, copy=10185)`, `flips=577`, `frames_decoded=582`, `AudioOut2 nonzero=3067 peak=0.533`, `WASAPI pushed=4307456 played=4267200 drops=40256 underruns=799`, `at9_sf_ok=4644`, `at9_sf_fail=769`, `VFS opens_ok=51 unique=16 not_found=0 writes_rejected=0 bytes_read=70205017`, `snap_miss=(0,0)`, `undrained_drops=(0,0,0)`, `cap_drops=(0,0)`, `fallbacks=0`, `validation_msgs=0`, `dbOlWdppb4o=15385`, exit `0`.
+- `cargo test --workspace`: 126 tests pasando (`9` en `yotei-ffi`, `71` en `yotei-hle`, `16` en `yotei-loader`, `30` en `yotei-shader-lifter`), 0 warnings.
+- ABI de shaders vigente: `LIFTER_ABI_VERSION=24` (`abi=0xfd1e998f6932ac8c`).
+- Puerta 1 (Debug): `scripts\build.cmd --run` con `VK_LOADER_LAYERS_DISABLE=~implicit~` (`p25_fix2_debug_gate1.log`) -> `Validation: ON (VK_LAYER_KHRONOS_validation)`, `INT41/INT42: int41_noop=OK (ret=42, traps=1) | int42_fault=OK`, `abi=0xfd1e998f6932ac8c`, `SMOKE TEST OK`, exit `0`, 0 warnings.
+- Puerta 2 (Debug): `build\yotei_vk.exe --boot-probe` (`p25_fix2_debug_gate2.log`) -> `BOOT PROBE OK`, `total_global=1026`, `fallbacks=0`, `int41_traps=0`, exit `0`.
+- Puerta 3 (Debug): `build\yotei_vk.exe --boot-probe --lle-libc --threads` (`p25_fix2_debug_gate3.log`) -> `BOOT PROBE OK`, `total_global=1026`, `fallbacks=0`, `int41_traps=0`, exit `0`.
+- Puerta 4 (Debug): `build\yotei_vk.exe --boot-window-smoke --lle-libc --threads --max-hle-calls 0 --auto-close --timeout-ms=30000` (`p25_fix2_debug_gate4.log`) -> `Validation: ON`, `frames=32`, `guest_pipes=18/18+cs=87/87 hits=201`, `cb0_surfaces=102`, `ds_surfaces=1`, `pm4_draws_vk=21 [z_only=1, ds_conv=1]`, `pm4_dispatches_vk=270 [ind_vk=22, ind_miss=8]`, `snap_miss=(disp=0,draw=0)`, `undrained_drops=(0,0,0)`, `cap_drops=(0,0)`, `fallbacks=0`, `fallos=0`, `unjoined=0`, `int41_traps=0`, `validation_msgs=0`, `BOOT WINDOW OK`, exit `0`.
+- Release build (`p25_fix2_release_build.log`): `scripts\build.cmd --release` -> exit `0`, 0 warnings (`build-release\yotei_vk.exe`, `3767296 B`).
+- Release 120 s (`p25_fix2_rel_120.log`, `122.8 s`): `BOOT PROBE OK`, `BOOT WINDOW OK`, `flips=5023` (`VideoOut flips=7670`), `guest_blits=3040`, `cb0_blits=1955`, `cb0_surfaces=256`, `ds_surfaces=9`, `pm4_draws_vk=68626 [guest=68626, z_only=28616, ds_conv=18736, idx=21381]`, `pm4_dispatches_vk=240471 [guest=240471, ind_vk=11304, ind_miss=3442]`, `pm4_drops=(draw=997513,disp=3199287,gds=245400)`, `undrained_drops=(draw=825424,disp=1176659,gds=55932)`, `guest_pipes=122/122+cs=168/168 hits=316799`, `pm4_desc_binds=312539`, `uav_writes=112443`, `chain_hits=234483`, `tsharp_uploads=20015`, `tsharp_cache_hits=78994`, `gds_vk=(fill=3170, copy=6233)`, `frames_decoded=582` (`1920x1080`), `AudioOut2 nonzero=17361 peak=0.533 rms=0.004 at9_sf_ok=89707 at9_sf_fail=21468`, `WASAPI pushed=5751296 played=5751296 drops=0 underruns=2`, `VFS opens_ok=14913 unique=6418 not_found=1 writes_rejected=0 bytes_read=6410396135`, `snap_miss=(disp=0,draw=0)`, `cap_drops=(disp=0,draw=0)`, `total_global=145031250`, `HLE fallbacks=2` (`libSceNpUniversalDataSystem::YE4dbtbz6OE`), `fallos=0`, `unjoined=0`, `int41_traps=0`, `validation_msgs=0`, `dbOlWdppb4o=997699`, `CB0 unique_rgb=2 dom_rgb=(1,1,1) min_lin=-0.000348568 max_lin=0.000394583`, exit `0`.

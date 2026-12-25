@@ -130,41 +130,55 @@ fn hle_configured_flexible_memory_size(_state: &mut HleRuntimeState, args: &[u64
 /// Operacion 0 = MAP_DIRECT, 3 = MAP_FLEXIBLE, 1 = UNMAP.
 fn hle_batch_map(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let entries_ptr = args.first().copied().unwrap_or(0);
-    let count = args.get(1).copied().unwrap_or(0).min(64) as usize;
+    let raw_count = args.get(1).copied().unwrap_or(0) as i32;
+    let count = if raw_count > 0 {
+        (raw_count as usize).min(65_536)
+    } else {
+        0
+    };
     let count_out_ptr = args.get(2).copied().unwrap_or(0);
     let mut processed: i32 = 0;
+    let mut rc: u64 = 0;
 
     if entries_ptr != 0 && count > 0 {
         for i in 0..count {
-            let entry_addr = (entries_ptr as usize).wrapping_add(i * 32);
+            let entry_addr = entries_ptr.wrapping_add((i as u64) * 32);
+            if !crate::guest_heap::ensure_guest_range_readable(entry_addr, 32) {
+                rc = 0x8002_000Eu64; // SCE_KERNEL_ERROR_EFAULT
+                break;
+            }
             let (start, length, op) = unsafe {
-                let p = entry_addr as *const u8;
+                let p = entry_addr as usize as *const u8;
                 let start = std::ptr::read_unaligned(p.add(0x00).cast::<u64>());
                 let length = std::ptr::read_unaligned(p.add(0x10).cast::<u64>());
                 let op = std::ptr::read_unaligned(p.add(0x1C).cast::<u32>());
                 (start, length, op)
             };
             if (op == 0 || op == 3) && length > 0 {
-                // Mapea en la direccion fija solicitada (p. ej. 0x10_0000_0000 para mspace LLE).
-                let _ = state.guest_heap.map_fixed_region(start, length as usize);
+                // Mapea en la direccion fija solicitada (p. ej. 0x10_0000_0000 o 0x90_0000_0000).
+                if state.guest_heap.map_fixed_region(start, length as usize) == 0 {
+                    rc = 0x8002_000Cu64; // SCE_KERNEL_ERROR_ENOMEM
+                    break;
+                }
             } else if op == 1 && start != 0 {
-                let _ = state.guest_heap.free(start);
+                let _ = state.guest_heap.unmap_range(start, length as usize);
             }
             processed += 1;
         }
     }
-    if count_out_ptr != 0 {
+    if count_out_ptr != 0 && crate::guest_heap::ensure_guest_range_writable(count_out_ptr, 4) {
         unsafe {
             std::ptr::write_unaligned(count_out_ptr as usize as *mut i32, processed);
         }
     }
-    0
+    rc
 }
 
 /// `munmap(addr, len)` / `sceKernelMunmap(addr, len)`.
 fn hle_munmap(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let addr = args.first().copied().unwrap_or(0);
-    let _ = state.guest_heap.free(addr);
+    let len = args.get(1).copied().unwrap_or(0) as usize;
+    let _ = state.guest_heap.unmap_range(addr, len);
     0
 }
 
@@ -242,8 +256,11 @@ fn hle_kernel_open(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     let path = unsafe { read_guest_cstr(path_ptr) };
-    match state.vfs.open_readonly(&path, flags) {
-        Ok(fd) => fd as u64,
+    match state.vfs.prepare_open_job(&path, flags, false, false, 0) {
+        Ok(job) => {
+            state.pending_blocking_op = Some(PendingBlockingOp::VfsOpen(job));
+            0
+        }
         Err(errno) => errno_to_sce(errno),
     }
 }
@@ -257,8 +274,15 @@ fn hle_posix_open(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         return u64::MAX;
     }
     let path = unsafe { read_guest_cstr(path_ptr) };
-    match state.vfs.open_readonly(&path, flags) {
-        Ok(fd) => fd as u64,
+    let errno_addr = state.current_errno_addr();
+    match state
+        .vfs
+        .prepare_open_job(&path, flags, true, false, errno_addr)
+    {
+        Ok(job) => {
+            state.pending_blocking_op = Some(PendingBlockingOp::VfsOpen(job));
+            0
+        }
         Err(errno) => {
             state.set_errno(errno);
             u64::MAX
@@ -292,9 +316,17 @@ fn hle_kernel_read(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     if buf == 0 {
         return SCE_KERNEL_ERROR_EINVAL;
     }
-    let slice = unsafe { std::slice::from_raw_parts_mut(buf as usize as *mut u8, nbytes) };
-    match state.vfs.read(fd, slice) {
-        Ok(n) => n as u64,
+    match state
+        .vfs
+        .prepare_read_job(fd, buf, nbytes, 1, false, false, 0)
+    {
+        Ok(job) => {
+            if nbytes == 0 {
+                return 0;
+            }
+            state.pending_blocking_op = Some(PendingBlockingOp::VfsRead(job));
+            0
+        }
         Err(errno) => errno_to_sce(errno),
     }
 }
@@ -307,9 +339,18 @@ fn hle_posix_read(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         state.set_errno(ERRNO_EINVAL);
         return u64::MAX;
     }
-    let slice = unsafe { std::slice::from_raw_parts_mut(buf as usize as *mut u8, nbytes) };
-    match state.vfs.read(fd, slice) {
-        Ok(n) => n as u64,
+    let errno_addr = state.current_errno_addr();
+    match state
+        .vfs
+        .prepare_read_job(fd, buf, nbytes, 1, false, true, errno_addr)
+    {
+        Ok(job) => {
+            if nbytes == 0 {
+                return 0;
+            }
+            state.pending_blocking_op = Some(PendingBlockingOp::VfsRead(job));
+            0
+        }
         Err(errno) => {
             state.set_errno(errno);
             u64::MAX
@@ -370,12 +411,18 @@ fn hle_kernel_stat(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     let path = unsafe { read_guest_cstr(path_ptr) };
-    match state.vfs.stat_path(&path) {
-        Ok((size, is_dir)) => {
-            unsafe { write_orbis_stat(sb, size, is_dir) };
+    match state.vfs.stat_meta_cached_or_job(&path, sb) {
+        Ok(Some(meta)) => {
+            unsafe {
+                write_orbis_stat(sb, meta.size, meta.is_dir, meta.mtime_sec, meta.mtime_nsec)
+            };
             0
         }
-        Err(errno) => errno_to_sce(errno),
+        Ok(None) => SCE_KERNEL_ERROR_ENOENT,
+        Err(job) => {
+            state.pending_blocking_op = Some(PendingBlockingOp::VfsStat(job));
+            0
+        }
     }
 }
 
@@ -385,9 +432,11 @@ fn hle_kernel_fstat(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     if sb == 0 {
         return SCE_KERNEL_ERROR_EINVAL;
     }
-    match state.vfs.fstat_fd(fd) {
-        Ok((size, is_dir)) => {
-            unsafe { write_orbis_stat(sb, size, is_dir) };
+    match state.vfs.fstat_fd_meta(fd) {
+        Ok(meta) => {
+            unsafe {
+                write_orbis_stat(sb, meta.size, meta.is_dir, meta.mtime_sec, meta.mtime_nsec)
+            };
             0
         }
         Err(errno) => errno_to_sce(errno),
@@ -435,6 +484,7 @@ fn hle_apr_resolve_common(
         None
     };
     let mut errors: u32 = 0;
+    let mut uncached: Vec<crate::vfs::AprResolveItem> = Vec::new();
     let count = (num as usize).min(4096);
     for i in 0..count {
         let cstr_ptr = unsafe {
@@ -446,28 +496,41 @@ fn hle_apr_resolve_common(
             String::new()
         };
         let full_path = join_apr_prefix_path(prefix.as_deref(), &raw_path);
-        match state.vfs.apr_resolve_path(&full_path) {
-            Ok((id, size)) => {
-                unsafe {
-                    std::ptr::write_unaligned((ids_ptr as usize as *mut u32).add(i), id);
-                    if sizes_ptr != 0 {
-                        std::ptr::write_unaligned((sizes_ptr as usize as *mut u64).add(i), size);
-                    }
+        let normalized = full_path.trim().replace('\\', "/");
+        if let Some((id, size)) = state.vfs.apr_lookup_cached(&normalized) {
+            state.vfs.apr_record_cached_hit(&normalized);
+            unsafe {
+                std::ptr::write_unaligned((ids_ptr as usize as *mut u32).add(i), id);
+                if sizes_ptr != 0 {
+                    std::ptr::write_unaligned((sizes_ptr as usize as *mut u64).add(i), size);
                 }
             }
-            Err(_) => {
-                errors = errors.saturating_add(1);
-                unsafe {
-                    std::ptr::write_unaligned(
-                        (ids_ptr as usize as *mut u32).add(i),
-                        SCE_APR_INVALID_FILE_ID,
-                    );
-                    if sizes_ptr != 0 {
-                        std::ptr::write_unaligned((sizes_ptr as usize as *mut u64).add(i), 0u64);
-                    }
+        } else if let Some(host_path) = state.vfs.resolve_guest_path(&normalized) {
+            uncached.push(crate::vfs::AprResolveItem {
+                index: i,
+                normalized_path: normalized,
+                host_path,
+            });
+        } else {
+            state.vfs.apr_record_not_found();
+            errors = errors.saturating_add(1);
+            unsafe {
+                std::ptr::write_unaligned(
+                    (ids_ptr as usize as *mut u32).add(i),
+                    SCE_APR_INVALID_FILE_ID,
+                );
+                if sizes_ptr != 0 {
+                    std::ptr::write_unaligned((sizes_ptr as usize as *mut u64).add(i), 0u64);
                 }
             }
         }
+    }
+    if !uncached.is_empty() {
+        let job = state
+            .vfs
+            .prepare_apr_resolve_job(uncached, ids_ptr, sizes_ptr, error_num_ptr, errors);
+        state.pending_blocking_op = Some(PendingBlockingOp::AprResolve(job));
+        return SCE_OK;
     }
     if error_num_ptr != 0 {
         unsafe {
@@ -538,9 +601,11 @@ fn hle_apr_get_file_stat(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     if sb == 0 {
         return SCE_KERNEL_ERROR_EINVAL;
     }
-    match state.vfs.apr_stat(id) {
-        Ok((size, is_dir)) => {
-            unsafe { write_orbis_stat(sb, size, is_dir) };
+    match state.vfs.apr_stat_meta(id) {
+        Ok(meta) => {
+            unsafe {
+                write_orbis_stat(sb, meta.size, meta.is_dir, meta.mtime_sec, meta.mtime_nsec)
+            };
             SCE_OK
         }
         Err(errno) => errno_to_sce(errno),
@@ -1538,42 +1603,6 @@ const AIO_STATE_COMPLETED: i32 = 3;
 const AIO_STATE_ERROR: i32 = 4;
 const SCE_KERNEL_ERROR_EFAULT: u64 = 0x8002_0014;
 
-/// Ejecuta una peticion `SceKernelAioRwRequest` (`offset`, `nbyte`, `buf`,
-/// `result`, `fd`) y escribe `SceKernelAioResult { return_value, state }`.
-/// El estado queda en `3` (completada); `return_value` lleva los bytes leidos
-/// o el error SCE con signo extendido a 64 bits.
-fn aio_complete_read(state: &mut HleRuntimeState, req_ptr: u64) -> Result<(), u64> {
-    if req_ptr == 0 || !ensure_guest_range_readable(req_ptr, AIO_REQUEST_SIZE) {
-        return Err(SCE_KERNEL_ERROR_EFAULT);
-    }
-    let req = req_ptr as usize as *const u8;
-    let offset = unsafe { std::ptr::read_unaligned(req as *const i64) };
-    let nbyte = unsafe { std::ptr::read_unaligned(req.add(8) as *const u64) } as usize;
-    let buf_ptr = unsafe { std::ptr::read_unaligned(req.add(0x10) as *const u64) };
-    let result_ptr = unsafe { std::ptr::read_unaligned(req.add(0x18) as *const u64) };
-    let fd = unsafe { std::ptr::read_unaligned(req.add(0x20) as *const i32) };
-    if result_ptr == 0 || !ensure_guest_range_writable(result_ptr, AIO_RESULT_SIZE) {
-        return Err(SCE_KERNEL_ERROR_EFAULT);
-    }
-    let ret: i64 = if nbyte == 0 {
-        0
-    } else if buf_ptr == 0 || offset < 0 || !ensure_guest_range_writable(buf_ptr, nbyte) {
-        SCE_KERNEL_ERROR_EFAULT as u32 as i32 as i64
-    } else {
-        let dst = unsafe { std::slice::from_raw_parts_mut(buf_ptr as usize as *mut u8, nbyte) };
-        match state.vfs.pread(fd, dst, offset as u64) {
-            Ok(n) => n as i64,
-            Err(errno) => errno_to_sce(errno) as u32 as i32 as i64,
-        }
-    };
-    let result = result_ptr as usize as *mut u8;
-    unsafe {
-        std::ptr::write_unaligned(result as *mut i64, ret);
-        std::ptr::write_unaligned(result.add(8) as *mut u32, AIO_STATE_COMPLETED as u32);
-    }
-    Ok(())
-}
-
 /// `sceKernelAioSubmitReadCommands(req, size, prio, id)`: valida las
 /// peticiones, las completa contra `VFS::pread` y devuelve un identificador
 /// positivo por `*id` para consultarlas luego con `sceKernelAioPollRequest`.
@@ -1594,10 +1623,24 @@ fn hle_aio_submit_read_commands(state: &mut HleRuntimeState, args: &[u64]) -> u6
         return SCE_KERNEL_ERROR_EFAULT;
     }
     let mut all_ok = true;
+    let mut aio_items: Vec<(i32, i64, usize, u64, u64, Option<i64>)> = Vec::with_capacity(size as usize);
     for i in 0..size as u64 {
-        if aio_complete_read(state, req_ptr + i * AIO_REQUEST_SIZE as u64).is_err() {
+        let item_ptr = req_ptr + i * AIO_REQUEST_SIZE as u64;
+        if !ensure_guest_range_readable(item_ptr, AIO_REQUEST_SIZE) {
             all_ok = false;
+            continue;
         }
+        let req = item_ptr as usize as *const u8;
+        let offset = unsafe { std::ptr::read_unaligned(req as *const i64) };
+        let nbyte = unsafe { std::ptr::read_unaligned(req.add(8) as *const u64) } as usize;
+        let buf_ptr = unsafe { std::ptr::read_unaligned(req.add(0x10) as *const u64) };
+        let result_ptr = unsafe { std::ptr::read_unaligned(req.add(0x18) as *const u64) };
+        let fd = unsafe { std::ptr::read_unaligned(req.add(0x20) as *const i32) };
+        if result_ptr == 0 || !ensure_guest_range_writable(result_ptr, AIO_RESULT_SIZE) {
+            all_ok = false;
+            continue;
+        }
+        aio_items.push((fd, offset, nbyte, buf_ptr, result_ptr, None));
     }
     if state.aio.next_id <= 0 {
         state.aio.next_id = 1;
@@ -1610,6 +1653,10 @@ fn hle_aio_submit_read_commands(state: &mut HleRuntimeState, args: &[u64]) -> u6
         .insert(id, if all_ok { AIO_STATE_COMPLETED } else { AIO_STATE_ERROR });
     unsafe {
         std::ptr::write_unaligned(id_ptr as usize as *mut i32, id);
+    }
+    if !aio_items.is_empty() {
+        let job = state.vfs.prepare_aio_read_job(aio_items);
+        state.pending_blocking_op = Some(PendingBlockingOp::VfsAioRead(job));
     }
     0
 }
