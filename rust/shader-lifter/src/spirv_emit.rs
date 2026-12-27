@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 
 use crate::ir::{
-    CmpOp, ExportTargetIr, InputSemantic, IrModule, IrOp, ShaderStage, ValueId, ValueType,
-    MAX_SAMPLED_TEXTURES,
+    CmpOp, ExportTargetIr, InputSemantic, IrModule, IrOp, ShaderStage, SsboAtomicOp, ValueId,
+    ValueType, MAX_SAMPLED_TEXTURES, MAX_SSBO_SLOTS, SMEM_SSBO_MAX_DWORDS,
 };
 use crate::{SPIRV_MAGIC, SPIRV_VERSION_1_6};
 
@@ -50,6 +50,7 @@ mod spv {
     pub const OP_LOAD: u16 = 61;
     pub const OP_STORE: u16 = 62;
     pub const OP_ACCESS_CHAIN: u16 = 65;
+    pub const OP_ARRAY_LENGTH: u16 = 68;
 
     pub const OP_DECORATE: u16 = 71;
     pub const OP_MEMBER_DECORATE: u16 = 72;
@@ -79,6 +80,8 @@ mod spv {
     pub const OP_F_MUL: u16 = 133;
     pub const OP_F_DIV: u16 = 136;
 
+    pub const OP_LOGICAL_OR: u16 = 166;
+    pub const OP_LOGICAL_AND: u16 = 167;
     pub const OP_SELECT: u16 = 169;
     pub const OP_I_EQUAL: u16 = 170;
     pub const OP_I_NOT_EQUAL: u16 = 171;
@@ -106,9 +109,22 @@ mod spv {
     pub const OP_BITWISE_AND: u16 = 199;
     pub const OP_NOT: u16 = 200;
     pub const OP_BIT_COUNT: u16 = 205;
+    pub const OP_DPDX: u16 = 207;
+    pub const OP_DPDY: u16 = 208;
 
-    pub const OP_ATOMIC_I_ADD: u16 = 234;
     pub const OP_CONTROL_BARRIER: u16 = 224;
+    pub const OP_ATOMIC_LOAD: u16 = 227;
+    pub const OP_ATOMIC_EXCHANGE: u16 = 229;
+    pub const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+    pub const OP_ATOMIC_I_ADD: u16 = 234;
+    pub const OP_ATOMIC_I_SUB: u16 = 235;
+    pub const OP_ATOMIC_S_MIN: u16 = 236;
+    pub const OP_ATOMIC_U_MIN: u16 = 237;
+    pub const OP_ATOMIC_S_MAX: u16 = 238;
+    pub const OP_ATOMIC_U_MAX: u16 = 239;
+    pub const OP_ATOMIC_AND: u16 = 240;
+    pub const OP_ATOMIC_OR: u16 = 241;
+    pub const OP_ATOMIC_XOR: u16 = 242;
     pub const OP_PHI: u16 = 245;
     pub const OP_LOOP_MERGE: u16 = 246;
     pub const OP_SELECTION_MERGE: u16 = 247;
@@ -509,6 +525,8 @@ pub fn emit_spirv_from_ir_with_mrt(
     let mut var_ssbo: Option<u32> = None;
     let mut var_smem_ssbo: Option<u32> = None;
     let mut var_gds_ssbo: Option<u32> = None;
+    let mut var_ssbo_slots: Option<u32> = None;
+    let mut ptr_ssbo_struct_id: Option<u32> = None;
     let mut ptr_ssbo_u32_id: Option<u32> = None;
     let mut ssbo_u32_zero: Option<u32> = None;
     let mut var_lds: Option<u32> = None;
@@ -573,9 +591,10 @@ pub fn emit_spirv_from_ir_with_mrt(
         ty_vec2f32_id = Some(vec2_id);
     }
 
-    // Fase 15/16/19: declaracion compartida del tipo SSBO u32[] para Set 0 binding 0 (V# RW, 64 KiB),
-    // Set 0 binding 2 (constantes SMEM/SRT, 4 KiB) y Set 0 binding 4 (GDS atomico RW, 64 KiB).
-    if ir.uses_ssbo || ir.uses_smem_ssbo || ir.uses_gds_ssbo {
+    // Fase 15/16/19/26: declaracion compartida del tipo SSBO u32[] para Set 0 binding 0 (V# RW legacy, 16 KiB),
+    // Set 0 binding 2 (constantes SMEM/SRT, 8 KiB), Set 0 binding 4 (GDS atomico RW, 64 KiB)
+    // y Set 0 binding 7[0..7] (slots SSBO RAW multi-V# sin cabecera 64 B).
+    if ir.uses_ssbo || ir.uses_smem_ssbo || ir.uses_gds_ssbo || ir.ssbo_slot_count > 0 {
         let arr_u32 = e.alloc_id();
         push_inst(&mut e.types_consts_vars, spv::OP_TYPE_RUNTIME_ARRAY, &[arr_u32, e.ty_u32]);
         push_inst(&mut e.annotations, spv::OP_DECORATE, &[arr_u32, spv::DEC_ARRAY_STRIDE, 4]);
@@ -591,6 +610,7 @@ pub fn emit_spirv_from_ir_with_mrt(
             spv::OP_TYPE_POINTER,
             &[ptr_st, spv::STORAGE_STORAGE_BUFFER, st_id],
         );
+        ptr_ssbo_struct_id = Some(ptr_st);
         let ptr_u32 = e.alloc_id();
         push_inst(
             &mut e.types_consts_vars,
@@ -625,6 +645,29 @@ pub fn emit_spirv_from_ir_with_mrt(
             push_inst(&mut e.annotations, spv::OP_DECORATE, &[gds_v, spv::DEC_BINDING, 4]);
             var_gds_ssbo = Some(gds_v);
             interface_vars.push(gds_v);
+        }
+        if ir.ssbo_slot_count > 0 {
+            let len_slots_id = e.get_const_32(ValueType::U32, MAX_SSBO_SLOTS as u32);
+            let arr_slots_ty = e.alloc_id();
+            push_inst(
+                &mut e.types_consts_vars,
+                spv::OP_TYPE_ARRAY,
+                &[arr_slots_ty, st_id, len_slots_id],
+            );
+            let ptr_arr_slots = e.alloc_id();
+            push_inst(
+                &mut e.types_consts_vars,
+                spv::OP_TYPE_POINTER,
+                &[ptr_arr_slots, spv::STORAGE_STORAGE_BUFFER, arr_slots_ty],
+            );
+            let slots_v = e.declare_global_var(ptr_arr_slots, spv::STORAGE_STORAGE_BUFFER);
+            push_inst(&mut e.annotations, spv::OP_DECORATE, &[slots_v, spv::DEC_DESCRIPTOR_SET, 0]);
+            push_inst(&mut e.annotations, spv::OP_DECORATE, &[slots_v, spv::DEC_BINDING, 7]);
+            if ir.ssbo_write_mask == 0 {
+                push_inst(&mut e.annotations, spv::OP_DECORATE, &[slots_v, spv::DEC_NON_WRITABLE]);
+            }
+            var_ssbo_slots = Some(slots_v);
+            interface_vars.push(slots_v);
         }
     }
 
@@ -1505,7 +1548,7 @@ pub fn emit_spirv_from_ir_with_mrt(
                 } else {
                     None
                 };
-                let mask_id = e.get_const_32(ValueType::U32, 0x3FFF);
+                let mask_id = e.get_const_32(ValueType::U32, 0xFFF);
                 let safe_idx = e.alloc_id();
                 push_inst(
                     &mut e.functions,
@@ -1527,6 +1570,391 @@ pub fn emit_spirv_from_ir_with_mrt(
                     push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
                     push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
                     current_lbl = merge_lbl;
+                }
+                continue;
+            }
+            IrOp::StoreSsboSlotU32 {
+                slot,
+                index,
+                value,
+                pred,
+            } => {
+                let (Some(slots_v), Some(ptr_st), Some(ptr_u32), Some(z_u32)) = (
+                    var_ssbo_slots,
+                    ptr_ssbo_struct_id,
+                    ptr_ssbo_u32_id,
+                    ssbo_u32_zero,
+                ) else {
+                    return Err("missing binding 7 SSBO slots declaration");
+                };
+                let slot_c = e.get_const_32(ValueType::U32, (slot as u32).min((MAX_SSBO_SLOTS - 1) as u32));
+                let st_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_st, st_ptr, slots_v, slot_c],
+                );
+                let arr_len = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ARRAY_LENGTH,
+                    &[e.ty_u32, arr_len, st_ptr, 0],
+                );
+                let in_bounds = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_U_LESS_THAN,
+                    &[e.ty_bool, in_bounds, spv_ids[index.0 as usize], arr_len],
+                );
+                let cond_id = if let Some(pred_val) = pred {
+                    let both = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_LOGICAL_AND,
+                        &[e.ty_bool, both, spv_ids[pred_val.0 as usize], in_bounds],
+                    );
+                    both
+                } else {
+                    in_bounds
+                };
+                let then_lbl = e.alloc_id();
+                let merge_lbl = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_BRANCH_CONDITIONAL,
+                    &[cond_id, then_lbl, merge_lbl],
+                );
+                push_inst(&mut e.functions, spv::OP_LABEL, &[then_lbl]);
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_u32, elem_ptr, st_ptr, z_u32, spv_ids[index.0 as usize]],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_STORE,
+                    &[elem_ptr, spv_ids[value.0 as usize]],
+                );
+                push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
+                push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
+                current_lbl = merge_lbl;
+                continue;
+            }
+            IrOp::SsboSlotAtomicU32 {
+                slot,
+                op,
+                index,
+                value,
+                cmp,
+                pred,
+            } => {
+                let (Some(slots_v), Some(ptr_st), Some(ptr_u32), Some(z_u32)) = (
+                    var_ssbo_slots,
+                    ptr_ssbo_struct_id,
+                    ptr_ssbo_u32_id,
+                    ssbo_u32_zero,
+                ) else {
+                    return Err("missing binding 7 SSBO slots declaration");
+                };
+                let res_id = e.alloc_id();
+                spv_ids[inst.id.0 as usize] = res_id;
+                let slot_c = e.get_const_32(ValueType::U32, (slot as u32).min((MAX_SSBO_SLOTS - 1) as u32));
+                let st_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_st, st_ptr, slots_v, slot_c],
+                );
+                let arr_len = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ARRAY_LENGTH,
+                    &[e.ty_u32, arr_len, st_ptr, 0],
+                );
+                let in_bounds = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_U_LESS_THAN,
+                    &[e.ty_bool, in_bounds, spv_ids[index.0 as usize], arr_len],
+                );
+                let cond_id = if let Some(pred_val) = pred {
+                    let both = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_LOGICAL_AND,
+                        &[e.ty_bool, both, spv_ids[pred_val.0 as usize], in_bounds],
+                    );
+                    both
+                } else {
+                    in_bounds
+                };
+                let scope_id = e.get_const_32(ValueType::U32, spv::SCOPE_DEVICE);
+                let sem_id = e.get_const_32(ValueType::U32, spv::SEMANTICS_RELAXED);
+                let pre_lbl = current_lbl;
+                let then_lbl = e.alloc_id();
+                let merge_lbl = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_BRANCH_CONDITIONAL,
+                    &[cond_id, then_lbl, merge_lbl],
+                );
+                push_inst(&mut e.functions, spv::OP_LABEL, &[then_lbl]);
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_u32, elem_ptr, st_ptr, z_u32, spv_ids[index.0 as usize]],
+                );
+                let old_id = e.alloc_id();
+                let val_id = spv_ids[value.0 as usize];
+                match op {
+                    SsboAtomicOp::Swap => push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_EXCHANGE,
+                        &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, val_id],
+                    ),
+                    SsboAtomicOp::CmpSwap => {
+                        let cmp_id = cmp.map(|c| spv_ids[c.0 as usize]).unwrap_or(z_u32);
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_ATOMIC_COMPARE_EXCHANGE,
+                            &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, sem_id, val_id, cmp_id],
+                        );
+                    }
+                    SsboAtomicOp::Add => push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_I_ADD,
+                        &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, val_id],
+                    ),
+                    SsboAtomicOp::Sub => push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_I_SUB,
+                        &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, val_id],
+                    ),
+                    SsboAtomicOp::SMin => push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_S_MIN,
+                        &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, val_id],
+                    ),
+                    SsboAtomicOp::UMin => push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_U_MIN,
+                        &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, val_id],
+                    ),
+                    SsboAtomicOp::SMax => push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_S_MAX,
+                        &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, val_id],
+                    ),
+                    SsboAtomicOp::UMax => push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_U_MAX,
+                        &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, val_id],
+                    ),
+                    SsboAtomicOp::And => push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_AND,
+                        &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, val_id],
+                    ),
+                    SsboAtomicOp::Or => push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_OR,
+                        &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, val_id],
+                    ),
+                    SsboAtomicOp::Xor => push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_XOR,
+                        &[e.ty_u32, old_id, elem_ptr, scope_id, sem_id, val_id],
+                    ),
+                    SsboAtomicOp::Inc | SsboAtomicOp::Dec => {
+                        // RDNA2 BUFFER_ATOMIC_INC/DEC envuelve respecto al limite `val_id`:
+                        // Inc: (cur >= val) ? 0 : cur + 1; Dec: (cur == 0 || cur > val) ? val : cur - 1.
+                        // Bucle CAS acotado a 64 iteraciones para evitar contencion infinita en GPU.
+                        let init_cur = e.alloc_id();
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_ATOMIC_LOAD,
+                            &[e.ty_u32, init_cur, elem_ptr, scope_id, sem_id],
+                        );
+                        let c1_u32 = e.get_const_32(ValueType::U32, 1);
+                        let c64_u32 = e.get_const_32(ValueType::U32, 64);
+                        let loop_hdr = e.alloc_id();
+                        let loop_body = e.alloc_id();
+                        let loop_cont = e.alloc_id();
+                        let loop_exit = e.alloc_id();
+                        push_inst(&mut e.functions, spv::OP_BRANCH, &[loop_hdr]);
+                        push_inst(&mut e.functions, spv::OP_LABEL, &[loop_hdr]);
+                        let cur_phi = e.alloc_id();
+                        let iter_phi = e.alloc_id();
+                        let next_cur_id = e.alloc_id();
+                        let next_iter_id = e.alloc_id();
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_PHI,
+                            &[e.ty_u32, cur_phi, init_cur, then_lbl, next_cur_id, loop_cont],
+                        );
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_PHI,
+                            &[e.ty_u32, iter_phi, z_u32, then_lbl, next_iter_id, loop_cont],
+                        );
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_LOOP_MERGE,
+                            &[loop_exit, loop_cont, 0],
+                        );
+                        push_inst(&mut e.functions, spv::OP_BRANCH, &[loop_body]);
+                        push_inst(&mut e.functions, spv::OP_LABEL, &[loop_body]);
+                        let desired_id = if matches!(op, SsboAtomicOp::Inc) {
+                            let ge_id = e.alloc_id();
+                            push_inst(
+                                &mut e.functions,
+                                spv::OP_U_GREATER_THAN_EQUAL,
+                                &[e.ty_bool, ge_id, cur_phi, val_id],
+                            );
+                            let inc_id = e.alloc_id();
+                            push_inst(&mut e.functions, spv::OP_I_ADD, &[e.ty_u32, inc_id, cur_phi, c1_u32]);
+                            let sel_id = e.alloc_id();
+                            push_inst(
+                                &mut e.functions,
+                                spv::OP_SELECT,
+                                &[e.ty_u32, sel_id, ge_id, z_u32, inc_id],
+                            );
+                            sel_id
+                        } else {
+                            let eq0_id = e.alloc_id();
+                            push_inst(&mut e.functions, spv::OP_I_EQUAL, &[e.ty_bool, eq0_id, cur_phi, z_u32]);
+                            let gt_id = e.alloc_id();
+                            push_inst(
+                                &mut e.functions,
+                                spv::OP_U_GREATER_THAN,
+                                &[e.ty_bool, gt_id, cur_phi, val_id],
+                            );
+                            let wrap_id = e.alloc_id();
+                            push_inst(
+                                &mut e.functions,
+                                spv::OP_LOGICAL_OR,
+                                &[e.ty_bool, wrap_id, eq0_id, gt_id],
+                            );
+                            let dec_id = e.alloc_id();
+                            push_inst(&mut e.functions, spv::OP_I_SUB, &[e.ty_u32, dec_id, cur_phi, c1_u32]);
+                            let sel_id = e.alloc_id();
+                            push_inst(
+                                &mut e.functions,
+                                spv::OP_SELECT,
+                                &[e.ty_u32, sel_id, wrap_id, val_id, dec_id],
+                            );
+                            sel_id
+                        };
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_ATOMIC_COMPARE_EXCHANGE,
+                            &[e.ty_u32, next_cur_id, elem_ptr, scope_id, sem_id, sem_id, desired_id, cur_phi],
+                        );
+                        push_inst(&mut e.functions, spv::OP_I_ADD, &[e.ty_u32, next_iter_id, iter_phi, c1_u32]);
+                        let ok_cas = e.alloc_id();
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_I_EQUAL,
+                            &[e.ty_bool, ok_cas, next_cur_id, cur_phi],
+                        );
+                        let limit_hit = e.alloc_id();
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_U_GREATER_THAN_EQUAL,
+                            &[e.ty_bool, limit_hit, next_iter_id, c64_u32],
+                        );
+                        let done_loop = e.alloc_id();
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_LOGICAL_OR,
+                            &[e.ty_bool, done_loop, ok_cas, limit_hit],
+                        );
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_BRANCH_CONDITIONAL,
+                            &[done_loop, loop_exit, loop_cont],
+                        );
+                        push_inst(&mut e.functions, spv::OP_LABEL, &[loop_cont]);
+                        push_inst(&mut e.functions, spv::OP_BRANCH, &[loop_hdr]);
+                        push_inst(&mut e.functions, spv::OP_LABEL, &[loop_exit]);
+                        push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
+                        push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
+                        push_inst(
+                            &mut e.functions,
+                            spv::OP_PHI,
+                            &[e.ty_u32, res_id, next_cur_id, loop_exit, z_u32, pre_lbl],
+                        );
+                        current_lbl = merge_lbl;
+                        continue;
+                    }
+                }
+                push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
+                push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_PHI,
+                    &[e.ty_u32, res_id, old_id, then_lbl, z_u32, pre_lbl],
+                );
+                current_lbl = merge_lbl;
+                continue;
+            }
+            IrOp::SsboAtomicAddU32 { index, value, pred } => {
+                let (Some(sv), Some(ptr_u32), Some(z_u32)) =
+                    (var_ssbo, ptr_ssbo_u32_id, ssbo_u32_zero)
+                else {
+                    return Err("missing RW SSBO declaration");
+                };
+                let res_id = e.alloc_id();
+                spv_ids[inst.id.0 as usize] = res_id;
+                let mask_id = e.get_const_32(ValueType::U32, 0xFFF);
+                let scope_id = e.get_const_32(ValueType::U32, spv::SCOPE_DEVICE);
+                let sem_id = e.get_const_32(ValueType::U32, spv::SEMANTICS_RELAXED);
+                let emit_atomic = |e: &mut SpirvEmitter, out_id: u32| {
+                    let safe_idx = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_BITWISE_AND,
+                        &[e.ty_u32, safe_idx, spv_ids[index.0 as usize], mask_id],
+                    );
+                    let elem_ptr = e.alloc_id();
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_ACCESS_CHAIN,
+                        &[ptr_u32, elem_ptr, sv, z_u32, safe_idx],
+                    );
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_ATOMIC_I_ADD,
+                        &[e.ty_u32, out_id, elem_ptr, scope_id, sem_id, spv_ids[value.0 as usize]],
+                    );
+                };
+                if let Some(pred_val) = pred {
+                    let pre_lbl = current_lbl;
+                    let then_lbl = e.alloc_id();
+                    let merge_lbl = e.alloc_id();
+                    push_inst(&mut e.functions, spv::OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_BRANCH_CONDITIONAL,
+                        &[spv_ids[pred_val.0 as usize], then_lbl, merge_lbl],
+                    );
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[then_lbl]);
+                    let old_id = e.alloc_id();
+                    emit_atomic(&mut e, old_id);
+                    push_inst(&mut e.functions, spv::OP_BRANCH, &[merge_lbl]);
+                    push_inst(&mut e.functions, spv::OP_LABEL, &[merge_lbl]);
+                    push_inst(
+                        &mut e.functions,
+                        spv::OP_PHI,
+                        &[e.ty_u32, res_id, old_id, then_lbl, z_u32, pre_lbl],
+                    );
+                    current_lbl = merge_lbl;
+                } else {
+                    emit_atomic(&mut e, res_id);
                 }
                 continue;
             }
@@ -1782,6 +2210,9 @@ pub fn emit_spirv_from_ir_with_mrt(
             | IrOp::StoreImage2D { .. }
             | IrOp::StoreImage3D { .. }
             | IrOp::StoreSsboU32 { .. }
+            | IrOp::StoreSsboSlotU32 { .. }
+            | IrOp::SsboAtomicAddU32 { .. }
+            | IrOp::SsboSlotAtomicU32 { .. }
             | IrOp::GdsAtomicAddU32 { .. }
             | IrOp::LdsWriteU32 { .. }
             | IrOp::LdsAtomicAddU32 { .. }
@@ -2005,6 +2436,12 @@ pub fn emit_spirv_from_ir_with_mrt(
                     spv::OP_EXT_INST,
                     &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_LOG2, id_of(a)],
                 );
+            }
+            IrOp::DPdxF32(a) => {
+                push_inst(&mut e.functions, spv::OP_DPDX, &[res_ty, res_id, id_of(a)]);
+            }
+            IrOp::DPdyF32(a) => {
+                push_inst(&mut e.functions, spv::OP_DPDY, &[res_ty, res_id, id_of(a)]);
             }
             IrOp::UnpackHalf2x16 { src, hi } => {
                 // Fase 19: `OpExtInst UnpackHalf2x16` sobre `vec2f32` + extraccion `.x`/`.y`.
@@ -2385,9 +2822,8 @@ pub fn emit_spirv_from_ir_with_mrt(
                 else {
                     return Err("missing SSBO declaration");
                 };
-                // Fase 15: acotamos el indice al SSBO V# de 64 KiB (16384 dwords, mascara 0x3FFF)
-                // para soportar buffers de vertices/constantes completos sin accesos fuera de rango.
-                let mask_id = e.get_const_32(ValueType::U32, 0x3FFF);
+                // Fase 26 Bloque 2: fallback legacy binding 0 reducido a 16 KiB (4096 dwords, mascara 0xFFF).
+                let mask_id = e.get_const_32(ValueType::U32, 0xFFF);
                 let safe_idx = e.alloc_id();
                 push_inst(
                     &mut e.functions,
@@ -2401,6 +2837,55 @@ pub fn emit_spirv_from_ir_with_mrt(
                     &[ptr_u32, elem_ptr, sv, z_u32, safe_idx],
                 );
                 push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, res_id, elem_ptr]);
+            }
+            IrOp::LoadSsboSlotU32 { slot, index } => {
+                let (Some(slots_v), Some(ptr_st), Some(ptr_u32), Some(z_u32)) = (
+                    var_ssbo_slots,
+                    ptr_ssbo_struct_id,
+                    ptr_ssbo_u32_id,
+                    ssbo_u32_zero,
+                ) else {
+                    return Err("missing binding 7 SSBO slots declaration");
+                };
+                let slot_c = e.get_const_32(ValueType::U32, (slot as u32).min((MAX_SSBO_SLOTS - 1) as u32));
+                let st_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_st, st_ptr, slots_v, slot_c],
+                );
+                let arr_len = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ARRAY_LENGTH,
+                    &[e.ty_u32, arr_len, st_ptr, 0],
+                );
+                let idx_id = id_of(index);
+                let in_bounds = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_U_LESS_THAN,
+                    &[e.ty_bool, in_bounds, idx_id, arr_len],
+                );
+                let safe_idx = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_SELECT,
+                    &[e.ty_u32, safe_idx, in_bounds, idx_id, z_u32],
+                );
+                let elem_ptr = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_ACCESS_CHAIN,
+                    &[ptr_u32, elem_ptr, st_ptr, z_u32, safe_idx],
+                );
+                let raw_val = e.alloc_id();
+                push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, raw_val, elem_ptr]);
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_SELECT,
+                    &[res_ty, res_id, in_bounds, raw_val, z_u32],
+                );
             }
             IrOp::LdsReadU32 { offset_bytes } => {
                 let (Some(lv), Some(ptr_u32)) = (var_lds, ptr_lds_u32_id) else {
@@ -2434,11 +2919,9 @@ pub fn emit_spirv_from_ir_with_mrt(
                 else {
                     return Err("missing SMEM SSBO declaration");
                 };
-                // Fase 15/19: SSBO de constantes SMEM/SRT en Set 0 binding 2 (4096 B = 1024 dwords).
-                // Fuera de rango devuelve 0 en lugar de envolver con `& 0x3FF`, evitando leer
-                // handles/floats ajenos de la SRT como límites de bucle (p. ej. `cs_8000375600`
-                // leyendo offset `0x17d8` = dword `1526`).
-                let limit_id = e.get_const_32(ValueType::U32, 1024);
+                // Fase 15/19/26: SSBO de constantes SMEM/SRT en Set 0 binding 2 (8192 B = 2048 dwords).
+                // Fuera de rango devuelve 0 en lugar de envolver.
+                let limit_id = e.get_const_32(ValueType::U32, SMEM_SSBO_MAX_DWORDS);
                 let in_bounds = e.alloc_id();
                 push_inst(
                     &mut e.functions,

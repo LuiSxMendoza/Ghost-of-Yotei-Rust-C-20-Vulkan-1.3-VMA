@@ -207,6 +207,7 @@ fn hle_agc_driver_set_flip(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     state.flip_count = state.flip_count.saturating_add(1);
     let elapsed = state.elapsed_micros();
     state.video_out.record_flip(port_handle, buffer_index, flip_arg, elapsed, &state.sync);
+    crate::video_out::maybe_schedule_vsync_pacing(state, elapsed);
     SCE_OK
 }
 

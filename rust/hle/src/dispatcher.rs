@@ -175,6 +175,9 @@ pub struct HleRuntimeState {
     /// Fase 7: operacion bloqueante diferida encolada por un handler HLE para
     /// ejecutarse inmediatamente DESPUES de liberar `Mutex<HleDispatcher>`.
     pub pending_blocking_op: Option<PendingBlockingOp>,
+    /// Fase 26: habilita limitador cooperativo VSync (`16_000 us`) en `VideoOut` exclusivamente
+    /// durante `--boot-window` interactivo (desactivado en `--boot-probe` y `--boot-window-smoke`).
+    pub interactive_vsync_pacing: bool,
     /// Fase 7: `true` si la parada se debio al timeout cooperativo (`--timeout-ms`).
     pub timeout_reached: bool,
     /// Fase 7: numero de despachos HLE contabilizados por cada `guest_tid`.
@@ -233,6 +236,7 @@ impl Default for HleRuntimeState {
             spawned_thread_requests: 0,
             sync: Arc::new(SyncEngine::new()),
             pending_blocking_op: None,
+            interactive_vsync_pacing: false,
             timeout_reached: false,
             per_thread_dispatches: BTreeMap::new(),
             last_call_sig_by_tid: BTreeMap::new(),

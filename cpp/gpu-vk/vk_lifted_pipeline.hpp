@@ -26,6 +26,17 @@ struct LiftedPushConstants {
 };
 static_assert(sizeof(LiftedPushConstants) == 16, "LiftedPushConstants debe medir exactamente 16 bytes");
 
+/// Fase 26 (ABI v26): metadatos de slots SSBO `Set 0 binding 7[0..7]` y regiones SMEM de VS.
+struct LiftedSsboMeta {
+    std::uint8_t ssbo_slot_count = 0;
+    std::uint8_t ssbo_write_mask = 0;
+    std::array<std::uint8_t, 8> ssbo_slot_kind{};
+    std::array<std::int32_t, 8> ssbo_slot_arg0{};
+    std::array<std::int32_t, 8> ssbo_slot_arg1{};
+    std::array<std::int8_t, 4> vs_cbv_sbases{-1, -1, -1, -1};
+    std::array<std::int8_t, 2> vs_srt_sbases{-1, -1};
+};
+
 class VkLiftedPipeline {
 public:
     VkLiftedPipeline() = default;
@@ -91,9 +102,10 @@ public:
         const std::uint32_t* mrt_blend_controls = nullptr,
         VkFormat depth_format = VK_FORMAT_UNDEFINED,
         std::uint32_t db_depth_control = 0u,
-        std::uint32_t db_stencil_control = 0u);
+        std::uint32_t db_stencil_control = 0u,
+        LiftedSsboMeta* out_ssbo_meta = nullptr);
 
-    /// Fase 14/16/17/18: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
+    /// Fase 14/16/17/18/26: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
     /// SPIR-V 1.6 via FFI inyectando el `LocalSize` real (`threads_x/y/z`) y `COMPUTE_PGM_RSRC2`.
     /// Si `out_writes_uav != nullptr`, informa si el shader emite `OpImageWrite` (`storageImage`).
     VkPipeline get_or_compile_guest_compute(
@@ -112,7 +124,8 @@ public:
         std::int32_t* out_sampled_tex3d_srt_dwords = nullptr,
         bool* out_writes_uav3d = nullptr,
         std::uint8_t* out_uav3d_image_slots = nullptr,
-        std::int32_t* out_uav3d_srt_dwords = nullptr);
+        std::int32_t* out_uav3d_srt_dwords = nullptr,
+        LiftedSsboMeta* out_ssbo_meta = nullptr);
 
     /// Fase 14: asigna la `VkPipelineCache` persistente principal para la compilacion
     /// bajo demanda de shaders RDNA2 invitados (evita usar handles temporales de workers).
@@ -242,12 +255,15 @@ private:
         /// Fase 19 (ABI v14): `srsrc`/`sbase` SGPR reales del Vertex Shader (`-1` si no aplica).
         std::int8_t vs_mubuf_srsrc = -1;
         std::int8_t vs_smem_sbase = -1;
-        /// Fase 19 (ABI v16): slots `s_buffer_load*` indirectos de Fragment desde la SRT.
-        std::array<std::int32_t, 8> ind_smem_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
-        std::array<std::int32_t, 8> ind_smem_byte_offsets{0, 0, 0, 0, 0, 0, 0, 0};
+        /// Fase 19/26 (ABI v26): hasta 16 slots `s_buffer_load*` indirectos/inline de Fragment.
+        std::array<std::int32_t, 16> ind_smem_srt_dwords{
+            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        std::array<std::int32_t, 16> ind_smem_byte_offsets{};
         /// Fase 19 (ABI v18): texturas 3D muestreadas (`Set 0` binding 5, `sampler3D[4]`).
         std::uint8_t sampled_tex3d_slots = 0;
         std::array<std::int32_t, 4> sampled_tex3d_srt_dwords{-1, -1, -1, -1};
+        /// Fase 26 (ABI v26): slots SSBO multi-V# (`binding 7[0..7]`) y CBVs/SRTs de VS.
+        LiftedSsboMeta ssbo_meta{};
     };
     struct CachedCsEntry {
         VkPipeline pipeline = VK_NULL_HANDLE;
@@ -265,6 +281,8 @@ private:
         bool writes_storage_image_3d = false;
         std::uint8_t uav3d_image_slots = 0;
         std::array<std::int32_t, 4> uav3d_srt_dwords{-1, -1, -1, -1};
+        /// Fase 26 (ABI v26): slots SSBO multi-V# (`binding 7[0..7]`) para Compute.
+        LiftedSsboMeta ssbo_meta{};
     };
 
     std::unordered_map<GfxKey, CachedGfxEntry, GfxKeyHash> guest_gfx_cache_;

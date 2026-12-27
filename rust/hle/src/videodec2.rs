@@ -199,6 +199,8 @@ pub struct Videodec2Shared {
     pub last_codec_type: AtomicU32,
     pub last_frame_seq: AtomicU64,
     pub last_frame_checksum: AtomicU64,
+    /// Fase 26: marca temporal (us desde inicio) de la ultima llamada `sceVideodec2Decode`.
+    pub last_decode_elapsed_us: AtomicU64,
 }
 
 impl Default for Videodec2Shared {
@@ -220,6 +222,7 @@ impl Default for Videodec2Shared {
             last_codec_type: AtomicU32::new(VIDEODEC2_CODEC_AVC),
             last_frame_seq: AtomicU64::new(0),
             last_frame_checksum: AtomicU64::new(0),
+            last_decode_elapsed_us: AtomicU64::new(0),
         }
     }
 }
@@ -239,6 +242,17 @@ impl Videodec2Shared {
 
     pub fn host_hooks(&self) -> Videodec2HostHooks {
         *self.hooks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Fase 26: indica si `Videodec2` decodifico un frame recientemente (`< 500 ms`) para no
+    /// aplicar el limitador VSync de menu durante la intro cinematica.
+    #[inline]
+    pub fn is_actively_decoding(&self, now_elapsed_us: u64) -> bool {
+        if self.decode_calls.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let last_us = self.last_decode_elapsed_us.load(Ordering::Relaxed);
+        last_us > 0 && now_elapsed_us.saturating_sub(last_us) < 500_000
     }
 
     /// Devuelve telemetria consolidada sin bloquear decodificaciones en curso.
@@ -1172,6 +1186,11 @@ fn hle_videodec2_decode(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         .shared
         .decode_calls
         .fetch_add(1, Ordering::Relaxed);
+    state
+        .videodec2
+        .shared
+        .last_decode_elapsed_us
+        .store(state.elapsed_micros().max(1), Ordering::Relaxed);
 
     if output_ptr < 0x10000 {
         return SCE_VIDEODEC2_ERROR_INVALID_POINTER;

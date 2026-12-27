@@ -117,14 +117,36 @@ pub struct YoteiLiftStats {
     /// Fase 19 (ABI v14): primer `srsrc`/`sbase` SGPR de `Mubuf::Load*`/`Smem` en Vertex (`-1` si no aplica).
     pub vs_mubuf_srsrc: i8,
     pub vs_smem_sbase: i8,
-    /// Fase 19 (ABI v16): slots `s_buffer_load*` indirectos de Fragment desde la SRT.
-    pub ind_smem_srt_dwords: [i32; 8],
-    pub ind_smem_byte_offsets: [i32; 8],
+    /// Fase 19/26 (ABI v26): hasta 16 slots `s_buffer_load*` indirectos/inline de Fragment.
+    pub ind_smem_srt_dwords: [i32; 16],
+    pub ind_smem_byte_offsets: [i32; 16],
     /// Fase 22 (ABI v21): mascara de salidas de color MRT (`bit k` = `Location k` presente en PS).
     pub color_export_mask: u8,
     /// Fase 25 (ABI v24): verdadero si el Fragment Shader emite `exp mrtz` (`BuiltIn FragDepth`).
     pub exports_depth: bool,
+    /// Fase 26 (ABI v26): metadatos de slots SSBO `Set 0 binding 7[0..7]` y regiones SMEM de VS.
+    pub ssbo_slot_count: u8,
+    pub ssbo_write_mask: u8,
+    pub ssbo_slot_kind: [u8; 8],
+    pub ssbo_slot_arg0: [i32; 8],
+    pub ssbo_slot_arg1: [i32; 8],
+    pub vs_cbv_sbases: [i8; 4],
+    pub vs_srt_sbases: [i8; 2],
     pub shader_key: u64,
+}
+
+/// Fase 26: descriptor `V#` RDNA2 resuelto (desde SRT, inline USER_DATA, fetch-table o sub-SRT).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiVSharpInfo {
+    pub base_addr: u64,
+    pub byte_size: u64,
+    pub stride: u32,
+    pub num_records: u32,
+    pub format: u8,
+    pub format_code: u32,
+    pub attr_byte_off: u32,
+    pub instanced: bool,
 }
 
 /// Bloque de palabras SPIR-V propiedad de Rust.
@@ -628,6 +650,10 @@ pub struct YoteiPm4DrawEvent {
     pub is_indexed: bool,
     pub index_type: u8,
     pub index_base: u64,
+    /// Fase 26: soporte real de `DRAW_INDIRECT` (`0x24`) / `DRAW_INDEX_INDIRECT` (`0x25`).
+    pub is_indirect: bool,
+    pub indirect_addr: u64,
+    pub indirect_args: [u32; 5],
     pub cb0_base: u64,
     pub cb0_width: u32,
     pub cb0_height: u32,
@@ -647,6 +673,9 @@ pub struct YoteiPm4DrawEvent {
     /// Fase 19 (ABI v14): descriptores `V#` de `USER_DATA_VS` por bloque de 4 SGPRs (`s8/s12/s16/s20`).
     pub vs_vsharp_addrs: [u64; 4],
     pub vs_vsharp_sizes: [u64; 4],
+    /// Fase 26: bloques completos de 32 SGPRs `USER_DATA` de VS y PS capturados en el draw.
+    pub vs_ud: [u32; 32],
+    pub ps_ud: [u32; 32],
     pub primary_tsharp_addr: u64,
     pub primary_tsharp_width: u32,
     pub primary_tsharp_height: u32,
@@ -1484,6 +1513,25 @@ pub unsafe extern "C" fn yotei_runtime_set_target_flips(
     YoteiStatus::Ok
 }
 
+/// Fase 26: habilita o deshabilita el limitador cooperativo VSync (`16_000 us`) en `VideoOut`.
+/// Debe activarse solo en `--boot-window` interactivo (nunca en `--boot-probe` o `--boot-window-smoke`).
+///
+/// # Safety
+/// `runtime` debe ser un handle valido.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_set_interactive_vsync_pacing(
+    runtime: *mut YoteiRuntime,
+    enabled: bool,
+) -> YoteiStatus {
+    if runtime.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    let runtime = &*runtime;
+    let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+    disp.state.interactive_vsync_pacing = enabled;
+    YoteiStatus::Ok
+}
+
 /// Fase 7: solicita apagado cooperativo inmediato y despierta todos los hilos dormidos
 /// en primitivas de sincronizacion (`mutex`, `condvar`, `rwlock`, `eflag`, `sema`).
 ///
@@ -2190,6 +2238,9 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         is_indexed: ev.is_indexed,
         index_type: ev.index_type,
         index_base: ev.index_base,
+        is_indirect: ev.is_indirect,
+        indirect_addr: ev.indirect_addr,
+        indirect_args: ev.indirect_args,
         cb0_base: ev.cb0_base,
         cb0_width: ev.cb0_width,
         cb0_height: ev.cb0_height,
@@ -2208,6 +2259,8 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         primary_vsharp_size: ev.primary_vsharp.map(|v| v.byte_size()).unwrap_or(0),
         vs_vsharp_addrs: ev.vs_ud_vsharps.map(|opt| opt.map(|v| v.base_addr).unwrap_or(0)),
         vs_vsharp_sizes: ev.vs_ud_vsharps.map(|opt| opt.map(|v| v.byte_size()).unwrap_or(0)),
+        vs_ud: ev.vs_ud,
+        ps_ud: ev.ps_ud,
         primary_tsharp_addr: ev.primary_tsharp.map(|t| t.base_addr).unwrap_or(0),
         primary_tsharp_width: ev.primary_tsharp.map(|t| t.width).unwrap_or(0),
         primary_tsharp_height: ev.primary_tsharp.map(|t| t.height).unwrap_or(0),
@@ -2641,6 +2694,9 @@ pub struct YoteiPm4DrainBatchBuffers {
     pub dst_draw_index_flat: *mut u8,
     pub draw_index_stride: usize,
     pub out_draw_index_lens: *mut usize,
+    pub dst_draw_extra_flat: *mut u8,
+    pub draw_extra_stride: usize,
+    pub out_draw_extra_lens: *mut usize,
     pub out_draw_snap_ok: *mut u8,
 }
 
@@ -2739,6 +2795,14 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
             && r.draw_index_stride > 0
             && max_dr
                 .checked_mul(r.draw_index_stride)
+                .map_or(true, |n| n > isize::MAX as usize)
+        {
+            return YoteiStatus::InvalidArg;
+        }
+        if !r.dst_draw_extra_flat.is_null()
+            && r.draw_extra_stride > 0
+            && max_dr
+                .checked_mul(r.draw_extra_stride)
                 .map_or(true, |n| n > isize::MAX as usize)
         {
             return YoteiStatus::InvalidArg;
@@ -2888,6 +2952,7 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
             || !r.dst_draw_vsharp_flat.is_null()
             || !r.dst_draw_vs_vsharps_flat.is_null()
             || !r.dst_draw_index_flat.is_null()
+            || !r.dst_draw_extra_flat.is_null()
             || !r.out_draw_snap_ok.is_null();
         for ev in &pm4.recent_draws {
             if ev.draw_seq <= r.after_draw_seq {
@@ -2966,12 +3031,22 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
                     } else {
                         &mut []
                     };
-                if let Some((slen, pvlen, vslens, ilen)) = pm4.copy_draw_snapshot_all(
+                let extra_slice: &mut [u8] =
+                    if !r.dst_draw_extra_flat.is_null() && r.draw_extra_stride > 0 {
+                        std::slice::from_raw_parts_mut(
+                            r.dst_draw_extra_flat.add(written * r.draw_extra_stride),
+                            r.draw_extra_stride,
+                        )
+                    } else {
+                        &mut []
+                    };
+                if let Some((slen, pvlen, vslens, ilen, elen)) = pm4.copy_draw_snapshot_all(
                     ev.draw_seq,
                     srt_slice,
                     pv_slice,
                     &mut vs_slices,
                     idx_slice,
+                    extra_slice,
                 ) {
                     if !r.out_draw_srt_lens.is_null() {
                         *r.out_draw_srt_lens.add(written) = slen;
@@ -2986,6 +3061,9 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
                     }
                     if !r.out_draw_index_lens.is_null() {
                         *r.out_draw_index_lens.add(written) = ilen;
+                    }
+                    if !r.out_draw_extra_lens.is_null() {
+                        *r.out_draw_extra_lens.add(written) = elen;
                     }
                     if !r.out_draw_snap_ok.is_null() {
                         *r.out_draw_snap_ok.add(written) = 1;
@@ -3004,6 +3082,9 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
                     }
                     if !r.out_draw_index_lens.is_null() {
                         *r.out_draw_index_lens.add(written) = 0;
+                    }
+                    if !r.out_draw_extra_lens.is_null() {
+                        *r.out_draw_extra_lens.add(written) = 0;
                     }
                     if !r.out_draw_snap_ok.is_null() {
                         *r.out_draw_snap_ok.add(written) = 0;
@@ -3633,25 +3714,26 @@ pub unsafe extern "C" fn yotei_runtime_copy_smem_constants(
             return YoteiStatus::Ok;
         }
     }
-    let (resolved_ptr, fallback_ud) = {
+    let (resolved_ptr, fallback_ud, fallback_len) = {
         let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
         let pm4 = &disp.state.agc.pm4;
+        let mut buf = [0u32; 32];
         match stage {
-            0 => (
-                if srt_ptr != 0 { srt_ptr } else { pm4.last_vs_srt_ptr },
-                pm4.last_vs_user_data,
-            ),
-            2 => (
-                if srt_ptr != 0 { srt_ptr } else { pm4.last_cs_srt_ptr },
-                pm4.last_cs_user_data,
-            ),
-            _ => (
-                if srt_ptr != 0 { srt_ptr } else { pm4.last_ps_srt_ptr },
-                pm4.last_ps_user_data,
-            ),
+            0 => {
+                buf.copy_from_slice(&pm4.last_vs_user_data);
+                (if srt_ptr != 0 { srt_ptr } else { pm4.last_vs_srt_ptr }, buf, 32usize)
+            }
+            2 => {
+                buf[..16].copy_from_slice(&pm4.last_cs_user_data);
+                (if srt_ptr != 0 { srt_ptr } else { pm4.last_cs_srt_ptr }, buf, 16usize)
+            }
+            _ => {
+                buf.copy_from_slice(&pm4.last_ps_user_data);
+                (if srt_ptr != 0 { srt_ptr } else { pm4.last_ps_srt_ptr }, buf, 32usize)
+            }
         }
     };
-    let copied = yotei_hle::pm4::copy_stage_smem_constants(resolved_ptr, &fallback_ud, dst);
+    let copied = yotei_hle::pm4::copy_stage_smem_constants(resolved_ptr, &fallback_ud[..fallback_len], dst);
     if copied == 0 {
         return YoteiStatus::NotFound;
     }
@@ -3672,13 +3754,13 @@ pub unsafe extern "C" fn yotei_runtime_fill_indirect_smem_table(
     dst_buf: *mut u8,
     max_bytes: usize,
 ) -> YoteiStatus {
-    if srt_dwords.is_null() || byte_offsets.is_null() || dst_buf.is_null() || max_bytes < 1536 {
+    if srt_dwords.is_null() || byte_offsets.is_null() || dst_buf.is_null() || max_bytes < 2048 {
         return YoteiStatus::InvalidArg;
     }
-    let mut dw_arr = [-1i32; 8];
-    let mut off_arr = [0i32; 8];
-    std::ptr::copy_nonoverlapping(srt_dwords, dw_arr.as_mut_ptr(), 8);
-    std::ptr::copy_nonoverlapping(byte_offsets, off_arr.as_mut_ptr(), 8);
+    let mut dw_arr = [-1i32; 16];
+    let mut off_arr = [0i32; 16];
+    std::ptr::copy_nonoverlapping(srt_dwords, dw_arr.as_mut_ptr(), 16);
+    std::ptr::copy_nonoverlapping(byte_offsets, off_arr.as_mut_ptr(), 16);
     let dst = std::slice::from_raw_parts_mut(dst_buf, max_bytes);
     if yotei_hle::pm4::fill_indirect_smem_table(srt_ptr, &dw_arr, &off_arr, dst) {
         YoteiStatus::Ok
@@ -3705,11 +3787,83 @@ pub unsafe extern "C" fn yotei_runtime_copy_guest_buffer_bytes(
     }
     *out_copied_bytes = 0;
     let copy_len = (guest_size as usize).min(max_bytes);
-    if copy_len == 0 || !ensure_guest_range_readable(guest_addr, copy_len) {
+    if copy_len == 0 {
+        return YoteiStatus::NotFound;
+    }
+    let readable = if yotei_hle::guest_heap::has_registered_guest_ranges() {
+        yotei_hle::guest_heap::is_guest_readable_cached(guest_addr, copy_len)
+            || (yotei_hle::guest_heap::is_guest_mapped_address(guest_addr, copy_len)
+                && ensure_guest_range_readable(guest_addr, copy_len))
+    } else {
+        ensure_guest_range_readable(guest_addr, copy_len)
+    };
+    if !readable {
         return YoteiStatus::NotFound;
     }
     std::ptr::copy_nonoverlapping(guest_addr as usize as *const u8, dst_buf, copy_len);
     *out_copied_bytes = copy_len;
+    YoteiStatus::Ok
+}
+
+/// Fase 26: calcula un hash FNV-64 muestreado rapido de un rango de memoria invitada para
+/// detectar escrituras CPU en buffers `!gpu_written` de `ssbo_buffer_cache_` sin copiar todo el rango.
+///
+/// # Safety
+/// `out_fnv64` debe ser un puntero valido.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_hash_guest_buffer_sample(
+    guest_addr: u64,
+    byte_len: u64,
+    out_fnv64: *mut u64,
+) -> YoteiStatus {
+    if out_fnv64.is_null() || guest_addr < 0x10000 || byte_len == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_fnv64 = 0;
+    let len = (byte_len as usize).min(16 * 1024 * 1024);
+    let readable = if yotei_hle::guest_heap::has_registered_guest_ranges() {
+        yotei_hle::guest_heap::is_guest_readable_cached(guest_addr, len)
+            || (yotei_hle::guest_heap::is_guest_mapped_address(guest_addr, len)
+                && ensure_guest_range_readable(guest_addr, len))
+    } else {
+        ensure_guest_range_readable(guest_addr, len)
+    };
+    if !readable {
+        return YoteiStatus::NotFound;
+    }
+    let slice = std::slice::from_raw_parts(guest_addr as usize as *const u8, len);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (len as u64);
+    if len <= 1024 {
+        for chunk in slice.chunks_exact(8) {
+            let v = u64::from_le_bytes(chunk.try_into().unwrap());
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        for &b in slice.chunks_exact(8).remainder() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    } else {
+        // Muestreo determinista: cabeza (256 B), centro (256 B), cola (256 B) y 16 puntos espaciados.
+        let mid = (len / 2).saturating_sub(128);
+        let tail = len.saturating_sub(256);
+        for &start in &[0usize, mid, tail] {
+            let end = (start + 256).min(len);
+            for chunk in slice[start..end].chunks_exact(8) {
+                let v = u64::from_le_bytes(chunk.try_into().unwrap());
+                h ^= v;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+        let stride = (len / 16).max(8);
+        for k in 0..16usize {
+            let off = (k * stride).min(len.saturating_sub(8));
+            let v = u64::from_le_bytes(slice[off..off + 8].try_into().unwrap());
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+    *out_fnv64 = h;
     YoteiStatus::Ok
 }
 
@@ -4250,6 +4404,33 @@ pub unsafe extern "C" fn yotei_runtime_copy_srt_bytes_tsharp_rgba8(
     YoteiStatus::Ok
 }
 
+/// Fase 26 B3: hash FNV-64 ultrarrapido sobre la memoria cruda del `T#` apuntado por `srt_bytes`
+/// para validar cache GPU persistente de atlas HD (`<= 2048x2048`) sin re-decodificar cada frame.
+///
+/// # Safety
+/// `srt_bytes` y `out_hash` deben ser validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_hash_srt_bytes_tsharp(
+    srt_bytes: *const u8,
+    srt_len: usize,
+    dword_offset: i32,
+    out_hash: *mut u64,
+) -> YoteiStatus {
+    if srt_bytes.is_null() || out_hash.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_hash = 0;
+    let srt = std::slice::from_raw_parts(srt_bytes, srt_len);
+    let Some(t_desc) = yotei_hle::pm4::read_tsharp_from_srt_bytes(srt, dword_offset) else {
+        return YoteiStatus::NotFound;
+    };
+    let Some(h) = t_desc.quick_raw_hash() else {
+        return YoteiStatus::NotFound;
+    };
+    *out_hash = h;
+    YoteiStatus::Ok
+}
+
 /// Fase 19: decodifica a RGBA16F una textura 3D cuyo descriptor `T#` proviene del snapshot SRT.
 ///
 /// # Safety
@@ -4291,32 +4472,242 @@ pub unsafe extern "C" fn yotei_runtime_copy_srt_bytes_tsharp3d_rgba16f(
     YoteiStatus::Ok
 }
 
-/// Fase 19: pre-resuelve la tabla indirecta SMEM usando los descriptores `V#` de la SRT snapshoteada.
+/// Fase 19/26: pre-resuelve hasta 16 slots de la tabla indirecta SMEM de Fragment usando
+/// los descriptores `V#` de la SRT snapshoteada y/o `ps_ud[0..31]` (`ps_ud` puede ser nulo).
 ///
 /// # Safety
-/// `srt_bytes`, `srt_dwords`, `byte_offsets` y `dst` deben ser punteros validos.
+/// `srt_dwords`, `byte_offsets` y `dst` deben ser punteros validos (`dst_cap >= 2048`).
 #[no_mangle]
 pub unsafe extern "C" fn yotei_runtime_fill_indirect_smem_table_from_bytes(
     srt_bytes: *const u8,
     srt_len: usize,
+    ps_ud: *const u32,
+    extra_snap: *const u8,
+    extra_len: usize,
     srt_dwords: *const i32,
     byte_offsets: *const i32,
     dst: *mut u8,
     dst_cap: usize,
 ) -> YoteiStatus {
-    if srt_bytes.is_null()
-        || srt_dwords.is_null()
+    if srt_dwords.is_null()
         || byte_offsets.is_null()
         || dst.is_null()
-        || dst_cap < 1536
+        || dst_cap < 2048
     {
         return YoteiStatus::InvalidArg;
     }
-    let srt = std::slice::from_raw_parts(srt_bytes, srt_len);
-    let dws: &[i32; 8] = &*(srt_dwords as *const [i32; 8]);
-    let offs: &[i32; 8] = &*(byte_offsets as *const [i32; 8]);
+    let srt = if srt_bytes.is_null() || srt_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(srt_bytes, srt_len)
+    };
+    let ps_ud_opt = if ps_ud.is_null() {
+        None
+    } else {
+        Some(&*(ps_ud as *const [u32; 32]))
+    };
+    let extra = if extra_snap.is_null() || extra_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(extra_snap, extra_len)
+    };
+    let dws: &[i32; 16] = &*(srt_dwords as *const [i32; 16]);
+    let offs: &[i32; 16] = &*(byte_offsets as *const [i32; 16]);
     let out = std::slice::from_raw_parts_mut(dst, dst_cap);
-    if yotei_hle::pm4::fill_indirect_smem_table_from_snapshot(srt, dws, offs, out) {
+    if yotei_hle::pm4::fill_indirect_smem_table_from_snapshot(srt, ps_ud_opt, extra, dws, offs, out) {
+        YoteiStatus::Ok
+    } else {
+        YoteiStatus::NotFound
+    }
+}
+
+/// Fase 26: lee un descriptor `V#` exacto desde bytes SRT snapshoteados sin lock ni lectura de RAM viva.
+///
+/// # Safety
+/// `srt_bytes` y `out_info` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_peek_srt_bytes_vsharp(
+    srt_bytes: *const u8,
+    srt_len: usize,
+    dword_offset: i32,
+    out_info: *mut YoteiVSharpInfo,
+) -> YoteiStatus {
+    if srt_bytes.is_null() || out_info.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_info = YoteiVSharpInfo::default();
+    let srt = std::slice::from_raw_parts(srt_bytes, srt_len);
+    let Some(desc) = yotei_hle::pm4::read_vsharp_from_srt_bytes(srt, dword_offset) else {
+        return YoteiStatus::NotFound;
+    };
+    *out_info = YoteiVSharpInfo {
+        base_addr: desc.base_addr,
+        byte_size: desc.byte_size(),
+        stride: desc.stride,
+        num_records: desc.num_records,
+        format: desc.format,
+        format_code: yotei_hle::pm4::vsharp_format_code(desc.format),
+        attr_byte_off: 0,
+        instanced: false,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 26: resuelve un slot `Set 0 binding 7[slot]` para Vertex Shader (`kind`: 1=SRT_DWORD,
+/// 2=INLINE_UD, 3=VS_FETCH_TABLE, 4=VS_SUB_SRT).
+///
+/// # Safety
+/// `vs_ud` y `out_info` deben ser punteros validos; `srt_bytes` puede ser nulo si `kind != 1`.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_resolve_vs_ssbo_slot(
+    vs_ud: *const u32,
+    vs_srt_ptr: u64,
+    ps_srt_ptr: u64,
+    srt_bytes: *const u8,
+    srt_len: usize,
+    extra_snap: *const u8,
+    extra_len: usize,
+    kind: u8,
+    arg0: i32,
+    arg1: i32,
+    out_info: *mut YoteiVSharpInfo,
+) -> YoteiStatus {
+    if vs_ud.is_null() || out_info.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_info = YoteiVSharpInfo::default();
+    let vs_ud_arr: &[u32; 32] = &*(vs_ud as *const [u32; 32]);
+    let resolved = match kind {
+        1 => {
+            let ud_sgpr = ((arg0 >> 16) & 0xFF) as u8;
+            let dw_off = arg0 & 0xFFFF;
+            let base_ptr = if ud_sgpr != 0 {
+                yotei_hle::pm4::vs_sgpr_to_ud_index(ud_sgpr)
+                    .and_then(|idx| yotei_hle::pm4::read_ud_ptr64(vs_ud_arr, idx))
+            } else if vs_srt_ptr >= 0x10000 {
+                Some(vs_srt_ptr)
+            } else {
+                None
+            };
+            let desc_opt = if let Some(base) = base_ptr {
+                let mut from_snap = None;
+                if base == vs_srt_ptr && !extra_snap.is_null() && extra_len > 0 {
+                    let extra = std::slice::from_raw_parts(extra_snap, extra_len);
+                    if let Some(vs_snap) = yotei_hle::pm4::read_cbv_snap_entry(
+                        extra,
+                        yotei_hle::pm4::PM4_VS_SRT_SNAP_KEY,
+                    ) {
+                        from_snap = yotei_hle::pm4::read_vsharp_from_srt_bytes(vs_snap, dw_off);
+                    }
+                }
+                if from_snap.is_none()
+                    && (base == ps_srt_ptr || (ps_srt_ptr == 0 && base == vs_srt_ptr))
+                    && !srt_bytes.is_null()
+                    && srt_len >= 16
+                {
+                    let srt = std::slice::from_raw_parts(srt_bytes, srt_len);
+                    from_snap = yotei_hle::pm4::read_vsharp_from_srt_bytes(srt, dw_off);
+                }
+                from_snap.or_else(|| {
+                    (dw_off >= 0)
+                        .then_some(base)
+                        .and_then(|b| b.checked_add((dw_off as u64).saturating_mul(4)))
+                        .and_then(yotei_hle::pm4::read_guest_vsharp_at)
+                })
+            } else if ud_sgpr == 0 && !srt_bytes.is_null() && srt_len >= 16 {
+                let srt = std::slice::from_raw_parts(srt_bytes, srt_len);
+                yotei_hle::pm4::read_vsharp_from_srt_bytes(srt, dw_off)
+            } else {
+                None
+            };
+            desc_opt.map(|desc| yotei_hle::pm4::ResolvedVsSsboSlot {
+                desc,
+                format_code: yotei_hle::pm4::vsharp_format_code(desc.format),
+                attr_byte_off: 0,
+                instanced: false,
+            })
+        }
+        2 => {
+            if arg0 >= 0 && arg0 < 40 {
+                yotei_hle::pm4::vs_sgpr_to_ud_index(arg0 as u8)
+                    .and_then(|idx| yotei_hle::pm4::read_inline_vsharp_from_ud(vs_ud_arr, idx))
+                    .map(|desc| yotei_hle::pm4::ResolvedVsSsboSlot {
+                        desc,
+                        format_code: yotei_hle::pm4::vsharp_format_code(desc.format),
+                        attr_byte_off: 0,
+                        instanced: false,
+                    })
+            } else {
+                None
+            }
+        }
+        3 => yotei_hle::pm4::resolve_vs_fetch_table_slot(vs_ud_arr, arg0, arg1),
+        4 => yotei_hle::pm4::resolve_vs_sub_srt_slot(vs_ud_arr, vs_srt_ptr, arg0, arg1),
+        _ => None,
+    };
+    let Some(r) = resolved else {
+        return YoteiStatus::NotFound;
+    };
+    *out_info = YoteiVSharpInfo {
+        base_addr: r.desc.base_addr,
+        byte_size: r.desc.byte_size(),
+        stride: r.desc.stride,
+        num_records: r.desc.num_records,
+        format: r.desc.format,
+        format_code: r.format_code,
+        attr_byte_off: r.attr_byte_off,
+        instanced: r.instanced,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 26: puebla las regiones SMEM de Vertex (`dwords 512..1535` para 4 CBVs de 1 KiB y
+/// `dwords 1536..1791` para 2 SRTs de 512 B) dentro de un buffer `Set 0 binding 2` de 8 KiB.
+///
+/// # Safety
+/// `vs_ud`, `vs_cbv_sbases`, `vs_srt_sbases` y `dst` deben ser punteros validos (`dst_cap >= 7168`).
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_fill_vs_smem_regions(
+    vs_ud: *const u32,
+    vs_srt_ptr: u64,
+    vs_cbv_sbases: *const i8,
+    vs_srt_sbases: *const i8,
+    vs_vsharps_flat: *const u8,
+    vs_vsharp_stride: usize,
+    vs_vsharp_lens: *const usize,
+    extra_snap: *const u8,
+    extra_len: usize,
+    dst: *mut u8,
+    dst_cap: usize,
+) -> YoteiStatus {
+    if vs_ud.is_null()
+        || vs_cbv_sbases.is_null()
+        || vs_srt_sbases.is_null()
+        || dst.is_null()
+        || dst_cap < 7168
+    {
+        return YoteiStatus::InvalidArg;
+    }
+    let vs_ud_arr: &[u32; 32] = &*(vs_ud as *const [u32; 32]);
+    let cbvs: &[i8; 4] = &*(vs_cbv_sbases as *const [i8; 4]);
+    let srts: &[i8; 2] = &*(vs_srt_sbases as *const [i8; 2]);
+    let mut vs_snaps: [&[u8]; 4] = [&[]; 4];
+    if !vs_vsharps_flat.is_null() && !vs_vsharp_lens.is_null() && vs_vsharp_stride > 0 {
+        for k in 0..4 {
+            let len = (*vs_vsharp_lens.add(k)).min(vs_vsharp_stride);
+            if len > 0 {
+                vs_snaps[k] = std::slice::from_raw_parts(vs_vsharps_flat.add(k * vs_vsharp_stride), len);
+            }
+        }
+    }
+    let extra = if extra_snap.is_null() || extra_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(extra_snap, extra_len)
+    };
+    let vs_srt_snap = yotei_hle::pm4::read_cbv_snap_entry(extra, yotei_hle::pm4::PM4_VS_SRT_SNAP_KEY).unwrap_or(&[]);
+    let out = std::slice::from_raw_parts_mut(dst, dst_cap);
+    if yotei_hle::pm4::fill_vs_smem_regions(vs_ud_arr, vs_srt_ptr, cbvs, srts, &vs_snaps, vs_srt_snap, out) {
         YoteiStatus::Ok
     } else {
         YoteiStatus::NotFound
@@ -4989,6 +5380,42 @@ pub extern "C" fn yotei_lifter_abi_hash() -> u64 {
 
 /// Traduce bytes de ISA RDNA2 a un blob SPIR-V 1.6 para la etapa dada y rellena
 /// opcionalmente las estadisticas de analisis (`out_stats`).
+#[inline]
+fn map_lift_stats(stats: &yotei_shader_lifter::IrStats, shader_key: u64) -> YoteiLiftStats {
+    YoteiLiftStats {
+        total_instructions: stats.total_instructions,
+        decoded_instructions: stats.decoded_instructions,
+        unknown_opcodes: stats.unknown_opcodes,
+        export_count: stats.export_count,
+        ir_ops: stats.ir_ops,
+        uses_push_constants: stats.uses_push_constants,
+        uses_storage_image: stats.uses_storage_image,
+        sampled_tex_slots: stats.sampled_tex_slots,
+        sampled_tex_srt_dwords: stats.sampled_tex_srt_dwords,
+        uav_image_slots: stats.uav_image_slots,
+        uav_srt_dwords: stats.uav_srt_dwords,
+        sampled_tex3d_slots: stats.sampled_tex3d_slots,
+        sampled_tex3d_srt_dwords: stats.sampled_tex3d_srt_dwords,
+        uses_storage_image_3d: stats.uses_storage_image_3d,
+        uav3d_image_slots: stats.uav3d_image_slots,
+        uav3d_srt_dwords: stats.uav3d_srt_dwords,
+        vs_mubuf_srsrc: stats.vs_mubuf_srsrc,
+        vs_smem_sbase: stats.vs_smem_sbase,
+        ind_smem_srt_dwords: stats.ind_smem_srt_dwords,
+        ind_smem_byte_offsets: stats.ind_smem_byte_offsets,
+        color_export_mask: stats.color_export_mask,
+        exports_depth: stats.exports_depth,
+        ssbo_slot_count: stats.ssbo_slot_count,
+        ssbo_write_mask: stats.ssbo_write_mask,
+        ssbo_slot_kind: stats.ssbo_slot_kind,
+        ssbo_slot_arg0: stats.ssbo_slot_arg0,
+        ssbo_slot_arg1: stats.ssbo_slot_arg1,
+        vs_cbv_sbases: stats.vs_cbv_sbases,
+        vs_srt_sbases: stats.vs_srt_sbases,
+        shader_key,
+    }
+}
+
 ///
 /// # Safety
 /// `isa_bytes` debe apuntar a `isa_len` bytes legibles; `out_blob` debe ser
@@ -5020,31 +5447,7 @@ pub unsafe extern "C" fn yotei_lift_shader_stage(
     match lift_rdna2_stage(stage.into(), input) {
         Ok(lifted) => {
             if !out_stats.is_null() {
-                *out_stats = YoteiLiftStats {
-                    total_instructions: lifted.stats.total_instructions,
-                    decoded_instructions: lifted.stats.decoded_instructions,
-                    unknown_opcodes: lifted.stats.unknown_opcodes,
-                    export_count: lifted.stats.export_count,
-                    ir_ops: lifted.stats.ir_ops,
-                    uses_push_constants: lifted.stats.uses_push_constants,
-                    uses_storage_image: lifted.stats.uses_storage_image,
-                    sampled_tex_slots: lifted.stats.sampled_tex_slots,
-                    sampled_tex_srt_dwords: lifted.stats.sampled_tex_srt_dwords,
-                    uav_image_slots: lifted.stats.uav_image_slots,
-                    uav_srt_dwords: lifted.stats.uav_srt_dwords,
-                    sampled_tex3d_slots: lifted.stats.sampled_tex3d_slots,
-                    sampled_tex3d_srt_dwords: lifted.stats.sampled_tex3d_srt_dwords,
-                    uses_storage_image_3d: lifted.stats.uses_storage_image_3d,
-                    uav3d_image_slots: lifted.stats.uav3d_image_slots,
-                    uav3d_srt_dwords: lifted.stats.uav3d_srt_dwords,
-                    vs_mubuf_srsrc: lifted.stats.vs_mubuf_srsrc,
-                    vs_smem_sbase: lifted.stats.vs_smem_sbase,
-                    ind_smem_srt_dwords: lifted.stats.ind_smem_srt_dwords,
-                    ind_smem_byte_offsets: lifted.stats.ind_smem_byte_offsets,
-                    color_export_mask: lifted.stats.color_export_mask,
-                    exports_depth: lifted.stats.exports_depth,
-                    shader_key: lifted.shader_key,
-                };
+                *out_stats = map_lift_stats(&lifted.stats, lifted.shader_key);
             }
             let mut words = lifted.spirv_words;
             let word_count = words.len();
@@ -5144,31 +5547,7 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_shader_with_mrt(
     ) {
         Ok(lifted) => {
             if !out_stats.is_null() {
-                *out_stats = YoteiLiftStats {
-                    total_instructions: lifted.stats.total_instructions,
-                    decoded_instructions: lifted.stats.decoded_instructions,
-                    unknown_opcodes: lifted.stats.unknown_opcodes,
-                    export_count: lifted.stats.export_count,
-                    ir_ops: lifted.stats.ir_ops,
-                    uses_push_constants: lifted.stats.uses_push_constants,
-                    uses_storage_image: lifted.stats.uses_storage_image,
-                    sampled_tex_slots: lifted.stats.sampled_tex_slots,
-                    sampled_tex_srt_dwords: lifted.stats.sampled_tex_srt_dwords,
-                    uav_image_slots: lifted.stats.uav_image_slots,
-                    uav_srt_dwords: lifted.stats.uav_srt_dwords,
-                    sampled_tex3d_slots: lifted.stats.sampled_tex3d_slots,
-                    sampled_tex3d_srt_dwords: lifted.stats.sampled_tex3d_srt_dwords,
-                    uses_storage_image_3d: lifted.stats.uses_storage_image_3d,
-                    uav3d_image_slots: lifted.stats.uav3d_image_slots,
-                    uav3d_srt_dwords: lifted.stats.uav3d_srt_dwords,
-                    vs_mubuf_srsrc: lifted.stats.vs_mubuf_srsrc,
-                    vs_smem_sbase: lifted.stats.vs_smem_sbase,
-                    ind_smem_srt_dwords: lifted.stats.ind_smem_srt_dwords,
-                    ind_smem_byte_offsets: lifted.stats.ind_smem_byte_offsets,
-                    color_export_mask: lifted.stats.color_export_mask,
-                    exports_depth: lifted.stats.exports_depth,
-                    shader_key: lifted.shader_key,
-                };
+                *out_stats = map_lift_stats(&lifted.stats, lifted.shader_key);
             }
             let mut words = lifted.spirv_words;
             let word_count = words.len();
@@ -5250,31 +5629,7 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_compute_shader(
     match lift_rdna2_stage_with_options(ShaderStage::Compute, input, opts) {
         Ok(lifted) => {
             if !out_stats.is_null() {
-                *out_stats = YoteiLiftStats {
-                    total_instructions: lifted.stats.total_instructions,
-                    decoded_instructions: lifted.stats.decoded_instructions,
-                    unknown_opcodes: lifted.stats.unknown_opcodes,
-                    export_count: lifted.stats.export_count,
-                    ir_ops: lifted.stats.ir_ops,
-                    uses_push_constants: lifted.stats.uses_push_constants,
-                    uses_storage_image: lifted.stats.uses_storage_image,
-                    sampled_tex_slots: lifted.stats.sampled_tex_slots,
-                    sampled_tex_srt_dwords: lifted.stats.sampled_tex_srt_dwords,
-                    uav_image_slots: lifted.stats.uav_image_slots,
-                    uav_srt_dwords: lifted.stats.uav_srt_dwords,
-                    sampled_tex3d_slots: lifted.stats.sampled_tex3d_slots,
-                    sampled_tex3d_srt_dwords: lifted.stats.sampled_tex3d_srt_dwords,
-                    uses_storage_image_3d: lifted.stats.uses_storage_image_3d,
-                    uav3d_image_slots: lifted.stats.uav3d_image_slots,
-                    uav3d_srt_dwords: lifted.stats.uav3d_srt_dwords,
-                    vs_mubuf_srsrc: lifted.stats.vs_mubuf_srsrc,
-                    vs_smem_sbase: lifted.stats.vs_smem_sbase,
-                    ind_smem_srt_dwords: lifted.stats.ind_smem_srt_dwords,
-                    ind_smem_byte_offsets: lifted.stats.ind_smem_byte_offsets,
-                    color_export_mask: lifted.stats.color_export_mask,
-                    exports_depth: lifted.stats.exports_depth,
-                    shader_key: lifted.shader_key,
-                };
+                *out_stats = map_lift_stats(&lifted.stats, lifted.shader_key);
             }
             let mut words = lifted.spirv_words;
             let word_count = words.len();
@@ -6076,6 +6431,9 @@ mod tests {
             dst_draw_index_flat: ptr::null_mut(),
             draw_index_stride: 0,
             out_draw_index_lens: ptr::null_mut(),
+            dst_draw_extra_flat: ptr::null_mut(),
+            draw_extra_stride: 0,
+            out_draw_extra_lens: ptr::null_mut(),
             out_draw_snap_ok: ptr::null_mut(),
         };
         assert_eq!(
@@ -6222,6 +6580,9 @@ mod tests {
             dst_draw_index_flat: ptr::null_mut(),
             draw_index_stride: 0,
             out_draw_index_lens: ptr::null_mut(),
+            dst_draw_extra_flat: ptr::null_mut(),
+            draw_extra_stride: 0,
+            out_draw_extra_lens: ptr::null_mut(),
             out_draw_snap_ok: ptr::null_mut(),
         };
         assert_eq!(
@@ -6271,6 +6632,9 @@ mod tests {
             dst_draw_index_flat: ptr::null_mut(),
             draw_index_stride: 0,
             out_draw_index_lens: ptr::null_mut(),
+            dst_draw_extra_flat: ptr::null_mut(),
+            draw_extra_stride: 0,
+            out_draw_extra_lens: ptr::null_mut(),
             out_draw_snap_ok: draw_snap_ok.as_mut_ptr(),
         };
         assert_eq!(
@@ -6387,5 +6751,129 @@ mod tests {
         assert_eq!(drops, (2, 0, 0));
 
         unsafe { yotei_runtime_destroy(rt) };
+    }
+
+    #[test]
+    fn p26_b3_resolve_vs_ssbo_slot_prefers_vs_srt_ptr_over_stale_srt_bytes() {
+        let vs_target = [0x1122_3344u32; 8];
+        let ps_target = [0x5566_7788u32; 8];
+        let make_vs = |addr: u64| -> [u32; 4] {
+            [
+                addr as u32,
+                (((addr >> 32) & 0xFFFF) as u32) | (16u32 << 16),
+                2u32,
+                0x0000_0000,
+            ]
+        };
+        let vs_srt = make_vs(vs_target.as_ptr() as u64);
+        let ps_srt = make_vs(ps_target.as_ptr() as u64);
+        let ps_srt_bytes: Vec<u8> = ps_srt.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let vs_srt_ptr = vs_srt.as_ptr() as u64;
+        let ps_target_ptr = ps_target.as_ptr() as u64;
+        yotei_hle::guest_heap::register_guest_readable_range(vs_srt_ptr, 16);
+        yotei_hle::guest_heap::register_guest_readable_range(vs_target.as_ptr() as u64, 32);
+        yotei_hle::guest_heap::register_guest_readable_range(ps_target_ptr, 32);
+        let vs_ud = [0u32; 32];
+        let ps_srt_ptr = ps_srt.as_ptr() as u64;
+        let mut info = YoteiVSharpInfo::default();
+        let st = unsafe {
+            yotei_runtime_resolve_vs_ssbo_slot(
+                vs_ud.as_ptr(),
+                vs_srt_ptr,
+                ps_srt_ptr,
+                ps_srt_bytes.as_ptr(),
+                ps_srt_bytes.len(),
+                std::ptr::null(),
+                0,
+                1,
+                0,
+                0,
+                &mut info,
+            )
+        };
+        assert_eq!(st, YoteiStatus::Ok);
+        assert_eq!(info.base_addr, vs_target.as_ptr() as u64);
+        // Cuando el SRT en RAM viva fue reciclado a ceros, debe resolver desde el snapshot
+        // submit-time (`srt_bytes`) si `vs_ud` apunta al mismo `ps_srt_ptr`.
+        let zero_live_srt = [0u32; 4];
+        let zero_live_ptr = zero_live_srt.as_ptr() as u64;
+        let mut vs_ud_snap = [0u32; 32];
+        vs_ud_snap[0] = zero_live_ptr as u32;
+        vs_ud_snap[1] = (zero_live_ptr >> 32) as u32;
+        let mut info_snap = YoteiVSharpInfo::default();
+        let st_snap = unsafe {
+            yotei_runtime_resolve_vs_ssbo_slot(
+                vs_ud_snap.as_ptr(),
+                zero_live_ptr,
+                zero_live_ptr,
+                ps_srt_bytes.as_ptr(),
+                ps_srt_bytes.len(),
+                std::ptr::null(),
+                0,
+                1,
+                8 << 16,
+                0,
+                &mut info_snap,
+            )
+        };
+        assert_eq!(st_snap, YoteiStatus::Ok);
+        assert_eq!(info_snap.base_addr, ps_target_ptr);
+        // Cuando vs_srt_ptr es 0, debe seguir usando srt_bytes como respaldo.
+        let mut info_fb = YoteiVSharpInfo::default();
+        let st_fb = unsafe {
+            yotei_runtime_resolve_vs_ssbo_slot(
+                vs_ud.as_ptr(),
+                0,
+                0,
+                ps_srt_bytes.as_ptr(),
+                ps_srt_bytes.len(),
+                std::ptr::null(),
+                0,
+                1,
+                0,
+                0,
+                &mut info_fb,
+            )
+        };
+        yotei_hle::guest_heap::unregister_guest_range(vs_srt_ptr, 16);
+        yotei_hle::guest_heap::unregister_guest_range(vs_target.as_ptr() as u64, 32);
+        yotei_hle::guest_heap::unregister_guest_range(ps_target_ptr, 32);
+        assert_eq!(st_fb, YoteiStatus::Ok);
+        assert_eq!(info_fb.base_addr, ps_target_ptr);
+    }
+
+    #[test]
+    fn p26_b3_hash_srt_bytes_tsharp_detects_content_mutation() {
+        let mut backing = vec![0u8; 8192];
+        let base = (backing.as_ptr() as usize + 255) & !255;
+        let off = base - (backing.as_ptr() as usize);
+        backing[off] = 0x33;
+        backing[off + 128] = 0x77;
+        yotei_hle::guest_heap::register_guest_readable_range(
+            backing.as_ptr() as u64,
+            backing.len(),
+        );
+        let w63 = 63u32;
+        let dw: [u32; 8] = [
+            (((base as u64) >> 8) & 0xFFFF_FFFF) as u32,
+            ((((base as u64) >> 40) & 0xFF) as u32) | (0x01u32 << 20) | ((w63 & 0x3) << 30),
+            ((w63 >> 2) & 0x0FFF) | ((w63 & 0x3FFF) << 14),
+            (9u32 << 28) | (5u32 << 20) | 0x0924,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let srt: Vec<u8> = dw.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut h1 = 0u64;
+        let st1 = unsafe { yotei_runtime_hash_srt_bytes_tsharp(srt.as_ptr(), srt.len(), 0, &mut h1) };
+        backing[off] ^= 0xAA;
+        let mut h2 = 0u64;
+        let st2 = unsafe { yotei_runtime_hash_srt_bytes_tsharp(srt.as_ptr(), srt.len(), 0, &mut h2) };
+        yotei_hle::guest_heap::unregister_guest_range(backing.as_ptr() as u64, backing.len());
+        assert_eq!(st1, YoteiStatus::Ok);
+        assert_eq!(st2, YoteiStatus::Ok);
+        assert_ne!(h1, 0);
+        assert_ne!(h1, h2);
     }
 }

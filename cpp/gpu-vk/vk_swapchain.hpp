@@ -20,8 +20,10 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace yotei::gpu {
@@ -94,6 +96,17 @@ struct GuestFramePresentData {
     /// Fase 19 (ABI v18): numero maximo de texturas 3D (`binding 5`) y UAVs 3D (`binding 6`).
     static constexpr std::uint32_t kMaxSampledTex3DSlots = 4;
     static constexpr std::uint32_t kMaxUav3DImageSlots = 4;
+    /// Fase 26 (ABI v26): numero maximo de slots SSBO persistentes por VA en `Set 0 binding 7[0..7]`.
+    static constexpr std::uint32_t kMaxSsboSlots = 8;
+    struct SsboSlotBind {
+        std::uint64_t addr = 0;
+        std::uint64_t size = 0;
+        std::uint32_t stride = 0;
+        std::uint32_t format_code = 0;
+        std::uint32_t attr_byte_off = 0;
+        bool is_write = false;
+        bool valid = false;
+    };
     struct TexSlotBind {
         std::uint64_t addr = 0;
         const std::uint8_t* rgba = nullptr;
@@ -150,6 +163,10 @@ struct GuestFramePresentData {
         std::array<std::uint32_t, kMaxUav3DImageSlots> uav3d_widths{};
         std::array<std::uint32_t, kMaxUav3DImageSlots> uav3d_heights{};
         std::array<std::uint32_t, kMaxUav3DImageSlots> uav3d_depths{};
+        /// Fase 26 (ABI v26): slots SSBO multi-V# persistentes por VA (`Set 0 binding 7[0..7]`).
+        std::uint32_t ssbo_slot_count = 0;
+        std::uint8_t ssbo_write_mask = 0;
+        std::array<SsboSlotBind, kMaxSsboSlots> ssbo_slots{};
         /// Metadatos de traza (YOTEI_TRACE_FRAME=1):
         std::uint64_t trace_seq = 0;
         std::uint64_t cs_va = 0;
@@ -168,6 +185,10 @@ struct GuestFramePresentData {
         bool is_indexed = false;
         /// `0` = `VK_INDEX_TYPE_UINT16`, `1` = `VK_INDEX_TYPE_UINT32`.
         std::uint8_t index_type = 0;
+        /// Fase 26: soporte real de `DRAW_INDIRECT` (`0x24`) / `DRAW_INDEX_INDIRECT` (`0x25`).
+        bool is_indirect = false;
+        std::uint64_t indirect_addr = 0;
+        std::array<std::uint32_t, 5> indirect_args{};
         const std::uint8_t* index_bytes = nullptr;
         std::size_t index_bytes_len = 0;
         /// Fase 18: topologia PM4 `VGT_PRIMITIVE_TYPE` (`0x11` = `DI_PT_RECTLIST`).
@@ -191,6 +212,10 @@ struct GuestFramePresentData {
         /// Fase 19 (ABI v18): texturas 3D muestreadas (`Set 0` binding 5, `sampler3D[4]`).
         std::uint32_t tex3d_slot_count = 0;
         std::array<std::uint64_t, kMaxSampledTex3DSlots> tex3d_addrs{};
+        /// Fase 26 (ABI v26): slots SSBO multi-V# persistentes por VA (`Set 0 binding 7[0..7]`).
+        std::uint32_t ssbo_slot_count = 0;
+        std::uint8_t ssbo_write_mask = 0;
+        std::array<SsboSlotBind, kMaxSsboSlots> ssbo_slots{};
         /// Metadatos de traza (YOTEI_TRACE_FRAME=1):
         std::uint64_t trace_seq = 0;
         /// Fase 23 (Bloque 2): secuencia PM4 compartida con `GuestDispatchCmd` y `GuestGdsOpCmd`.
@@ -283,6 +308,7 @@ struct Cb0CaptureMetrics {
     std::uint8_t dominant_rgb[3] = {0, 0, 0};
     // Fase 23: formato real y estadisticas lineales (pre-sRGB) para evitar ocultar señal HDR/sub-8-bit.
     VkFormat surface_format = VK_FORMAT_UNDEFINED;
+    std::uint64_t surface_va = 0;
     std::uint64_t linear_nonzero_pixels = 0;
     float min_linear_rgb[3] = {0.0f, 0.0f, 0.0f};
     float max_linear_rgb[3] = {0.0f, 0.0f, 0.0f};
@@ -341,7 +367,10 @@ public:
     [[nodiscard]] std::uint64_t pm4_gds_fills_vk() const noexcept { return pm4_gds_fill_counter_; }
     [[nodiscard]] std::uint64_t pm4_gds_copies_vk() const noexcept { return pm4_gds_copy_counter_; }
     [[nodiscard]] std::uint64_t pm4_dispatch_indirect_vk() const noexcept { return pm4_dispatch_indirect_vk_counter_; }
+    [[nodiscard]] std::uint64_t pm4_dispatch_indirect_ssbo_vk() const noexcept { return pm4_dispatch_indirect_ssbo_counter_; }
     [[nodiscard]] std::uint64_t pm4_dispatch_indirect_misses() const noexcept { return pm4_dispatch_indirect_miss_counter_; }
+    [[nodiscard]] std::uint64_t pm4_ssbo_buffers_cached() const noexcept { return static_cast<std::uint64_t>(ssbo_buffer_cache_.size()); }
+    [[nodiscard]] std::uint64_t pm4_ssbo_mem_ops() const noexcept { return pm4_ssbo_mem_ops_counter_; }
     // Fase 22 (Bloque 1): eventos recortados por el tope de slots por frame (`128` disp / `256` total).
     [[nodiscard]] std::uint64_t pm4_dispatch_cap_drops() const noexcept { return pm4_dispatch_cap_drop_counter_; }
     [[nodiscard]] std::uint64_t pm4_draw_cap_drops() const noexcept { return pm4_draw_cap_drop_counter_; }
@@ -358,6 +387,21 @@ public:
     [[nodiscard]] bool has_cb0_surface(std::uint64_t guest_va) const noexcept {
         auto it = cb0_surface_cache_.find(guest_va);
         return guest_va != 0 && it != cb0_surface_cache_.end() && (it->second.initialized || it->second.gpu_written);
+    }
+    // Fase 26 B3: consulta si un atlas T# HD ya reside en GPU con las mismas dimensiones y hash crudo.
+    [[nodiscard]] bool has_hd_tex_surface(
+        std::uint64_t guest_va,
+        std::uint32_t width,
+        std::uint32_t height,
+        std::uint64_t raw_hash) const noexcept {
+        if (guest_va < 0x10000ULL || width == 0 || height == 0 || raw_hash == 0) {
+            return false;
+        }
+        const auto it = hd_tex_cache_.find(guest_va);
+        return it != hd_tex_cache_.end() && it->second.initialized &&
+               it->second.view != VK_NULL_HANDLE &&
+               it->second.width == width && it->second.height == height &&
+               it->second.cpu_hash == raw_hash;
     }
     [[nodiscard]] std::uint64_t cb0_surfaces_cached() const noexcept { return static_cast<std::uint64_t>(cb0_surface_cache_.size()); }
     [[nodiscard]] const CbFormatCaps& cb_format_caps() const noexcept { return cb_format_caps_; }
@@ -427,6 +471,8 @@ private:
         std::uint64_t cpu_hash = 0;
         /// Fase 17: conteo acumulado de draws graficos para elegir el CB0 principal estable.
         std::uint64_t draw_count = 0;
+        /// Fase 26: ultimo `frame_counter_` en que esta superficie fue consultada o escrita (LRU seguro).
+        std::uint64_t last_used_frame = 0;
     };
     struct RetiredCb0Surface {
         Cb0Surface surface{};
@@ -453,12 +499,56 @@ private:
         bool initialized = false;
         bool gpu_written = false;
         std::uint64_t write_gen = 0;
+        std::uint64_t stencil_write_gen = 0;
         std::uint64_t draw_count = 0;
     };
     struct RetiredDepthSurface {
         DepthSurface surface{};
         std::uint64_t retire_after_frame = 0;
     };
+    /// Fase 26 (ABI v26): cache persistente de SSBOs RAW indexada por `base_va` para `Set 0 binding 7[0..7]`
+    /// y `vkCmdDispatchIndirect` directo desde GPU sin pasar por CPU.
+    struct GpuSsboBuffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation alloc = nullptr;
+        std::uint64_t base_va = 0;
+        VkDeviceSize size_bytes = 0;
+        bool gpu_written = false;
+        bool from_compute = false;
+        bool indirect_eligible = false;
+        std::uint64_t write_gen = 0;
+        std::uint64_t cpu_hash = 0;
+        std::uint64_t last_used_frame = 0;
+        bool initialized = false;
+    };
+    struct RetiredSsboBuffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation alloc = nullptr;
+        std::uint64_t retire_after_frame = 0;
+    };
+    static constexpr std::size_t kMaxSsboCacheBuffers = 512;
+    static constexpr VkDeviceSize kMaxSsboCacheTotalBytes = 128ULL * 1024ULL * 1024ULL;
+    static constexpr VkDeviceSize kMaxSsboSingleBytes = 16ULL * 1024ULL * 1024ULL;
+    static constexpr VkDeviceSize kMinSsboSingleBytes = 4096ULL;
+    static constexpr std::uint32_t kMaxIndSanSetsPerFrame = 512;
+    GpuSsboBuffer* find_ssbo_containing(std::uint64_t guest_va) noexcept;
+    GpuSsboBuffer* ensure_ssbo_buffer(
+        VkCommandBuffer cmd,
+        std::uint64_t guest_va,
+        std::uint64_t requested_bytes,
+        bool is_write,
+        VkDeviceSize& io_staging_cursor,
+        bool& io_uploaded_any,
+        std::unordered_set<std::uint64_t>& checked_this_frame,
+        std::uint64_t* out_raw_offset);
+    bool evict_one_lru_ssbo_buffer(std::uint64_t protected_va) noexcept;
+    void collect_retired_ssbo_buffers(bool force_all) noexcept;
+    void destroy_ssbo_buffers() noexcept;
+    bool ensure_indirect_sanitize_pipeline();
+    void destroy_indirect_sanitize_pipeline() noexcept;
+    VkResult wait_fence_pumped(VkDevice dev, VkFence fence, Win32Window& window, const char* stage_label) noexcept;
+    VkResult acquire_next_image_pumped(VkDevice dev, Win32Window& window, std::uint32_t* out_image_index) noexcept;
+    static constexpr std::size_t kMaxCb0Surfaces = 512;
     static constexpr std::size_t kMaxDepthSurfaces = 64;
     static constexpr std::uint32_t kMaxDepthConvSetsPerFrame = 128;
     DepthSurface* ensure_depth_surface(
@@ -487,6 +577,31 @@ private:
         std::uint32_t width,
         std::uint32_t height,
         std::uint32_t depth);
+    /// Fase 26 B3: cache GPU persistente para atlas T# HD (p. ej. fuentes SDF 2048x2048 e iconos 1024x1024).
+    struct HdTexSurface {
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation alloc = nullptr;
+        VkImageView view = VK_NULL_HANDLE;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint64_t cpu_hash = 0;
+        std::uint64_t last_used_frame = 0;
+        bool initialized = false;
+    };
+    struct RetiredHdTexSurface {
+        HdTexSurface surface{};
+        std::uint64_t retire_after_frame = 0;
+    };
+    static constexpr std::size_t kMaxHdTexSurfaces = 16;
+    static constexpr std::uint32_t kMaxHdTexDim = 2048;
+    static constexpr VkDeviceSize kMaxHdTexCacheTotalBytes = 128ULL * 1024ULL * 1024ULL;
+    static constexpr VkDeviceSize kRdna2HdTexStagingBytes = 16ULL * 1024ULL * 1024ULL;
+    bool ensure_hd_tex_staging() noexcept;
+    bool evict_one_lru_hd_tex_surface() noexcept;
+    HdTexSurface* ensure_hd_tex_surface(std::uint64_t guest_va, std::uint32_t width, std::uint32_t height);
+    void collect_retired_hd_tex_surfaces(bool force_all) noexcept;
+    void destroy_hd_tex_surfaces() noexcept;
+    bool evict_one_lru_cb0_surface() noexcept;
     void reset_custom_rdna2_slots() noexcept;
     void collect_retired_cb0_surfaces(bool force_all) noexcept;
     void destroy_cb0_surfaces() noexcept;
@@ -520,19 +635,22 @@ private:
     // Fase 12/15/16/17 (ABI v6): recursos Vulkan 1.3 para enlazar descriptores RDNA2 por slot de draw/dispatch
     // (Set 0: binding 0 = V# SSBO RW 64 KiB, binding 1 = `sampler2D[8]` T#/S# multi-textura,
     //  binding 2 = SMEM/SRT SSBO 4 KiB, binding 3 = UAV storageImage RGBA8).
-    // Fase 21: ampliar de 64 a 256 slots/frame para evitar expulsion masiva de dispatches/draws en el mismo lote.
-    static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 256;
+    // Fase 26: ampliar a 512 slots/frame y 512 slots indirectos para reducir drops e `ind_miss`.
+    static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 512;
     static constexpr std::uint32_t kMaxSampledTexSlots = GuestFramePresentData::kMaxSampledTexSlots;
     static constexpr std::uint32_t kMaxUavImageSlots = GuestFramePresentData::kMaxUavImageSlots;
     static constexpr std::uint32_t kMaxSampledTex3DSlots = GuestFramePresentData::kMaxSampledTex3DSlots;
     static constexpr std::uint32_t kMaxUav3DImageSlots = GuestFramePresentData::kMaxUav3DImageSlots;
-    static constexpr std::uint32_t kMaxTexUploadsPerFrame = 16;
+    static constexpr std::uint32_t kMaxSsboSlots = GuestFramePresentData::kMaxSsboSlots;
+    static constexpr std::uint32_t kMaxTexUploadsPerFrame = 24;
     static constexpr std::uint32_t kRdna2TexWidth = 256;
     static constexpr std::uint32_t kRdna2TexHeight = 256;
-    static constexpr VkDeviceSize kRdna2SsboBytes = 65536;
-    static constexpr VkDeviceSize kRdna2SmemBytes = 4096;
+    static constexpr VkDeviceSize kRdna2SsboBytes = 16384;
+    static constexpr VkDeviceSize kRdna2SmemBytes = 8192;
+    static constexpr VkDeviceSize kRdna2DummySsboBytes = 4096;
+    static constexpr VkDeviceSize kRdna2SsboStagingBytes = 16u * 1024u * 1024u;
     static constexpr VkDeviceSize kRdna2GdsBytes = 65536;
-    static constexpr std::uint32_t kRdna2IndirectSlots = 128;
+    static constexpr std::uint32_t kRdna2IndirectSlots = 512;
     static constexpr VkDeviceSize kRdna2IndirectStride = 16;
     static constexpr VkDeviceSize kRdna2IndirectBytes = kRdna2IndirectSlots * kRdna2IndirectStride;
     VkDescriptorPool rdna2_desc_pool_ = VK_NULL_HANDLE;
@@ -551,8 +669,16 @@ private:
     VkBuffer rdna2_indirect_buffer_ = VK_NULL_HANDLE;
     VmaAllocation rdna2_indirect_alloc_ = nullptr;
     std::unordered_map<std::uint64_t, std::uint32_t> rdna2_indirect_va_to_off_{};
+    std::unordered_map<std::uint64_t, std::uint64_t> rdna2_indirect_va_write_gen_{};
     std::array<std::uint64_t, kRdna2IndirectSlots> rdna2_indirect_slot_va_{};
     std::uint32_t rdna2_indirect_next_slot_ = 0;
+    /// Fase 26 (ABI v26/v29): buffer dummy 4 KiB en ceros y staging 16 MiB/frame para `Set 0 binding 7[0..7]` y V# RO de draw.
+    VkBuffer rdna2_dummy_ssbo_buffer_ = VK_NULL_HANDLE;
+    VmaAllocation rdna2_dummy_ssbo_alloc_ = nullptr;
+    std::array<VkBuffer, kMaxFramesInFlight> rdna2_ssbo_staging_buffers_{};
+    std::array<VmaAllocation, kMaxFramesInFlight> rdna2_ssbo_staging_allocs_{};
+    std::array<void*, kMaxFramesInFlight> rdna2_ssbo_staging_mapped_{};
+    VkDeviceSize min_ssbo_offset_align_ = 256;
     /// Fase 17/23: banco residente de 16 texturas `256x256` (`Set 0` binding 1 `[0..15]`) en
     /// `RGBA16_SFLOAT` (cuando la GPU lo soporta) para no re-cuantizar snapshots HDR GPU->T#.
     std::array<VkImage, kMaxSampledTexSlots> rdna2_tex_images_{};
@@ -572,19 +698,25 @@ private:
     VmaAllocation rdna2_uav3d_alloc_ = nullptr;
     VkImageView rdna2_uav3d_view_ = VK_NULL_HANDLE;
     bool rdna2_3d_format_ok_ = false;
+    std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_tex2d_{};
     std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_3d_{};
     std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_uav2d_{};
+    std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_ssbo_{};
     VkSampler rdna2_sampler_ = VK_NULL_HANDLE;
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_tex_staging_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_tex_staging_allocs_{};
     std::array<void*, kMaxFramesInFlight> rdna2_tex_staging_mapped_{};
+    /// Fase 26 B3: staging lazy por frame (16 MiB) para subida CPU->GPU de atlas T# HD (`RGBA8`).
+    std::array<VkBuffer, kMaxFramesInFlight> rdna2_hd_tex_staging_buffers_{};
+    std::array<VmaAllocation, kMaxFramesInFlight> rdna2_hd_tex_staging_allocs_{};
+    std::array<void*, kMaxFramesInFlight> rdna2_hd_tex_staging_mapped_{};
     /// Fase 19 (ABI v18): staging buffers de subida CPU->GPU para texturas 3D (`RGBA16F`, hasta 4 MiB/frame).
     static constexpr VkDeviceSize kRdna2Tex3DStagingBytes = 4u * 1024u * 1024u;
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_tex3d_staging_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_tex3d_staging_allocs_{};
     std::array<void*, kMaxFramesInFlight> rdna2_tex3d_staging_mapped_{};
-    /// Fase 25: index buffer dinamico por frame para `DRAW_INDEX_2` / `DRAW_INDEX_OFFSET_2` (`256 KiB`/frame).
-    static constexpr VkDeviceSize kRdna2IndexBufferBytes = 256u * 1024u;
+    /// Fase 25/26 (ABI v29): index buffer dinamico por frame para `DRAW_INDEX_2` / `DRAW_INDEX_OFFSET_2` (`2 MiB`/frame).
+    static constexpr VkDeviceSize kRdna2IndexBufferBytes = 2u * 1024u * 1024u;
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_index_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_index_allocs_{};
     std::array<void*, kMaxFramesInFlight> rdna2_index_mapped_{};
@@ -606,6 +738,20 @@ private:
     std::array<std::array<VkDescriptorSet, kMaxDepthConvSetsPerFrame>, kMaxFramesInFlight> ds_conv_desc_sets_{};
     std::uint32_t ds_conv_next_slot_ = 0;
     bool ds_conv_init_attempted_ = false;
+    /// Fase 26 Bloque 2: micro-compute sanitizador anti-TDR para `vkCmdDispatchIndirect`.
+    VkDescriptorSetLayout ind_san_desc_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout ind_san_layout_ = VK_NULL_HANDLE;
+    VkPipeline ind_san_pipe_ = VK_NULL_HANDLE;
+    VkPipeline ind_draw_san_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorPool ind_san_desc_pool_ = VK_NULL_HANDLE;
+    VkBuffer ind_san_dst_buffer_ = VK_NULL_HANDLE;
+    VmaAllocation ind_san_dst_alloc_ = nullptr;
+    VkBuffer ind_draw_san_dst_buffer_ = VK_NULL_HANDLE;
+    VmaAllocation ind_draw_san_dst_alloc_ = nullptr;
+    std::array<std::array<VkDescriptorSet, kMaxIndSanSetsPerFrame>, kMaxFramesInFlight> ind_san_desc_sets_{};
+    std::array<std::uint32_t, kMaxFramesInFlight> ind_san_used_count_{};
+    std::uint32_t ind_san_next_slot_ = 0;
+    bool ind_san_init_attempted_ = false;
 
     std::uint32_t current_frame_ = 0;
     std::uint64_t frame_counter_ = 0;
@@ -621,7 +767,9 @@ private:
     std::uint64_t pm4_gds_fill_counter_ = 0;
     std::uint64_t pm4_gds_copy_counter_ = 0;
     std::uint64_t pm4_dispatch_indirect_vk_counter_ = 0;
+    std::uint64_t pm4_dispatch_indirect_ssbo_counter_ = 0;
     std::uint64_t pm4_dispatch_indirect_miss_counter_ = 0;
+    std::uint64_t pm4_ssbo_mem_ops_counter_ = 0;
     std::uint64_t pm4_dispatch_cap_drop_counter_ = 0;
     std::uint64_t pm4_draw_cap_drop_counter_ = 0;
     std::uint64_t pm4_depth_only_draw_counter_ = 0;
@@ -634,10 +782,30 @@ private:
     std::uint64_t cb0_blit_counter_ = 0;
     std::unordered_map<std::uint64_t, Cb0Surface> cb0_surface_cache_;
     std::vector<RetiredCb0Surface> retired_cb0_surfaces_;
+    std::unordered_map<std::uint64_t, HdTexSurface> hd_tex_cache_;
+    std::vector<RetiredHdTexSurface> retired_hd_tex_surfaces_;
+    VkDeviceSize hd_tex_cache_total_bytes_ = 0;
     std::unordered_map<std::uint64_t, DepthSurface> depth_surface_cache_;
     std::unordered_map<std::uint64_t, std::uint64_t> stencil_va_to_depth_va_;
     std::vector<RetiredDepthSurface> retired_depth_surfaces_;
+    std::map<std::uint64_t, GpuSsboBuffer> ssbo_buffer_cache_;
+    std::vector<RetiredSsboBuffer> retired_ssbo_buffers_;
+    VkDeviceSize ssbo_cache_total_bytes_ = 0;
     std::uint64_t last_cb0_rendered_va_ = 0;
+    std::uint64_t active_preferred_cb0_va_ = 0;
+    std::array<std::uint64_t, 8> known_videoout_vas_{};
+    std::uint32_t known_videoout_va_count_ = 0;
+    bool is_known_videoout_va(std::uint64_t va) const noexcept {
+        if (va == 0) {
+            return false;
+        }
+        for (std::uint32_t i = 0; i < known_videoout_va_count_; ++i) {
+            if (known_videoout_vas_[i] == va) {
+                return true;
+            }
+        }
+        return false;
+    }
     std::uint64_t primary_cb0_pixels_ = 0;
     std::uint64_t primary_cb0_draws_ = 0;
     bool supports_transfer_dst_ = false;

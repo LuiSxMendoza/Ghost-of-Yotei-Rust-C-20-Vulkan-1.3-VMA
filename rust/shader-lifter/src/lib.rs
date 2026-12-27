@@ -16,8 +16,12 @@ pub mod spirv_emit;
 
 pub use cache_key::{hash_shader_key, LIFTER_ABI_HASH, LIFTER_ABI_VERSION};
 pub use ir::{
-    IrModule, IrStats, LiftOptions, ShaderStage, MAX_SAMPLED_TEX3D, MAX_SAMPLED_TEXTURES,
-    MAX_UAV_3D_IMAGES,
+    IrModule, IrStats, LiftOptions, ShaderStage, INDIRECT_SMEM_BASE_DWORD,
+    INDIRECT_SMEM_SLOT_DWORDS, MAX_INDIRECT_SMEM_SLOTS, MAX_SAMPLED_TEX3D, MAX_SAMPLED_TEXTURES,
+    MAX_SSBO_SLOTS, MAX_UAV_3D_IMAGES, MAX_VS_CBV_SLOTS, MAX_VS_SRT_SLOTS, SMEM_SSBO_MAX_DWORDS,
+    SSBO_META_BASE_DWORD, SSBO_META_STRIDE_DWORDS, SSBO_SLOT_KIND_INLINE_UD, SSBO_SLOT_KIND_NONE,
+    SSBO_SLOT_KIND_SRT_DWORD, SSBO_SLOT_KIND_VS_FETCH_TABLE, SSBO_SLOT_KIND_VS_SUB_SRT,
+    VS_CBV_BASE_DWORD, VS_CBV_STRIDE_DWORDS, VS_SRT_BASE_DWORD, VS_SRT_STRIDE_DWORDS,
 };
 pub use rdna2_decode::{decode_rdna2, DecodedProgram};
 
@@ -294,7 +298,7 @@ mod tests {
     #[test]
     fn fase14_real_menu_vs_and_ps_lift_and_validate() {
         // Bytecode RDNA2 real capturado del menu post-splash:
-        // VS/NGG `0x8000416a00` (MUBUF LoadDwordx3/x2 + Exp Pos(0) + Exp Param(0))
+        // VS/NGG `0x8000416a00` (MUBUF LoadDwordx4/x2 + Exp Pos(0) + Exp Param(0))
         let vs_bytes: [u8; 112] = [
             0x01, 0x00, 0xa0, 0xbf, 0x03, 0xff, 0xeb, 0x93, 0x08, 0x00, 0x08, 0x00, 0x03, 0xff,
             0x00, 0x87, 0xff, 0x00, 0x00, 0x00, 0x6b, 0x8c, 0x6a, 0x8f, 0x00, 0x6a, 0x7c, 0x88,
@@ -379,7 +383,7 @@ mod tests {
         ];
         let vs_dec = decode_rdna2(&vs_bytes);
         let vs_ir = ir::lower_decoded_to_ir(ShaderStage::Vertex, &vs_dec).expect("lower VS");
-        assert!(vs_ir.uses_ssbo);
+        assert!(vs_ir.uses_ssbo || vs_ir.ssbo_slot_count > 0);
         assert!(vs_ir.uses_vertex_index);
         let vs_spv = spirv_emit::emit_spirv_from_ir(&vs_ir).expect("emit VS spv");
         assert_valid_spirv_header(&vs_spv);
@@ -661,7 +665,7 @@ mod tests {
 
     #[test]
     fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 24);
+        assert_eq!(LIFTER_ABI_VERSION, 31);
 
         // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
         // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
@@ -1806,5 +1810,382 @@ mod tests {
         assert!(has_frag_depth_builtin, "debe decorar BuiltIn FragDepth");
         assert_valid_spirv_header(&lifted.spirv_words);
         validate_with_spirv_val("p25_ps_mrtz", &lifted.spirv_words);
+    }
+
+    #[test]
+    fn p26_mubuf_fmt_atomic_mimg_sd_sclz_ds_addtid_validate() {
+        // Compute sintetico con encodings reales GFX10.3:
+        // - MUBUF 0x0a offen=1 idxen=1 (`cs_1dfb00 @114c`): LoadUshort
+        // - MUBUF 0x32 (`cs_383f00 @d20`): AtomicAdd
+        // - MUBUF 0x03 (`LoadFormatXyzw`) y 0x07 (`StoreFormatXyzw`)
+        // - MIMG 0x22 nsa=2 dim=1 (`cs_35c900 @708`): SampleD
+        // - MIMG 0x2f nsa=1 dim=1 (`cs_36ed00 @4fc`): SampleCLz
+        // - DS 0xb0/0xb1 (`cs_3b2200 @220 / @490`): ds_write_addtid_b32 / ds_read_addtid_b32
+        let words: [u32; 19] = [
+            0xE00C_0000, 0x8000_0400, // MUBUF 0x03 LoadFormatXyzw v4, v0, s0
+            0xE028_3000, 0x8014_2423, // MUBUF 0x0a LoadUshort offen=1 idxen=1 v36, v35, s80
+            0xE0C8_4000, 0x8002_1100, // MUBUF 0x32 AtomicAdd v17, v0, s8
+            0xE01C_0000, 0x8000_0400, // MUBUF 0x07 StoreFormatXyzw v4, v0, s0
+            0xF088_8F0C, 0x00A6_0C26, 0x2328_2729, 0x0000_0024, // MIMG 0x22 SampleD nsa=2
+            0xF0BC_010A, 0x0061_1906, 0x0000_2524, // MIMG 0x2f SampleCLz nsa=1
+            0xDAC0_0200, 0x0000_0100, // DS 0xb0 ds_write_addtid_b32 off=0x200 data0=v1
+            0xDAC4_0100, 0x0000_0000, // DS 0xb1 ds_read_addtid_b32 off=0x100 vdst=v0
+            // s_endpgm se anade abajo
+        ];
+        let mut bytes = Vec::with_capacity((words.len() + 1) * 4);
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+
+        let dec = decode_rdna2(&bytes);
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mubuf {
+                op: rdna2_decode::MubufOp::LoadUshort,
+                offen: true,
+                idxen: true,
+                soffset: 128,
+                ..
+            }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mubuf {
+                op: rdna2_decode::MubufOp::AtomicAdd,
+                ..
+            }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mimg {
+                op: rdna2_decode::MimgOp::SampleD,
+                vaddr: 35,
+                vaddr_y: 36,
+                ..
+            }
+        )));
+        assert!(dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mimg {
+                op: rdna2_decode::MimgOp::SampleCLz,
+                vaddr: 6,
+                vaddr_y: 36,
+                vaddr_z: 37,
+                ..
+            }
+        )));
+
+        let cs_ir = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower p26 cs");
+        assert!(cs_ir.uses_ssbo && cs_ir.writes_ssbo);
+        assert!(cs_ir.uses_lds && cs_ir.uses_local_invocation_id);
+        assert!(cs_ir.insts.iter().any(|i| matches!(i.op, ir::IrOp::SsboAtomicAddU32 { .. })));
+        assert!(cs_ir.insts.iter().any(|i| matches!(i.op, ir::IrOp::LdsWriteU32 { .. })));
+        assert!(cs_ir.insts.iter().any(|i| matches!(i.op, ir::IrOp::LdsReadU32 { .. })));
+
+        let lifted = lift_rdna2_stage(ShaderStage::Compute, &bytes).expect("lift p26 cs");
+        assert_valid_spirv_header(&lifted.spirv_words);
+        // OpAtomicIAdd = 234
+        assert!(lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 234));
+        validate_with_spirv_val("p26_cs_mubuf_mimg_ds", &lifted.spirv_words);
+
+        // Verificar glc=0 vs glc=1 en AtomicAdd, acarreo byte->dword en sub_load y LoadFormatXyz en Vertex.
+        let glc0_words: [u32; 3] = [
+            0xE0C8_0000, 0x8002_1100, // MUBUF 0x32 AtomicAdd glc=0 (no sobrescribe v17)
+            0xBF81_0000,
+        ];
+        let glc0_bytes: Vec<u8> = glc0_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let dec_g0 = decode_rdna2(&glc0_bytes);
+        assert!(dec_g0.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Mubuf {
+                op: rdna2_decode::MubufOp::AtomicAdd,
+                glc: false,
+                ..
+            }
+        )));
+
+        let vs_words: [u32; 5] = [
+            0xE008_2000, 0x6B02_0000, // MUBUF 0x02 LoadFormatXyz v[0:2], v0, s[8:11], s107 (UI VS real)
+            0xF800_08CF, 0x0002_0100, // EXP pos0 v0, v1, v2, v0
+            0xBF81_0000,
+        ];
+        let vs_bytes: Vec<u8> = vs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let vs_dec = decode_rdna2(&vs_bytes);
+        let vs_ir = ir::lower_decoded_to_ir(ShaderStage::Vertex, &vs_dec).expect("lower p26 vs");
+        let ssbo_loads = vs_ir
+            .insts
+            .iter()
+            .filter(|i| matches!(i.op, ir::IrOp::LoadSsboU32 { .. } | ir::IrOp::LoadSsboSlotU32 { .. }))
+            .count();
+        assert_eq!(ssbo_loads, 3, "LoadFormatXyz en Vertex debe cargar 3 dwords");
+        let vs_lifted = lift_rdna2_stage(ShaderStage::Vertex, &vs_bytes).expect("lift p26 vs");
+        validate_with_spirv_val("p26_vs_load_format_xyz", &vs_lifted.spirv_words);
+    }
+
+    #[test]
+    fn p26_b2_abi_v26_binding7_atomics_fetch_table_and_ps_inline_validate() {
+        assert_eq!(LIFTER_ABI_VERSION, 31);
+
+        // 1) Compute multi-V# en Set 0 binding 7[0..7]: s_load_dwordx4 desde s0+0x14, s0+0x24, s0+0x70,
+        //    seguidos de MUBUF 0x32 AtomicAdd, 0x1e StoreDwordx4 y 0x3a AtomicOr.
+        let cs_words: [u32; 17] = [
+            0xF408_0200, 0xFA00_0014, // s_load_dwordx4 s[8:11], s[0:1], 0x14
+            0xF408_0300, 0xFA00_0024, // s_load_dwordx4 s[12:15], s[0:1], 0x24
+            0xF408_0400, 0xFA00_0070, // s_load_dwordx4 s[16:19], s[0:1], 0x70
+            0xE0C8_4000, 0x8002_0100, // buffer_atomic_add v1, v0, s[8:11], 0 glc
+            0xE0F0_4000, 0x8002_0100, // buffer_atomic_inc v1, v0, s[8:11], 0 glc
+            0xE0F4_4000, 0x8002_0100, // buffer_atomic_dec v1, v0, s[8:11], 0 glc
+            0xE078_1000, 0x8003_0400, // buffer_store_dwordx4 v[4:7], v0, s[12:15], 0 offen
+            0xE0E8_1000, 0x8004_0200, // buffer_atomic_or v2, v0, s[16:19], 0 offen
+            0xBF81_0000,              // s_endpgm
+        ];
+        let cs_bytes: Vec<u8> = cs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cs_lifted = lift_rdna2_stage(ShaderStage::Compute, &cs_bytes).expect("lift cs b2");
+        assert_eq!(cs_lifted.stats.ssbo_slot_count, 3);
+        assert_eq!(cs_lifted.stats.ssbo_write_mask, 0b111);
+        assert_eq!(cs_lifted.stats.ssbo_slot_kind[0], SSBO_SLOT_KIND_SRT_DWORD);
+        assert_eq!(cs_lifted.stats.ssbo_slot_arg0[0], 5);
+        assert_eq!(cs_lifted.stats.ssbo_slot_arg0[1], 9);
+        assert_eq!(cs_lifted.stats.ssbo_slot_arg0[2], 28);
+        // Verificar OpArrayLength (68) y OpAtomicOr (241)
+        assert!(cs_lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 68));
+        assert!(cs_lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 241));
+        validate_with_spirv_val("p26_b2_cs_binding7_atomics", &cs_lifted.spirv_words);
+
+        // 2) Vertex fetch-table + multi-CBV + SubSrt (patron UI 0x8001a4ae00 / 3D 0x8021f58d00).
+        let vs_words: [u32; 20] = [
+            0xF404_0A0B, 0xFA00_0000, // s_load_dwordx2 s[40:41], s[22:23], 0x0 (fetch-table)
+            0xF428_0004, 0xFA00_00F0, // s_buffer_load_dwordx4 s[0:3], s[8:11], 0xf0 (CBV s8)
+            0xF420_0A88, 0xFA00_002C, // s_buffer_load_dword s42, s[16:19], 0x2c (CBV s16)
+            0x8F6B_8428,              // s_lshl_b32 s107, s40, 4
+            0xF408_020A, 0xD600_0000, // s_load_dwordx4 s[8:11], s[20:21], s107 (V# fetch slot 0)
+            0xE008_2000, 0x6B02_0000, // buffer_load_format_xyz v[0:2], v0, s[8:11], s107 idxen
+            0xF404_0807, 0xFA00_0060, // s_load_dwordx2 s[32:33], s[14:15], 0x60 (sub-SRT ptr)
+            0xF408_0710, 0xFA00_0030, // s_load_dwordx4 s[28:31], s[32:33], 0x30 (sub-SRT V#)
+            0xE038_2000, 0x8007_0400, // buffer_load_dwordx4 v[4:7], v0, s[28:31], 0 idxen
+            0xF800_08CF, 0x0302_0100, // exp pos0 v0, v1, v2, v3
+            0xBF81_0000,              // s_endpgm
+        ];
+        let vs_bytes: Vec<u8> = vs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let vs_lifted = lift_rdna2_stage(ShaderStage::Vertex, &vs_bytes).expect("lift vs b2");
+        assert_eq!(vs_lifted.stats.ssbo_slot_count, 2);
+        assert_eq!(vs_lifted.stats.ssbo_slot_kind[0], SSBO_SLOT_KIND_VS_FETCH_TABLE);
+        assert_eq!(vs_lifted.stats.ssbo_slot_arg0[0], (20 << 16) | 22);
+        assert_eq!(vs_lifted.stats.ssbo_slot_arg1[0], 0);
+        assert_eq!(vs_lifted.stats.ssbo_slot_kind[1], SSBO_SLOT_KIND_VS_SUB_SRT);
+        assert_eq!(vs_lifted.stats.ssbo_slot_arg0[1], (14 << 16) | 0x60);
+        assert_eq!(vs_lifted.stats.ssbo_slot_arg1[1], 0x30);
+        assert_eq!(vs_lifted.stats.vs_cbv_sbases[0], 8);
+        assert_eq!(vs_lifted.stats.vs_cbv_sbases[1], 16);
+        validate_with_spirv_val("p26_b2_vs_fetch_sub_srt", &vs_lifted.spirv_words);
+
+        // 2b) Vertex con fetch-table encadenada via VccHi (s107) + s_mov_b32 + V# inline UD (s12)
+        // + s_load_dwordx4 con sbase != 0 (s20).
+        let vs_vcc_words: [u32; 18] = [
+            0xF404_0A0B, 0xFA00_0000, // s_load_dwordx2 s[40:41], s[22:23], 0x0 (fetch-table)
+            0x8F6B_8428,              // s_lshl_b32 s107, s40, 4
+            0x806B_846B,              // s_add_u32 s107, s107, 4 (encadenado desde VccHi)
+            0xBEAB_036B,              // s_mov_b32 s43, s107 (copia origen desde VccHi)
+            0xF408_020A, 0x5600_0000, // s_load_dwordx4 s[8:11], s[20:21], s43 (V# fetch slot)
+            0xE008_2000, 0x6B02_0000, // buffer_load_format_xyz v[0:2], v0, s[8:11], s107 idxen
+            0xE030_2000, 0x8003_0400, // buffer_load_dword v4, v0, s[12:15], 0 idxen (inline UD s12)
+            0xF408_070A, 0xFA00_0020, // s_load_dwordx4 s[28:31], s[20:21], 0x20 (SRT sbase!=0)
+            0xE030_2000, 0x8007_0500, // buffer_load_dword v5, v0, s[28:31], 0 idxen
+            0xF800_08CF, 0x0302_0100, // exp pos0 v0, v1, v2, v3
+            0xBF81_0000,              // s_endpgm
+        ];
+        let vs_vcc_bytes: Vec<u8> = vs_vcc_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let vs_vcc_lifted =
+            lift_rdna2_stage(ShaderStage::Vertex, &vs_vcc_bytes).expect("lift vs vcc");
+        assert_eq!(vs_vcc_lifted.stats.ssbo_slot_count, 3);
+        assert_eq!(vs_vcc_lifted.stats.ssbo_slot_kind[0], SSBO_SLOT_KIND_VS_FETCH_TABLE);
+        assert_eq!(vs_vcc_lifted.stats.ssbo_slot_arg0[0], (20 << 16) | 22);
+        assert_eq!(vs_vcc_lifted.stats.ssbo_slot_arg1[0], 0);
+        assert_eq!(vs_vcc_lifted.stats.ssbo_slot_kind[1], SSBO_SLOT_KIND_INLINE_UD);
+        assert_eq!(vs_vcc_lifted.stats.ssbo_slot_arg0[1], 12);
+        assert_eq!(vs_vcc_lifted.stats.ssbo_slot_kind[2], SSBO_SLOT_KIND_SRT_DWORD);
+        assert_eq!(vs_vcc_lifted.stats.ssbo_slot_arg0[2], (20 << 16) | 8);
+        validate_with_spirv_val("p26_b3_vs_vcc_inline_ud", &vs_vcc_lifted.spirv_words);
+
+        // 3) Fragment con inline CBVs (s12/s16) + sub-puntero s28->s40 (patron UI 0x8001a4dd00 / 0x8001a49a00).
+        let ps_words: [u32; 11] = [
+            0xF420_1AC6, 0xFA00_00CC, // s_buffer_load_dword s107, s[12:15], 0xcc
+            0xF420_1A88, 0xFA00_00C4, // s_buffer_load_dword s106, s[16:19], 0xc4
+            0xF408_0A0E, 0xFA00_0010, // s_load_dwordx4 s[40:43], s[28:29], 0x10
+            0xF428_0614, 0xFA00_0020, // s_buffer_load_dwordx4 s[24:27], s[40:43], 0x20
+            0xF800_080F, 0x0302_0100, // exp mrt0 v0, v1, v2, v3
+            0xBF81_0000,              // s_endpgm
+        ];
+        let ps_bytes: Vec<u8> = ps_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ps_lifted = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift ps b2");
+        assert_eq!(ps_lifted.stats.ind_smem_srt_dwords[0], -13);
+        assert_eq!(ps_lifted.stats.ind_smem_byte_offsets[0], 0xCC);
+        assert_eq!(ps_lifted.stats.ind_smem_srt_dwords[1], -17);
+        assert_eq!(ps_lifted.stats.ind_smem_byte_offsets[1], 0xC4);
+        assert_eq!(ps_lifted.stats.ind_smem_srt_dwords[2], (28 << 16) | 4);
+        assert_eq!(ps_lifted.stats.ind_smem_byte_offsets[2], 0x20);
+        validate_with_spirv_val("p26_b2_ps_inline_cbv", &ps_lifted.spirv_words);
+    }
+
+    #[test]
+    fn p26_b3_abi_v29_vcc_ptr_and_vs_indirect_cbv_binding7_validate() {
+        assert_eq!(LIFTER_ABI_VERSION, 31);
+        // s_load_dwordx4 s[16:19], s[0:1], 0x40 (V# origin = (0, 0x40))
+        // s_mov_b64 s[106:107], s[16:17] (no-bool -> debe preservar tsharp_origin en s106)
+        // s_buffer_load_dwordx4 s[20:23], s[106:109], 0x10 (VS indirecto -> binding 7 slot 0 + LoadSsboSlotU32)
+        // s_endpgm
+        // Codificacion SOP1: 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0
+        // MovB64 = 0x04, sdst = 106 (0x6A), ssrc0 = 16 (0x10) => 0xBEEA_0410
+        let words: [u32; 8] = [
+            0xF408_0400, 0xFA00_0040, // s_load_dwordx4 s[16:19], s[0:1], 0x40
+            0xBEEA_0410,              // s_mov_b64 s[106:107], s[16:17]
+            0xF428_0535, 0xFA00_0010, // s_buffer_load_dwordx4 s[20:23], s[106:109], 0x10 (sbase=106>>1=0x35)
+            0xF800_180F, 0x0302_0100, // exp pos0 v0, v1, v2, v3
+            0xBF81_0000,              // s_endpgm
+        ];
+        let vs_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let lifted = lift_rdna2_stage(ShaderStage::Vertex, &vs_bytes).expect("lift vs v29");
+        assert_eq!(lifted.stats.ssbo_slot_count, 1);
+        assert_eq!(lifted.stats.ssbo_slot_kind[0], SSBO_SLOT_KIND_SRT_DWORD);
+        assert_eq!(lifted.stats.ssbo_slot_arg0[0], 16); // 0x40 / 4
+        validate_with_spirv_val("p26_b3_abi_v29_vs_vcc_cbv_b7", &lifted.spirv_words);
+    }
+
+    #[test]
+    fn p26_b3_abi_v30_vs_v5_vertex_index_and_ps_inline_s2_validate() {
+        assert_eq!(LIFTER_ABI_VERSION, 31);
+        // 1) VS NGG patron 0x8001a4ae00: v_cndmask_b32 v0, v8, v5, s14 seguido de exp pos0.
+        // v5 debe iniciar con VertexIndex (no cero) para evitar colapso al vertice 0.
+        let vs_words: [u32; 6] = [
+            0xD501_0000, 0x003A_0B08, // v_cndmask_b32_e64 v0, v8, v5, s14 (src0=0x108, src1=0x105, src2=14)
+            0xF800_08CF, 0x0302_0100, // exp pos0 v0, v1, v2, v3
+            0xBF81_0000,              // s_endpgm
+            0xBF81_0000,
+        ];
+        let vs_bytes: Vec<u8> = vs_words[..5].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let vs_dec = decode_rdna2(&vs_bytes);
+        let vs_ir = ir::lower_decoded_to_ir(ShaderStage::Vertex, &vs_dec).expect("ir vs v30");
+        // El Select de v_cndmask_b32 debe recibir ambos operandos derivados del mismo VertexIndex (via Bitcast U32->F32).
+        let vid_id = vs_ir
+            .insts
+            .iter()
+            .find(|inst| matches!(inst.op, ir::IrOp::LoadInput(ir::InputSemantic::VertexIndex)))
+            .expect("LoadInput(VertexIndex)")
+            .id;
+        let traces_to_vid = |id: ir::ValueId| -> bool {
+            if id == vid_id {
+                return true;
+            }
+            vs_ir.insts.iter().any(|inst| {
+                inst.id == id && matches!(inst.op, ir::IrOp::Bitcast(_, src) if src == vid_id)
+            })
+        };
+        let has_vid_select = vs_ir.insts.iter().any(|inst| {
+            matches!(inst.op, ir::IrOp::Select { on_true, on_false, .. } if traces_to_vid(on_true) && traces_to_vid(on_false))
+        });
+        assert!(has_vid_select, "v5 y v8 deben inicializar ambos con VertexIndex");
+        let vs_lifted = lift_rdna2_stage(ShaderStage::Vertex, &vs_bytes).expect("lift vs v30");
+        validate_with_spirv_val("p26_b3_abi_v30_vs_v5_vid", &vs_lifted.spirv_words);
+
+        // 2) Fragment s_buffer_load_dword con V# inline en s[2:5] (inline_ud = 2 -> srt_dw = -3).
+        let ps_words: [u32; 5] = [
+            0xF420_0201, 0xFA00_0010, // s_buffer_load_dword s8, s[2:5], 0x10 (sbase=2>>1=1)
+            0xF800_080F, 0x0302_0100, // exp mrt0 v0, v1, v2, v3
+            0xBF81_0000,              // s_endpgm
+        ];
+        let ps_bytes: Vec<u8> = ps_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ps_lifted = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift ps v30");
+        assert_eq!(ps_lifted.stats.ind_smem_srt_dwords[0], -3);
+        assert_eq!(ps_lifted.stats.ind_smem_byte_offsets[0], 0x10);
+        validate_with_spirv_val("p26_b3_abi_v30_ps_inline_s2", &ps_lifted.spirv_words);
+    }
+
+    #[test]
+    fn p26_b3_abi_v31_ui_text_mubuf_x3x4_getpc_mulhi_ubyte_omod_dpp_validate() {
+        assert_eq!(LIFTER_ABI_VERSION, 31);
+
+        // 1) Patron real de `vs=0x80003f9700`: v_mul_hi_u32 + s_getpc_b64 + s_add_u32 + s_addc_u32 +
+        //    MUBUF PC-relativo sobre tabla [0,1,2,0,2,3] + LoadDwordx4 (0x0E) + LoadDwordx3 (0x0F) +
+        //    v_cvt_f32_ubyte0..3.
+        let vs_words: [u32; 30] = [
+            0xD56C_0000, 0x0002_0AFF, 0x2AAA_AAAB, // 0x00: v_mul_hi_u32 v0, 0x2aaaaaab, v5
+            0xBE82_0398,                            // 0x0C: s_mov_b32 s2, 24
+            0xBE80_1F00,                            // 0x10: s_getpc_b64 s[0:1] (PC=0x14)
+            0x8000_00FF, 0x0000_004C,               // 0x14: s_add_u32 s0, 0x4c, s0 (0x60)
+            0x8201_0180,                            // 0x1C: s_addc_u32 s1, 0, s1
+            0xF408_0104, 0xFA00_0150,               // 0x20: s_load_dwordx4 s[4:7], s[8:9], 0x150
+            0xE030_1000, 0x8000_0101,               // 0x28: buffer_load_dword v1, v1, s[0:3], 0 offen (tabla PC)
+            0xE038_2000, 0x8001_0004,               // 0x30: buffer_load_dwordx4 v[0:3], v4, s[4:7], 0 idxen
+            0xE03C_2010, 0x8001_0404,               // 0x38: buffer_load_dwordx3 v[4:6], v4, s[4:7], 0 idxen offset:16
+            0x7E10_2306,                            // 0x40: v_cvt_f32_ubyte0 v8, v6
+            0x7E12_2506,                            // 0x44: v_cvt_f32_ubyte1 v9, v6
+            0x7E14_2706,                            // 0x48: v_cvt_f32_ubyte2 v10, v6
+            0x7E16_2906,                            // 0x4C: v_cvt_f32_ubyte3 v11, v6
+            0xF800_08CF, 0x0302_0100,               // 0x50: exp pos0 v0, v1, v2, v3
+            0xBF81_0000,                            // 0x58: s_endpgm
+            0x0000_0000,                            // 0x5C: padding
+            // Tabla constante embebida en 0x60 (24 bytes = 6 dwords)
+            0, 1, 2, 0, 2, 3,
+        ];
+        let vs_bytes: Vec<u8> = vs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let vs_dec = decode_rdna2(&vs_bytes);
+        assert!(vs_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Mubuf { op: rdna2_decode::MubufOp::LoadDwordx4, offset: 0, .. }
+        )));
+        assert!(vs_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Mubuf { op: rdna2_decode::MubufOp::LoadDwordx3, offset: 16, .. }
+        )));
+        assert!(vs_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Sop1 { op: rdna2_decode::Sop1Op::GetpcB64, .. }
+        )));
+        assert!(vs_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::MulHiU32, .. }
+        )));
+        let vs_ir = ir::lower_decoded_to_ir(ShaderStage::Vertex, &vs_dec).expect("ir vs v31");
+        // La tabla PC-relativa no debe consumir un slot SSBO extra: solo el V# real en s[4:7] (SRT s8+0x150).
+        assert_eq!(vs_ir.stats.ssbo_slot_count, 1);
+        assert_eq!(vs_ir.stats.ssbo_slot_kind[0], SSBO_SLOT_KIND_SRT_DWORD);
+        assert_eq!(vs_ir.stats.ssbo_slot_arg0[0], (8 << 16) | 84);
+        // LoadDwordx4 (4) + LoadDwordx3 (3) = 7 cargas sobre binding 7 slot 0.
+        let slot0_loads = vs_ir
+            .insts
+            .iter()
+            .filter(|inst| matches!(inst.op, ir::IrOp::LoadSsboSlotU32 { slot: 0, .. }))
+            .count();
+        assert_eq!(slot0_loads, 7, "LoadDwordx4 + LoadDwordx3 deben emitir 7 cargas");
+        let vs_lifted = lift_rdna2_stage(ShaderStage::Vertex, &vs_bytes).expect("lift vs v31");
+        validate_with_spirv_val("p26_b3_abi_v31_vs_ui_text", &vs_lifted.spirv_words);
+
+        // 2) Patron real de `ps=0x80003e2700`: DPP quad_perm:[0,0,0,0] + v_sub_f32_dpp quad_perm:[1,1,1,1]
+        //    (OpDPdx=207) y v_rcp_f32_sdwa con omod=3 (* 0.5).
+        let ps_words: [u32; 11] = [
+            0xC80C_0000,              // v_interp_p1_f32 v6, v0, attr0.x
+            0x7E12_02FA, 0xFF08_0006, // v_mov_b32_dpp v9, v6 quad_perm:[0,0,0,0]
+            0x0812_12FA, 0xFF08_5506, // v_sub_f32_dpp v9, v6, v9 quad_perm:[1,1,1,1] -> OpDPdx(v6)
+            0x7E08_54F9, 0x0006_C604, // v_rcp_f32_sdwa v4, v4 omod=3 (*0.5)
+            0xF800_080F, 0x0409_0909, // exp mrt0 v9, v9, v9, v4
+            0xBF81_0000,              // s_endpgm
+            0x0000_0000,
+        ];
+        let ps_bytes: Vec<u8> = ps_words[..10].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ps_dec = decode_rdna2(&ps_bytes);
+        let ps_ir = ir::lower_decoded_to_ir(ShaderStage::Fragment, &ps_dec).expect("ir ps v31");
+        assert!(
+            ps_ir.insts.iter().any(|inst| matches!(inst.op, ir::IrOp::DPdxF32(_))),
+            "DPP quad_perm 0x00 + 0x55 en Fragment debe emitir IrOp::DPdxF32"
+        );
+        assert!(
+            ps_ir.insts.iter().any(|inst| matches!(inst.op, ir::IrOp::ConstF32(b) if b == 0.5f32.to_bits())),
+            "v_rcp_f32_sdwa con omod=3 debe multiplicar por 0.5"
+        );
+        let ps_lifted = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift ps v31");
+        // Verificar emision de OpDPdx (opcode 207) en SPIR-V.
+        assert!(ps_lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 207));
+        validate_with_spirv_val("p26_b3_abi_v31_ps_sdf_dpp_omod", &ps_lifted.spirv_words);
     }
 }

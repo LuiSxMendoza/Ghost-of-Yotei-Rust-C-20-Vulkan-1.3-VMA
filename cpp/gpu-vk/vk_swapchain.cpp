@@ -493,38 +493,41 @@ bool VkSwapchain::render_frame(Win32Window& window, const VkLiftedPipeline* lift
 
     const VkDevice dev = ctx_->device();
     const VkFence frame_fence = in_flight_fences_[current_frame_];
-    if (vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, (std::numeric_limits<std::uint64_t>::max)()) != VK_SUCCESS) {
-        last_error_ = "vkWaitForFences fallo";
+    const VkResult wait_rc = wait_fence_pumped(dev, frame_fence, window, "render_frame:frame_fence");
+    if (wait_rc != VK_SUCCESS) {
         return false;
     }
     // Resetear descriptor slots 2D/3D custom de `current_frame_` antes de liberar superficies CB0
     // retiradas cuyos command buffers en vuelo ya finalizaron.
     reset_custom_rdna2_slots();
     collect_retired_cb0_surfaces(false);
+    collect_retired_hd_tex_surfaces(false);
     collect_retired_depth_surfaces(false);
+    collect_retired_ssbo_buffers(false);
     ds_conv_next_slot_ = 0;
+    ind_san_next_slot_ = 0;
 
     std::uint32_t image_index = 0;
-    const VkResult acq = vkAcquireNextImageKHR(
-        dev,
-        swapchain_,
-        (std::numeric_limits<std::uint64_t>::max)(),
-        image_available_semaphores_[current_frame_],
-        VK_NULL_HANDLE,
-        &image_index);
+    const VkResult acq = acquire_next_image_pumped(dev, window, &image_index);
 
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
         needs_recreate_ = true;
         return recreate(window);
     }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
-        last_error_ = "vkAcquireNextImageKHR fallo (VkResult=" + std::to_string(static_cast<int>(acq)) + ")";
+        if (last_error_.empty()) {
+            last_error_ = "vkAcquireNextImageKHR fallo (VkResult=" + std::to_string(static_cast<int>(acq)) + ")";
+        }
         return false;
     }
 
     // Si la imagen adquirida sigue vinculada a otro fence de frame in flight, esperamos antes de reusarla.
     if (images_in_flight_[image_index] != VK_NULL_HANDLE && images_in_flight_[image_index] != frame_fence) {
-        vkWaitForFences(dev, 1, &images_in_flight_[image_index], VK_TRUE, (std::numeric_limits<std::uint64_t>::max)());
+        const VkResult img_wait = wait_fence_pumped(
+            dev, images_in_flight_[image_index], window, "render_frame:image_in_flight");
+        if (img_wait != VK_SUCCESS) {
+            return false;
+        }
     }
     images_in_flight_[image_index] = frame_fence;
 
@@ -811,15 +814,16 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
     const VkDevice dev = ctx_->device();
     VmaAllocator alloc = ctx_->allocator_handle();
 
-    // 1) Pool de descriptores para los 2 frames en vuelo x 256 slots/frame:
-    //    binding 0 = V# SSBO RW (64 KiB), binding 1 = sampler2D[16] T#/S# multi-textura,
-    //    binding 2 = SMEM/SRT SSBO (4 KiB), binding 3 = UAV storageImage RGBA8 (Compute),
+    // 1) Pool de descriptores para los 2 frames en vuelo x 512 slots/frame:
+    //    binding 0 = V# SSBO RW legado (16 KiB), binding 1 = sampler2D[16] T#/S# multi-textura,
+    //    binding 2 = SMEM/SRT SSBO (8 KiB), binding 3 = UAV storageImage RGBA8 (Compute),
     //    binding 4 = GDS SSBO RW (64 KiB, compartido globalmente),
-    //    binding 5 = sampler3D[4] (LUTs 3D), binding 6 = image3D[4] RGBA16F (Compute UAV 3D).
+    //    binding 5 = sampler3D[4] (LUTs 3D), binding 6 = image3D[4] RGBA16F (Compute UAV 3D),
+    //    binding 7 = SSBO RAW persistente por VA (`ssbo[8]`, ABI v26).
     constexpr std::uint32_t kTotalSets = kMaxFramesInFlight * kMaxRdna2SlotsPerFrame;
     std::array<VkDescriptorPoolSize, 3> pool_sizes{};
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_sizes[0].descriptorCount = kTotalSets * 3u;
+    pool_sizes[0].descriptorCount = kTotalSets * (3u + kMaxSsboSlots);
     pool_sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     pool_sizes[1].descriptorCount = kTotalSets * (kMaxSampledTexSlots + kMaxSampledTex3DSlots);
     pool_sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -1083,8 +1087,65 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
             return false;
         }
         rdna2_indirect_va_to_off_.clear();
+        rdna2_indirect_va_write_gen_.clear();
         rdna2_indirect_slot_va_.fill(0);
         rdna2_indirect_next_slot_ = 0;
+
+        // Fase 26 (ABI v26): consultar alineacion de offset SSBO y crear buffer dummy (4 KiB en ceros)
+        // y staging por frame (4 MiB) para `Set 0 binding 7[0..7]`.
+        min_ssbo_offset_align_ = 256;
+        if (ctx_->physical_device() != VK_NULL_HANDLE) {
+            VkPhysicalDeviceProperties pdp{};
+            vkGetPhysicalDeviceProperties(ctx_->physical_device(), &pdp);
+            VkDeviceSize align = std::max<VkDeviceSize>(pdp.limits.minStorageBufferOffsetAlignment, 16u);
+            // Asegurar potencia de 2 multiplo de 4.
+            VkDeviceSize pow2 = 16u;
+            while (pow2 < align && pow2 < 65536u) {
+                pow2 <<= 1u;
+            }
+            min_ssbo_offset_align_ = pow2;
+        }
+        {
+            VkBufferCreateInfo dbci{};
+            dbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            dbci.size = kRdna2DummySsboBytes;
+            dbci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            dbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+            VmaAllocationCreateInfo d_alloc_ci{};
+            d_alloc_ci.usage = VMA_MEMORY_USAGE_AUTO;
+            d_alloc_ci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+            VmaAllocationInfo d_info{};
+            if (vmaCreateBuffer(alloc, &dbci, &d_alloc_ci, &rdna2_dummy_ssbo_buffer_, &rdna2_dummy_ssbo_alloc_, &d_info) != VK_SUCCESS) {
+                last_error_ = "vmaCreateBuffer (RDNA2 dummy SSBO binding 7) fallo";
+                destroy_rdna2_descriptors();
+                return false;
+            }
+            if (d_info.pMappedData != nullptr) {
+                std::memset(d_info.pMappedData, 0, static_cast<std::size_t>(kRdna2DummySsboBytes));
+                vmaFlushAllocation(alloc, rdna2_dummy_ssbo_alloc_, 0, VK_WHOLE_SIZE);
+            }
+        }
+        for (std::uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+            VkBufferCreateInfo sbci{};
+            sbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            sbci.size = kRdna2SsboStagingBytes;
+            sbci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            sbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+            VmaAllocationCreateInfo s_alloc_ci{};
+            s_alloc_ci.usage = VMA_MEMORY_USAGE_AUTO;
+            s_alloc_ci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+            VmaAllocationInfo s_info{};
+            if (vmaCreateBuffer(alloc, &sbci, &s_alloc_ci, &rdna2_ssbo_staging_buffers_[fi], &rdna2_ssbo_staging_allocs_[fi], &s_info) != VK_SUCCESS) {
+                last_error_ = "vmaCreateBuffer (RDNA2 SSBO staging) fallo";
+                destroy_rdna2_descriptors();
+                return false;
+            }
+            rdna2_ssbo_staging_mapped_[fi] = s_info.pMappedData;
+        }
     }
     constexpr VkDeviceSize kSsboTotalBytes = kRdna2SsboBytes * kMaxRdna2SlotsPerFrame;
     constexpr VkDeviceSize kSmemTotalBytes = kRdna2SmemBytes * kMaxRdna2SlotsPerFrame;
@@ -1169,8 +1230,17 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
             uav3d_infos[u].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
 
+        std::array<VkDescriptorBufferInfo, kMaxSsboSlots> dummy_ssbo_infos{};
+        for (std::uint32_t k = 0; k < kMaxSsboSlots; ++k) {
+            dummy_ssbo_infos[k].buffer = rdna2_dummy_ssbo_buffer_;
+            dummy_ssbo_infos[k].offset = 0;
+            dummy_ssbo_infos[k].range = kRdna2DummySsboBytes;
+        }
+
+        rdna2_slot_has_custom_tex2d_[i].fill(false);
         rdna2_slot_has_custom_3d_[i].fill(false);
         rdna2_slot_has_custom_uav2d_[i].fill(false);
+        rdna2_slot_has_custom_ssbo_[i].fill(false);
         for (std::uint32_t s = 0; s < kMaxRdna2SlotsPerFrame; ++s) {
             VkDescriptorBufferInfo vbuf_info{};
             vbuf_info.buffer = rdna2_ssbo_buffers_[i];
@@ -1187,7 +1257,7 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
             gds_info.offset = 0;
             gds_info.range = kRdna2GdsBytes;
 
-            std::array<VkWriteDescriptorSet, 7> writes{};
+            std::array<VkWriteDescriptorSet, 8> writes{};
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].dstSet = rdna2_desc_sets_[i][s];
             writes[0].dstBinding = 0;
@@ -1236,6 +1306,13 @@ bool VkSwapchain::ensure_rdna2_descriptors(VkDescriptorSetLayout set_layout) {
             writes[6].descriptorCount = kMaxUav3DImageSlots;
             writes[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             writes[6].pImageInfo = uav3d_infos.data();
+
+            writes[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[7].dstSet = rdna2_desc_sets_[i][s];
+            writes[7].dstBinding = 7;
+            writes[7].descriptorCount = kMaxSsboSlots;
+            writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[7].pBufferInfo = dummy_ssbo_infos.data();
 
             vkUpdateDescriptorSets(dev, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
         }
@@ -1288,8 +1365,14 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
             rdna2_indirect_buffer_ = VK_NULL_HANDLE;
             rdna2_indirect_alloc_ = nullptr;
             rdna2_indirect_va_to_off_.clear();
+            rdna2_indirect_va_write_gen_.clear();
             rdna2_indirect_slot_va_.fill(0);
             rdna2_indirect_next_slot_ = 0;
+        }
+        if (rdna2_dummy_ssbo_buffer_ != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(alloc, rdna2_dummy_ssbo_buffer_, rdna2_dummy_ssbo_alloc_);
+            rdna2_dummy_ssbo_buffer_ = VK_NULL_HANDLE;
+            rdna2_dummy_ssbo_alloc_ = nullptr;
         }
         if (rdna2_gds_buffer_ != VK_NULL_HANDLE) {
             vmaDestroyBuffer(alloc, rdna2_gds_buffer_, rdna2_gds_alloc_);
@@ -1329,6 +1412,12 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
                 rdna2_tex_staging_allocs_[i] = nullptr;
                 rdna2_tex_staging_mapped_[i] = nullptr;
             }
+            if (rdna2_hd_tex_staging_buffers_[i] != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(alloc, rdna2_hd_tex_staging_buffers_[i], rdna2_hd_tex_staging_allocs_[i]);
+                rdna2_hd_tex_staging_buffers_[i] = VK_NULL_HANDLE;
+                rdna2_hd_tex_staging_allocs_[i] = nullptr;
+                rdna2_hd_tex_staging_mapped_[i] = nullptr;
+            }
             if (rdna2_tex3d_staging_buffers_[i] != VK_NULL_HANDLE) {
                 vmaDestroyBuffer(alloc, rdna2_tex3d_staging_buffers_[i], rdna2_tex3d_staging_allocs_[i]);
                 rdna2_tex3d_staging_buffers_[i] = VK_NULL_HANDLE;
@@ -1353,6 +1442,14 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
                 rdna2_index_allocs_[i] = nullptr;
                 rdna2_index_mapped_[i] = nullptr;
             }
+            if (rdna2_ssbo_staging_buffers_[i] != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(alloc, rdna2_ssbo_staging_buffers_[i], rdna2_ssbo_staging_allocs_[i]);
+                rdna2_ssbo_staging_buffers_[i] = VK_NULL_HANDLE;
+                rdna2_ssbo_staging_allocs_[i] = nullptr;
+                rdna2_ssbo_staging_mapped_[i] = nullptr;
+            }
+            rdna2_slot_has_custom_tex2d_[i].fill(false);
+            rdna2_slot_has_custom_ssbo_[i].fill(false);
         }
     }
     for (auto& arr : rdna2_desc_sets_) {
@@ -1367,6 +1464,7 @@ void VkSwapchain::destroy_rdna2_descriptors() noexcept {
     rdna2_tex_cached_src_h_.fill(0);
     rdna2_tex_cached_kind_.fill(0);
     destroy_depth_conv_pipelines();
+    destroy_indirect_sanitize_pipeline();
 }
 
 bool VkSwapchain::render_guest_frame(Win32Window& window,
@@ -1391,37 +1489,40 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
 
     const VkDevice dev = ctx_->device();
     const VkFence frame_fence = in_flight_fences_[current_frame_];
-    if (vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, (std::numeric_limits<std::uint64_t>::max)()) != VK_SUCCESS) {
-        last_error_ = "vkWaitForFences fallo";
+    const VkResult wait_rc = wait_fence_pumped(dev, frame_fence, window, "render_guest_frame:frame_fence");
+    if (wait_rc != VK_SUCCESS) {
         return false;
     }
     // Resetear descriptor slots 2D/3D custom de `current_frame_` antes de liberar superficies CB0
     // retiradas cuyos command buffers en vuelo ya finalizaron.
     reset_custom_rdna2_slots();
     collect_retired_cb0_surfaces(false);
+    collect_retired_hd_tex_surfaces(false);
     collect_retired_depth_surfaces(false);
+    collect_retired_ssbo_buffers(false);
     ds_conv_next_slot_ = 0;
+    ind_san_next_slot_ = 0;
 
     std::uint32_t image_index = 0;
-    const VkResult acq = vkAcquireNextImageKHR(
-        dev,
-        swapchain_,
-        (std::numeric_limits<std::uint64_t>::max)(),
-        image_available_semaphores_[current_frame_],
-        VK_NULL_HANDLE,
-        &image_index);
+    const VkResult acq = acquire_next_image_pumped(dev, window, &image_index);
 
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
         needs_recreate_ = true;
         return recreate(window);
     }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
-        last_error_ = "vkAcquireNextImageKHR fallo (VkResult=" + std::to_string(static_cast<int>(acq)) + ")";
+        if (last_error_.empty()) {
+            last_error_ = "vkAcquireNextImageKHR fallo (VkResult=" + std::to_string(static_cast<int>(acq)) + ")";
+        }
         return false;
     }
 
     if (images_in_flight_[image_index] != VK_NULL_HANDLE && images_in_flight_[image_index] != frame_fence) {
-        vkWaitForFences(dev, 1, &images_in_flight_[image_index], VK_TRUE, (std::numeric_limits<std::uint64_t>::max)());
+        const VkResult img_wait = wait_fence_pumped(
+            dev, images_in_flight_[image_index], window, "render_guest_frame:image_in_flight");
+        if (img_wait != VK_SUCCESS) {
+            return false;
+        }
     }
     images_in_flight_[image_index] = frame_fence;
 
@@ -1434,6 +1535,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                           supports_transfer_dst_ && ensure_upload_slot(current_frame_, frame.width, frame.height);
 
     const VkCommandBuffer cmd = command_buffers_[current_frame_];
+    active_preferred_cb0_va_ = frame.preferred_cb0_va;
+    if (frame.preferred_cb0_va != 0 && !is_known_videoout_va(frame.preferred_cb0_va) &&
+        known_videoout_va_count_ < known_videoout_vas_.size()) {
+        known_videoout_vas_[known_videoout_va_count_++] = frame.preferred_cb0_va;
+    }
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) {
         last_error_ = "vkResetCommandBuffer fallo";
         return false;
@@ -1732,6 +1838,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         trace_pending.push_back(std::move(item));
     };
 
+
     // Fase 12: preparar y actualizar los descriptores RDNA2 (Set 0: V# SSBO + T#/S# sampler)
     // antes de ejecutar `DISPATCH_*` o `DRAW_*` en Vulkan 1.3.
     bool have_rdna2_set = false;
@@ -1897,27 +2004,21 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 auto* sdst = static_cast<std::uint8_t*>(rdna2_smem_mapped_[current_frame_])
                            + static_cast<std::size_t>(slot_idx) * static_cast<std::size_t>(kRdna2SmemBytes);
                 const std::size_t total = static_cast<std::size_t>(kRdna2SmemBytes);
+                const std::size_t slen = (smem_bytes != nullptr) ? std::min(smem_len, total) : 0u;
+                if (slen > 0) {
+                    std::memcpy(sdst, smem_bytes, slen);
+                }
+                if (slen < total) {
+                    std::memset(sdst + slen, 0, total - slen);
+                }
                 if (vs_smem_bytes != nullptr && vs_smem_len > 0) {
-                    const std::size_t half = total / 2u;
-                    const std::size_t ps_len = (smem_bytes != nullptr) ? std::min(smem_len, half) : 0u;
-                    if (ps_len > 0) {
-                        std::memcpy(sdst, smem_bytes, ps_len);
-                    }
-                    if (ps_len < half) {
-                        std::memset(sdst + ps_len, 0, half - ps_len);
-                    }
-                    const std::size_t vs_len = std::min(vs_smem_len, half);
-                    std::memcpy(sdst + half, vs_smem_bytes, vs_len);
-                    if (vs_len < half) {
-                        std::memset(sdst + half + vs_len, 0, half - vs_len);
-                    }
-                } else {
-                    const std::size_t slen = (smem_bytes != nullptr) ? std::min(smem_len, total) : 0u;
-                    if (slen > 0) {
-                        std::memcpy(sdst, smem_bytes, slen);
-                    }
-                    if (slen < total) {
-                        std::memset(sdst + slen, 0, total - slen);
+                    constexpr std::size_t kVsLegacyBaseBytes = 512u * 4u;
+                    const std::size_t vs_cap = (total > kVsLegacyBaseBytes)
+                        ? std::min<std::size_t>(2048u, total - kVsLegacyBaseBytes)
+                        : 0u;
+                    const std::size_t vs_len = std::min(vs_smem_len, vs_cap);
+                    if (vs_len > 0) {
+                        std::memcpy(sdst + kVsLegacyBaseBytes, vs_smem_bytes, vs_len);
                     }
                 }
             }
@@ -2097,16 +2198,126 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             rdna2_tex_cached_kind_[t] = 0;
         };
 
-        // Helper local (Fase 17): enlaza todos los slots `T#` (`0..7`) de un draw o dispatch,
-        // priorizando encadenado GPU-to-GPU desde `cb0_surface_cache_` (CB0 o UAV) con barrera
-        // `vkCmdPipelineBarrier2` por superficie y cayendo a subida CPU solo si no esta en GPU.
-        auto bind_sampled_tex_slots = [&](const std::array<GuestFramePresentData::TexSlotBind, kMaxSampledTexSlots>& slots,
+        // Fase 26 B3: subida perezosa de atlas T# HD (`<= 2048x2048`, `RGBA8`) hacia `hd_tex_cache_`.
+        VkDeviceSize hd_tex_staging_cursor = 0;
+        auto upload_hd_tsharp_if_needed = [&](std::uint64_t taddr,
+                                              const std::uint8_t* rgba,
+                                              std::uint32_t tw,
+                                              std::uint32_t th,
+                                              std::uint64_t thash) -> VkImageView {
+            if (!have_rdna2_set || taddr < 0x10000ULL || rgba == nullptr ||
+                tw == 0 || th == 0 || tw > kMaxHdTexDim || th > kMaxHdTexDim) {
+                return VK_NULL_HANDLE;
+            }
+            if (auto it = hd_tex_cache_.find(taddr); it != hd_tex_cache_.end()) {
+                if (it->second.initialized && it->second.view != VK_NULL_HANDLE &&
+                    it->second.width == tw && it->second.height == th &&
+                    thash != 0 && it->second.cpu_hash == thash) {
+                    it->second.last_used_frame = frame_counter_;
+                    ++pm4_tsharp_cache_hit_counter_;
+                    return it->second.view;
+                }
+            }
+            const VkDeviceSize byte_len = static_cast<VkDeviceSize>(tw) * th * 4ULL;
+            const VkDeviceSize aligned_off = (hd_tex_staging_cursor + 15ULL) & ~static_cast<VkDeviceSize>(15ULL);
+            if (byte_len == 0 || aligned_off + byte_len > kRdna2HdTexStagingBytes) {
+                return VK_NULL_HANDLE;
+            }
+            if (!ensure_hd_tex_staging() || rdna2_hd_tex_staging_mapped_[current_frame_] == nullptr) {
+                return VK_NULL_HANDLE;
+            }
+            HdTexSurface* surf = ensure_hd_tex_surface(taddr, tw, th);
+            if (surf == nullptr || surf->image == VK_NULL_HANDLE || surf->view == VK_NULL_HANDLE) {
+                return VK_NULL_HANDLE;
+            }
+            auto* dst_ptr = static_cast<std::uint8_t*>(rdna2_hd_tex_staging_mapped_[current_frame_]) + aligned_off;
+            std::memcpy(dst_ptr, rgba, static_cast<std::size_t>(byte_len));
+            hd_tex_staging_cursor = aligned_off + byte_len;
+            vmaFlushAllocation(ctx_->allocator_handle(), rdna2_hd_tex_staging_allocs_[current_frame_], aligned_off, byte_len);
+
+            VkImageMemoryBarrier2 to_dst{};
+            to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            if (surf->initialized) {
+                to_dst.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                to_dst.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                to_dst.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            } else {
+                to_dst.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                to_dst.srcAccessMask = 0;
+                to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            }
+            to_dst.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            to_dst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_dst.image = surf->image;
+            to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkDependencyInfo dep_dst{};
+            dep_dst.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_dst.imageMemoryBarrierCount = 1;
+            dep_dst.pImageMemoryBarriers = &to_dst;
+            vkCmdPipelineBarrier2(cmd, &dep_dst);
+
+            VkBufferImageCopy region{};
+            region.bufferOffset = aligned_off;
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {tw, th, 1};
+            vkCmdCopyBufferToImage(
+                cmd,
+                rdna2_hd_tex_staging_buffers_[current_frame_],
+                surf->image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1,
+                &region);
+
+            VkImageMemoryBarrier2 to_read{};
+            to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            to_read.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            to_read.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            to_read.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            to_read.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_read.image = surf->image;
+            to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkDependencyInfo dep_read{};
+            dep_read.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_read.imageMemoryBarrierCount = 1;
+            dep_read.pImageMemoryBarriers = &to_read;
+            vkCmdPipelineBarrier2(cmd, &dep_read);
+
+            surf->cpu_hash = thash;
+            surf->last_used_frame = frame_counter_;
+            surf->initialized = true;
+            ++pm4_tsharp_upload_counter_;
+            return surf->view;
+        };
+
+        // Helper local (Fase 17/26 B3): enlaza todos los slots `T#` (`0..15`) de un draw o dispatch,
+        // priorizando muestreo nativo directo de `Cb0Surface` y atlas HD persistentes (`hd_tex_cache_`),
+        // cayendo a snapshot 256x256 cuando hay self-read (`excluded`), recorte parcial o textura chica.
+        auto bind_sampled_tex_slots = [&](std::uint32_t op_slot,
+                                          const std::array<GuestFramePresentData::TexSlotBind, kMaxSampledTexSlots>& slots,
                                           std::uint32_t slot_count,
                                           const std::uint64_t* exclude_vas,
                                           std::size_t exclude_count) {
             if (!have_rdna2_set) {
                 return;
             }
+            const bool allow_custom_b1 =
+                (op_slot < kMaxRdna2SlotsPerFrame) &&
+                (rdna2_desc_sets_[current_frame_][op_slot] != VK_NULL_HANDLE) &&
+                (rdna2_sampler_ != VK_NULL_HANDLE) &&
+                !(op_slot == 0u && last_cb0_rendered_va_ == 0u);
+            std::array<VkImageView, kMaxSampledTexSlots> custom_tex_views{};
+            bool any_custom_tex2d = false;
             auto is_excluded = [&](std::uint64_t va) -> bool {
                 if (va == 0 || exclude_vas == nullptr) {
                     return false;
@@ -2149,6 +2360,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         (src_it->second.initialized || src_it->second.gpu_written) &&
                         src_it->second.image != VK_NULL_HANDLE &&
                         src_it->second.current_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                        src_it->second.last_used_frame = frame_counter_;
                         cb_cand = &src_it->second;
                     }
                     DepthSurface* ds_cand = nullptr;
@@ -2176,8 +2388,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             }
                         }
                     }
+                    const std::uint64_t ds_eff_gen = (ds_cand != nullptr)
+                        ? (ds_is_stencil ? ds_cand->stencil_write_gen : ds_cand->write_gen)
+                        : 0u;
                     const bool pick_ds = (ds_cand != nullptr) &&
-                        (cb_cand == nullptr || ds_cand->write_gen > cb_cand->write_gen);
+                        (ds_is_stencil || cb_cand == nullptr || (ds_eff_gen > 0u && ds_eff_gen > cb_cand->write_gen));
                     if (pick_ds) {
                         DepthSurface& src_ds = *ds_cand;
                         const std::uint32_t base_w = (src_ds.active_w > 0u) ? std::min(src_ds.active_w, src_ds.width) : src_ds.width;
@@ -2186,15 +2401,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         const std::uint32_t src_h = (ts.req_h > 0u) ? std::min(base_h, ts.req_h) : base_h;
                         const std::uint8_t cache_kind = ds_is_stencil ? 2u : 1u;
                         if (rdna2_tex_cached_addrs_[t] == ts.addr &&
-                            rdna2_tex_cached_gens_[t] == src_ds.write_gen &&
+                            rdna2_tex_cached_gens_[t] == ds_eff_gen &&
                             rdna2_tex_cached_src_w_[t] == src_w &&
                             rdna2_tex_cached_src_h_[t] == src_h &&
                             rdna2_tex_cached_kind_[t] == cache_kind &&
-                            src_ds.write_gen != 0) {
+                            ds_eff_gen != 0) {
                             bound_from_gpu = true;
                             if (trace_enabled_) {
                                 trace_last_slots_[t].status = ds_is_stencil ? "GPU_HIT_STENCIL" : "GPU_HIT_DEPTH";
-                                trace_last_slots_[t].gen = src_ds.write_gen;
+                                trace_last_slots_[t].gen = ds_eff_gen;
                                 trace_last_slots_[t].w = src_w;
                                 trace_last_slots_[t].h = src_h;
                             }
@@ -2313,14 +2528,14 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
 
                                 rdna2_tex_cached_addrs_[t] = ts.addr;
                                 rdna2_tex_cached_hashes_[t] = 0;
-                                rdna2_tex_cached_gens_[t] = src_ds.write_gen;
+                                rdna2_tex_cached_gens_[t] = ds_eff_gen;
                                 rdna2_tex_cached_src_w_[t] = src_w;
                                 rdna2_tex_cached_src_h_[t] = src_h;
                                 rdna2_tex_cached_kind_[t] = cache_kind;
                                 bound_from_gpu = true;
                                 if (trace_enabled_) {
                                     trace_last_slots_[t].status = ds_is_stencil ? "GPU_CONV_STENCIL" : "GPU_CONV_DEPTH";
-                                    trace_last_slots_[t].gen = src_ds.write_gen;
+                                    trace_last_slots_[t].gen = ds_eff_gen;
                                     trace_last_slots_[t].w = src_w;
                                     trace_last_slots_[t].h = src_h;
                                 }
@@ -2334,9 +2549,54 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         const std::uint32_t base_h = (src_cb0.active_h > 0u) ? std::min(src_cb0.active_h, src_cb0.height) : src_cb0.height;
                         const std::uint32_t src_w = (ts.req_w > 0u) ? std::min(base_w, ts.req_w) : base_w;
                         const std::uint32_t src_h = (ts.req_h > 0u) ? std::min(base_h, ts.req_h) : base_h;
-                        // Fase 17/24/25: si el slot `t` ya contiene la misma superficie GPU en la misma
-                        // generacion global, region `T#` y tipo (`kind == 0`), omitir blit y barreras.
-                        if (rdna2_tex_cached_addrs_[t] == ts.addr &&
+                        // Fase 26 B3: muestreo nativo directo sobre `src_cb0.view` cuando la lectura es
+                        // de extension completa y no entra en conflicto R/W (`!excluded`), evitando el
+                        // downscale a `256x256` que pixelaba el texto UI compuesto sobre `CB0`.
+                        const bool can_sample_native = allow_custom_b1 && !excluded &&
+                                                       src_cb0.view != VK_NULL_HANDLE &&
+                                                       src_w == src_cb0.width && src_h == src_cb0.height;
+                        if (can_sample_native) {
+                            if (src_cb0.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                                VkImageMemoryBarrier2 to_sample{};
+                                to_sample.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                                if (src_cb0.current_layout == VK_IMAGE_LAYOUT_GENERAL) {
+                                    to_sample.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                                    to_sample.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                                } else if (src_cb0.current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                                    to_sample.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+                                    to_sample.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                                } else {
+                                    to_sample.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                                    to_sample.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                                }
+                                to_sample.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                                to_sample.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                                to_sample.oldLayout = src_cb0.current_layout;
+                                to_sample.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                to_sample.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                to_sample.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                to_sample.image = src_cb0.image;
+                                to_sample.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                                VkDependencyInfo dep_sample{};
+                                dep_sample.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                                dep_sample.imageMemoryBarrierCount = 1;
+                                dep_sample.pImageMemoryBarriers = &to_sample;
+                                vkCmdPipelineBarrier2(cmd, &dep_sample);
+                                src_cb0.current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                            }
+                            custom_tex_views[t] = src_cb0.view;
+                            any_custom_tex2d = true;
+                            bound_from_gpu = true;
+                            if (trace_enabled_) {
+                                trace_last_slots_[t].status = src_cb0.is_storage_uav ? "GPU_NATIVE_UAV" : "GPU_NATIVE_CB0";
+                                trace_last_slots_[t].gen = src_cb0.write_gen;
+                                trace_last_slots_[t].w = src_w;
+                                trace_last_slots_[t].h = src_h;
+                            }
+                            ++pm4_surface_chain_hit_counter_;
+                        } else if (rdna2_tex_cached_addrs_[t] == ts.addr &&
                             rdna2_tex_cached_gens_[t] == src_cb0.write_gen &&
                             rdna2_tex_cached_src_w_[t] == src_w &&
                             rdna2_tex_cached_src_h_[t] == src_h &&
@@ -2361,6 +2621,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         } else if (src_cb0.current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
                             prep_chain[0].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
                             prep_chain[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                        } else if (src_cb0.current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                            prep_chain[0].srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                            prep_chain[0].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
                         } else {
                             prep_chain[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
                             prep_chain[0].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
@@ -2454,6 +2719,36 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         }
                     }
                 }
+                if (!bound_from_gpu && !excluded && allow_custom_b1 && ts.addr >= 0x10000ULL) {
+                    VkImageView hd_view = VK_NULL_HANDLE;
+                    std::uint32_t hd_w = 0;
+                    std::uint32_t hd_h = 0;
+                    if (ts.rgba != nullptr && (ts.rgba_w > kRdna2TexWidth || ts.rgba_h > kRdna2TexHeight)) {
+                        hd_view = upload_hd_tsharp_if_needed(ts.addr, ts.rgba, ts.rgba_w, ts.rgba_h, ts.hash);
+                        hd_w = ts.rgba_w;
+                        hd_h = ts.rgba_h;
+                    } else if (ts.rgba == nullptr) {
+                        auto hit = hd_tex_cache_.find(ts.addr);
+                        if (hit != hd_tex_cache_.end() && hit->second.initialized && hit->second.view != VK_NULL_HANDLE) {
+                            hit->second.last_used_frame = frame_counter_;
+                            hd_view = hit->second.view;
+                            hd_w = hit->second.width;
+                            hd_h = hit->second.height;
+                            ++pm4_tsharp_cache_hit_counter_;
+                        }
+                    }
+                    if (hd_view != VK_NULL_HANDLE) {
+                        custom_tex_views[t] = hd_view;
+                        any_custom_tex2d = true;
+                        bound_from_gpu = true;
+                        if (trace_enabled_) {
+                            trace_last_slots_[t].status = (ts.rgba != nullptr) ? "CPU_TSHARP_HD" : "GPU_HIT_HD";
+                            trace_last_slots_[t].gen = ts.hash;
+                            trace_last_slots_[t].w = hd_w;
+                            trace_last_slots_[t].h = hd_h;
+                        }
+                    }
+                }
                 if (!bound_from_gpu && !excluded && ts.rgba != nullptr) {
                     if (upload_tsharp_slot_if_needed(t, ts.rgba, ts.rgba_w, ts.rgba_h, ts.addr, ts.hash)) {
                         if (trace_enabled_) {
@@ -2482,6 +2777,23 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         trace_last_slots_[t].h = kRdna2TexHeight;
                     }
                 }
+            }
+            if (any_custom_tex2d && allow_custom_b1) {
+                std::array<VkDescriptorImageInfo, kMaxSampledTexSlots> t2_binds{};
+                for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
+                    t2_binds[t].sampler = rdna2_sampler_;
+                    t2_binds[t].imageView = (custom_tex_views[t] != VK_NULL_HANDLE) ? custom_tex_views[t] : rdna2_tex_views_[t];
+                    t2_binds[t].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                }
+                VkWriteDescriptorSet t2_w{};
+                t2_w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                t2_w.dstSet = rdna2_desc_sets_[current_frame_][op_slot];
+                t2_w.dstBinding = 1;
+                t2_w.descriptorCount = kMaxSampledTexSlots;
+                t2_w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                t2_w.pImageInfo = t2_binds.data();
+                vkUpdateDescriptorSets(dev, 1, &t2_w, 0, nullptr);
+                rdna2_slot_has_custom_tex2d_[current_frame_][op_slot] = true;
             }
         };
 
@@ -2545,7 +2857,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         const std::size_t n_draw = has_batch_draws
             ? std::min(frame.pm4_draws_count, static_cast<std::size_t>(kMaxRdna2SlotsPerFrame) - n_disp)
             : 0u;
-        // Contabiliza dispatches y draws recortados por el tope de slots por frame (128 disp / 256 total).
+        // Contabiliza dispatches y draws recortados por el tope de slots por frame (256 disp / 512 total).
         if (has_batch_dispatches && frame.pm4_dispatches_count > n_disp) {
             pm4_dispatch_cap_drop_counter_ += static_cast<std::uint64_t>(frame.pm4_dispatches_count - n_disp);
         }
@@ -2560,6 +2872,178 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         for (auto& arr : disp_uav3d_vas) {
             arr.fill(0);
         }
+        // Fase 26 (ABI v26): tracking de VAs de SSBOs enlazados en `binding 7[0..7]` por dispatch
+        // y staging por frame para cargas lazy CPU -> GPU.
+        std::array<std::array<std::uint64_t, kMaxSsboSlots>, kMaxRdna2SlotsPerFrame> disp_ssbo_vas{};
+        for (auto& arr : disp_ssbo_vas) {
+            arr.fill(0);
+        }
+        VkDeviceSize ssbo_staging_cursor = 0;
+        bool ssbo_uploaded_any = false;
+        std::unordered_set<std::uint64_t> ssbo_checked_this_frame;
+        std::unordered_map<std::uint64_t, std::pair<VkDeviceSize, VkDeviceSize>> staged_ro_ssbo_map;
+        auto bind_ssbo_slots_for_slot = [&](std::uint32_t slot_idx,
+                                            const std::array<GuestFramePresentData::SsboSlotBind, kMaxSsboSlots>& slots,
+                                            std::uint32_t slot_count,
+                                            std::array<std::uint64_t, kMaxSsboSlots>* out_bound_vas,
+                                            bool is_draw) {
+            if (!have_rdna2_set || slot_idx >= kMaxRdna2SlotsPerFrame || rdna2_dummy_ssbo_buffer_ == VK_NULL_HANDLE) {
+                return;
+            }
+            constexpr VkDeviceSize kMaxRoStageSingleBytes = 4u * 1024u * 1024u;
+            const VkDeviceSize align = std::max<VkDeviceSize>(min_ssbo_offset_align_, 16u);
+            const std::uint32_t cap = std::min(slot_count, kMaxSsboSlots);
+            std::array<VkDescriptorBufferInfo, kMaxSsboSlots> b_infos{};
+            std::array<std::uint32_t, kMaxSsboSlots * 4u> meta_dws{};
+            bool any_custom = false;
+            for (std::uint32_t k = 0; k < kMaxSsboSlots; ++k) {
+                b_infos[k].buffer = rdna2_dummy_ssbo_buffer_;
+                b_infos[k].offset = 0;
+                b_infos[k].range = kRdna2DummySsboBytes;
+                if (out_bound_vas != nullptr) {
+                    (*out_bound_vas)[k] = 0;
+                }
+                if (k >= cap || !slots[k].valid || slots[k].addr < 0x10000ULL) {
+                    continue;
+                }
+                // Fase 26 B3 (ABI v29): V# RO de draw se aislan en staging por frame salvo que
+                // pertenezcan a un buffer Compute `gpu_written`, evitando thrashing en `ssbo_buffer_cache_`.
+                if (is_draw && !slots[k].is_write) {
+                    GpuSsboBuffer* gw = find_ssbo_containing(slots[k].addr);
+                    if (gw != nullptr && gw->buffer != VK_NULL_HANDLE && gw->gpu_written) {
+                        const VkDeviceSize raw_off = static_cast<VkDeviceSize>(slots[k].addr - gw->base_va);
+                        const VkDeviceSize aligned_off = raw_off & ~(align - 1u);
+                        const VkDeviceSize delta_bytes = raw_off - aligned_off;
+                        const VkDeviceSize avail_range = (gw->size_bytes > aligned_off)
+                            ? (gw->size_bytes - aligned_off)
+                            : 0u;
+                        if (avail_range >= 16u) {
+                            gw->last_used_frame = frame_counter_;
+                            b_infos[k].buffer = gw->buffer;
+                            b_infos[k].offset = aligned_off;
+                            b_infos[k].range = avail_range;
+                            meta_dws[k * 4u + 0u] = static_cast<std::uint32_t>(delta_bytes >> 2u);
+                            meta_dws[k * 4u + 1u] = slots[k].stride;
+                            meta_dws[k * 4u + 2u] = slots[k].format_code;
+                            meta_dws[k * 4u + 3u] = slots[k].attr_byte_off;
+                            if (out_bound_vas != nullptr) {
+                                (*out_bound_vas)[k] = gw->base_va;
+                            }
+                            any_custom = true;
+                        }
+                        continue;
+                    }
+                    const VkDeviceSize want_raw = static_cast<VkDeviceSize>(std::max<std::uint64_t>(slots[k].size, 16ULL));
+                    const VkDeviceSize stage_range = (want_raw + 15u) & ~static_cast<VkDeviceSize>(15u);
+                    if (stage_range <= kMaxRoStageSingleBytes &&
+                        rdna2_ssbo_staging_buffers_[current_frame_] != VK_NULL_HANDLE &&
+                        rdna2_ssbo_staging_mapped_[current_frame_] != nullptr) {
+                        auto sit = staged_ro_ssbo_map.find(slots[k].addr);
+                        if (sit != staged_ro_ssbo_map.end() && sit->second.second >= stage_range) {
+                            b_infos[k].buffer = rdna2_ssbo_staging_buffers_[current_frame_];
+                            b_infos[k].offset = sit->second.first;
+                            b_infos[k].range = sit->second.second;
+                            meta_dws[k * 4u + 0u] = 0u;
+                            meta_dws[k * 4u + 1u] = slots[k].stride;
+                            meta_dws[k * 4u + 2u] = slots[k].format_code;
+                            meta_dws[k * 4u + 3u] = slots[k].attr_byte_off;
+                            if (out_bound_vas != nullptr) {
+                                (*out_bound_vas)[k] = slots[k].addr;
+                            }
+                            any_custom = true;
+                            continue;
+                        }
+                        const VkDeviceSize aligned_stg = (ssbo_staging_cursor + (align - 1u)) & ~(align - 1u);
+                        if (aligned_stg + stage_range <= kRdna2SsboStagingBytes) {
+                            auto* dst = static_cast<std::uint8_t*>(rdna2_ssbo_staging_mapped_[current_frame_]) + aligned_stg;
+                            std::size_t copied = 0;
+                            if (yotei_runtime_copy_guest_buffer_bytes(
+                                    slots[k].addr,
+                                    static_cast<std::uint64_t>(stage_range),
+                                    dst,
+                                    static_cast<std::size_t>(stage_range),
+                                    &copied) != YoteiStatus::Ok) {
+                                copied = 0;
+                            }
+                            if (copied == 0) {
+                                continue;
+                            }
+                            if (copied < static_cast<std::size_t>(stage_range)) {
+                                std::memset(dst + copied, 0, static_cast<std::size_t>(stage_range) - copied);
+                            }
+                            ssbo_staging_cursor = aligned_stg + stage_range;
+                            staged_ro_ssbo_map[slots[k].addr] = {aligned_stg, stage_range};
+                            b_infos[k].buffer = rdna2_ssbo_staging_buffers_[current_frame_];
+                            b_infos[k].offset = aligned_stg;
+                            b_infos[k].range = stage_range;
+                            meta_dws[k * 4u + 0u] = 0u;
+                            meta_dws[k * 4u + 1u] = slots[k].stride;
+                            meta_dws[k * 4u + 2u] = slots[k].format_code;
+                            meta_dws[k * 4u + 3u] = slots[k].attr_byte_off;
+                            if (out_bound_vas != nullptr) {
+                                (*out_bound_vas)[k] = slots[k].addr;
+                            }
+                            any_custom = true;
+                            continue;
+                        }
+                    }
+                }
+                std::uint64_t raw_off = 0;
+                GpuSsboBuffer* buf = ensure_ssbo_buffer(
+                    cmd,
+                    slots[k].addr,
+                    slots[k].size,
+                    slots[k].is_write,
+                    ssbo_staging_cursor,
+                    ssbo_uploaded_any,
+                    ssbo_checked_this_frame,
+                    &raw_off);
+                if (buf == nullptr || buf->buffer == VK_NULL_HANDLE) {
+                    continue;
+                }
+                if (!is_draw || slots[k].is_write) {
+                    buf->from_compute = true;
+                }
+                const VkDeviceSize aligned_off = static_cast<VkDeviceSize>(raw_off) & ~(align - 1u);
+                const VkDeviceSize delta_bytes = static_cast<VkDeviceSize>(raw_off) - aligned_off;
+                const VkDeviceSize avail_range = (buf->size_bytes > aligned_off)
+                    ? (buf->size_bytes - aligned_off)
+                    : 0u;
+                if (avail_range < 16u) {
+                    continue;
+                }
+                b_infos[k].buffer = buf->buffer;
+                b_infos[k].offset = aligned_off;
+                b_infos[k].range = avail_range;
+                meta_dws[k * 4u + 0u] = static_cast<std::uint32_t>(delta_bytes >> 2u);
+                meta_dws[k * 4u + 1u] = slots[k].stride;
+                meta_dws[k * 4u + 2u] = slots[k].format_code;
+                meta_dws[k * 4u + 3u] = slots[k].attr_byte_off;
+                if (out_bound_vas != nullptr) {
+                    (*out_bound_vas)[k] = buf->base_va;
+                }
+                any_custom = true;
+            }
+            if (rdna2_smem_mapped_[current_frame_] != nullptr) {
+                constexpr std::size_t kMetaByteOff = 1984u * 4u;
+                static_assert(kMetaByteOff + kMaxSsboSlots * 16u <= kRdna2SmemBytes);
+                auto* sdst = static_cast<std::uint8_t*>(rdna2_smem_mapped_[current_frame_])
+                           + static_cast<std::size_t>(slot_idx) * static_cast<std::size_t>(kRdna2SmemBytes)
+                           + kMetaByteOff;
+                std::memcpy(sdst, meta_dws.data(), meta_dws.size() * sizeof(std::uint32_t));
+            }
+            if (any_custom) {
+                VkWriteDescriptorSet w_ssbo{};
+                w_ssbo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w_ssbo.dstSet = rdna2_desc_sets_[current_frame_][slot_idx];
+                w_ssbo.dstBinding = 7;
+                w_ssbo.descriptorCount = kMaxSsboSlots;
+                w_ssbo.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                w_ssbo.pBufferInfo = b_infos.data();
+                vkUpdateDescriptorSets(dev, 1, &w_ssbo, 0, nullptr);
+                rdna2_slot_has_custom_ssbo_[current_frame_][slot_idx] = true;
+            }
+        };
         // Helper (ABI v18): `reset_custom_rdna2_slots()` ya restauro bindings 3, 5 y 6 al inicio
         // del frame tras `collect_retired_cb0_surfaces(false)`.
         auto ensure_img3d_general = [&](Cb0Surface* s3d) {
@@ -2737,6 +3221,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             continue;
                         }
                         if (auto it_ex = cb0_surface_cache_.find(up.addr); it_ex != cb0_surface_cache_.end()) {
+                            it_ex->second.last_used_frame = frame_counter_;
                             if (!it_ex->second.is_3d || it_ex->second.gpu_written) {
                                 continue;
                             }
@@ -2841,6 +3326,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         if (u < u_count && d.uav_addrs[u] >= 0x10000ULL) {
                             auto uav_it = cb0_surface_cache_.find(d.uav_addrs[u]);
                             if (uav_it != cb0_surface_cache_.end() && uav_it->second.is_storage_uav && !uav_it->second.is_3d) {
+                                uav_it->second.last_used_frame = frame_counter_;
                                 uav = &uav_it->second;
                                 disp_uav_vas[i][u] = d.uav_addrs[u];
                                 any_custom_u2 = true;
@@ -2875,6 +3361,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             if (u < u3_count && d.uav3d_addrs[u] >= 0x10000ULL) {
                                 auto it3 = cb0_surface_cache_.find(d.uav3d_addrs[u]);
                                 if (it3 != cb0_surface_cache_.end() && it3->second.is_3d) {
+                                    it3->second.last_used_frame = frame_counter_;
                                     u3 = &it3->second;
                                     disp_uav3d_vas[i][u] = d.uav3d_addrs[u];
                                     any_custom_u3 = true;
@@ -2910,6 +3397,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                 if (!self_rw) {
                                     auto it3 = cb0_surface_cache_.find(d.tex3d_addrs[t]);
                                     if (it3 != cb0_surface_cache_.end() && it3->second.is_3d) {
+                                        it3->second.last_used_frame = frame_counter_;
                                         s3 = &it3->second;
                                         any_custom_t3 = true;
                                     }
@@ -2932,6 +3420,9 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             vkUpdateDescriptorSets(dev, 1, &t3_w, 0, nullptr);
                             rdna2_slot_has_custom_3d_[current_frame_][s] = true;
                         }
+                    }
+                    if (d.ssbo_slot_count > 0) {
+                        bind_ssbo_slots_for_slot(s, d.ssbo_slots, d.ssbo_slot_count, &disp_ssbo_vas[i], false);
                     }
                 }
                 wrote_any_slot = true;
@@ -2977,6 +3468,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         if (t < t3_count && dc.tex3d_addrs[t] >= 0x10000ULL) {
                             auto it3 = cb0_surface_cache_.find(dc.tex3d_addrs[t]);
                             if (it3 != cb0_surface_cache_.end() && it3->second.is_3d) {
+                                it3->second.last_used_frame = frame_counter_;
                                 s3 = &it3->second;
                                 any_custom_t3 = true;
                             }
@@ -2998,6 +3490,10 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         vkUpdateDescriptorSets(dev, 1, &t3_w, 0, nullptr);
                         rdna2_slot_has_custom_3d_[current_frame_][s] = true;
                     }
+                }
+                if (have_rdna2_set && frame.pm4_draws[i].ssbo_slot_count > 0) {
+                    bind_ssbo_slots_for_slot(
+                        s, frame.pm4_draws[i].ssbo_slots, frame.pm4_draws[i].ssbo_slot_count, nullptr, true);
                 }
                 wrote_any_slot = true;
             }
@@ -3041,9 +3537,35 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 0,
                 aligned_flush_size(static_cast<VkDeviceSize>(index_write_cursor), kRdna2IndexBufferBytes));
         }
+        if (ssbo_staging_cursor > 0 && rdna2_ssbo_staging_allocs_[current_frame_] != nullptr) {
+            vmaFlushAllocation(
+                ctx_->allocator_handle(),
+                rdna2_ssbo_staging_allocs_[current_frame_],
+                0,
+                aligned_flush_size(ssbo_staging_cursor, kRdna2SsboStagingBytes));
+        }
+        if (ssbo_uploaded_any) {
+            VkMemoryBarrier2 ssbo_init_b{};
+            ssbo_init_b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            ssbo_init_b.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            ssbo_init_b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            ssbo_init_b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+            ssbo_init_b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+            VkDependencyInfo ssbo_init_dep{};
+            ssbo_init_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            ssbo_init_dep.memoryBarrierCount = 1;
+            ssbo_init_dep.pMemoryBarriers = &ssbo_init_b;
+            vkCmdPipelineBarrier2(cmd, &ssbo_init_dep);
+        }
         // Fase 19: helper GPU para operaciones GDS (`DMA_DATA` fill/copy) y argumentos indirectos
         // sin pisar `rdna2_gds_buffer_` desde CPU ni sostener locks.
-        auto resolve_indirect_slot = [&](std::uint64_t va, bool create) -> std::uint32_t {
+        auto resolve_indirect_slot = [&](std::uint64_t va, bool create, bool full_overwrite = false,
+                                         bool* out_did_init = nullptr) -> std::uint32_t {
             if (va < 0x10000ULL || rdna2_indirect_buffer_ == VK_NULL_HANDLE) {
                 return UINT32_MAX;
             }
@@ -3061,45 +3583,41 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             const std::uint64_t old_va = rdna2_indirect_slot_va_[slot];
             if (old_va != 0) {
                 rdna2_indirect_va_to_off_.erase(old_va);
+                rdna2_indirect_va_write_gen_.erase(old_va);
             }
             const std::uint32_t slot_off = slot * static_cast<std::uint32_t>(kRdna2IndirectStride);
             rdna2_indirect_slot_va_[slot] = aligned_va;
             rdna2_indirect_va_to_off_[aligned_va] = slot_off;
-            // Inicializar (groups_x=0, groups_y=1, groups_z=1) en GPU antes del primer copy de 4 B.
-            const std::uint32_t init_xyz[4] = {0u, 1u, 1u, 0u};
-            vkCmdUpdateBuffer(cmd, rdna2_indirect_buffer_, slot_off, sizeof(init_xyz), init_xyz);
-            VkMemoryBarrier2 init_bar{};
-            init_bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-            init_bar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-            init_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            init_bar.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
-            init_bar.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
-            VkDependencyInfo dep_init{};
-            dep_init.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-            dep_init.memoryBarrierCount = 1;
-            dep_init.pMemoryBarriers = &init_bar;
-            vkCmdPipelineBarrier2(cmd, &dep_init);
+            // Inicializar (groups_x=0, groups_y=1, groups_z=1) solo si el copy no sobreescribe los 16 B.
+            if (!full_overwrite) {
+                const std::uint32_t init_xyz[4] = {0u, 1u, 1u, 0u};
+                vkCmdUpdateBuffer(cmd, rdna2_indirect_buffer_, slot_off, sizeof(init_xyz), init_xyz);
+                if (out_did_init != nullptr) {
+                    *out_did_init = true;
+                }
+            }
             return slot_off + delta;
+        };
+
+        auto barrier_2 = [&](VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a,
+                             VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a) {
+            VkMemoryBarrier2 b{};
+            b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            b.srcStageMask = src_s;
+            b.srcAccessMask = src_a;
+            b.dstStageMask = dst_s;
+            b.dstAccessMask = dst_a;
+            VkDependencyInfo d{};
+            d.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            d.memoryBarrierCount = 1;
+            d.pMemoryBarriers = &b;
+            vkCmdPipelineBarrier2(cmd, &d);
         };
 
         auto emit_gds_op = [&](const GuestFramePresentData::GuestGdsOpCmd& op) {
             if (rdna2_gds_buffer_ == VK_NULL_HANDLE || op.size_bytes == 0) {
                 return;
             }
-            auto barrier_2 = [&](VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a,
-                                 VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a) {
-                VkMemoryBarrier2 b{};
-                b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-                b.srcStageMask = src_s;
-                b.srcAccessMask = src_a;
-                b.dstStageMask = dst_s;
-                b.dstAccessMask = dst_a;
-                VkDependencyInfo d{};
-                d.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                d.memoryBarrierCount = 1;
-                d.pMemoryBarriers = &b;
-                vkCmdPipelineBarrier2(cmd, &d);
-            };
             if (op.kind == 1u) {
                 // Fill GDS en GPU (alineado a 4 B, acotado a 64 KiB).
                 if ((op.dst_gds_off & 3u) != 0 || op.dst_gds_off >= kRdna2GdsBytes) {
@@ -3124,36 +3642,73 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 ++pm4_gds_fill_counter_;
             } else if (op.kind == 2u) {
-                // Copy GDS -> indirect_args_buf en GPU.
-                if (op.src_gds_off >= kRdna2GdsBytes || op.size_bytes > 16u) {
+                // Fase 26: Copy GDS -> indirect_args_buf en GPU soportando rangos multi-slot (<= 1024 B).
+                if (op.src_gds_off >= kRdna2GdsBytes || op.size_bytes == 0 || op.size_bytes > 1024u) {
                     return;
                 }
-                const std::uint32_t dst_off = resolve_indirect_slot(op.mem_va, true);
-                if (dst_off == UINT32_MAX || dst_off >= kRdna2IndirectBytes) {
-                    return;
-                }
-                const std::uint32_t slot_rem = static_cast<std::uint32_t>(kRdna2IndirectStride) - (dst_off & 15u);
                 const std::uint32_t gds_rem = static_cast<std::uint32_t>(kRdna2GdsBytes) - op.src_gds_off;
-                const std::uint32_t sz = std::min({op.size_bytes, slot_rem, gds_rem});
-                if (sz == 0) {
+                const std::uint32_t total_sz = std::min(op.size_bytes, gds_rem);
+                if (total_sz == 0) {
                     return;
                 }
+                std::array<VkBufferCopy, 65> regions{};
+                std::uint32_t region_count = 0;
+                std::uint32_t copied = 0;
+                bool any_slot_init = false;
+                while (copied < total_sz && region_count < regions.size()) {
+                    const std::uint64_t cur_va = op.mem_va + copied;
+                    const std::uint32_t cur_delta = static_cast<std::uint32_t>(cur_va & 15ULL);
+                    const std::uint32_t slot_rem = static_cast<std::uint32_t>(kRdna2IndirectStride) - cur_delta;
+                    const std::uint32_t chunk = std::min(total_sz - copied, slot_rem);
+                    if (chunk == 0) {
+                        break;
+                    }
+                    const bool full_slot = (cur_delta == 0u && chunk == static_cast<std::uint32_t>(kRdna2IndirectStride));
+                    const std::uint32_t dst_off = resolve_indirect_slot(cur_va, true, full_slot, &any_slot_init);
+                    if (dst_off == UINT32_MAX || dst_off >= kRdna2IndirectBytes) {
+                        break;
+                    }
+                    rdna2_indirect_va_write_gen_[cur_va & ~0xFULL] = ++global_gpu_write_gen_;
+                    regions[region_count].srcOffset = static_cast<VkDeviceSize>(op.src_gds_off) + copied;
+                    regions[region_count].dstOffset = dst_off;
+                    regions[region_count].size = chunk;
+                    ++region_count;
+                    copied += chunk;
+                }
+                if (region_count == 0) {
+                    return;
+                }
+                // Una sola barrera consolidada cubre escrituras CS/GDS, copias previas y cualquier vkCmdUpdateBuffer de init.
+                (void)any_slot_init;
                 barrier_2(
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
                         VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                     VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                VkBufferCopy region{};
-                region.srcOffset = op.src_gds_off;
-                region.dstOffset = dst_off;
-                region.size = sz;
-                vkCmdCopyBuffer(cmd, rdna2_gds_buffer_, rdna2_indirect_buffer_, 1, &region);
+                vkCmdCopyBuffer(cmd, rdna2_gds_buffer_, rdna2_indirect_buffer_, region_count, regions.data());
+                // Fase 26: reflejar tambien `COPY_GDS_TO_MEM` en `ssbo_buffer_cache_` si el destino esta cacheado.
+                if (GpuSsboBuffer* dst_ssbo = find_ssbo_containing(op.mem_va); dst_ssbo != nullptr && dst_ssbo->buffer != VK_NULL_HANDLE) {
+                    const VkDeviceSize s_rel = static_cast<VkDeviceSize>(op.mem_va - dst_ssbo->base_va);
+                    if (s_rel + total_sz <= dst_ssbo->size_bytes) {
+                        VkBufferCopy scopy{};
+                        scopy.srcOffset = op.src_gds_off;
+                        scopy.dstOffset = s_rel;
+                        scopy.size = total_sz;
+                        vkCmdCopyBuffer(cmd, rdna2_gds_buffer_, dst_ssbo->buffer, 1, &scopy);
+                        dst_ssbo->gpu_written = true;
+                        dst_ssbo->indirect_eligible = true;
+                        dst_ssbo->write_gen = ++global_gpu_write_gen_;
+                        dst_ssbo->last_used_frame = frame_counter_;
+                    }
+                }
                 barrier_2(
                     VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+                    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
                 ++pm4_gds_copy_counter_;
             } else if (op.kind == 3u) {
                 // Copy Mem -> GDS (inline <= 64 B) en GPU via vkCmdUpdateBuffer.
@@ -3206,6 +3761,82 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
                         VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 ++pm4_gds_copy_counter_;
+            } else if (op.kind == 5u) {
+                // Fase 26: `PM4_GDS_OP_MEM_FILL` (`DMA_DATA` mem fill) solo sobre buffers Compute / `gpu_written`.
+                GpuSsboBuffer* buf = find_ssbo_containing(op.mem_va);
+                if (buf == nullptr || buf->buffer == VK_NULL_HANDLE || (!buf->from_compute && !buf->gpu_written)) {
+                    return;
+                }
+                const VkDeviceSize rel = static_cast<VkDeviceSize>(op.mem_va - buf->base_va);
+                if ((rel & 3u) != 0 || rel >= buf->size_bytes) {
+                    return;
+                }
+                const VkDeviceSize sz =
+                    std::min<VkDeviceSize>(op.size_bytes, buf->size_bytes - rel) & ~static_cast<VkDeviceSize>(3u);
+                if (sz == 0) {
+                    return;
+                }
+                barrier_2(
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                        VK_ACCESS_2_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                vkCmdFillBuffer(cmd, buf->buffer, rel, sz, op.fill_value);
+                barrier_2(
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                buf->gpu_written = true;
+                if (op.fill_value == 0u) {
+                    buf->indirect_eligible = true;
+                }
+                buf->write_gen = ++global_gpu_write_gen_;
+                buf->last_used_frame = frame_counter_;
+                ++pm4_ssbo_mem_ops_counter_;
+            } else if (op.kind == 6u) {
+                // Fase 26: `PM4_GDS_OP_MEM_WRITE` (`WRITE_DATA` <= 64 B) solo sobre buffers Compute / `gpu_written`.
+                GpuSsboBuffer* buf = find_ssbo_containing(op.mem_va);
+                if (buf == nullptr || buf->buffer == VK_NULL_HANDLE || (!buf->from_compute && !buf->gpu_written)) {
+                    return;
+                }
+                const VkDeviceSize rel = static_cast<VkDeviceSize>(op.mem_va - buf->base_va);
+                const std::uint32_t sz = std::min<std::uint32_t>(op.inline_len, 64u);
+                if ((rel & 3u) != 0 || (sz & 3u) != 0 || sz == 0 || rel + sz > buf->size_bytes) {
+                    return;
+                }
+                barrier_2(
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                        VK_ACCESS_2_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                vkCmdUpdateBuffer(cmd, buf->buffer, rel, sz, op.inline_data.data());
+                barrier_2(
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                buf->gpu_written = true;
+                buf->indirect_eligible = true;
+                buf->write_gen = ++global_gpu_write_gen_;
+                buf->last_used_frame = frame_counter_;
+                ++pm4_ssbo_mem_ops_counter_;
             }
         };
 
@@ -3226,7 +3857,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 // destino a GENERAL para que un self-read/ping-pong tome snapshot de la generacion
                 // previa a `rdna2_tex_images_[t]` y luego el UAV vuelva limpiamente a GENERAL.
                 if (d.tex_slot_count > 0) {
-                    bind_sampled_tex_slots(d.tex_slots, d.tex_slot_count, d.uav_addrs.data(), d.uav_slot_count);
+                    bind_sampled_tex_slots(disp_slots[i], d.tex_slots, d.tex_slot_count, d.uav_addrs.data(), d.uav_slot_count);
                 }
                 for (std::uint32_t u = 0; u < kMaxUavImageSlots; ++u) {
                     if (disp_uav_vas[i][u] == 0) {
@@ -3234,6 +3865,9 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     }
                     auto uav_it = cb0_surface_cache_.find(disp_uav_vas[i][u]);
                     Cb0Surface* uav = (uav_it != cb0_surface_cache_.end() && uav_it->second.is_storage_uav) ? &uav_it->second : nullptr;
+                    if (uav != nullptr) {
+                        uav->last_used_frame = frame_counter_;
+                    }
                     if (uav != nullptr && uav->image != VK_NULL_HANDLE && uav->current_layout != VK_IMAGE_LAYOUT_GENERAL) {
                         VkImageMemoryBarrier2 to_uav{};
                         to_uav.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -3243,6 +3877,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         } else if (uav->current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
                             to_uav.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
                             to_uav.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                        } else if (uav->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                            to_uav.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                            to_uav.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
                         } else if (uav->current_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
                             to_uav.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
                             to_uav.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
@@ -3273,6 +3912,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     }
                     auto it3 = cb0_surface_cache_.find(disp_uav3d_vas[i][u]);
                     if (it3 != cb0_surface_cache_.end() && it3->second.is_3d) {
+                        it3->second.last_used_frame = frame_counter_;
                         ensure_img3d_general(&it3->second);
                     }
                 }
@@ -3282,6 +3922,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     }
                     auto it3 = cb0_surface_cache_.find(d.tex3d_addrs[t]);
                     if (it3 != cb0_surface_cache_.end() && it3->second.is_3d) {
+                        it3->second.last_used_frame = frame_counter_;
                         ensure_img3d_general(&it3->second);
                     }
                 }
@@ -3302,6 +3943,106 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 const std::uint32_t gx = (d.groups_x > 0) ? std::min(d.groups_x, max_gx) : 1u;
                 const std::uint32_t gy = (d.groups_y > 0) ? std::min(d.groups_y, max_gy) : 1u;
                 const std::uint32_t gz = (d.groups_z > 0) ? std::min(d.groups_z, max_gz) : 1u;
+                bool dispatched_any = false;
+                std::uint32_t resolved_ind_off = UINT32_MAX;
+                bool use_sanitized_indirect = false;
+                bool indirect_from_ssbo = false;
+                VkDeviceSize san_dst_byte_off = 0;
+                if (d.is_indirect) {
+                    const std::uint32_t ind_off = resolve_indirect_slot(d.indirect_addr, false);
+                    resolved_ind_off = ind_off;
+                    const bool gds_valid =
+                        (ind_off != UINT32_MAX && (ind_off & 3u) == 0 && ind_off + 12u <= kRdna2IndirectBytes);
+                    std::uint64_t gds_gen = 0;
+                    if (gds_valid) {
+                        auto git = rdna2_indirect_va_write_gen_.find(d.indirect_addr & ~0xFULL);
+                        if (git != rdna2_indirect_va_write_gen_.end()) {
+                            gds_gen = git->second;
+                        }
+                    }
+                    GpuSsboBuffer* ssbo_ind = find_ssbo_containing(d.indirect_addr);
+                    VkDeviceSize ssbo_ind_off = 0;
+                    bool ssbo_valid = false;
+                    if (ssbo_ind != nullptr && ssbo_ind->buffer != VK_NULL_HANDLE &&
+                        ssbo_ind->gpu_written && ssbo_ind->indirect_eligible) {
+                        ssbo_ind_off = static_cast<VkDeviceSize>(d.indirect_addr - ssbo_ind->base_va);
+                        if ((ssbo_ind_off & 3u) == 0 && ssbo_ind_off + 12u <= ssbo_ind->size_bytes) {
+                            ssbo_valid = true;
+                        }
+                    }
+                    VkBuffer src_ind_buf = VK_NULL_HANDLE;
+                    VkDeviceSize src_ind_size = 0;
+                    VkDeviceSize src_ind_off = 0;
+                    if (ssbo_valid && (!gds_valid || ssbo_ind->write_gen >= gds_gen)) {
+                        ssbo_ind->last_used_frame = frame_counter_;
+                        src_ind_buf = ssbo_ind->buffer;
+                        src_ind_size = ssbo_ind->size_bytes;
+                        src_ind_off = ssbo_ind_off;
+                        indirect_from_ssbo = true;
+                    } else if (gds_valid) {
+                        src_ind_buf = rdna2_indirect_buffer_;
+                        src_ind_size = kRdna2IndirectBytes;
+                        src_ind_off = static_cast<VkDeviceSize>(ind_off);
+                    }
+                    if (src_ind_buf != VK_NULL_HANDLE && ind_san_next_slot_ < kMaxIndSanSetsPerFrame &&
+                        ensure_indirect_sanitize_pipeline()) {
+                        const std::uint32_t san_slot = ind_san_next_slot_++;
+                        if (ind_san_next_slot_ > ind_san_used_count_[current_frame_]) {
+                            ind_san_used_count_[current_frame_] = ind_san_next_slot_;
+                        }
+                        const VkDescriptorSet san_dset = ind_san_desc_sets_[current_frame_][san_slot];
+                        VkDescriptorBufferInfo san_src{};
+                        san_src.buffer = src_ind_buf;
+                        san_src.offset = 0;
+                        san_src.range = src_ind_size;
+                        VkDescriptorBufferInfo san_dst{};
+                        san_dst.buffer = ind_san_dst_buffer_;
+                        san_dst.offset = 0;
+                        san_dst.range = static_cast<VkDeviceSize>(kMaxFramesInFlight) *
+                                        static_cast<VkDeviceSize>(kMaxIndSanSetsPerFrame) * 16ULL;
+                        VkWriteDescriptorSet san_w[2]{};
+                        san_w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        san_w[0].dstSet = san_dset;
+                        san_w[0].dstBinding = 0;
+                        san_w[0].descriptorCount = 1;
+                        san_w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        san_w[0].pBufferInfo = &san_src;
+                        san_w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        san_w[1].dstSet = san_dset;
+                        san_w[1].dstBinding = 1;
+                        san_w[1].descriptorCount = 1;
+                        san_w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        san_w[1].pBufferInfo = &san_dst;
+                        vkUpdateDescriptorSets(dev, 2, san_w, 0, nullptr);
+                        barrier_2(
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                        const std::uint32_t dst_dw =
+                            (static_cast<std::uint32_t>(current_frame_) * kMaxIndSanSetsPerFrame + san_slot) * 4u;
+                        const std::uint32_t san_pc[5] = {
+                            static_cast<std::uint32_t>(src_ind_off / 4ULL),
+                            dst_dw,
+                            max_gx,
+                            max_gy,
+                            max_gz,
+                        };
+                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ind_san_pipe_);
+                        vkCmdBindDescriptorSets(
+                            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ind_san_layout_, 0, 1, &san_dset, 0, nullptr);
+                        vkCmdPushConstants(
+                            cmd, ind_san_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(san_pc), san_pc);
+                        vkCmdDispatch(cmd, 1u, 1u, 1u);
+                        barrier_2(
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+                        san_dst_byte_off = static_cast<VkDeviceSize>(dst_dw) * 4ULL;
+                        use_sanitized_indirect = true;
+                    }
+                }
                 const bool using_guest_cs = (d.pipeline != VK_NULL_HANDLE);
                 VkPipeline active_cs = using_guest_cs ? d.pipeline : overlay_pipeline->compute_handle();
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, active_cs);
@@ -3317,14 +4058,13 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 }
                 vkCmdPushConstants(
                     cmd, overlay_pipeline->compute_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cs_pc), &cs_pc);
-                bool dispatched_any = false;
-                std::uint32_t resolved_ind_off = UINT32_MAX;
                 if (d.is_indirect) {
-                    const std::uint32_t ind_off = resolve_indirect_slot(d.indirect_addr, false);
-                    resolved_ind_off = ind_off;
-                    if (ind_off != UINT32_MAX && (ind_off & 3u) == 0 && ind_off + 12u <= kRdna2IndirectBytes) {
-                        vkCmdDispatchIndirect(cmd, rdna2_indirect_buffer_, ind_off);
+                    if (use_sanitized_indirect) {
+                        vkCmdDispatchIndirect(cmd, ind_san_dst_buffer_, san_dst_byte_off);
                         ++pm4_dispatch_indirect_vk_counter_;
+                        if (indirect_from_ssbo) {
+                            ++pm4_dispatch_indirect_ssbo_counter_;
+                        }
                         dispatched_any = true;
                     } else if (d.groups_x > 0 && d.groups_y > 0 && d.groups_z > 0) {
                         vkCmdDispatch(cmd, gx, gy, gz);
@@ -3477,6 +4217,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     if (uav_it == cb0_surface_cache_.end() || !uav_it->second.is_storage_uav) {
                         continue;
                     }
+                    uav_it->second.last_used_frame = frame_counter_;
                     Cb0Surface* uav = &uav_it->second;
                     if (dispatched_any) {
                         uav->initialized = true;
@@ -3602,6 +4343,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         }
                         auto it3 = cb0_surface_cache_.find(uva);
                         if (it3 != cb0_surface_cache_.end() && it3->second.is_3d) {
+                            it3->second.last_used_frame = frame_counter_;
                             it3->second.gpu_written = true;
                             it3->second.write_gen = ++global_gpu_write_gen_;
                             ++pm4_uav_write_counter_;
@@ -3609,8 +4351,24 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         }
                     }
                 }
-                // Fase 23: devolver si este dispatch pudo escribir UAVs 2D/3D o atomicos GDS; las
-                // barreras CS->CS y CS->GFX se emiten de forma perezosa en el bucle `op_seq`.
+                // Fase 26 (ABI v26): registrar escrituras GPU sobre SSBOs en `Set 0 binding 7[0..7]`.
+                if (dispatched_any && d.ssbo_write_mask != 0) {
+                    for (std::uint32_t k = 0; k < kMaxSsboSlots; ++k) {
+                        if (((d.ssbo_write_mask >> k) & 1u) == 0 || disp_ssbo_vas[i][k] == 0) {
+                            continue;
+                        }
+                        auto sit = ssbo_buffer_cache_.find(disp_ssbo_vas[i][k]);
+                        if (sit != ssbo_buffer_cache_.end()) {
+                            sit->second.gpu_written = true;
+                            sit->second.indirect_eligible = true;
+                            sit->second.write_gen = ++global_gpu_write_gen_;
+                            sit->second.last_used_frame = frame_counter_;
+                            any_uav_written = true;
+                        }
+                    }
+                }
+                // Fase 23/26: devolver si este dispatch pudo escribir UAVs 2D/3D, SSBOs `binding 7` o atomicos GDS;
+                // las barreras CS->CS/INDIRECT y CS->GFX se emiten de forma perezosa en el bucle `op_seq`.
                 return dispatched_any && (any_uav_written || using_guest_cs);
         };
 
@@ -3811,7 +4569,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             // Fase 15/17/22: encadenamiento multi-textura GPU Surface Cache -> `sampler2D[16]` -> VS/PS -> MRT.
             // Excluir todos los MRT activos del draw para evitar hazard read+write sobre la misma imagen.
             if (dc.tex_slot_count > 0) {
-                bind_sampled_tex_slots(dc.tex_slots, dc.tex_slot_count, exclude_vas.data(), exclude_count);
+                bind_sampled_tex_slots(slot_idx, dc.tex_slots, dc.tex_slot_count, exclude_vas.data(), exclude_count);
             } else if (dc.tsharp_addr != 0 || dc.tsharp_rgba != nullptr) {
                 std::array<GuestFramePresentData::TexSlotBind, kMaxSampledTexSlots> single_slot{};
                 single_slot[0].addr = dc.tsharp_addr;
@@ -3819,7 +4577,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 single_slot[0].rgba_w = dc.tsharp_rgba_w;
                 single_slot[0].rgba_h = dc.tsharp_rgba_h;
                 single_slot[0].hash = dc.tsharp_hash;
-                bind_sampled_tex_slots(single_slot, 1u, exclude_vas.data(), exclude_count);
+                bind_sampled_tex_slots(slot_idx, single_slot, 1u, exclude_vas.data(), exclude_count);
             }
             // Fase 19 (ABI v18): asegurar layout GENERAL en LUTs 3D muestreadas por el Fragment Shader.
             if (rdna2_3d_format_ok_ && dc.tex3d_slot_count > 0) {
@@ -3830,6 +4588,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     }
                     auto it3 = cb0_surface_cache_.find(dc.tex3d_addrs[t]);
                     if (it3 != cb0_surface_cache_.end() && it3->second.is_3d) {
+                        it3->second.last_used_frame = frame_counter_;
                         ensure_img3d_general(&it3->second);
                     }
                 }
@@ -3900,6 +4659,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     } else if (surf->current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
                         to_clr.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
                         to_clr.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                    } else if (surf->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                        to_clr.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                        to_clr.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
                     } else if (surf->current_layout == VK_IMAGE_LAYOUT_GENERAL) {
                         to_clr.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
                         to_clr.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
@@ -3931,6 +4695,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     } else if (surf->current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
                         to_att.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
                         to_att.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                    } else if (surf->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                        to_att.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                        to_att.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
                     } else if (surf->current_layout == VK_IMAGE_LAYOUT_GENERAL) {
                         to_att.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
                         to_att.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
@@ -3998,7 +4767,18 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     ds_th = std::min(ds_req_h, ds->height);
                     ds_res_changed = ds->active_w > 0u && ds->active_h > 0u &&
                                      (ds_tw != ds->active_w || ds_th != ds->active_h);
-                    ds_need_clear = (!ds->initialized || ds_res_changed);
+                    // Fase 26 B3: si la VA de depth fue escrita como CB0/UAV despues del ultimo Z-write
+                    // (ej. 0x505c830000 CB0 en DRAW #0 -> DB en UI DRAW #13), re-limpiar DepthSurface
+                    // al iniciar un nuevo pase con escritura Z (`z_write_dc`), evitando depth stale.
+                    bool ds_cb_aliased = false;
+                    if (z_write_dc) {
+                        auto cb_alias_it = cb0_surface_cache_.find(depth_va);
+                        if (cb_alias_it != cb0_surface_cache_.end() &&
+                            cb_alias_it->second.write_gen > ds->write_gen) {
+                            ds_cb_aliased = true;
+                        }
+                    }
+                    ds_need_clear = (!ds->initialized || ds_res_changed || ds_cb_aliased);
                     if (cb0 == nullptr) {
                         draw_w = ds_tw;
                         draw_h = ds_th;
@@ -4150,6 +4930,106 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 }
             }
 
+            // Fase 26: sanitizador GPU anti-TDR para `DRAW_INDIRECT` (0x24) / `DRAW_INDEX_INDIRECT` (0x25).
+            // Se ejecuta fuera de `vkCmdBeginRendering` y fuerza `firstInstance=0` (feature deshabilitada).
+            bool use_sanitized_draw_indirect = false;
+            VkDeviceSize san_draw_dst_off = 0;
+            if (dc.is_indirect && (!dc.is_indexed || idx_cnt > 0u) && dc.indirect_addr >= 0x10000ULL) {
+                const std::uint32_t need_bytes = dc.is_indexed ? 20u : 16u;
+                const std::uint32_t ind_off = resolve_indirect_slot(dc.indirect_addr, false);
+                const bool gds_valid =
+                    (ind_off != UINT32_MAX && (ind_off & 3u) == 0 && ind_off + need_bytes <= kRdna2IndirectBytes);
+                std::uint64_t gds_gen = 0;
+                if (gds_valid) {
+                    auto git = rdna2_indirect_va_write_gen_.find(dc.indirect_addr & ~0xFULL);
+                    if (git != rdna2_indirect_va_write_gen_.end()) {
+                        gds_gen = git->second;
+                    }
+                }
+                GpuSsboBuffer* ssbo_ind = find_ssbo_containing(dc.indirect_addr);
+                VkDeviceSize ssbo_ind_off = 0;
+                bool ssbo_valid = false;
+                if (ssbo_ind != nullptr && ssbo_ind->buffer != VK_NULL_HANDLE &&
+                    ssbo_ind->gpu_written && ssbo_ind->indirect_eligible) {
+                    ssbo_ind_off = static_cast<VkDeviceSize>(dc.indirect_addr - ssbo_ind->base_va);
+                    if ((ssbo_ind_off & 3u) == 0 && ssbo_ind_off + need_bytes <= ssbo_ind->size_bytes) {
+                        ssbo_valid = true;
+                    }
+                }
+                VkBuffer src_ind_buf = VK_NULL_HANDLE;
+                VkDeviceSize src_ind_size = 0;
+                VkDeviceSize src_ind_off = 0;
+                if (ssbo_valid && (!gds_valid || ssbo_ind->write_gen >= gds_gen)) {
+                    ssbo_ind->last_used_frame = frame_counter_;
+                    src_ind_buf = ssbo_ind->buffer;
+                    src_ind_size = ssbo_ind->size_bytes;
+                    src_ind_off = ssbo_ind_off;
+                } else if (gds_valid) {
+                    src_ind_buf = rdna2_indirect_buffer_;
+                    src_ind_size = kRdna2IndirectBytes;
+                    src_ind_off = static_cast<VkDeviceSize>(ind_off);
+                }
+                if (src_ind_buf != VK_NULL_HANDLE && ind_san_next_slot_ < kMaxIndSanSetsPerFrame &&
+                    ensure_indirect_sanitize_pipeline() && ind_draw_san_pipe_ != VK_NULL_HANDLE &&
+                    ind_draw_san_dst_buffer_ != VK_NULL_HANDLE) {
+                    const std::uint32_t san_slot = ind_san_next_slot_++;
+                    if (ind_san_next_slot_ > ind_san_used_count_[current_frame_]) {
+                        ind_san_used_count_[current_frame_] = ind_san_next_slot_;
+                    }
+                    const VkDescriptorSet san_dset = ind_san_desc_sets_[current_frame_][san_slot];
+                    VkDescriptorBufferInfo san_src{};
+                    san_src.buffer = src_ind_buf;
+                    san_src.offset = 0;
+                    san_src.range = src_ind_size;
+                    VkDescriptorBufferInfo san_dst{};
+                    san_dst.buffer = ind_draw_san_dst_buffer_;
+                    san_dst.offset = 0;
+                    san_dst.range = static_cast<VkDeviceSize>(kMaxFramesInFlight) *
+                                    static_cast<VkDeviceSize>(kMaxIndSanSetsPerFrame) * 32ULL;
+                    VkWriteDescriptorSet san_w[2]{};
+                    san_w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    san_w[0].dstSet = san_dset;
+                    san_w[0].dstBinding = 0;
+                    san_w[0].descriptorCount = 1;
+                    san_w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    san_w[0].pBufferInfo = &san_src;
+                    san_w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    san_w[1].dstSet = san_dset;
+                    san_w[1].dstBinding = 1;
+                    san_w[1].descriptorCount = 1;
+                    san_w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    san_w[1].pBufferInfo = &san_dst;
+                    vkUpdateDescriptorSets(dev, 2, san_w, 0, nullptr);
+                    barrier_2(
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                    const std::uint32_t dst_dw =
+                        (static_cast<std::uint32_t>(current_frame_) * kMaxIndSanSetsPerFrame + san_slot) * 8u;
+                    const std::uint32_t san_pc[5] = {
+                        static_cast<std::uint32_t>(src_ind_off / 4ULL),
+                        dst_dw,
+                        dc.is_indexed ? 1u : 0u,
+                        dc.is_indexed ? idx_cnt : 65536u,
+                        64u,
+                    };
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ind_draw_san_pipe_);
+                    vkCmdBindDescriptorSets(
+                        cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ind_san_layout_, 0, 1, &san_dset, 0, nullptr);
+                    vkCmdPushConstants(
+                        cmd, ind_san_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(san_pc), san_pc);
+                    vkCmdDispatch(cmd, 1u, 1u, 1u);
+                    barrier_2(
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+                    san_draw_dst_off = static_cast<VkDeviceSize>(dst_dw) * 4ULL;
+                    use_sanitized_draw_indirect = true;
+                }
+            }
+
             VkRenderingInfo cb0_ri{};
             cb0_ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
             cb0_ri.renderArea = {{0, 0}, {draw_w, draw_h}};
@@ -4209,7 +5089,37 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             }
             const std::uint32_t vcnt = std::clamp(raw_vcnt, 3u, 65536u);
             const std::uint32_t icnt = std::clamp(dc.instance_count, 1u, 64u);
-            if (dc.is_indexed && idx_cnt > 0u && rdna2_index_buffers_[current_frame_] != VK_NULL_HANDLE) {
+            if (dc.is_indirect) {
+                if (dc.is_indexed) {
+                    if (idx_cnt > 0u && rdna2_index_buffers_[current_frame_] != VK_NULL_HANDLE) {
+                        const VkIndexType vk_itype =
+                            (dc.index_type == 1u) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+                        vkCmdBindIndexBuffer(
+                            cmd,
+                            rdna2_index_buffers_[current_frame_],
+                            static_cast<VkDeviceSize>(idx_off),
+                            vk_itype);
+                        if (use_sanitized_draw_indirect) {
+                            vkCmdDrawIndexedIndirect(cmd, ind_draw_san_dst_buffer_, san_draw_dst_off, 1u, 20u);
+                            ++pm4_indexed_draw_counter_;
+                        } else if (dc.indirect_args[0] > 0u && dc.indirect_args[2] < idx_cnt) {
+                            const std::uint32_t eff_ic =
+                                std::min(dc.indirect_args[0], idx_cnt - dc.indirect_args[2]);
+                            const std::uint32_t eff_inst = std::clamp(dc.indirect_args[1], 1u, 64u);
+                            const std::int32_t vtx_off = static_cast<std::int32_t>(dc.indirect_args[3]);
+                            vkCmdDrawIndexed(cmd, eff_ic, eff_inst, dc.indirect_args[2], vtx_off, 0u);
+                            ++pm4_indexed_draw_counter_;
+                        }
+                    }
+                } else if (use_sanitized_draw_indirect) {
+                    vkCmdDrawIndirect(cmd, ind_draw_san_dst_buffer_, san_draw_dst_off, 1u, 16u);
+                } else if (dc.indirect_args[0] > 0u) {
+                    const std::uint32_t eff_vc = std::clamp(dc.indirect_args[0], 1u, 65536u);
+                    const std::uint32_t eff_inst = std::clamp(dc.indirect_args[1], 1u, 64u);
+                    const std::uint32_t first_vtx = std::min(dc.indirect_args[2], 1048576u);
+                    vkCmdDraw(cmd, eff_vc, eff_inst, first_vtx, 0u);
+                }
+            } else if (dc.is_indexed && idx_cnt > 0u && rdna2_index_buffers_[current_frame_] != VK_NULL_HANDLE) {
                 const VkIndexType vk_itype = (dc.index_type == 1u) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
                 const std::uint32_t eff_ic = std::min(idx_cnt, std::clamp(dc.vertex_count, 1u, 65536u));
                 vkCmdBindIndexBuffer(
@@ -4244,9 +5154,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 ds->initialized = true;
                 ds->active_w = ds_tw;
                 ds->active_h = ds_th;
-                if (ds_need_clear || z_write_dc || (s_write_dc && ds->has_stencil)) {
+                // Fase 26 B3: separar write_gen de depth vs stencil para que un pase stencil-only
+                // (`z_write_dc == false`, ej. seq=130872 sobre 0x5002870000) no pise `UAV2D`.
+                if (ds_need_clear || z_write_dc) {
                     ds->gpu_written = true;
                     ds->write_gen = ++global_gpu_write_gen_;
+                }
+                if ((ds_need_clear || s_write_dc) && ds->has_stencil) {
+                    ds->gpu_written = true;
+                    ds->stencil_write_gen = ++global_gpu_write_gen_;
                 }
                 ++ds->draw_count;
             }
@@ -4255,8 +5171,10 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 // cuando exista en draws; en caso contrario seleccionar la superficie de maxima resolucion
                 // y mayor actividad de composicion (`draw_count`).
                 const std::uint64_t cb0_pixels = static_cast<std::uint64_t>(cb0->width) * static_cast<std::uint64_t>(cb0->height);
-                const bool is_pref = (frame.preferred_cb0_va != 0 && primary_va == frame.preferred_cb0_va);
-                const bool cur_is_pref = (frame.preferred_cb0_va != 0 && last_cb0_rendered_va_ == frame.preferred_cb0_va);
+                const bool is_pref = (frame.preferred_cb0_va != 0 && primary_va == frame.preferred_cb0_va) ||
+                                     is_known_videoout_va(primary_va);
+                const bool cur_is_pref = (frame.preferred_cb0_va != 0 && last_cb0_rendered_va_ == frame.preferred_cb0_va) ||
+                                         is_known_videoout_va(last_cb0_rendered_va_);
                 if (is_pref) {
                     last_cb0_rendered_va_ = primary_va;
                     primary_cb0_pixels_ = cb0_pixels;
@@ -4471,10 +5389,12 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         to_cs.srcAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
                                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
                     }
-                    to_cs.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    to_cs.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                         VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
                     to_cs.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
                                           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                                          VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
                     VkDependencyInfo dep_cs{};
                     dep_cs.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
                     dep_cs.memoryBarrierCount = 1;
@@ -4659,15 +5579,32 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         wait_stage = VK_PIPELINE_STAGE_2_BLIT_BIT;
         signal_stage = VK_PIPELINE_STAGE_2_BLIT_BIT;
         ++guest_blit_counter_;
-    } else if (frame.present_cb0_surface && supports_transfer_dst_ &&
-               ((frame.preferred_cb0_va != 0 && cb0_surface_cache_.find(frame.preferred_cb0_va) != cb0_surface_cache_.end()) ||
-                (last_cb0_rendered_va_ != 0 && cb0_surface_cache_.find(last_cb0_rendered_va_) != cb0_surface_cache_.end()))) {
-        // Ruta 1B (Fase 14/19): priorizar el buffer real de flip `libSceVideoOut` si ya esta en cache CB0.
+    } else if (frame.present_cb0_surface && supports_transfer_dst_ && [&]() -> bool {
+                   auto ok_surf = [&](std::uint64_t va) -> bool {
+                       if (va == 0) {
+                           return false;
+                       }
+                       auto it = cb0_surface_cache_.find(va);
+                       return it != cb0_surface_cache_.end() && it->second.image != VK_NULL_HANDLE &&
+                              !it->second.is_3d && (it->second.initialized || it->second.gpu_written) &&
+                              it->second.current_layout != VK_IMAGE_LAYOUT_UNDEFINED;
+                   };
+                   return ok_surf(frame.preferred_cb0_va) || ok_surf(last_cb0_rendered_va_);
+               }()) {
+        // Ruta 1B (Fase 14/19/26): priorizar el buffer real de flip `libSceVideoOut` si es 2D valido en cache CB0.
+        auto is_valid_present_cb0 = [&](std::uint64_t va) -> bool {
+            if (va == 0) {
+                return false;
+            }
+            auto it = cb0_surface_cache_.find(va);
+            return it != cb0_surface_cache_.end() && it->second.image != VK_NULL_HANDLE &&
+                   !it->second.is_3d && (it->second.initialized || it->second.gpu_written) &&
+                   it->second.current_layout != VK_IMAGE_LAYOUT_UNDEFINED;
+        };
         const std::uint64_t present_va =
-            (frame.preferred_cb0_va != 0 && cb0_surface_cache_.find(frame.preferred_cb0_va) != cb0_surface_cache_.end())
-                ? frame.preferred_cb0_va
-                : last_cb0_rendered_va_;
+            is_valid_present_cb0(frame.preferred_cb0_va) ? frame.preferred_cb0_va : last_cb0_rendered_va_;
         Cb0Surface& cb0 = cb0_surface_cache_.at(present_va);
+        cb0.last_used_frame = frame_counter_;
         VkImageMemoryBarrier2 prep_cb0_blit[2]{};
         prep_cb0_blit[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         if (cb0.current_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
@@ -4679,6 +5616,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         } else if (cb0.current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
             prep_cb0_blit[0].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
             prep_cb0_blit[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        } else if (cb0.current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            prep_cb0_blit[0].srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            prep_cb0_blit[0].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
         } else {
             prep_cb0_blit[0].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
             prep_cb0_blit[0].srcAccessMask = 0;
@@ -5078,6 +6020,55 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
     return true;
 }
 
+bool VkSwapchain::evict_one_lru_cb0_surface() noexcept {
+    auto victim = cb0_surface_cache_.end();
+    for (auto it = cb0_surface_cache_.begin(); it != cb0_surface_cache_.end(); ++it) {
+        const std::uint64_t va = it->first;
+        if (va == last_cb0_rendered_va_ || va == active_preferred_cb0_va_ || is_known_videoout_va(va)) {
+            continue;
+        }
+        // Nunca desalojar una superficie ya referenciada en el frame en curso.
+        if (it->second.last_used_frame >= frame_counter_) {
+            continue;
+        }
+        if (victim == cb0_surface_cache_.end() ||
+            it->second.last_used_frame < victim->second.last_used_frame) {
+            victim = it;
+        }
+    }
+    if (victim == cb0_surface_cache_.end()) {
+        return false;
+    }
+    const std::uint64_t victim_va = victim->first;
+    const bool victim_is_3d = victim->second.is_3d;
+    for (std::uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+        if (victim_is_3d) {
+            rdna2_slot_has_custom_3d_[fi].fill(true);
+        } else {
+            rdna2_slot_has_custom_uav2d_[fi].fill(true);
+            rdna2_slot_has_custom_tex2d_[fi].fill(true);
+        }
+    }
+    if (!victim_is_3d) {
+        for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
+            if (rdna2_tex_cached_addrs_[t] == victim_va) {
+                rdna2_tex_cached_addrs_[t] = 1ULL;
+                rdna2_tex_cached_hashes_[t] = 0;
+                rdna2_tex_cached_gens_[t] = 0;
+                rdna2_tex_cached_src_w_[t] = 0;
+                rdna2_tex_cached_src_h_[t] = 0;
+                rdna2_tex_cached_kind_[t] = 0;
+            }
+        }
+    }
+    retired_cb0_surfaces_.push_back(RetiredCb0Surface{
+        victim->second,
+        frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL,
+    });
+    cb0_surface_cache_.erase(victim);
+    return true;
+}
+
 VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     std::uint64_t guest_va,
     std::uint32_t width,
@@ -5102,14 +6093,16 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
             it->second.uav_view != VK_NULL_HANDLE &&
             it->second.width >= width && it->second.height >= height &&
             it->second.format == joined_fmt) {
+            it->second.last_used_frame = frame_counter_;
             return &it->second;
         }
         target_w = std::max(it->second.width, width);
         target_h = std::max(it->second.height, height);
         target_fmt = (joined_fmt != VK_FORMAT_UNDEFINED) ? joined_fmt : cb_format_caps_.hdr_f16;
-        // Marcar todos los slots como potencialmente custom para resetear vistas `uav_view` retiradas.
+        // Marcar todos los slots como potencialmente custom para resetear vistas `uav_view`/`view` retiradas.
         for (std::uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
             rdna2_slot_has_custom_uav2d_[fi].fill(true);
+            rdna2_slot_has_custom_tex2d_[fi].fill(true);
         }
         // Invalidar cualquier snapshot GPU->T# cacheado que apunte a la superficie retirada.
         // Usar centinela `1ULL` (< 0x10000) para que no haga cache-hit y `clear_tex_slot_if_dirty`
@@ -5124,16 +6117,18 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
                 rdna2_tex_cached_kind_[t] = 0;
             }
         }
-        // Fase 15: nunca destruir VkImage/VkImageView durante la grabacion del VkCommandBuffer;
-        // retirar la superficie anterior para liberarla tras kMaxFramesInFlight frames completados.
+        // Fase 15/26: nunca destruir VkImage/VkImageView durante la grabacion del VkCommandBuffer;
+        // retirar la superficie anterior para liberarla tras kMaxFramesInFlight + 1 frames completados.
         retired_cb0_surfaces_.push_back(RetiredCb0Surface{
             it->second,
-            frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight),
+            frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL,
         });
         cb0_surface_cache_.erase(it);
     }
-    if (cb0_surface_cache_.size() >= 256u) {
-        return nullptr;
+    if (cb0_surface_cache_.size() >= kMaxCb0Surfaces) {
+        if (!evict_one_lru_cb0_surface()) {
+            return nullptr;
+        }
     }
 
     // Fase 22/23: superficie 2D dual-uso con formato real RDNA2 mapeado (o FP16 ante promocion/UAV-only):
@@ -5147,6 +6142,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     surf.initialized = false;
     surf.is_storage_uav = true;
     surf.gpu_written = false;
+    surf.last_used_frame = frame_counter_;
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -5231,6 +6227,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_uav3d_surface(
             return nullptr;
         }
         if (it->second.width == width && it->second.height == height && it->second.depth == depth) {
+            it->second.last_used_frame = frame_counter_;
             return &it->second;
         }
         // Marcar todos los slots como potencialmente custom para resetear vistas retiradas antes de reutilizarlos.
@@ -5239,12 +6236,14 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_uav3d_surface(
         }
         retired_cb0_surfaces_.push_back(RetiredCb0Surface{
             it->second,
-            frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight),
+            frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL,
         });
         cb0_surface_cache_.erase(it);
     }
-    if (cb0_surface_cache_.size() >= 256u) {
-        return nullptr;
+    if (cb0_surface_cache_.size() >= kMaxCb0Surfaces) {
+        if (!evict_one_lru_cb0_surface()) {
+            return nullptr;
+        }
     }
 
     Cb0Surface surf{};
@@ -5256,6 +6255,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_uav3d_surface(
     surf.is_storage_uav = false;
     surf.is_3d = true;
     surf.gpu_written = false;
+    surf.last_used_frame = frame_counter_;
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -5301,6 +6301,30 @@ void VkSwapchain::reset_custom_rdna2_slots() noexcept {
         const VkDescriptorSet dset = rdna2_desc_sets_[current_frame_][s];
         if (dset == VK_NULL_HANDLE) {
             continue;
+        }
+        if (rdna2_slot_has_custom_tex2d_[current_frame_][s] && rdna2_sampler_ != VK_NULL_HANDLE) {
+            std::array<VkDescriptorImageInfo, kMaxSampledTexSlots> d_t2{};
+            bool views_ok = true;
+            for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
+                if (rdna2_tex_views_[t] == VK_NULL_HANDLE) {
+                    views_ok = false;
+                    break;
+                }
+                d_t2[t].sampler = rdna2_sampler_;
+                d_t2[t].imageView = rdna2_tex_views_[t];
+                d_t2[t].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+            if (views_ok) {
+                VkWriteDescriptorSet w_t2{};
+                w_t2.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w_t2.dstSet = dset;
+                w_t2.dstBinding = 1;
+                w_t2.descriptorCount = kMaxSampledTexSlots;
+                w_t2.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                w_t2.pImageInfo = d_t2.data();
+                vkUpdateDescriptorSets(dev, 1, &w_t2, 0, nullptr);
+                rdna2_slot_has_custom_tex2d_[current_frame_][s] = false;
+            }
         }
         if (rdna2_slot_has_custom_3d_[current_frame_][s]) {
             if (rdna2_sampler_ != VK_NULL_HANDLE && rdna2_uav3d_view_ != VK_NULL_HANDLE) {
@@ -5357,6 +6381,46 @@ void VkSwapchain::reset_custom_rdna2_slots() noexcept {
             vkUpdateDescriptorSets(dev, 1, &w_u2, 0, nullptr);
             rdna2_slot_has_custom_uav2d_[current_frame_][s] = false;
         }
+        if (rdna2_slot_has_custom_ssbo_[current_frame_][s] && rdna2_dummy_ssbo_buffer_ != VK_NULL_HANDLE) {
+            std::array<VkDescriptorBufferInfo, kMaxSsboSlots> d_ssbo{};
+            for (std::uint32_t k = 0; k < kMaxSsboSlots; ++k) {
+                d_ssbo[k].buffer = rdna2_dummy_ssbo_buffer_;
+                d_ssbo[k].offset = 0;
+                d_ssbo[k].range = kRdna2DummySsboBytes;
+            }
+            VkWriteDescriptorSet w_ssbo{};
+            w_ssbo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w_ssbo.dstSet = dset;
+            w_ssbo.dstBinding = 7;
+            w_ssbo.descriptorCount = kMaxSsboSlots;
+            w_ssbo.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w_ssbo.pBufferInfo = d_ssbo.data();
+            vkUpdateDescriptorSets(dev, 1, &w_ssbo, 0, nullptr);
+            rdna2_slot_has_custom_ssbo_[current_frame_][s] = false;
+        }
+    }
+    if (ind_san_used_count_[current_frame_] > 0 && rdna2_dummy_ssbo_buffer_ != VK_NULL_HANDLE &&
+        ind_san_dst_buffer_ != VK_NULL_HANDLE) {
+        VkDescriptorBufferInfo dummy_src{};
+        dummy_src.buffer = rdna2_dummy_ssbo_buffer_;
+        dummy_src.offset = 0;
+        dummy_src.range = kRdna2DummySsboBytes;
+        const std::uint32_t cnt = std::min(ind_san_used_count_[current_frame_], kMaxIndSanSetsPerFrame);
+        for (std::uint32_t s = 0; s < cnt; ++s) {
+            const VkDescriptorSet sd = ind_san_desc_sets_[current_frame_][s];
+            if (sd == VK_NULL_HANDLE) {
+                continue;
+            }
+            VkWriteDescriptorSet w{};
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = sd;
+            w.dstBinding = 0;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w.pBufferInfo = &dummy_src;
+            vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+        }
+        ind_san_used_count_[current_frame_] = 0;
     }
 }
 
@@ -5394,6 +6458,9 @@ void VkSwapchain::destroy_cb0_surfaces() noexcept {
     if (ctx_ == nullptr) {
         cb0_surface_cache_.clear();
         last_cb0_rendered_va_ = 0;
+        active_preferred_cb0_va_ = 0;
+        known_videoout_vas_.fill(0);
+        known_videoout_va_count_ = 0;
         primary_cb0_pixels_ = 0;
         primary_cb0_draws_ = 0;
         return;
@@ -5413,8 +6480,187 @@ void VkSwapchain::destroy_cb0_surfaces() noexcept {
     }
     cb0_surface_cache_.clear();
     last_cb0_rendered_va_ = 0;
+    active_preferred_cb0_va_ = 0;
+    known_videoout_vas_.fill(0);
+    known_videoout_va_count_ = 0;
     primary_cb0_pixels_ = 0;
     primary_cb0_draws_ = 0;
+}
+
+bool VkSwapchain::ensure_hd_tex_staging() noexcept {
+    if (ctx_ == nullptr || ctx_->allocator_handle() == nullptr || current_frame_ >= kMaxFramesInFlight) {
+        return false;
+    }
+    if (rdna2_hd_tex_staging_buffers_[current_frame_] != VK_NULL_HANDLE &&
+        rdna2_hd_tex_staging_mapped_[current_frame_] != nullptr) {
+        return true;
+    }
+    VmaAllocator alloc = ctx_->allocator_handle();
+    for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        if (rdna2_hd_tex_staging_buffers_[i] != VK_NULL_HANDLE) {
+            continue;
+        }
+        VkBufferCreateInfo sbci{};
+        sbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        sbci.size = kRdna2HdTexStagingBytes;
+        sbci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        sbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo s_alloc_ci{};
+        s_alloc_ci.usage = VMA_MEMORY_USAGE_AUTO;
+        s_alloc_ci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo s_info{};
+        if (vmaCreateBuffer(alloc, &sbci, &s_alloc_ci,
+                            &rdna2_hd_tex_staging_buffers_[i],
+                            &rdna2_hd_tex_staging_allocs_[i],
+                            &s_info) != VK_SUCCESS ||
+            s_info.pMappedData == nullptr) {
+            return false;
+        }
+        rdna2_hd_tex_staging_mapped_[i] = s_info.pMappedData;
+    }
+    return rdna2_hd_tex_staging_mapped_[current_frame_] != nullptr;
+}
+
+bool VkSwapchain::evict_one_lru_hd_tex_surface() noexcept {
+    auto victim = hd_tex_cache_.end();
+    for (auto it = hd_tex_cache_.begin(); it != hd_tex_cache_.end(); ++it) {
+        if (it->second.last_used_frame >= frame_counter_) {
+            continue;
+        }
+        if (victim == hd_tex_cache_.end() || it->second.last_used_frame < victim->second.last_used_frame) {
+            victim = it;
+        }
+    }
+    if (victim == hd_tex_cache_.end()) {
+        return false;
+    }
+    const VkDeviceSize victim_bytes = static_cast<VkDeviceSize>(victim->second.width) * victim->second.height * 4ULL;
+    hd_tex_cache_total_bytes_ = (hd_tex_cache_total_bytes_ >= victim_bytes) ? (hd_tex_cache_total_bytes_ - victim_bytes) : 0ULL;
+    for (std::uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+        rdna2_slot_has_custom_tex2d_[fi].fill(true);
+    }
+    retired_hd_tex_surfaces_.push_back(RetiredHdTexSurface{
+        victim->second,
+        frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL,
+    });
+    hd_tex_cache_.erase(victim);
+    return true;
+}
+
+VkSwapchain::HdTexSurface* VkSwapchain::ensure_hd_tex_surface(
+    std::uint64_t guest_va,
+    std::uint32_t width,
+    std::uint32_t height) {
+    if (ctx_ == nullptr || ctx_->allocator_handle() == nullptr || ctx_->device() == VK_NULL_HANDLE ||
+        guest_va < 0x10000ULL || width == 0 || height == 0 || width > kMaxHdTexDim || height > kMaxHdTexDim) {
+        return nullptr;
+    }
+    const VkDeviceSize req_bytes = static_cast<VkDeviceSize>(width) * height * 4ULL;
+    if (auto it = hd_tex_cache_.find(guest_va); it != hd_tex_cache_.end()) {
+        if (it->second.width == width && it->second.height == height && it->second.view != VK_NULL_HANDLE) {
+            it->second.last_used_frame = frame_counter_;
+            return &it->second;
+        }
+        const VkDeviceSize old_bytes = static_cast<VkDeviceSize>(it->second.width) * it->second.height * 4ULL;
+        hd_tex_cache_total_bytes_ = (hd_tex_cache_total_bytes_ >= old_bytes) ? (hd_tex_cache_total_bytes_ - old_bytes) : 0ULL;
+        for (std::uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
+            rdna2_slot_has_custom_tex2d_[fi].fill(true);
+        }
+        retired_hd_tex_surfaces_.push_back(RetiredHdTexSurface{
+            it->second,
+            frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL,
+        });
+        hd_tex_cache_.erase(it);
+    }
+    while (hd_tex_cache_.size() >= kMaxHdTexSurfaces ||
+           (hd_tex_cache_total_bytes_ + req_bytes > kMaxHdTexCacheTotalBytes && !hd_tex_cache_.empty())) {
+        if (!evict_one_lru_hd_tex_surface()) {
+            return nullptr;
+        }
+    }
+    HdTexSurface surf{};
+    surf.width = width;
+    surf.height = height;
+    surf.last_used_frame = frame_counter_;
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(ctx_->allocator_handle(), &ici, &aci, &surf.image, &surf.alloc, nullptr) != VK_SUCCESS) {
+        return nullptr;
+    }
+    VkImageViewCreateInfo ivci{};
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = surf.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(ctx_->device(), &ivci, nullptr, &surf.view) != VK_SUCCESS) {
+        vmaDestroyImage(ctx_->allocator_handle(), surf.image, surf.alloc);
+        return nullptr;
+    }
+    auto [ins_it, ok] = hd_tex_cache_.emplace(guest_va, surf);
+    if (!ok) {
+        vkDestroyImageView(ctx_->device(), surf.view, nullptr);
+        vmaDestroyImage(ctx_->allocator_handle(), surf.image, surf.alloc);
+        return nullptr;
+    }
+    hd_tex_cache_total_bytes_ += req_bytes;
+    return &ins_it->second;
+}
+
+void VkSwapchain::collect_retired_hd_tex_surfaces(bool force_all) noexcept {
+    if (retired_hd_tex_surfaces_.empty()) {
+        return;
+    }
+    if (ctx_ == nullptr) {
+        retired_hd_tex_surfaces_.clear();
+        return;
+    }
+    const VkDevice dev = ctx_->device();
+    VmaAllocator alloc = ctx_->allocator_handle();
+    auto it = retired_hd_tex_surfaces_.begin();
+    while (it != retired_hd_tex_surfaces_.end()) {
+        if (force_all || frame_counter_ >= it->retire_after_frame) {
+            if (dev != VK_NULL_HANDLE && it->surface.view != VK_NULL_HANDLE) {
+                vkDestroyImageView(dev, it->surface.view, nullptr);
+            }
+            if (alloc != nullptr && it->surface.image != VK_NULL_HANDLE) {
+                vmaDestroyImage(alloc, it->surface.image, it->surface.alloc);
+            }
+            it = retired_hd_tex_surfaces_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void VkSwapchain::destroy_hd_tex_surfaces() noexcept {
+    collect_retired_hd_tex_surfaces(true);
+    if (ctx_ != nullptr) {
+        const VkDevice dev = ctx_->device();
+        VmaAllocator alloc = ctx_->allocator_handle();
+        for (auto& [va, surf] : hd_tex_cache_) {
+            if (dev != VK_NULL_HANDLE && surf.view != VK_NULL_HANDLE) {
+                vkDestroyImageView(dev, surf.view, nullptr);
+            }
+            if (alloc != nullptr && surf.image != VK_NULL_HANDLE) {
+                vmaDestroyImage(alloc, surf.image, surf.alloc);
+            }
+        }
+    }
+    hd_tex_cache_.clear();
+    hd_tex_cache_total_bytes_ = 0;
 }
 
 namespace {
@@ -5511,6 +6757,239 @@ static constexpr std::uint32_t kStencilToRgba16fSpv[442] = {
     0x00000059u, 0x0004007cu, 0x0000005cu, 0x0000005du, 0x0000000eu, 0x00070050u, 0x00000060u, 0x00000061u, 0x00000056u, 0x00000056u,
     0x00000056u, 0x0000005fu, 0x00040063u, 0x0000005au, 0x0000005du, 0x00000061u, 0x000200f9u, 0x00000064u, 0x000200f8u, 0x00000064u,
     0x000100fdu, 0x00010038u,
+};
+
+// Fase 26 Bloque 2: micro-compute sanitizador anti-TDR para `vkCmdDispatchIndirect`
+// (`LocalSize 1,1,1`, validado con `spirv-val --target-env vulkan1.3` desde `ind_san.comp`).
+static constexpr std::uint32_t kIndirectSanitizeSpv[1004] = {
+    0x07230203u, 0x00010600u, 0x0008000bu, 0x000000a4u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u,
+    0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0008000fu, 0x00000005u, 0x00000004u, 0x6e69616du,
+    0x00000000u, 0x0000000cu, 0x00000011u, 0x0000008bu, 0x00060010u, 0x00000004u, 0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u,
+    0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000008u, 0x00000078u,
+    0x00040005u, 0x0000000au, 0x42637253u, 0x00006675u, 0x00060006u, 0x0000000au, 0x00000000u, 0x5f637273u, 0x61746164u, 0x00000000u,
+    0x00030005u, 0x0000000cu, 0x00000000u, 0x00030005u, 0x0000000fu, 0x00006350u, 0x00050006u, 0x0000000fu, 0x00000000u, 0x5f637273u,
+    0x00007764u, 0x00050006u, 0x0000000fu, 0x00000001u, 0x5f747364u, 0x00007764u, 0x00050006u, 0x0000000fu, 0x00000002u, 0x5f78616du,
+    0x00000078u, 0x00050006u, 0x0000000fu, 0x00000003u, 0x5f78616du, 0x00000079u, 0x00050006u, 0x0000000fu, 0x00000004u, 0x5f78616du,
+    0x0000007au, 0x00030005u, 0x00000011u, 0x00006370u, 0x00030005u, 0x0000001au, 0x00000079u, 0x00030005u, 0x00000021u, 0x0000007au,
+    0x00030005u, 0x0000002au, 0x00646162u, 0x00030005u, 0x0000003eu, 0x00007863u, 0x00030005u, 0x0000004au, 0x00007963u, 0x00030005u,
+    0x00000056u, 0x00007a63u, 0x00030005u, 0x00000062u, 0x00706163u, 0x00040005u, 0x00000064u, 0x5f6f6f74u, 0x00676962u, 0x00040005u,
+    0x00000089u, 0x42747344u, 0x00006675u, 0x00060006u, 0x00000089u, 0x00000000u, 0x5f747364u, 0x61746164u, 0x00000000u, 0x00030005u,
+    0x0000008bu, 0x00000000u, 0x00040047u, 0x00000009u, 0x00000006u, 0x00000004u, 0x00030047u, 0x0000000au, 0x00000002u, 0x00040048u,
+    0x0000000au, 0x00000000u, 0x00000018u, 0x00050048u, 0x0000000au, 0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x0000000cu,
+    0x00000018u, 0x00040047u, 0x0000000cu, 0x00000021u, 0x00000000u, 0x00040047u, 0x0000000cu, 0x00000022u, 0x00000000u, 0x00030047u,
+    0x0000000fu, 0x00000002u, 0x00050048u, 0x0000000fu, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x0000000fu, 0x00000001u,
+    0x00000023u, 0x00000004u, 0x00050048u, 0x0000000fu, 0x00000002u, 0x00000023u, 0x00000008u, 0x00050048u, 0x0000000fu, 0x00000003u,
+    0x00000023u, 0x0000000cu, 0x00050048u, 0x0000000fu, 0x00000004u, 0x00000023u, 0x00000010u, 0x00040047u, 0x00000088u, 0x00000006u,
+    0x00000004u, 0x00030047u, 0x00000089u, 0x00000002u, 0x00040048u, 0x00000089u, 0x00000000u, 0x00000019u, 0x00050048u, 0x00000089u,
+    0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x0000008bu, 0x00000019u, 0x00040047u, 0x0000008bu, 0x00000021u, 0x00000001u,
+    0x00040047u, 0x0000008bu, 0x00000022u, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u,
+    0x00000006u, 0x00000020u, 0x00000000u, 0x00040020u, 0x00000007u, 0x00000007u, 0x00000006u, 0x0003001du, 0x00000009u, 0x00000006u,
+    0x0003001eu, 0x0000000au, 0x00000009u, 0x00040020u, 0x0000000bu, 0x0000000cu, 0x0000000au, 0x0004003bu, 0x0000000bu, 0x0000000cu,
+    0x0000000cu, 0x00040015u, 0x0000000du, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000du, 0x0000000eu, 0x00000000u, 0x0007001eu,
+    0x0000000fu, 0x00000006u, 0x00000006u, 0x00000006u, 0x00000006u, 0x00000006u, 0x00040020u, 0x00000010u, 0x00000009u, 0x0000000fu,
+    0x0004003bu, 0x00000010u, 0x00000011u, 0x00000009u, 0x00040020u, 0x00000012u, 0x00000009u, 0x00000006u, 0x0004002bu, 0x00000006u,
+    0x00000015u, 0x00000000u, 0x00040020u, 0x00000017u, 0x0000000cu, 0x00000006u, 0x0004002bu, 0x00000006u, 0x0000001du, 0x00000001u,
+    0x0004002bu, 0x00000006u, 0x00000024u, 0x00000002u, 0x00020014u, 0x00000028u, 0x00040020u, 0x00000029u, 0x00000007u, 0x00000028u,
+    0x0004002bu, 0x00000006u, 0x00000034u, 0x00100000u, 0x0004002bu, 0x00000006u, 0x00000038u, 0x0000ffffu, 0x0004002bu, 0x0000000du,
+    0x00000045u, 0x00000002u, 0x0004002bu, 0x0000000du, 0x00000051u, 0x00000003u, 0x0004002bu, 0x0000000du, 0x0000005du, 0x00000004u,
+    0x0004002bu, 0x00000006u, 0x00000063u, 0x00040000u, 0x0004002bu, 0x00000006u, 0x0000006fu, 0x00000040u, 0x0003001du, 0x00000088u,
+    0x00000006u, 0x0003001eu, 0x00000089u, 0x00000088u, 0x00040020u, 0x0000008au, 0x0000000cu, 0x00000089u, 0x0004003bu, 0x0000008au,
+    0x0000008bu, 0x0000000cu, 0x0004002bu, 0x0000000du, 0x0000008cu, 0x00000001u, 0x00040017u, 0x000000a2u, 0x00000006u, 0x00000003u,
+    0x0006002cu, 0x000000a2u, 0x000000a3u, 0x0000001du, 0x0000001du, 0x0000001du, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
+    0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000007u, 0x00000008u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x0000001au,
+    0x00000007u, 0x0004003bu, 0x00000007u, 0x00000021u, 0x00000007u, 0x0004003bu, 0x00000029u, 0x0000002au, 0x00000007u, 0x0004003bu,
+    0x00000007u, 0x0000003eu, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000040u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x0000004au,
+    0x00000007u, 0x0004003bu, 0x00000007u, 0x0000004cu, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000056u, 0x00000007u, 0x0004003bu,
+    0x00000007u, 0x00000058u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000062u, 0x00000007u, 0x0004003bu, 0x00000029u, 0x00000064u,
+    0x00000007u, 0x00050041u, 0x00000012u, 0x00000013u, 0x00000011u, 0x0000000eu, 0x0004003du, 0x00000006u, 0x00000014u, 0x00000013u,
+    0x00050080u, 0x00000006u, 0x00000016u, 0x00000014u, 0x00000015u, 0x00060041u, 0x00000017u, 0x00000018u, 0x0000000cu, 0x0000000eu,
+    0x00000016u, 0x0004003du, 0x00000006u, 0x00000019u, 0x00000018u, 0x0003003eu, 0x00000008u, 0x00000019u, 0x00050041u, 0x00000012u,
+    0x0000001bu, 0x00000011u, 0x0000000eu, 0x0004003du, 0x00000006u, 0x0000001cu, 0x0000001bu, 0x00050080u, 0x00000006u, 0x0000001eu,
+    0x0000001cu, 0x0000001du, 0x00060041u, 0x00000017u, 0x0000001fu, 0x0000000cu, 0x0000000eu, 0x0000001eu, 0x0004003du, 0x00000006u,
+    0x00000020u, 0x0000001fu, 0x0003003eu, 0x0000001au, 0x00000020u, 0x00050041u, 0x00000012u, 0x00000022u, 0x00000011u, 0x0000000eu,
+    0x0004003du, 0x00000006u, 0x00000023u, 0x00000022u, 0x00050080u, 0x00000006u, 0x00000025u, 0x00000023u, 0x00000024u, 0x00060041u,
+    0x00000017u, 0x00000026u, 0x0000000cu, 0x0000000eu, 0x00000025u, 0x0004003du, 0x00000006u, 0x00000027u, 0x00000026u, 0x0003003eu,
+    0x00000021u, 0x00000027u, 0x0004003du, 0x00000006u, 0x0000002bu, 0x00000008u, 0x000500aau, 0x00000028u, 0x0000002cu, 0x0000002bu,
+    0x00000015u, 0x0004003du, 0x00000006u, 0x0000002du, 0x0000001au, 0x000500aau, 0x00000028u, 0x0000002eu, 0x0000002du, 0x00000015u,
+    0x000500a6u, 0x00000028u, 0x0000002fu, 0x0000002cu, 0x0000002eu, 0x0004003du, 0x00000006u, 0x00000030u, 0x00000021u, 0x000500aau,
+    0x00000028u, 0x00000031u, 0x00000030u, 0x00000015u, 0x000500a6u, 0x00000028u, 0x00000032u, 0x0000002fu, 0x00000031u, 0x0004003du,
+    0x00000006u, 0x00000033u, 0x00000008u, 0x000500acu, 0x00000028u, 0x00000035u, 0x00000033u, 0x00000034u, 0x000500a6u, 0x00000028u,
+    0x00000036u, 0x00000032u, 0x00000035u, 0x0004003du, 0x00000006u, 0x00000037u, 0x0000001au, 0x000500acu, 0x00000028u, 0x00000039u,
+    0x00000037u, 0x00000038u, 0x000500a6u, 0x00000028u, 0x0000003au, 0x00000036u, 0x00000039u, 0x0004003du, 0x00000006u, 0x0000003bu,
+    0x00000021u, 0x000500acu, 0x00000028u, 0x0000003cu, 0x0000003bu, 0x00000038u, 0x000500a6u, 0x00000028u, 0x0000003du, 0x0000003au,
+    0x0000003cu, 0x0003003eu, 0x0000002au, 0x0000003du, 0x0004003du, 0x00000028u, 0x0000003fu, 0x0000002au, 0x000300f7u, 0x00000042u,
+    0x00000000u, 0x000400fau, 0x0000003fu, 0x00000041u, 0x00000043u, 0x000200f8u, 0x00000041u, 0x0003003eu, 0x00000040u, 0x00000015u,
+    0x000200f9u, 0x00000042u, 0x000200f8u, 0x00000043u, 0x0004003du, 0x00000006u, 0x00000044u, 0x00000008u, 0x00050041u, 0x00000012u,
+    0x00000046u, 0x00000011u, 0x00000045u, 0x0004003du, 0x00000006u, 0x00000047u, 0x00000046u, 0x0007000cu, 0x00000006u, 0x00000048u,
+    0x00000001u, 0x00000026u, 0x00000044u, 0x00000047u, 0x0003003eu, 0x00000040u, 0x00000048u, 0x000200f9u, 0x00000042u, 0x000200f8u,
+    0x00000042u, 0x0004003du, 0x00000006u, 0x00000049u, 0x00000040u, 0x0003003eu, 0x0000003eu, 0x00000049u, 0x0004003du, 0x00000028u,
+    0x0000004bu, 0x0000002au, 0x000300f7u, 0x0000004eu, 0x00000000u, 0x000400fau, 0x0000004bu, 0x0000004du, 0x0000004fu, 0x000200f8u,
+    0x0000004du, 0x0003003eu, 0x0000004cu, 0x00000015u, 0x000200f9u, 0x0000004eu, 0x000200f8u, 0x0000004fu, 0x0004003du, 0x00000006u,
+    0x00000050u, 0x0000001au, 0x00050041u, 0x00000012u, 0x00000052u, 0x00000011u, 0x00000051u, 0x0004003du, 0x00000006u, 0x00000053u,
+    0x00000052u, 0x0007000cu, 0x00000006u, 0x00000054u, 0x00000001u, 0x00000026u, 0x00000050u, 0x00000053u, 0x0003003eu, 0x0000004cu,
+    0x00000054u, 0x000200f9u, 0x0000004eu, 0x000200f8u, 0x0000004eu, 0x0004003du, 0x00000006u, 0x00000055u, 0x0000004cu, 0x0003003eu,
+    0x0000004au, 0x00000055u, 0x0004003du, 0x00000028u, 0x00000057u, 0x0000002au, 0x000300f7u, 0x0000005au, 0x00000000u, 0x000400fau,
+    0x00000057u, 0x00000059u, 0x0000005bu, 0x000200f8u, 0x00000059u, 0x0003003eu, 0x00000058u, 0x00000015u, 0x000200f9u, 0x0000005au,
+    0x000200f8u, 0x0000005bu, 0x0004003du, 0x00000006u, 0x0000005cu, 0x00000021u, 0x00050041u, 0x00000012u, 0x0000005eu, 0x00000011u,
+    0x0000005du, 0x0004003du, 0x00000006u, 0x0000005fu, 0x0000005eu, 0x0007000cu, 0x00000006u, 0x00000060u, 0x00000001u, 0x00000026u,
+    0x0000005cu, 0x0000005fu, 0x0003003eu, 0x00000058u, 0x00000060u, 0x000200f9u, 0x0000005au, 0x000200f8u, 0x0000005au, 0x0004003du,
+    0x00000006u, 0x00000061u, 0x00000058u, 0x0003003eu, 0x00000056u, 0x00000061u, 0x0003003eu, 0x00000062u, 0x00000063u, 0x0004003du,
+    0x00000028u, 0x00000065u, 0x0000002au, 0x0004003du, 0x00000006u, 0x00000066u, 0x0000003eu, 0x0004003du, 0x00000006u, 0x00000067u,
+    0x00000062u, 0x000500acu, 0x00000028u, 0x00000068u, 0x00000066u, 0x00000067u, 0x000500a6u, 0x00000028u, 0x00000069u, 0x00000065u,
+    0x00000068u, 0x0004003du, 0x00000006u, 0x0000006au, 0x0000004au, 0x0004003du, 0x00000006u, 0x0000006bu, 0x00000062u, 0x000500acu,
+    0x00000028u, 0x0000006cu, 0x0000006au, 0x0000006bu, 0x000500a6u, 0x00000028u, 0x0000006du, 0x00000069u, 0x0000006cu, 0x0004003du,
+    0x00000006u, 0x0000006eu, 0x00000056u, 0x000500acu, 0x00000028u, 0x00000070u, 0x0000006eu, 0x0000006fu, 0x000500a6u, 0x00000028u,
+    0x00000071u, 0x0000006du, 0x00000070u, 0x000400a8u, 0x00000028u, 0x00000072u, 0x00000071u, 0x000300f7u, 0x00000074u, 0x00000000u,
+    0x000400fau, 0x00000072u, 0x00000073u, 0x00000074u, 0x000200f8u, 0x00000073u, 0x0004003du, 0x00000006u, 0x00000075u, 0x0000003eu,
+    0x0004003du, 0x00000006u, 0x00000076u, 0x00000062u, 0x0004003du, 0x00000006u, 0x00000077u, 0x0000004au, 0x0007000cu, 0x00000006u,
+    0x00000078u, 0x00000001u, 0x00000029u, 0x00000077u, 0x0000001du, 0x00050086u, 0x00000006u, 0x00000079u, 0x00000076u, 0x00000078u,
+    0x000500acu, 0x00000028u, 0x0000007au, 0x00000075u, 0x00000079u, 0x000200f9u, 0x00000074u, 0x000200f8u, 0x00000074u, 0x000700f5u,
+    0x00000028u, 0x0000007bu, 0x00000071u, 0x0000005au, 0x0000007au, 0x00000073u, 0x000400a8u, 0x00000028u, 0x0000007cu, 0x0000007bu,
+    0x000300f7u, 0x0000007eu, 0x00000000u, 0x000400fau, 0x0000007cu, 0x0000007du, 0x0000007eu, 0x000200f8u, 0x0000007du, 0x0004003du,
+    0x00000006u, 0x0000007fu, 0x0000003eu, 0x0004003du, 0x00000006u, 0x00000080u, 0x0000004au, 0x00050084u, 0x00000006u, 0x00000081u,
+    0x0000007fu, 0x00000080u, 0x0004003du, 0x00000006u, 0x00000082u, 0x00000062u, 0x0004003du, 0x00000006u, 0x00000083u, 0x00000056u,
+    0x0007000cu, 0x00000006u, 0x00000084u, 0x00000001u, 0x00000029u, 0x00000083u, 0x0000001du, 0x00050086u, 0x00000006u, 0x00000085u,
+    0x00000082u, 0x00000084u, 0x000500acu, 0x00000028u, 0x00000086u, 0x00000081u, 0x00000085u, 0x000200f9u, 0x0000007eu, 0x000200f8u,
+    0x0000007eu, 0x000700f5u, 0x00000028u, 0x00000087u, 0x0000007bu, 0x00000074u, 0x00000086u, 0x0000007du, 0x0003003eu, 0x00000064u,
+    0x00000087u, 0x00050041u, 0x00000012u, 0x0000008du, 0x00000011u, 0x0000008cu, 0x0004003du, 0x00000006u, 0x0000008eu, 0x0000008du,
+    0x00050080u, 0x00000006u, 0x0000008fu, 0x0000008eu, 0x00000015u, 0x0004003du, 0x00000028u, 0x00000090u, 0x00000064u, 0x0004003du,
+    0x00000006u, 0x00000091u, 0x0000003eu, 0x000600a9u, 0x00000006u, 0x00000092u, 0x00000090u, 0x00000015u, 0x00000091u, 0x00060041u,
+    0x00000017u, 0x00000093u, 0x0000008bu, 0x0000000eu, 0x0000008fu, 0x0003003eu, 0x00000093u, 0x00000092u, 0x00050041u, 0x00000012u,
+    0x00000094u, 0x00000011u, 0x0000008cu, 0x0004003du, 0x00000006u, 0x00000095u, 0x00000094u, 0x00050080u, 0x00000006u, 0x00000096u,
+    0x00000095u, 0x0000001du, 0x0004003du, 0x00000028u, 0x00000097u, 0x00000064u, 0x0004003du, 0x00000006u, 0x00000098u, 0x0000004au,
+    0x000600a9u, 0x00000006u, 0x00000099u, 0x00000097u, 0x00000015u, 0x00000098u, 0x00060041u, 0x00000017u, 0x0000009au, 0x0000008bu,
+    0x0000000eu, 0x00000096u, 0x0003003eu, 0x0000009au, 0x00000099u, 0x00050041u, 0x00000012u, 0x0000009bu, 0x00000011u, 0x0000008cu,
+    0x0004003du, 0x00000006u, 0x0000009cu, 0x0000009bu, 0x00050080u, 0x00000006u, 0x0000009du, 0x0000009cu, 0x00000024u, 0x0004003du,
+    0x00000028u, 0x0000009eu, 0x00000064u, 0x0004003du, 0x00000006u, 0x0000009fu, 0x00000056u, 0x000600a9u, 0x00000006u, 0x000000a0u,
+    0x0000009eu, 0x00000015u, 0x0000009fu, 0x00060041u, 0x00000017u, 0x000000a1u, 0x0000008bu, 0x0000000eu, 0x0000009du, 0x0003003eu,
+    0x000000a1u, 0x000000a0u, 0x000100fdu, 0x00010038u,
+};
+
+// Fase 26 Bloque 3: micro-compute sanitizador anti-TDR para `DRAW_INDIRECT` / `DRAW_INDEX_INDIRECT`.
+// Compilado con `glslangValidator -V --target-env vulkan1.3` y validado con `spirv-val --target-env vulkan1.3`.
+static constexpr std::uint32_t kIndirectDrawSanitizeSpv[974] = {
+    0x07230203u, 0x00010600u, 0x0008000bu, 0x0000009bu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0008000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000cu, 0x00000011u, 0x00000055u,
+    0x00060010u, 0x00000004u, 0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u,
+    0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000008u, 0x00746e63u,
+    0x00040005u, 0x0000000au, 0x42637253u, 0x00006675u, 0x00060006u, 0x0000000au, 0x00000000u, 0x5f637273u,
+    0x61746164u, 0x00000000u, 0x00030005u, 0x0000000cu, 0x00000000u, 0x00030005u, 0x0000000fu, 0x00006350u,
+    0x00050006u, 0x0000000fu, 0x00000000u, 0x5f637273u, 0x00007764u, 0x00050006u, 0x0000000fu, 0x00000001u,
+    0x5f747364u, 0x00007764u, 0x00060006u, 0x0000000fu, 0x00000002u, 0x695f7369u, 0x7865646eu, 0x00006465u,
+    0x00060006u, 0x0000000fu, 0x00000003u, 0x5f78616du, 0x6e756f63u, 0x00000074u, 0x00070006u, 0x0000000fu,
+    0x00000004u, 0x5f78616du, 0x74736e69u, 0x65636e61u, 0x00000073u, 0x00030005u, 0x00000011u, 0x00006370u,
+    0x00040005u, 0x0000001au, 0x74736e69u, 0x00000000u, 0x00040005u, 0x00000021u, 0x73726966u, 0x00000074u,
+    0x00040005u, 0x0000002fu, 0x5f787476u, 0x0066666fu, 0x00030005u, 0x0000003eu, 0x006d6572u, 0x00040005u,
+    0x00000053u, 0x42747344u, 0x00006675u, 0x00060006u, 0x00000053u, 0x00000000u, 0x5f747364u, 0x61746164u,
+    0x00000000u, 0x00030005u, 0x00000055u, 0x00000000u, 0x00040047u, 0x00000009u, 0x00000006u, 0x00000004u,
+    0x00030047u, 0x0000000au, 0x00000002u, 0x00040048u, 0x0000000au, 0x00000000u, 0x00000018u, 0x00050048u,
+    0x0000000au, 0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x0000000cu, 0x00000018u, 0x00040047u,
+    0x0000000cu, 0x00000021u, 0x00000000u, 0x00040047u, 0x0000000cu, 0x00000022u, 0x00000000u, 0x00030047u,
+    0x0000000fu, 0x00000002u, 0x00050048u, 0x0000000fu, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u,
+    0x0000000fu, 0x00000001u, 0x00000023u, 0x00000004u, 0x00050048u, 0x0000000fu, 0x00000002u, 0x00000023u,
+    0x00000008u, 0x00050048u, 0x0000000fu, 0x00000003u, 0x00000023u, 0x0000000cu, 0x00050048u, 0x0000000fu,
+    0x00000004u, 0x00000023u, 0x00000010u, 0x00040047u, 0x00000052u, 0x00000006u, 0x00000004u, 0x00030047u,
+    0x00000053u, 0x00000002u, 0x00040048u, 0x00000053u, 0x00000000u, 0x00000019u, 0x00050048u, 0x00000053u,
+    0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x00000055u, 0x00000019u, 0x00040047u, 0x00000055u,
+    0x00000021u, 0x00000001u, 0x00040047u, 0x00000055u, 0x00000022u, 0x00000000u, 0x00020013u, 0x00000002u,
+    0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040020u,
+    0x00000007u, 0x00000007u, 0x00000006u, 0x0003001du, 0x00000009u, 0x00000006u, 0x0003001eu, 0x0000000au,
+    0x00000009u, 0x00040020u, 0x0000000bu, 0x0000000cu, 0x0000000au, 0x0004003bu, 0x0000000bu, 0x0000000cu,
+    0x0000000cu, 0x00040015u, 0x0000000du, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000du, 0x0000000eu,
+    0x00000000u, 0x0007001eu, 0x0000000fu, 0x00000006u, 0x00000006u, 0x00000006u, 0x00000006u, 0x00000006u,
+    0x00040020u, 0x00000010u, 0x00000009u, 0x0000000fu, 0x0004003bu, 0x00000010u, 0x00000011u, 0x00000009u,
+    0x00040020u, 0x00000012u, 0x00000009u, 0x00000006u, 0x0004002bu, 0x00000006u, 0x00000015u, 0x00000000u,
+    0x00040020u, 0x00000017u, 0x0000000cu, 0x00000006u, 0x0004002bu, 0x00000006u, 0x0000001du, 0x00000001u,
+    0x0004002bu, 0x00000006u, 0x00000024u, 0x00000002u, 0x0004002bu, 0x0000000du, 0x00000028u, 0x00000002u,
+    0x00020014u, 0x0000002bu, 0x0004002bu, 0x00000006u, 0x00000032u, 0x00000003u, 0x0004002bu, 0x0000000du,
+    0x00000037u, 0x00000003u, 0x0004002bu, 0x0000000du, 0x0000004au, 0x00000004u, 0x0003001du, 0x00000052u,
+    0x00000006u, 0x0003001eu, 0x00000053u, 0x00000052u, 0x00040020u, 0x00000054u, 0x0000000cu, 0x00000053u,
+    0x0004003bu, 0x00000054u, 0x00000055u, 0x0000000cu, 0x0004002bu, 0x0000000du, 0x00000056u, 0x00000001u,
+    0x0004002bu, 0x00000006u, 0x0000006du, 0x00000004u, 0x0004002bu, 0x00000006u, 0x00000082u, 0x00100000u,
+    0x00040017u, 0x00000099u, 0x00000006u, 0x00000003u, 0x0006002cu, 0x00000099u, 0x0000009au, 0x0000001du,
+    0x0000001du, 0x0000001du, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+    0x00000005u, 0x0004003bu, 0x00000007u, 0x00000008u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x0000001au,
+    0x00000007u, 0x0004003bu, 0x00000007u, 0x00000021u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x0000002fu,
+    0x00000007u, 0x0004003bu, 0x00000007u, 0x0000003eu, 0x00000007u, 0x00050041u, 0x00000012u, 0x00000013u,
+    0x00000011u, 0x0000000eu, 0x0004003du, 0x00000006u, 0x00000014u, 0x00000013u, 0x00050080u, 0x00000006u,
+    0x00000016u, 0x00000014u, 0x00000015u, 0x00060041u, 0x00000017u, 0x00000018u, 0x0000000cu, 0x0000000eu,
+    0x00000016u, 0x0004003du, 0x00000006u, 0x00000019u, 0x00000018u, 0x0003003eu, 0x00000008u, 0x00000019u,
+    0x00050041u, 0x00000012u, 0x0000001bu, 0x00000011u, 0x0000000eu, 0x0004003du, 0x00000006u, 0x0000001cu,
+    0x0000001bu, 0x00050080u, 0x00000006u, 0x0000001eu, 0x0000001cu, 0x0000001du, 0x00060041u, 0x00000017u,
+    0x0000001fu, 0x0000000cu, 0x0000000eu, 0x0000001eu, 0x0004003du, 0x00000006u, 0x00000020u, 0x0000001fu,
+    0x0003003eu, 0x0000001au, 0x00000020u, 0x00050041u, 0x00000012u, 0x00000022u, 0x00000011u, 0x0000000eu,
+    0x0004003du, 0x00000006u, 0x00000023u, 0x00000022u, 0x00050080u, 0x00000006u, 0x00000025u, 0x00000023u,
+    0x00000024u, 0x00060041u, 0x00000017u, 0x00000026u, 0x0000000cu, 0x0000000eu, 0x00000025u, 0x0004003du,
+    0x00000006u, 0x00000027u, 0x00000026u, 0x0003003eu, 0x00000021u, 0x00000027u, 0x00050041u, 0x00000012u,
+    0x00000029u, 0x00000011u, 0x00000028u, 0x0004003du, 0x00000006u, 0x0000002au, 0x00000029u, 0x000500abu,
+    0x0000002bu, 0x0000002cu, 0x0000002au, 0x00000015u, 0x000300f7u, 0x0000002eu, 0x00000000u, 0x000400fau,
+    0x0000002cu, 0x0000002du, 0x00000070u, 0x000200f8u, 0x0000002du, 0x00050041u, 0x00000012u, 0x00000030u,
+    0x00000011u, 0x0000000eu, 0x0004003du, 0x00000006u, 0x00000031u, 0x00000030u, 0x00050080u, 0x00000006u,
+    0x00000033u, 0x00000031u, 0x00000032u, 0x00060041u, 0x00000017u, 0x00000034u, 0x0000000cu, 0x0000000eu,
+    0x00000033u, 0x0004003du, 0x00000006u, 0x00000035u, 0x00000034u, 0x0003003eu, 0x0000002fu, 0x00000035u,
+    0x0004003du, 0x00000006u, 0x00000036u, 0x00000021u, 0x00050041u, 0x00000012u, 0x00000038u, 0x00000011u,
+    0x00000037u, 0x0004003du, 0x00000006u, 0x00000039u, 0x00000038u, 0x000500aeu, 0x0000002bu, 0x0000003au,
+    0x00000036u, 0x00000039u, 0x000300f7u, 0x0000003cu, 0x00000000u, 0x000400fau, 0x0000003au, 0x0000003bu,
+    0x0000003du, 0x000200f8u, 0x0000003bu, 0x0003003eu, 0x00000008u, 0x00000015u, 0x0003003eu, 0x00000021u,
+    0x00000015u, 0x000200f9u, 0x0000003cu, 0x000200f8u, 0x0000003du, 0x00050041u, 0x00000012u, 0x0000003fu,
+    0x00000011u, 0x00000037u, 0x0004003du, 0x00000006u, 0x00000040u, 0x0000003fu, 0x0004003du, 0x00000006u,
+    0x00000041u, 0x00000021u, 0x00050082u, 0x00000006u, 0x00000042u, 0x00000040u, 0x00000041u, 0x0003003eu,
+    0x0000003eu, 0x00000042u, 0x0004003du, 0x00000006u, 0x00000043u, 0x00000008u, 0x0004003du, 0x00000006u,
+    0x00000044u, 0x0000003eu, 0x000500acu, 0x0000002bu, 0x00000045u, 0x00000043u, 0x00000044u, 0x000300f7u,
+    0x00000047u, 0x00000000u, 0x000400fau, 0x00000045u, 0x00000046u, 0x00000047u, 0x000200f8u, 0x00000046u,
+    0x0004003du, 0x00000006u, 0x00000048u, 0x0000003eu, 0x0003003eu, 0x00000008u, 0x00000048u, 0x000200f9u,
+    0x00000047u, 0x000200f8u, 0x00000047u, 0x000200f9u, 0x0000003cu, 0x000200f8u, 0x0000003cu, 0x0004003du,
+    0x00000006u, 0x00000049u, 0x0000001au, 0x00050041u, 0x00000012u, 0x0000004bu, 0x00000011u, 0x0000004au,
+    0x0004003du, 0x00000006u, 0x0000004cu, 0x0000004bu, 0x000500acu, 0x0000002bu, 0x0000004du, 0x00000049u,
+    0x0000004cu, 0x000300f7u, 0x0000004fu, 0x00000000u, 0x000400fau, 0x0000004du, 0x0000004eu, 0x0000004fu,
+    0x000200f8u, 0x0000004eu, 0x00050041u, 0x00000012u, 0x00000050u, 0x00000011u, 0x0000004au, 0x0004003du,
+    0x00000006u, 0x00000051u, 0x00000050u, 0x0003003eu, 0x0000001au, 0x00000051u, 0x000200f9u, 0x0000004fu,
+    0x000200f8u, 0x0000004fu, 0x00050041u, 0x00000012u, 0x00000057u, 0x00000011u, 0x00000056u, 0x0004003du,
+    0x00000006u, 0x00000058u, 0x00000057u, 0x00050080u, 0x00000006u, 0x00000059u, 0x00000058u, 0x00000015u,
+    0x0004003du, 0x00000006u, 0x0000005au, 0x00000008u, 0x00060041u, 0x00000017u, 0x0000005bu, 0x00000055u,
+    0x0000000eu, 0x00000059u, 0x0003003eu, 0x0000005bu, 0x0000005au, 0x00050041u, 0x00000012u, 0x0000005cu,
+    0x00000011u, 0x00000056u, 0x0004003du, 0x00000006u, 0x0000005du, 0x0000005cu, 0x00050080u, 0x00000006u,
+    0x0000005eu, 0x0000005du, 0x0000001du, 0x0004003du, 0x00000006u, 0x0000005fu, 0x0000001au, 0x00060041u,
+    0x00000017u, 0x00000060u, 0x00000055u, 0x0000000eu, 0x0000005eu, 0x0003003eu, 0x00000060u, 0x0000005fu,
+    0x00050041u, 0x00000012u, 0x00000061u, 0x00000011u, 0x00000056u, 0x0004003du, 0x00000006u, 0x00000062u,
+    0x00000061u, 0x00050080u, 0x00000006u, 0x00000063u, 0x00000062u, 0x00000024u, 0x0004003du, 0x00000006u,
+    0x00000064u, 0x00000021u, 0x00060041u, 0x00000017u, 0x00000065u, 0x00000055u, 0x0000000eu, 0x00000063u,
+    0x0003003eu, 0x00000065u, 0x00000064u, 0x00050041u, 0x00000012u, 0x00000066u, 0x00000011u, 0x00000056u,
+    0x0004003du, 0x00000006u, 0x00000067u, 0x00000066u, 0x00050080u, 0x00000006u, 0x00000068u, 0x00000067u,
+    0x00000032u, 0x0004003du, 0x00000006u, 0x00000069u, 0x0000002fu, 0x00060041u, 0x00000017u, 0x0000006au,
+    0x00000055u, 0x0000000eu, 0x00000068u, 0x0003003eu, 0x0000006au, 0x00000069u, 0x00050041u, 0x00000012u,
+    0x0000006bu, 0x00000011u, 0x00000056u, 0x0004003du, 0x00000006u, 0x0000006cu, 0x0000006bu, 0x00050080u,
+    0x00000006u, 0x0000006eu, 0x0000006cu, 0x0000006du, 0x00060041u, 0x00000017u, 0x0000006fu, 0x00000055u,
+    0x0000000eu, 0x0000006eu, 0x0003003eu, 0x0000006fu, 0x00000015u, 0x000200f9u, 0x0000002eu, 0x000200f8u,
+    0x00000070u, 0x0004003du, 0x00000006u, 0x00000071u, 0x00000008u, 0x00050041u, 0x00000012u, 0x00000072u,
+    0x00000011u, 0x00000037u, 0x0004003du, 0x00000006u, 0x00000073u, 0x00000072u, 0x000500acu, 0x0000002bu,
+    0x00000074u, 0x00000071u, 0x00000073u, 0x000300f7u, 0x00000076u, 0x00000000u, 0x000400fau, 0x00000074u,
+    0x00000075u, 0x00000076u, 0x000200f8u, 0x00000075u, 0x00050041u, 0x00000012u, 0x00000077u, 0x00000011u,
+    0x00000037u, 0x0004003du, 0x00000006u, 0x00000078u, 0x00000077u, 0x0003003eu, 0x00000008u, 0x00000078u,
+    0x000200f9u, 0x00000076u, 0x000200f8u, 0x00000076u, 0x0004003du, 0x00000006u, 0x00000079u, 0x0000001au,
+    0x00050041u, 0x00000012u, 0x0000007au, 0x00000011u, 0x0000004au, 0x0004003du, 0x00000006u, 0x0000007bu,
+    0x0000007au, 0x000500acu, 0x0000002bu, 0x0000007cu, 0x00000079u, 0x0000007bu, 0x000300f7u, 0x0000007eu,
+    0x00000000u, 0x000400fau, 0x0000007cu, 0x0000007du, 0x0000007eu, 0x000200f8u, 0x0000007du, 0x00050041u,
+    0x00000012u, 0x0000007fu, 0x00000011u, 0x0000004au, 0x0004003du, 0x00000006u, 0x00000080u, 0x0000007fu,
+    0x0003003eu, 0x0000001au, 0x00000080u, 0x000200f9u, 0x0000007eu, 0x000200f8u, 0x0000007eu, 0x0004003du,
+    0x00000006u, 0x00000081u, 0x00000021u, 0x000500acu, 0x0000002bu, 0x00000083u, 0x00000081u, 0x00000082u,
+    0x000300f7u, 0x00000085u, 0x00000000u, 0x000400fau, 0x00000083u, 0x00000084u, 0x00000085u, 0x000200f8u,
+    0x00000084u, 0x0003003eu, 0x00000021u, 0x00000015u, 0x000200f9u, 0x00000085u, 0x000200f8u, 0x00000085u,
+    0x00050041u, 0x00000012u, 0x00000086u, 0x00000011u, 0x00000056u, 0x0004003du, 0x00000006u, 0x00000087u,
+    0x00000086u, 0x00050080u, 0x00000006u, 0x00000088u, 0x00000087u, 0x00000015u, 0x0004003du, 0x00000006u,
+    0x00000089u, 0x00000008u, 0x00060041u, 0x00000017u, 0x0000008au, 0x00000055u, 0x0000000eu, 0x00000088u,
+    0x0003003eu, 0x0000008au, 0x00000089u, 0x00050041u, 0x00000012u, 0x0000008bu, 0x00000011u, 0x00000056u,
+    0x0004003du, 0x00000006u, 0x0000008cu, 0x0000008bu, 0x00050080u, 0x00000006u, 0x0000008du, 0x0000008cu,
+    0x0000001du, 0x0004003du, 0x00000006u, 0x0000008eu, 0x0000001au, 0x00060041u, 0x00000017u, 0x0000008fu,
+    0x00000055u, 0x0000000eu, 0x0000008du, 0x0003003eu, 0x0000008fu, 0x0000008eu, 0x00050041u, 0x00000012u,
+    0x00000090u, 0x00000011u, 0x00000056u, 0x0004003du, 0x00000006u, 0x00000091u, 0x00000090u, 0x00050080u,
+    0x00000006u, 0x00000092u, 0x00000091u, 0x00000024u, 0x0004003du, 0x00000006u, 0x00000093u, 0x00000021u,
+    0x00060041u, 0x00000017u, 0x00000094u, 0x00000055u, 0x0000000eu, 0x00000092u, 0x0003003eu, 0x00000094u,
+    0x00000093u, 0x00050041u, 0x00000012u, 0x00000095u, 0x00000011u, 0x00000056u, 0x0004003du, 0x00000006u,
+    0x00000096u, 0x00000095u, 0x00050080u, 0x00000006u, 0x00000097u, 0x00000096u, 0x00000032u, 0x00060041u,
+    0x00000017u, 0x00000098u, 0x00000055u, 0x0000000eu, 0x00000097u, 0x0003003eu, 0x00000098u, 0x00000015u,
+    0x000200f9u, 0x0000002eu, 0x000200f8u, 0x0000002eu, 0x000100fdu, 0x00010038u,
 };
 
 } // namespace
@@ -5789,6 +7268,263 @@ void VkSwapchain::destroy_depth_conv_pipelines() noexcept {
     ds_conv_init_attempted_ = false;
 }
 
+bool VkSwapchain::ensure_indirect_sanitize_pipeline() {
+    if (ind_san_pipe_ != VK_NULL_HANDLE && ind_draw_san_pipe_ != VK_NULL_HANDLE &&
+        ind_san_dst_buffer_ != VK_NULL_HANDLE && ind_draw_san_dst_buffer_ != VK_NULL_HANDLE) {
+        return true;
+    }
+    if (ind_san_init_attempted_ || ctx_ == nullptr || ctx_->device() == VK_NULL_HANDLE ||
+        ctx_->allocator_handle() == nullptr) {
+        return false;
+    }
+    ind_san_init_attempted_ = true;
+    const VkDevice dev = ctx_->device();
+    auto fail_init = [this]() noexcept -> bool {
+        destroy_indirect_sanitize_pipeline();
+        ind_san_init_attempted_ = true;
+        return false;
+    };
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkDescriptorSetLayoutCreateInfo dsl_ci{};
+    dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dsl_ci.bindingCount = 2;
+    dsl_ci.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(dev, &dsl_ci, nullptr, &ind_san_desc_layout_) != VK_SUCCESS) {
+        return fail_init();
+    }
+
+    VkPushConstantRange pc{};
+    pc.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pc.offset = 0;
+    pc.size = 5u * sizeof(std::uint32_t);
+
+    VkPipelineLayoutCreateInfo pl_ci{};
+    pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pl_ci.setLayoutCount = 1;
+    pl_ci.pSetLayouts = &ind_san_desc_layout_;
+    pl_ci.pushConstantRangeCount = 1;
+    pl_ci.pPushConstantRanges = &pc;
+    if (vkCreatePipelineLayout(dev, &pl_ci, nullptr, &ind_san_layout_) != VK_SUCCESS) {
+        return fail_init();
+    }
+
+    VkShaderModuleCreateInfo sm_ci{};
+    sm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    sm_ci.codeSize = sizeof(kIndirectSanitizeSpv);
+    sm_ci.pCode = kIndirectSanitizeSpv;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(dev, &sm_ci, nullptr, &mod) != VK_SUCCESS) {
+        return fail_init();
+    }
+
+    VkComputePipelineCreateInfo cp_ci{};
+    cp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp_ci.stage.module = mod;
+    cp_ci.stage.pName = "main";
+    cp_ci.layout = ind_san_layout_;
+    const VkResult cr = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &ind_san_pipe_);
+    vkDestroyShaderModule(dev, mod, nullptr);
+    if (cr != VK_SUCCESS) {
+        return fail_init();
+    }
+
+    VkShaderModuleCreateInfo dsm_ci{};
+    dsm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    dsm_ci.codeSize = sizeof(kIndirectDrawSanitizeSpv);
+    dsm_ci.pCode = kIndirectDrawSanitizeSpv;
+    VkShaderModule dmod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(dev, &dsm_ci, nullptr, &dmod) != VK_SUCCESS) {
+        return fail_init();
+    }
+    cp_ci.stage.module = dmod;
+    const VkResult dcr = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &ind_draw_san_pipe_);
+    vkDestroyShaderModule(dev, dmod, nullptr);
+    if (dcr != VK_SUCCESS) {
+        return fail_init();
+    }
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = static_cast<VkDeviceSize>(kMaxFramesInFlight) *
+               static_cast<VkDeviceSize>(kMaxIndSanSetsPerFrame) * 16ULL;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateBuffer(ctx_->allocator_handle(), &bci, &aci, &ind_san_dst_buffer_, &ind_san_dst_alloc_, nullptr) !=
+        VK_SUCCESS) {
+        return fail_init();
+    }
+    bci.size = static_cast<VkDeviceSize>(kMaxFramesInFlight) *
+               static_cast<VkDeviceSize>(kMaxIndSanSetsPerFrame) * 32ULL;
+    if (vmaCreateBuffer(
+            ctx_->allocator_handle(), &bci, &aci, &ind_draw_san_dst_buffer_, &ind_draw_san_dst_alloc_, nullptr) !=
+        VK_SUCCESS) {
+        return fail_init();
+    }
+
+    const std::uint32_t total_sets = kMaxIndSanSetsPerFrame * static_cast<std::uint32_t>(kMaxFramesInFlight);
+    VkDescriptorPoolSize pool_size{};
+    pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    pool_size.descriptorCount = total_sets * 2u;
+    VkDescriptorPoolCreateInfo dp_ci{};
+    dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dp_ci.maxSets = total_sets;
+    dp_ci.poolSizeCount = 1;
+    dp_ci.pPoolSizes = &pool_size;
+    if (vkCreateDescriptorPool(dev, &dp_ci, nullptr, &ind_san_desc_pool_) != VK_SUCCESS) {
+        return fail_init();
+    }
+
+    for (std::size_t f = 0; f < kMaxFramesInFlight; ++f) {
+        std::array<VkDescriptorSetLayout, kMaxIndSanSetsPerFrame> layouts{};
+        layouts.fill(ind_san_desc_layout_);
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = ind_san_desc_pool_;
+        ai.descriptorSetCount = kMaxIndSanSetsPerFrame;
+        ai.pSetLayouts = layouts.data();
+        if (vkAllocateDescriptorSets(dev, &ai, ind_san_desc_sets_[f].data()) != VK_SUCCESS) {
+            return fail_init();
+        }
+    }
+    ind_san_used_count_.fill(0);
+    ind_san_next_slot_ = 0;
+    return true;
+}
+
+void VkSwapchain::destroy_indirect_sanitize_pipeline() noexcept {
+    if (ctx_ != nullptr && ctx_->device() != VK_NULL_HANDLE) {
+        const VkDevice dev = ctx_->device();
+        if (ind_san_desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, ind_san_desc_pool_, nullptr);
+        if (ind_draw_san_pipe_ != VK_NULL_HANDLE) vkDestroyPipeline(dev, ind_draw_san_pipe_, nullptr);
+        if (ind_san_pipe_ != VK_NULL_HANDLE) vkDestroyPipeline(dev, ind_san_pipe_, nullptr);
+        if (ind_san_layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, ind_san_layout_, nullptr);
+        if (ind_san_desc_layout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev, ind_san_desc_layout_, nullptr);
+    }
+    if (ctx_ != nullptr && ctx_->allocator_handle() != nullptr && ind_draw_san_dst_buffer_ != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(ctx_->allocator_handle(), ind_draw_san_dst_buffer_, ind_draw_san_dst_alloc_);
+    }
+    if (ctx_ != nullptr && ctx_->allocator_handle() != nullptr && ind_san_dst_buffer_ != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(ctx_->allocator_handle(), ind_san_dst_buffer_, ind_san_dst_alloc_);
+    }
+    ind_draw_san_dst_buffer_ = VK_NULL_HANDLE;
+    ind_draw_san_dst_alloc_ = nullptr;
+    ind_san_dst_buffer_ = VK_NULL_HANDLE;
+    ind_san_dst_alloc_ = nullptr;
+    ind_san_desc_pool_ = VK_NULL_HANDLE;
+    ind_draw_san_pipe_ = VK_NULL_HANDLE;
+    ind_san_pipe_ = VK_NULL_HANDLE;
+    ind_san_layout_ = VK_NULL_HANDLE;
+    ind_san_desc_layout_ = VK_NULL_HANDLE;
+    for (auto& arr : ind_san_desc_sets_) {
+        arr.fill(VK_NULL_HANDLE);
+    }
+    ind_san_used_count_.fill(0);
+    ind_san_next_slot_ = 0;
+    ind_san_init_attempted_ = false;
+}
+
+VkResult VkSwapchain::wait_fence_pumped(
+    VkDevice dev,
+    VkFence fence,
+    Win32Window& window,
+    const char* stage_label) noexcept {
+    constexpr std::uint64_t kSliceNs = 100'000'000ULL;
+    constexpr auto kMaxWait = std::chrono::milliseconds(5000);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const VkResult rc = vkWaitForFences(dev, 1, &fence, VK_TRUE, kSliceNs);
+        if (rc == VK_SUCCESS) {
+            return VK_SUCCESS;
+        }
+        if (rc != VK_TIMEOUT) {
+            last_error_ = std::string("vkWaitForFences fallo en ") +
+                          (stage_label ? stage_label : "?") +
+                          " (VkResult=" + std::to_string(static_cast<int>(rc)) +
+                          ", frame=" + std::to_string(frame_counter_) +
+                          ", slot=" + std::to_string(current_frame_) + ")";
+            return rc;
+        }
+        window.poll_events();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0);
+        if (window.should_close()) {
+            last_error_ = std::string("Ventana cerrada esperando fence en ") +
+                          (stage_label ? stage_label : "?") +
+                          " (elapsed_ms=" + std::to_string(elapsed.count()) +
+                          ", frame=" + std::to_string(frame_counter_) +
+                          ", slot=" + std::to_string(current_frame_) + ")";
+            return VK_TIMEOUT;
+        }
+        if (elapsed >= kMaxWait) {
+            last_error_ = std::string("Timeout esperando vkWaitForFences en ") +
+                          (stage_label ? stage_label : "?") +
+                          " (elapsed_ms=" + std::to_string(elapsed.count()) +
+                          ", frame=" + std::to_string(frame_counter_) +
+                          ", slot=" + std::to_string(current_frame_) +
+                          ", ind_vk=" + std::to_string(pm4_dispatch_indirect_vk_counter_) +
+                          ", ind_ssbo=" + std::to_string(pm4_dispatch_indirect_ssbo_counter_) +
+                          ", ssbo_bufs=" + std::to_string(ssbo_buffer_cache_.size()) + ")";
+            return VK_TIMEOUT;
+        }
+    }
+}
+
+VkResult VkSwapchain::acquire_next_image_pumped(
+    VkDevice dev,
+    Win32Window& window,
+    std::uint32_t* out_image_index) noexcept {
+    constexpr std::uint64_t kSliceNs = 100'000'000ULL;
+    constexpr auto kMaxWait = std::chrono::milliseconds(5000);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const VkResult rc = vkAcquireNextImageKHR(
+            dev,
+            swapchain_,
+            kSliceNs,
+            image_available_semaphores_[current_frame_],
+            VK_NULL_HANDLE,
+            out_image_index);
+        if (rc != VK_TIMEOUT && rc != VK_NOT_READY) {
+            return rc;
+        }
+        window.poll_events();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0);
+        if (window.should_close()) {
+            last_error_ = "Ventana cerrada esperando vkAcquireNextImageKHR (elapsed_ms=" +
+                          std::to_string(elapsed.count()) +
+                          ", frame=" + std::to_string(frame_counter_) +
+                          ", slot=" + std::to_string(current_frame_) + ")";
+            return VK_TIMEOUT;
+        }
+        if (elapsed >= kMaxWait) {
+            last_error_ = "Timeout esperando vkAcquireNextImageKHR (elapsed_ms=" +
+                          std::to_string(elapsed.count()) +
+                          ", frame=" + std::to_string(frame_counter_) +
+                          ", slot=" + std::to_string(current_frame_) +
+                          ", ind_vk=" + std::to_string(pm4_dispatch_indirect_vk_counter_) +
+                          ", ind_ssbo=" + std::to_string(pm4_dispatch_indirect_ssbo_counter_) +
+                          ", ssbo_bufs=" + std::to_string(ssbo_buffer_cache_.size()) + ")";
+            return VK_TIMEOUT;
+        }
+    }
+}
+
 void VkSwapchain::collect_retired_depth_surfaces(bool force_all) noexcept {
     if (retired_depth_surfaces_.empty()) {
         return;
@@ -5819,6 +7555,387 @@ void VkSwapchain::collect_retired_depth_surfaces(bool force_all) noexcept {
             ++it;
         }
     }
+}
+
+VkSwapchain::GpuSsboBuffer* VkSwapchain::find_ssbo_containing(std::uint64_t guest_va) noexcept {
+    if (guest_va < 0x10000ULL || ssbo_buffer_cache_.empty()) {
+        return nullptr;
+    }
+    auto it = ssbo_buffer_cache_.upper_bound(guest_va);
+    if (it == ssbo_buffer_cache_.begin()) {
+        return nullptr;
+    }
+    --it;
+    if (guest_va >= it->second.base_va &&
+        guest_va < it->second.base_va + static_cast<std::uint64_t>(it->second.size_bytes)) {
+        return &it->second;
+    }
+    return nullptr;
+}
+
+bool VkSwapchain::evict_one_lru_ssbo_buffer(std::uint64_t protected_va) noexcept {
+    auto victim = ssbo_buffer_cache_.end();
+    std::uint64_t oldest_frame = UINT64_MAX;
+    // Prioridad 1: expulsar buffers que NO son `gpu_written` ni `indirect_eligible`.
+    for (auto it = ssbo_buffer_cache_.begin(); it != ssbo_buffer_cache_.end(); ++it) {
+        if (it->first == protected_va || it->second.last_used_frame >= frame_counter_ ||
+            it->second.gpu_written || it->second.indirect_eligible) {
+            continue;
+        }
+        if (it->second.last_used_frame < oldest_frame) {
+            oldest_frame = it->second.last_used_frame;
+            victim = it;
+        }
+    }
+    // Prioridad 2: respaldo general LRU si todos estan marcados como `gpu_written`/`indirect_eligible`.
+    if (victim == ssbo_buffer_cache_.end()) {
+        for (auto it = ssbo_buffer_cache_.begin(); it != ssbo_buffer_cache_.end(); ++it) {
+            if (it->first == protected_va || it->second.last_used_frame >= frame_counter_) {
+                continue;
+            }
+            if (it->second.last_used_frame < oldest_frame) {
+                oldest_frame = it->second.last_used_frame;
+                victim = it;
+            }
+        }
+    }
+    if (victim == ssbo_buffer_cache_.end()) {
+        return false;
+    }
+    if (victim->second.buffer != VK_NULL_HANDLE) {
+        RetiredSsboBuffer r{};
+        r.buffer = victim->second.buffer;
+        r.alloc = victim->second.alloc;
+        r.retire_after_frame = frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL;
+        retired_ssbo_buffers_.push_back(r);
+    }
+    if (ssbo_cache_total_bytes_ >= victim->second.size_bytes) {
+        ssbo_cache_total_bytes_ -= victim->second.size_bytes;
+    } else {
+        ssbo_cache_total_bytes_ = 0;
+    }
+    ssbo_buffer_cache_.erase(victim);
+    return true;
+}
+
+VkSwapchain::GpuSsboBuffer* VkSwapchain::ensure_ssbo_buffer(
+    VkCommandBuffer cmd,
+    std::uint64_t guest_va,
+    std::uint64_t requested_bytes,
+    bool is_write,
+    VkDeviceSize& io_staging_cursor,
+    bool& io_uploaded_any,
+    std::unordered_set<std::uint64_t>& checked_this_frame,
+    std::uint64_t* out_raw_offset) {
+    if (out_raw_offset != nullptr) {
+        *out_raw_offset = 0;
+    }
+    if (guest_va < 0x10000ULL || ctx_ == nullptr || ctx_->allocator_handle() == nullptr) {
+        return nullptr;
+    }
+    VkDeviceSize req_size = static_cast<VkDeviceSize>(std::clamp<std::uint64_t>(
+        requested_bytes, static_cast<std::uint64_t>(kMinSsboSingleBytes), static_cast<std::uint64_t>(kMaxSsboSingleBytes)));
+    req_size = (req_size + 255u) & ~static_cast<VkDeviceSize>(255u);
+    if (req_size < kMinSsboSingleBytes) {
+        req_size = kMinSsboSingleBytes;
+    }
+    if (req_size > kMaxSsboSingleBytes) {
+        req_size = kMaxSsboSingleBytes;
+    }
+
+    GpuSsboBuffer* buf = find_ssbo_containing(guest_va);
+    if (buf != nullptr) {
+        const std::uint64_t grow_va = buf->base_va;
+        const std::uint64_t rel_off = guest_va - grow_va;
+        const std::uint64_t raw_needed_end = (rel_off <= static_cast<std::uint64_t>(kMaxSsboSingleBytes) &&
+                                              static_cast<std::uint64_t>(req_size) <= static_cast<std::uint64_t>(kMaxSsboSingleBytes) - rel_off)
+            ? (rel_off + static_cast<std::uint64_t>(req_size))
+            : static_cast<std::uint64_t>(kMaxSsboSingleBytes);
+        VkDeviceSize needed_size = (static_cast<VkDeviceSize>(raw_needed_end) + 255u) & ~static_cast<VkDeviceSize>(255u);
+        if (needed_size > kMaxSsboSingleBytes) {
+            needed_size = kMaxSsboSingleBytes;
+        }
+        const bool need_grow = (needed_size > buf->size_bytes);
+        if (!need_grow) {
+            buf->last_used_frame = frame_counter_;
+            if (out_raw_offset != nullptr) {
+                *out_raw_offset = rel_off;
+            }
+        } else {
+            // Crecer el buffer anclado a `base_va` preservando contenido GPU si ya fue escrito por GPU.
+            const bool was_gpu_written = buf->gpu_written;
+            const bool was_from_compute = buf->from_compute;
+            const bool was_indirect_eligible = buf->indirect_eligible;
+            const std::uint64_t old_gen = buf->write_gen;
+            const VkBuffer old_vk = buf->buffer;
+            const VmaAllocation old_alloc = buf->alloc;
+            const VkDeviceSize old_sz = buf->size_bytes;
+            VkDeviceSize grow_size = needed_size;
+            auto next_it = ssbo_buffer_cache_.upper_bound(grow_va);
+            if (next_it != ssbo_buffer_cache_.end() && next_it->first > grow_va) {
+                const VkDeviceSize max_no_overlap = static_cast<VkDeviceSize>(next_it->first - grow_va) & ~static_cast<VkDeviceSize>(3u);
+                if (max_no_overlap < grow_size) {
+                    grow_size = std::max(old_sz, max_no_overlap);
+                }
+            }
+            if (grow_size <= old_sz) {
+                buf->last_used_frame = frame_counter_;
+                if (out_raw_offset != nullptr) {
+                    *out_raw_offset = rel_off;
+                }
+            } else {
+                ssbo_buffer_cache_.erase(grow_va);
+                if (ssbo_cache_total_bytes_ >= old_sz) {
+                    ssbo_cache_total_bytes_ -= old_sz;
+                } else {
+                    ssbo_cache_total_bytes_ = 0;
+                }
+                while (ssbo_buffer_cache_.size() >= kMaxSsboCacheBuffers ||
+                       ssbo_cache_total_bytes_ + grow_size > kMaxSsboCacheTotalBytes) {
+                    if (!evict_one_lru_ssbo_buffer(grow_va)) {
+                        break;
+                    }
+                }
+                VkBufferCreateInfo bci{};
+                bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                bci.size = grow_size;
+                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                VmaAllocationCreateInfo aci{};
+                aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+                VkBuffer new_vk = VK_NULL_HANDLE;
+                VmaAllocation new_alloc = nullptr;
+                if (vmaCreateBuffer(ctx_->allocator_handle(), &bci, &aci, &new_vk, &new_alloc, nullptr) != VK_SUCCESS) {
+                    // Restaurar la entrada antigua si la asignacion falla.
+                    GpuSsboBuffer restored{};
+                    restored.buffer = old_vk;
+                    restored.alloc = old_alloc;
+                    restored.base_va = grow_va;
+                    restored.size_bytes = old_sz;
+                    restored.gpu_written = was_gpu_written;
+                    restored.from_compute = was_from_compute;
+                    restored.indirect_eligible = was_indirect_eligible;
+                    restored.write_gen = old_gen;
+                    restored.last_used_frame = frame_counter_;
+                    restored.initialized = true;
+                    auto [it_r, _] = ssbo_buffer_cache_.emplace(grow_va, restored);
+                    ssbo_cache_total_bytes_ += old_sz;
+                    if (out_raw_offset != nullptr) {
+                        *out_raw_offset = rel_off;
+                    }
+                    return &it_r->second;
+                }
+                RetiredSsboBuffer r{};
+                r.buffer = old_vk;
+                r.alloc = old_alloc;
+                r.retire_after_frame = frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL;
+                retired_ssbo_buffers_.push_back(r);
+                GpuSsboBuffer nb{};
+                nb.buffer = new_vk;
+                nb.alloc = new_alloc;
+                nb.base_va = grow_va;
+                nb.size_bytes = grow_size;
+                nb.gpu_written = was_gpu_written;
+                nb.from_compute = was_from_compute;
+                nb.indirect_eligible = was_indirect_eligible;
+                nb.write_gen = old_gen;
+                nb.last_used_frame = frame_counter_;
+                nb.initialized = was_gpu_written;
+                if (was_gpu_written) {
+                    VkMemoryBarrier2 pre_c{};
+                    pre_c.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                    pre_c.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                    pre_c.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    pre_c.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                    pre_c.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    VkDependencyInfo dep_c{};
+                    dep_c.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    dep_c.memoryBarrierCount = 1;
+                    dep_c.pMemoryBarriers = &pre_c;
+                    vkCmdPipelineBarrier2(cmd, &dep_c);
+                    VkBufferCopy cp{};
+                    cp.srcOffset = 0;
+                    cp.dstOffset = 0;
+                    cp.size = old_sz;
+                    vkCmdCopyBuffer(cmd, old_vk, new_vk, 1, &cp);
+                    if (grow_size > old_sz) {
+                        vkCmdFillBuffer(cmd, new_vk, old_sz, (grow_size - old_sz) & ~static_cast<VkDeviceSize>(3u), 0u);
+                    }
+                    io_uploaded_any = true;
+                }
+                auto [it_n, _] = ssbo_buffer_cache_.emplace(grow_va, nb);
+                ssbo_cache_total_bytes_ += grow_size;
+                buf = &it_n->second;
+                if (out_raw_offset != nullptr) {
+                    *out_raw_offset = rel_off;
+                }
+            }
+        }
+    }
+
+    if (buf == nullptr) {
+        // Evitar solapamiento con el bloque inmediato siguiente en `ssbo_buffer_cache_`.
+        auto next_it = ssbo_buffer_cache_.lower_bound(guest_va);
+        if (next_it != ssbo_buffer_cache_.end() && next_it->first > guest_va) {
+            const VkDeviceSize gap = static_cast<VkDeviceSize>(next_it->first - guest_va) & ~static_cast<VkDeviceSize>(3u);
+            if (gap < req_size) {
+                if (gap >= 16u) {
+                    req_size = gap;
+                } else {
+                    return nullptr;
+                }
+            }
+        }
+        while (ssbo_buffer_cache_.size() >= kMaxSsboCacheBuffers ||
+               ssbo_cache_total_bytes_ + req_size > kMaxSsboCacheTotalBytes) {
+            if (!evict_one_lru_ssbo_buffer(guest_va)) {
+                return nullptr;
+            }
+        }
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = req_size;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo aci{};
+        aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        VkBuffer new_vk = VK_NULL_HANDLE;
+        VmaAllocation new_alloc = nullptr;
+        if (vmaCreateBuffer(ctx_->allocator_handle(), &bci, &aci, &new_vk, &new_alloc, nullptr) != VK_SUCCESS) {
+            return nullptr;
+        }
+        GpuSsboBuffer nb{};
+        nb.buffer = new_vk;
+        nb.alloc = new_alloc;
+        nb.base_va = guest_va;
+        nb.size_bytes = req_size;
+        nb.gpu_written = false;
+        nb.write_gen = 0;
+        nb.cpu_hash = 0;
+        nb.last_used_frame = frame_counter_;
+        nb.initialized = false;
+        auto [it_n, _] = ssbo_buffer_cache_.emplace(guest_va, nb);
+        ssbo_cache_total_bytes_ += req_size;
+        buf = &it_n->second;
+        if (out_raw_offset != nullptr) {
+            *out_raw_offset = 0;
+        }
+    }
+
+    // Carga inicial o re-sync CPU -> GPU para buffers que NO son propiedad exclusiva de GPU.
+    const bool need_init = !buf->initialized;
+    bool need_upload = need_init;
+    std::uint64_t sampled_hash = buf->cpu_hash;
+    if (!need_init && !buf->gpu_written && checked_this_frame.insert(buf->base_va).second) {
+        std::uint64_t h = 0;
+        if (yotei_runtime_hash_guest_buffer_sample(buf->base_va, static_cast<std::uint64_t>(buf->size_bytes), &h) == YoteiStatus::Ok) {
+            if (h != buf->cpu_hash) {
+                sampled_hash = h;
+                need_upload = true;
+            }
+        }
+    }
+    if (need_upload) {
+        checked_this_frame.insert(buf->base_va);
+        const VkDeviceSize aligned_stg = (io_staging_cursor + 15u) & ~static_cast<VkDeviceSize>(15u);
+        const bool can_stage = (rdna2_ssbo_staging_buffers_[current_frame_] != VK_NULL_HANDLE &&
+                                rdna2_ssbo_staging_mapped_[current_frame_] != nullptr &&
+                                aligned_stg + buf->size_bytes <= kRdna2SsboStagingBytes);
+        std::size_t copied = 0;
+        if (can_stage) {
+            auto* dst = static_cast<std::uint8_t*>(rdna2_ssbo_staging_mapped_[current_frame_]) + aligned_stg;
+            if (yotei_runtime_copy_guest_buffer_bytes(
+                    buf->base_va,
+                    static_cast<std::uint64_t>(buf->size_bytes),
+                    dst,
+                    static_cast<std::size_t>(buf->size_bytes),
+                    &copied) != YoteiStatus::Ok) {
+                copied = 0;
+            }
+            if (copied > 0 && copied < static_cast<std::size_t>(buf->size_bytes)) {
+                std::memset(dst + copied, 0, static_cast<std::size_t>(buf->size_bytes) - copied);
+            }
+        }
+        if (copied > 0) {
+            if (!need_init) {
+                VkMemoryBarrier2 pre_up{};
+                pre_up.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                pre_up.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                                      VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                pre_up.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                                       VK_ACCESS_2_TRANSFER_READ_BIT |
+                                       VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                pre_up.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                pre_up.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                VkDependencyInfo dep_up{};
+                dep_up.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_up.memoryBarrierCount = 1;
+                dep_up.pMemoryBarriers = &pre_up;
+                vkCmdPipelineBarrier2(cmd, &dep_up);
+            }
+            VkBufferCopy cp{};
+            cp.srcOffset = aligned_stg;
+            cp.dstOffset = 0;
+            cp.size = buf->size_bytes;
+            vkCmdCopyBuffer(cmd, rdna2_ssbo_staging_buffers_[current_frame_], buf->buffer, 1, &cp);
+            io_staging_cursor = aligned_stg + buf->size_bytes;
+            io_uploaded_any = true;
+            std::uint64_t h = sampled_hash;
+            if (need_init) {
+                (void)yotei_runtime_hash_guest_buffer_sample(buf->base_va, static_cast<std::uint64_t>(buf->size_bytes), &h);
+            }
+            buf->cpu_hash = h;
+            buf->initialized = true;
+        } else if (need_init) {
+            vkCmdFillBuffer(cmd, buf->buffer, 0, buf->size_bytes & ~static_cast<VkDeviceSize>(3u), 0u);
+            io_uploaded_any = true;
+            buf->cpu_hash = 0;
+            if (can_stage) {
+                buf->initialized = true;
+            }
+        }
+    }
+    (void)is_write;
+    return buf;
+}
+
+void VkSwapchain::collect_retired_ssbo_buffers(bool force_all) noexcept {
+    if (ctx_ == nullptr || ctx_->allocator_handle() == nullptr) {
+        retired_ssbo_buffers_.clear();
+        return;
+    }
+    VmaAllocator alloc = ctx_->allocator_handle();
+    for (auto it = retired_ssbo_buffers_.begin(); it != retired_ssbo_buffers_.end();) {
+        if (force_all || frame_counter_ >= it->retire_after_frame) {
+            if (it->buffer != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(alloc, it->buffer, it->alloc);
+            }
+            it = retired_ssbo_buffers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void VkSwapchain::destroy_ssbo_buffers() noexcept {
+    collect_retired_ssbo_buffers(true);
+    if (ctx_ != nullptr && ctx_->allocator_handle() != nullptr) {
+        VmaAllocator alloc = ctx_->allocator_handle();
+        for (auto& [va, buf] : ssbo_buffer_cache_) {
+            if (buf.buffer != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(alloc, buf.buffer, buf.alloc);
+            }
+        }
+    }
+    ssbo_buffer_cache_.clear();
+    ssbo_cache_total_bytes_ = 0;
 }
 
 void VkSwapchain::destroy_depth_surfaces() noexcept {
@@ -5858,13 +7975,29 @@ bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
     if (out_metrics != nullptr) {
         *out_metrics = Cb0CaptureMetrics{};
     }
-    if (ctx_ == nullptr || ctx_->allocator_handle() == nullptr || last_cb0_rendered_va_ == 0) {
+    if (ctx_ == nullptr || ctx_->allocator_handle() == nullptr) {
         return false;
     }
-    auto it = cb0_surface_cache_.find(last_cb0_rendered_va_);
-    if (it == cb0_surface_cache_.end() || it->second.image == VK_NULL_HANDLE) {
+    // Fase 26: alinear la VA capturada con Ruta 1B (priorizar `active_preferred_cb0_va_` si es 2D valido y escrito).
+    auto is_capturable_cb0 = [&](std::uint64_t va) -> bool {
+        if (va == 0) {
+            return false;
+        }
+        auto cit = cb0_surface_cache_.find(va);
+        return cit != cb0_surface_cache_.end() && cit->second.image != VK_NULL_HANDLE &&
+               !cit->second.is_3d && (cit->second.initialized || cit->second.gpu_written) &&
+               cit->second.current_layout != VK_IMAGE_LAYOUT_UNDEFINED;
+    };
+    std::uint64_t capture_va = 0;
+    if (is_capturable_cb0(active_preferred_cb0_va_)) {
+        capture_va = active_preferred_cb0_va_;
+    } else if (is_capturable_cb0(last_cb0_rendered_va_)) {
+        capture_va = last_cb0_rendered_va_;
+    }
+    if (capture_va == 0) {
         return false;
     }
+    auto it = cb0_surface_cache_.find(capture_va);
     ctx_->wait_idle();
     Cb0Surface& cb0 = it->second;
     const std::size_t total_px = static_cast<std::size_t>(cb0.width) * static_cast<std::size_t>(cb0.height);
@@ -5942,6 +8075,7 @@ bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
     Cb0CaptureMetrics metrics{};
     metrics.total_pixels = static_cast<std::uint64_t>(total_px);
     metrics.surface_format = cb0.format;
+    metrics.surface_va = capture_va;
     metrics.min_linear_rgb[0] = metrics.min_linear_rgb[1] = metrics.min_linear_rgb[2] =
         std::numeric_limits<float>::max();
     metrics.max_linear_rgb[0] = metrics.max_linear_rgb[1] = metrics.max_linear_rgb[2] =
@@ -6072,6 +8206,8 @@ void VkSwapchain::shutdown() noexcept {
     }
     ctx_->wait_idle();
     destroy_depth_surfaces();
+    destroy_ssbo_buffers();
+    destroy_hd_tex_surfaces();
     destroy_cb0_surfaces();
     destroy_rdna2_descriptors();
     destroy_upload_resources();

@@ -68,15 +68,16 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
         last_error_ = "VkDevice nulo al crear VkDescriptorSetLayout";
         return false;
     }
-    // Fase 12/15/16/17 (ABI v6): Set 0 estandar para recursos RDNA2 decodificados desde SPI_SHADER_USER_DATA_*:
-    // - binding 0: Storage Buffer RW (V# — hasta 64 KiB de vertices/buffers + MUBUF store UAV)
-    // - binding 1: Arreglo de 8 Combined Image Samplers (`sampler2D[8]`, slots T# ordenados por SRT)
-    // - binding 2: Storage Buffer (SMEM/SRT — hasta 4 KiB de constantes escalares s_load_dword*)
-    // - binding 3: Storage Image UAV (MIMG store / OpImageWrite en Compute Shaders)
+    // Fase 12/15/16/17/26 (ABI v26): Set 0 estandar para recursos RDNA2 decodificados desde SPI_SHADER_USER_DATA_*:
+    // - binding 0: Storage Buffer RW legado (V# — 16 KiB)
+    // - binding 1: Arreglo de 16 Combined Image Samplers (`sampler2D[16]`, slots T# ordenados por SRT)
+    // - binding 2: Storage Buffer (SMEM/SRT — 8 KiB: PS/CS SRT + 16 indirect + 4 VS CBV + 2 VS SRT + b7 meta)
+    // - binding 3: Storage Image UAV (`image2D[8]`, MIMG store / OpImageWrite en Compute Shaders)
     // - binding 4: Storage Buffer RW (GDS 64 KiB — DS_APPEND/DS_CONSUME atomicos en Compute Shaders)
     // - binding 5: Arreglo de 4 Combined Image Samplers 3D (`sampler3D[4]`, ABI v18)
     // - binding 6: Arreglo de 4 Storage Images 3D (`image3D[4]` RGBA16F, ABI v18)
-    std::array<VkDescriptorSetLayoutBinding, 7> bindings{};
+    // - binding 7: Arreglo de 8 Storage Buffers RAW persistentes por VA (`ssbo[8]`, ABI v26)
+    std::array<VkDescriptorSetLayoutBinding, 8> bindings{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[0].descriptorCount = 1;
@@ -114,6 +115,12 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
     bindings[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     bindings[6].descriptorCount = 4;
     bindings[6].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    bindings[7].binding = 7;
+    bindings[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[7].descriptorCount = 8;
+    bindings[7].stageFlags =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
     VkDescriptorSetLayoutCreateInfo dsl_ci{};
     dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -436,7 +443,11 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     const std::uint32_t* mrt_blend_controls,
     VkFormat depth_format,
     std::uint32_t db_depth_control,
-    std::uint32_t db_stencil_control) {
+    std::uint32_t db_stencil_control,
+    LiftedSsboMeta* out_ssbo_meta) {
+    if (out_ssbo_meta != nullptr) {
+        *out_ssbo_meta = LiftedSsboMeta{};
+    }
     const bool has_depth_att = (depth_format != VK_FORMAT_UNDEFINED);
     const bool has_stencil_att =
         (depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
@@ -470,12 +481,12 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         *out_vs_smem_sbase = -1;
     }
     if (out_ind_smem_srt_dwords != nullptr) {
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 16; ++i) {
             out_ind_smem_srt_dwords[i] = -1;
         }
     }
     if (out_ind_smem_byte_offsets != nullptr) {
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 16; ++i) {
             out_ind_smem_byte_offsets[i] = 0;
         }
     }
@@ -595,16 +606,19 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
             *out_vs_smem_sbase = it->second.vs_smem_sbase;
         }
         if (out_ind_smem_srt_dwords != nullptr) {
-            std::memcpy(out_ind_smem_srt_dwords, it->second.ind_smem_srt_dwords.data(), 8 * sizeof(std::int32_t));
+            std::memcpy(out_ind_smem_srt_dwords, it->second.ind_smem_srt_dwords.data(), 16 * sizeof(std::int32_t));
         }
         if (out_ind_smem_byte_offsets != nullptr) {
-            std::memcpy(out_ind_smem_byte_offsets, it->second.ind_smem_byte_offsets.data(), 8 * sizeof(std::int32_t));
+            std::memcpy(out_ind_smem_byte_offsets, it->second.ind_smem_byte_offsets.data(), 16 * sizeof(std::int32_t));
         }
         if (out_sampled_tex3d_slots != nullptr) {
             *out_sampled_tex3d_slots = it->second.sampled_tex3d_slots;
         }
         if (out_sampled_tex3d_srt_dwords != nullptr) {
             std::memcpy(out_sampled_tex3d_srt_dwords, it->second.sampled_tex3d_srt_dwords.data(), 4 * sizeof(std::int32_t));
+        }
+        if (out_ssbo_meta != nullptr) {
+            *out_ssbo_meta = it->second.ssbo_meta;
         }
         return it->second.pipeline;
     }
@@ -903,7 +917,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         }
         entry.vs_mubuf_srsrc = vs_st.vs_mubuf_srsrc;
         entry.vs_smem_sbase = vs_st.vs_smem_sbase;
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 16; ++i) {
             entry.ind_smem_srt_dwords[static_cast<std::size_t>(i)] = fs_st.ind_smem_srt_dwords[i];
             entry.ind_smem_byte_offsets[static_cast<std::size_t>(i)] = fs_st.ind_smem_byte_offsets[i];
         }
@@ -916,6 +930,20 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
             : vs_st.sampled_tex3d_srt_dwords;
         for (int i = 0; i < 4; ++i) {
             entry.sampled_tex3d_srt_dwords[static_cast<std::size_t>(i)] = src3d_dwords[i];
+        }
+        const auto& ssbo_src = (vs_st.ssbo_slot_count > 0) ? vs_st : fs_st;
+        entry.ssbo_meta.ssbo_slot_count = ssbo_src.ssbo_slot_count;
+        entry.ssbo_meta.ssbo_write_mask = ssbo_src.ssbo_write_mask;
+        for (int i = 0; i < 8; ++i) {
+            entry.ssbo_meta.ssbo_slot_kind[static_cast<std::size_t>(i)] = ssbo_src.ssbo_slot_kind[i];
+            entry.ssbo_meta.ssbo_slot_arg0[static_cast<std::size_t>(i)] = ssbo_src.ssbo_slot_arg0[i];
+            entry.ssbo_meta.ssbo_slot_arg1[static_cast<std::size_t>(i)] = ssbo_src.ssbo_slot_arg1[i];
+        }
+        for (int i = 0; i < 4; ++i) {
+            entry.ssbo_meta.vs_cbv_sbases[static_cast<std::size_t>(i)] = vs_st.vs_cbv_sbases[i];
+        }
+        for (int i = 0; i < 2; ++i) {
+            entry.ssbo_meta.vs_srt_sbases[static_cast<std::size_t>(i)] = vs_st.vs_srt_sbases[i];
         }
     }
     guest_gfx_cache_.emplace(key, entry);
@@ -932,10 +960,10 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         *out_vs_smem_sbase = entry.vs_smem_sbase;
     }
     if (out_ind_smem_srt_dwords != nullptr) {
-        std::memcpy(out_ind_smem_srt_dwords, entry.ind_smem_srt_dwords.data(), 8 * sizeof(std::int32_t));
+        std::memcpy(out_ind_smem_srt_dwords, entry.ind_smem_srt_dwords.data(), 16 * sizeof(std::int32_t));
     }
     if (out_ind_smem_byte_offsets != nullptr) {
-        std::memcpy(out_ind_smem_byte_offsets, entry.ind_smem_byte_offsets.data(), 8 * sizeof(std::int32_t));
+        std::memcpy(out_ind_smem_byte_offsets, entry.ind_smem_byte_offsets.data(), 16 * sizeof(std::int32_t));
     }
     if (out_sampled_tex3d_slots != nullptr) {
         *out_sampled_tex3d_slots = entry.sampled_tex3d_slots;
@@ -945,6 +973,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     }
     if (out_render_att_count != nullptr) {
         *out_render_att_count = entry.render_att_count;
+    }
+    if (out_ssbo_meta != nullptr) {
+        *out_ssbo_meta = entry.ssbo_meta;
     }
     return compiled;
 }
@@ -965,7 +996,11 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     std::int32_t* out_sampled_tex3d_srt_dwords,
     bool* out_writes_uav3d,
     std::uint8_t* out_uav3d_image_slots,
-    std::int32_t* out_uav3d_srt_dwords) {
+    std::int32_t* out_uav3d_srt_dwords,
+    LiftedSsboMeta* out_ssbo_meta) {
+    if (out_ssbo_meta != nullptr) {
+        *out_ssbo_meta = LiftedSsboMeta{};
+    }
     if (out_writes_uav != nullptr) {
         *out_writes_uav = false;
     }
@@ -1055,6 +1090,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         if (out_uav3d_srt_dwords != nullptr) {
             std::memcpy(out_uav3d_srt_dwords, it->second.uav3d_srt_dwords.data(), 4 * sizeof(std::int32_t));
         }
+        if (out_ssbo_meta != nullptr) {
+            *out_ssbo_meta = it->second.ssbo_meta;
+        }
         return it->second.pipeline;
     }
     if (guest_cs_cache_.size() >= 256u) {
@@ -1123,6 +1161,13 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         for (int i = 0; i < 4; ++i) {
             entry.uav3d_srt_dwords[static_cast<std::size_t>(i)] = st_info.uav3d_srt_dwords[i];
         }
+        entry.ssbo_meta.ssbo_slot_count = st_info.ssbo_slot_count;
+        entry.ssbo_meta.ssbo_write_mask = st_info.ssbo_write_mask;
+        for (int i = 0; i < 8; ++i) {
+            entry.ssbo_meta.ssbo_slot_kind[static_cast<std::size_t>(i)] = st_info.ssbo_slot_kind[i];
+            entry.ssbo_meta.ssbo_slot_arg0[static_cast<std::size_t>(i)] = st_info.ssbo_slot_arg0[i];
+            entry.ssbo_meta.ssbo_slot_arg1[static_cast<std::size_t>(i)] = st_info.ssbo_slot_arg1[i];
+        }
     }
     guest_cs_cache_.emplace(key, entry);
     if (out_writes_uav != nullptr) {
@@ -1154,6 +1199,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     }
     if (out_uav3d_srt_dwords != nullptr) {
         std::memcpy(out_uav3d_srt_dwords, entry.uav3d_srt_dwords.data(), 4 * sizeof(std::int32_t));
+    }
+    if (out_ssbo_meta != nullptr) {
+        *out_ssbo_meta = entry.ssbo_meta;
     }
     return compiled;
 }

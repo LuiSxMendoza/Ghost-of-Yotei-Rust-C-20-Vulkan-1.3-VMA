@@ -1838,6 +1838,9 @@ fn hle_agc_set_flip(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         .record_flip(handle, buffer_index, flip_arg, elapsed_us, &state.sync);
     let pkt: [u32; 2] = [0xC000_1000, 0x464C_4950]; // "FLIP" marker dentro de NOP PM4
     let _ = emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, true);
+    if state.pending_blocking_op.is_none() {
+        crate::video_out::maybe_schedule_vsync_pacing(state, elapsed_us);
+    }
     0
 }
 

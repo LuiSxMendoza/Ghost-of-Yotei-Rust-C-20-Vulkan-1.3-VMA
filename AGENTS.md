@@ -1,6 +1,6 @@
 # AGENTS.md — Guía técnica y operativa de `yotei-vk`
 
-> Alcance y jerarquía: El `AGENTS.md` global gobierna la conducta de agentes, delegación a `@arquitecto`, edición nativa y el ciclo completo de control de sesión. Este archivo define únicamente la arquitectura, rutas, barandillas, continuidad documental y puertas de verificación de `yotei-vk`.
+> Alcance y jerarquía: El `AGENTS.md` global gobierna la conducta de agentes, el criterio de uso y escalamiento de `@arquitecto` (mapeo inicial cuando no exista ya un mapa detallado, hasta 1 intento propio bien fundamentado de `Build` sobre evidencia primaria antes de escalar, prohibido encadenar 2 o más intentos a ciegas), la edición nativa y el ciclo completo de control de sesión. Este archivo define únicamente la arquitectura, rutas, barandillas, continuidad documental y puertas de verificación de `yotei-vk`.
 >
 > Proyecto: runtime híbrido Rust + C++20 + Vulkan 1.3 + VMA (Windows x64).
 > Versión actual: consultar `ESTADO_PROYECTO.md` y `README.md` (única fuente de verdad de versión).
@@ -91,9 +91,9 @@ Estas reglas no son negociables y prevalecen sobre cualquier atajo:
 ## 4. Flujo de trabajo estándar
 
 1. Al arrancar sesión: leer `AGENTS.md`, `SESION_ACTUAL.md` (creándolo si no existe y aplicando la Línea 1 del `AGENTS.md` global) y `SIGUIENTE_PASO.md`. Consultar `ESTADO_PROYECTO.md` para invariantes permanentes y `BLOQUEOS_SUPERADOS.md` por índice + últimas 10 entradas (o búsqueda por texto).
-2. Antes de tocar código: confirmar que el cambio corresponde a `SIGUIENTE_PASO.md` (o justificar el desvío), validar si aplica delegación obligatoria a `@arquitecto` y respetar la solo lectura sobre el juego.
+2. Antes de tocar código: confirmar que el cambio corresponde a `SIGUIENTE_PASO.md` (o justificar el desvío), seguir el criterio de `@arquitecto` del `AGENTS.md` global (mapeo inicial solo si la orden no trae ya el mapa detallado; ante fallos, `DEVICE_LOST` o bugs de bajo nivel, analizar primero la evidencia primaria —logs, trazas, `git diff` propio y descartes— y aplicar hasta 1 intento de fix bien fundamentado antes de escalar, sin encadenar 2 o más intentos a ciegas) y respetar la solo lectura sobre el juego.
 3. Durante la sesión: registrar cualquier bloqueo resuelto en `BLOQUEOS_SUPERADOS.md` sin omitir ninguno; dejar la actualización de `SESION_ACTUAL.md` al protocolo del `AGENTS.md` global y al cierre de bloque/fase.
-4. Antes de commitear: correr secuencialmente las puertas de §2g (checkpoint o cierre completo según corresponda), comprobar `git status` y `git ls-files` limpios y actualizar los documentos de fase (§1.3).
+4. Antes de commitear: correr secuencialmente las puertas de §2g (checkpoint o cierre completo según corresponda), comprobar `git status` y `git ls-files` limpios y actualizar los documentos de fase (§1.3). No ejecutar contra-auditorías finales duplicadas vía `@arquitecto` salvo solicitud explícita en la orden.
 5. Nunca ejecutar `git push` ni crear tags por iniciativa propia; solo tras aprobación explícita y según §5.
 
 ---

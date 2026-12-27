@@ -91,6 +91,15 @@
 | [BLK-081](#blk-081) | 2026-12-25 | Memoria virtual / VEH (`veh_guard.cpp`, `guest_heap.rs`, `kernel.rs`) | `FAULT(0xC0000005)` en `JobWorker9` (`0x50096c0290`) por carrera en `demand-commit` y `unmap_range` parcial con `MEM_RELEASE` | (Fase 25) |
 | [BLK-082](#blk-082) | 2026-12-25 | VEH PS5 retail (`veh_guard.{hpp,cpp}`, `phase4_probes.cpp`) | Aborto de `ScreamWorker1` en `int 0x41` (`curve.cpp`) provocando cascada de overflow de batch NCA (`int 0x42` en `0x33b8e2`) | (Fase 25) |
 | [BLK-083](#blk-083) | 2026-12-25 | VFS / PM4 / Cache SSD (`vfs.rs`, `pm4.rs`, `ffi/lib.rs`, `main.cpp`, `vk_swapchain.cpp`) | Tirones en intro (`guest_blits=122..164`), audio de menu cortado por contencion VFS/PM4 y regresion `snap_miss.draw=221218` entre drenaje y compilacion | (Fase 25) |
+| [BLK-084](#blk-084) | 2026-12-25 | Vulkan 1.3 `VkSwapchain` (`vk_swapchain.{hpp,cpp}`, `main.cpp`) | Saturacion `cb0_surfaces=256/256`, secuestro de `last_cb0_rendered_va_` por `0x5000860000` y asimetria entre presentacion Ruta 1B y `capture_last_cb0_to_png` | (Fase 26 B1) |
+| [BLK-085](#blk-085) | 2026-12-25 | `shader-lifter` (`ABI v25`, `rdna2_decode.rs`, `ir.rs`, `spirv_emit.rs`) | Opcodes RDNA2 reales faltantes (`MUBUF` fmt/sub-dword/`AtomicAdd`/`offen`/`idxen`/`soffset`, `MIMG 0x22`/`0x2F`, `DS 0xB0`/`0xB1`), acarreo byte->dword y `glc` | (Fase 26 B1) |
+| [BLK-086](#blk-086) | 2026-12-25 | PM4 HLE (`rust/hle/src/pm4.rs`) + diagnostico `ind_miss` | Herencia espuria de `ps_srt_ptr` y perdida de descriptores inline `ps_ud` en `UI_DRAW`; productor real de `ind_miss` aislado en `CS -> V# SSBO` (`cs_80003aa400`) | (Fase 26 B1) |
+| [BLK-087](#blk-087) | 2026-12-26 | Vulkan WSI / Pacing HLE (`rust/hle/src/agc.rs`, `cpp/main.cpp`) | Hang en arranque Release por capas Vulkan implicitas (`VK_LAYER_RTSS`/`VK_LAYER_OBS_HOOK`) y pacing VSync previo a `emit_pm4_or_expand` | (Fase 26 B2) |
+| [BLK-088](#blk-088) | 2026-12-26 | Vulkan 1.3 / Lifter ABI v27 (`vk_swapchain.{hpp,cpp}`, `spirv_emit.rs`) | Hang `[LIVE-CB0]` por `DISPATCH_INDIRECT` sin sanitizar, esperas `UINT64_MAX`, eviccion LRU SSBO y `AtomicInc`/`Dec` sin acotar | (Fase 26 B2) |
+| [BLK-089](#blk-089) | 2026-12-26 | Vulkan 1.3 / Lifter ABI v29 / PM4 (`vk_swapchain.{hpp,cpp}`, `ir.rs`, `pm4.rs`, `ffi/lib.rs`) | Thrashing SSBO `512/512` (`mem_ops=23669`, `WASAPI underruns=21`) y bugs VS A1..A5 (`vcc` bool, `s_buffer_load`, `vs_srt_ptr`, `kRdna2IndexBufferBytes`) | (Fase 26 B3) |
+| [BLK-090](#blk-090) | 2026-12-27 | Lifter ABI v30 / PM4 Snapshots (`ir.rs`, `cache_key.rs`, `pm4.rs`, `ffi/lib.rs`, `main.cpp`) | `CB0` plano (`unique_rgb=1..3`) por `vgpr[5]` sin `VertexIndex`, `inline_ud` Fragment y CBVs efimeros VS/PS leidos en vivo | (Fase 26 B3) |
+| [BLK-091](#blk-091) | 2026-12-27 | Lifter ABI v31 / FFI Snapshot VS (`rust/shader-lifter/`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`) | Texto UI invisible en `vs=0x80003f9700`/`ps=0x80003e2700` por 5 defectos de lifting y lectura en vivo de SRT reciclado | (Fase 26 B3) |
+| [BLK-092](#blk-092) | 2026-12-27 | Vulkan 1.3 / PM4 / FFI (`vk_swapchain.{hpp,cpp}`, `main.cpp`, `pm4.rs`, `ffi/lib.rs`) | Doble submuestreo `256x256` en composicion `CB0` y atlas `T#` UI resuelto con muestreo nativo directo y cache GPU HD (`<= 2048x2048`) | (Fase 26 B3) |
 
 ---
 
@@ -1115,3 +1124,181 @@
   - `cargo test --workspace`: `126/126` (`9+71+16+30`), `0` fallos, `0` warnings.
   - Debug Gates 1..4 con `VK_LOADER_LAYERS_DISABLE=~implicit~` y `YOTEI_CACHE_DIR=G:\Ghost of Yotei`: `EXIT=0`, `Validation: ON`, `validation_msgs=0`, `snap_miss=(disp=0,draw=0)`.
   - Release 120 s (`p25_fix2_rel_120.log`, `122.8 s`, `EXIT=0`): `guest_blits=3040`, `VFS opens_ok=14913 unique=6418` (`6.41 GB`), `AudioOut2 nonzero=17361` (`at9_sf_ok=89707`, `rms=0.004`), `WASAPI drops=0 underruns=2`, `snap_miss=(disp=0,draw=0)`, `fallos=0`, `unjoined=0`, `int41_traps=0`, `validation_msgs=0`.
+
+### [BLK-084] Saturacion `cb0_surfaces=256/256`, secuestro de `last_cb0_rendered_va_` y asimetria de captura `CB0`
+
+- ID: `BLK-084`
+- Fecha: 2026-12-25
+- Categoria: Vulkan 1.3 (`cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`)
+- Commit: (Fase 26 B1, sin commitear)
+- Sintoma:
+  - En el menu vivo se creaban `420` superficies unicas (`389` activas en `frame>=5100`), saturando el techo de `256` en `cb0_surface_cache_`.
+  - Al alternar los buffers presentables de `libSceVideoOut` (`0x5005160000` <-> `0x5007190000`), el render target HDR intermedio `0x5000860000` (`draw_count=10471`) secuestraba `last_cb0_rendered_va_`, y `capture_last_cb0_to_png()` capturaba `0x5000860000` en vez del buffer presentado por Ruta 1B.
+- Causa raiz:
+  - Verificado via `@arquitecto` (`ses_d510e54f1ffeHiBCLE338HcOqB`, `ses_d50b06db8ffePCxgbon5Rj6Qsn` y `ses_d50939c4cffesfyXRXw6UqeDb6`): `cb0_surface_cache_` no tenia eviccion LRU ni holgura suficiente para >256 superficies; `cur_is_pref` solo comprobaba el `preferred_cb0_va` del frame actual; y `capture_last_cb0_to_png()` ignoraba `active_preferred_cb0_va_` y las guardas de superficie 2D valida.
+- Solucion:
+  - Subido `kMaxCb0Surfaces` a `512` (junto a `kMaxRdna2SlotsPerFrame=512` y `kRdna2IndirectSlots=512`) e implementado `evict_one_lru_cb0_surface()` con retiro diferido (`frame_counter_ + kMaxFramesInFlight + 1`) protegiendo `last_cb0_rendered_va_`, `active_preferred_cb0_va_`, `known_videoout_vas_[8]` y `last_used_frame >= frame_counter_`.
+  - Alineadas Ruta 1B y `capture_last_cb0_to_png()` comprobando `!is_3d && (initialized || gpu_written) && current_layout != VK_IMAGE_LAYOUT_UNDEFINED`, registrando `va=0x...` en el log y limpiando el estado tambien en `ctx_ == nullptr` de `destroy_cb0_surfaces()`.
+  - Optimizado `COPY_GDS_TO_MEM` multi-slot (`<= 1024 B`, `VkBufferCopy[65]`) omitiendo `vkCmdUpdateBuffer` en slots sobrescritos completos y consolidando la barrera antes de `vkCmdCopyBuffer`.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificacion:
+  - Debug `--boot-window-smoke` (`p26_final_window_smoke.log`): `Validation: ON`, `validation_msgs=0`, `EXIT=0`.
+  - Release 120 s (`p26_final_rel_120s.log`) y 160 s menu vivo (`p26_final_rel_menu_160s.log`): `cb0_surfaces=489/512` y `449/512` sin saturacion, captura alineada a `va=0x5005160000` (`libSceVideoOut`), `snap_miss=(0,0)`, `cap_drops=(0,0)`, `WASAPI drops=0`.
+
+### [BLK-085] Opcodes RDNA2 reales faltantes (`ABI v25`), perdida de acarreo byte->dword y `glc` en `MUBUF AtomicAdd`
+
+- ID: `BLK-085`
+- Fecha: 2026-12-25
+- Categoria: Shader Lifter RDNA2 (`rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,cache_key,lib}.rs`)
+- Commit: (Fase 26 B1, sin commitear)
+- Sintoma:
+  - Shaders vivos del menu (`cs_3b2200`, `cs_383f00`, `cs_1dfb00`, `cs_308900`, `cs_35c900`, `cs_36ed00`, `vs_0x8001a4ae00`) empleaban opcodes no cubiertos (`MUBUF 0..7/8..11/0x32`, `MIMG 0x22`/`0x2F`, `DS 0xB0`/`0xB1`).
+  - La auditoria `@arquitecto` (`ses_d50939c4cffesfyXRXw6UqeDb6`) detecto ademas 4 bordes en el primer borrador: truncado a 1 dword de `LoadFormatXy/Xyz/Xyzw` en Vertex, perdida de acarreo byte->dword en `sub_load`/`soffset`, sobrescritura incondicional de `vdata` en `AtomicAdd` ignorando `glc`, salto de 4 dwords en `SampleD` 1D y linealizacion 2D incompleta en `DS 0xB0/0xB1` para 3D.
+- Causa raiz:
+  - El decodificador no exponia `glc`, `soffset`, `offen` ni `idxen` completos en `DecodedKind::Mubuf`, `resolve_compute_idx` dividia cada termino de bytes por separado antes de sumarlos, y `DS addtid` solo contemplaba `LocalInvocationId.x`.
+- Solucion:
+  - Subido `LIFTER_ABI_VERSION` a `25`, implementado `MUBUF` `LoadFormatX..Xyzw` (1..4 dwords en todas las etapas), `StoreFormatX..Xyzw`, `LoadUbyte`/`Sbyte`/`Ushort`/`Sshort` con suma unificada de bytes en `resolve_compute_addr`, `AtomicAdd` (`OpAtomicIAdd` en `spirv_emit.rs`) escribiendo `vdata` solo con `glc == true`, `MIMG SampleD` (`dim 0|4 -> 2`, `dim 2 -> 6`, resto `4`) y `SampleCLz`, y `DS 0xB0`/`0xB1` con linealizacion 1D/2D/3D.
+- Archivos afectados: `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,cache_key,lib}.rs`.
+- Verificacion:
+  - `cargo test --workspace`: `127/127` ok (`31` tests en `shader-lifter`, incluido `p26_mubuf_fmt_atomic_mimg_sd_sclz_ds_addtid_validate` validado con `spirv-val.exe --target-env vulkan1.3`), 0 warnings.
+
+### [BLK-086] Herencia espuria de `ps_srt_ptr` en `UI_DRAW` y aislamiento del productor real de `ind_miss`
+
+- ID: `BLK-086`
+- Fecha: 2026-12-25
+- Categoria: PM4 HLE / Diagnostico GPU (`rust/hle/src/pm4.rs`, `cpp/main.cpp`)
+- Commit: (Fase 26 B1, sin commitear)
+- Sintoma:
+  - En `UI_DRAW` (`vs=0x8001a4ae00`, `ps=0x8001a4dd00`/`9a00`), `ps_ud` portaba descriptores inline (`T#`, `S#`, `V#` CBV en `ps_ud[12..15]`) sin `ps_srt_ptr`, pero `pm4.rs` heredaba `last_ps_srt_ptr` o caia a `&vs_ud` al existir `vs_srt_ptr != 0`.
+  - Los compute de iluminacion/composicion (`cs_80003b2200`, `cs_800035c900`, `cs_8000321e00`) continuaban cayendo en `ind_miss` (`ind_resolved=-1`, `raw_grid=[0,0,0]`).
+- Causa raiz:
+  - Confirmado por traza y auditoria `@arquitecto` (`ses_d50b06db8ffePCxgbon5Rj6Qsn`, `ses_d50939c4cffesfyXRXw6UqeDb6`): en `pm4.rs:4469-4479`, `vs_srt_ptr == 0` era falso para `UI_DRAW`, impidiendo capturar `ps_ud` inline; ademas, la sonda dinamica sobre `target_page` demostro 0 hits de `DMA_DATA`/`WRITE_DATA` y hits directos de `cs_80003aa400`/`cs_80003a5600` escribiendo el rango indirecto en un `V#` SSBO (`0x200962ab60+79x48`), no por `COPY_GDS_TO_MEM`.
+- Solucion:
+  - Corregida la herencia de `ps_srt_ptr` (`pm4.rs:4273-4279`) y el selector `ps_has_inline_desc` en `draw_srt_ptr`/`draw_srt_ud` (`pm4.rs:4468-4484`) para preservar los descriptores inline del PS sin sobrescribirlos con `vs_srt_ptr`.
+  - Anadido drenaje de cursores PM4 al finalizar video (`cpp/main.cpp`) y ampliados `gpu_written_surfaces < 1024` y `MAX_GDS_OPS = 8192`.
+  - Documentada la frontera raiz para Fase 26 Bloque 2 (persistencia GPU de SSBO `V#` por VA hacia `rdna2_indirect_buffer_` y soporte multi-`V#` / fetch-table en VS).
+- Archivos afectados: `rust/hle/src/pm4.rs`, `cpp/main.cpp`.
+- Verificacion:
+  - `cargo test --workspace`: `127/127` ok, 0 warnings; Debug Gates 1..4 `EXIT=0` con `Validation: ON` y `validation_msgs=0`; Release 160 s menu vivo (`p26_final_rel_menu_160s.log`): `EXIT=0`, `fallos=0`, `unjoined=0`, `snap_miss=(0,0)`, `WASAPI drops=0`.
+
+### [BLK-087] Hang en arranque Release por capas Vulkan implicitas y orden de pacing en `hle_agc_set_flip`
+
+- ID: `BLK-087`
+- Fecha: 2026-12-26
+- Categoria: Vulkan WSI / Pacing HLE (`rust/hle/src/agc.rs`, `cpp/main.cpp`)
+- Commit: (Fase 26 B2, sin commitear)
+- Sintoma:
+  - Las corridas Release sin `VK_LOADER_LAYERS_DISABLE=~implicit~` quedaban colgadas en el arranque antes de presentar frames en ventana.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d4d91bb67ffedOBNy2N320Re8d`): el host mantiene activas las capas implicitas `VK_LAYER_RTSS` (`RTSS.exe`/`MSIAfterburner.exe`) y `VK_LAYER_OBS_HOOK` (enlazado a `BLK-006`). Adicionalmente, `maybe_schedule_vsync_pacing` se ejecutaba antes de `emit_pm4_or_expand` en `hle_agc_set_flip` sin comprobar `state.pending_blocking_op.is_none()`.
+- Solucion:
+  - Exigido `VK_LOADER_LAYERS_DISABLE=~implicit~` tambien en corridas Release.
+  - Movido `maybe_schedule_vsync_pacing` despues de `emit_pm4_or_expand` bajo guarda `state.pending_blocking_op.is_none()` en `rust/hle/src/agc.rs`.
+  - Anadido `std::cout.flush()` en hitos de arranque de `cpp/main.cpp` para trazabilidad inmediata.
+- Archivos afectados: `rust/hle/src/agc.rs`, `cpp/main.cpp`.
+- Verificacion:
+  - Corrida Release 25 s (`p26_b2_rel_probeA_25s.log`) con `VK_LOADER_LAYERS_DISABLE=~implicit~`: `EXIT=0`, `3032` frames, `flips=466`, `WASAPI drops=0`, `ssbo_cache=(bufs=219, mem_ops=73)`.
+
+### [BLK-088] Hang `[LIVE-CB0]` por `DISPATCH_INDIRECT` sin sanitizar, esperas `UINT64_MAX`, LRU SSBO y `AtomicInc`/`Dec` (`ABI v27`)
+
+- ID: `BLK-088`
+- Fecha: 2026-12-26
+- Categoria: Vulkan 1.3 / Shader Lifter (`cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `rust/shader-lifter/src/{spirv_emit,cache_key,lib}.rs`)
+- Commit: (Fase 26 B2, sin commitear)
+- Sintoma:
+  - Durante la corrida Release de 160 s (`PID 21124`, titulo `[LIVE-CB0] | VK: 3044`), la ventana dejaba de responder (`TID 10024` en `Wait/UserRequest` mientras 3 hilos invitados seguian en `Running`).
+- Causa raiz:
+  - Diagnosticado via `@arquitecto` (`ses_d4d855835ffexIcUAWMtpCHJRb`): cuatro vectores concurrentes podian provocar TDR o deadlock de presentacion:
+    - `vkCmdDispatchIndirect` consumia buffers GPU sin acotar `(x, y, z)` ni producto total de workgroups, y `MEM_FILL` con valor distinto de cero podia alimentar un indirecto.
+    - `vkWaitForFences` y `vkAcquireNextImageKHR` bloqueaban con `UINT64_MAX` sin bombear eventos Win32.
+    - `evict_one_lru_ssbo_buffer` carecia de guarda `last_used_frame >= frame_counter_` y usaba retiro insuficiente; el techo de `ssbo_buffer_cache_` quedaba corto.
+    - `SsboAtomicOp::Inc`/`Dec` en `spirv_emit.rs` usaban opcodes sin cota garantizada de reintentos.
+- Solucion:
+  - Implementado micro-compute sanitizador GPU `kIndirectSanitizeSpv` (`1004` palabras, `ind_san.comp`, `GLSLANG=0`, `SPIRVVAL=0`, `DIFF_COUNT=0`) que acota `(x, y, z)`, `cz <= 64` y producto total `<= 262144` en `ind_san_dst_buffer_` antes de `vkCmdDispatchIndirect`, compartiendo la lambda `barrier_2` dentro de `exec_disp`.
+  - Anadido `GpuSsboBuffer::indirect_eligible`: `MEM_FILL` (`op.kind == 5u`) solo lo activa cuando `op.fill_value == 0u`; `COPY_GDS_TO_MEM`, `MEM_WRITE` (`op.kind == 6u`) y `d.ssbo_write_mask` lo activan; `exec_disp` filtra `ssbo_ind` por `indirect_eligible`.
+  - Reemplazadas esperas `UINT64_MAX` por `wait_fence_pumped` y `acquire_next_image_pumped` (rodajas de `100 ms` bombeando `window.poll_events()`, timeout forense `5000 ms`, sin resetear fences ni avanzar `current_frame_`).
+  - Ampliado `kMaxSsboCacheBuffers = 512`, `kMaxIndSanSetsPerFrame = 512`, guarda `last_used_frame >= frame_counter_` y retiro `frame_counter_ + kMaxFramesInFlight + 1` en `evict_one_lru_ssbo_buffer` y en el path de crecimiento.
+  - Reescrito `SsboAtomicOp::Inc`/`Dec` en `rust/shader-lifter/src/spirv_emit.rs` con bucle CAS acotado a `64` iteraciones, subido `LIFTER_ABI_VERSION` a `27` (`abi=0xd4eb575148bd947d`) y eliminadas 2 constantes `OP_ATOMIC_I_INCREMENT`/`OP_ATOMIC_I_DECREMENT` sin uso.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `rust/shader-lifter/src/{spirv_emit,cache_key,lib}.rs`.
+- Verificacion:
+  - `cargo test --workspace`: `129/129` ok (`9+72+16+32`, `0` warnings, `spirv-val.exe` en verde).
+  - Debug Gates 1..4 con `VK_LOADER_LAYERS_DISABLE=~implicit~`: todos `EXIT=0`, `Validation: ON`, `validation_msgs=0`, `ind_ssbo=12`, `ind_miss=0`, `ssbo_cache=(bufs=31, mem_ops=3)`.
+  - Release warmup 45 s (`p26_b2_rel_warm_45s.log`), Release 160 s (`p26_b2_rel_160s.log`) y Release 160 s caliente (`p26_b2_rel_warm160s_final.log`): todos `EXIT=0` por timeout cooperativo sin cuelgues en `[LIVE-CB0]`, `snap_miss=(0,0)`, `WASAPI drops=0`, `fallos=0`, `unjoined=0`.
+
+### [BLK-089] Thrashing de `ssbo_buffer_cache_` y bugs VS A1..A5 (`ABI v29`)
+
+- ID: `BLK-089`
+- Fecha: 2026-12-26
+- Categoria: Vulkan 1.3 / Shader Lifter / PM4 (`cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `rust/shader-lifter/src/{ir,cache_key}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`)
+- Commit: (Fase 26 B3, sin commitear)
+- Sintoma:
+  - En Release 160 s caliente ABI v28 (`p26_b3_rel_warm160s_v28_run2.log`), `ssbo_buffer_cache_` saturaba `512/512` con `mem_ops=23669`, `ind_miss=5110` y `WASAPI underruns=21` (`drops=0`).
+  - Vertex Shaders con `V#` indirectos (`0x24`/`0x25` y UI) tenian fallos en `vcc` (`s106`/`s107`), `s_buffer_load*` desde SRT, `vs_srt_ptr` y capacidad de `kRdna2IndexBufferBytes` (`256 KiB`).
+- Causa raiz:
+  - Verificado via `@arquitecto` (`ses_d4aa2e00fffeWRbixPDRTxSZNy`): `V#` read-only de VS creaban entradas en `ssbo_buffer_cache_` expulsando SSBOs indirectos de Compute, marcaban `gpu_written=true` impidiendo re-sync y rellenaban con ceros con `initialized=true` cuando `!can_stage`; ademas `MovB64`/`Sop2` trataban `s106`/`s107` como `Bool`, `Vertex` `is_buffer_load` ignoraba `sbase_tsharp_origin`, `resolve_vs_ssbo_slot` caia a `draw_srt_bytes` con `ud_sgpr==0`, `ir.rs` excluia `ud_sgpr 0..7` y `0x38` se trataba como draw directo.
+- Solucion:
+  - Aislados `V#` read-only de VS en staging por frame de `16 MiB` (`VK_BUFFER_USAGE_STORAGE_BUFFER_BIT`) salvo hit `gpu_written` en `find_ssbo_containing(va)`, priorizada eviccion `!gpu_written && !indirect_eligible`, guarda `from_compute` en `op.kind==5/6`, sin `initialized=true` en zero-fill con `!can_stage`, eliminada marca incondicional `rdna2_slot_has_custom_ssbo_[fi].fill(true)` y ampliado `kRdna2IndexBufferBytes` a `2 MiB`.
+  - Subido `LIFTER_ABI_VERSION` a `29` (`abi=0x6358f3cb5f14f793`): `s106`/`s107` no-bool en `MovB64`/`Sop2`, `Vertex` `s_buffer_load*` indirecto via `binding 7`, `ud_sgpr 0..=36`, prioridad `vs_srt_ptr` en `yotei_runtime_resolve_vs_ssbo_slot`, fallback `sb==0` en `fill_vs_smem_regions` y correlacion `user_data_vs()` / skip `0x38` directo.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `rust/shader-lifter/src/{ir,cache_key}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`.
+- Verificacion:
+  - `cargo test --workspace`: `133/133` ok (`0` warnings, `spirv-val.exe` en verde).
+  - Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`) y Release build `0` warnings.
+  - Release 160 s caliente ABI v29 (`p26_b3_rel_warm160s_v29_run2.log`): `WASAPI underruns=11` (`drops=0`), `ind_miss=1634` (`5110->1634`), `ind_ssbo=9656`, `mem_ops=13994`, `bufs=279/512`, `snap_miss=(0,0)`, `validation_msgs=0`.
+
+### [BLK-090] `CB0` plano (`unique_rgb=1..3`) por `vgpr[5]`, `inline_ud` y CBVs efimeros VS/PS (`ABI v30`)
+
+- ID: `BLK-090`
+- Fecha: 2026-12-27
+- Categoria: Shader Lifter ABI v30 / PM4 Snapshots (`rust/shader-lifter/src/{ir,cache_key,lib}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`)
+- Commit: (Fase 26 B3, sin commitear)
+- Sintoma:
+  - En `phase21_cb0_capture.png`, los draws UI (`vs=0x8001a4ae00`, `ps=0x8001a4dd00`/`0x8001a49a00`) colapsaban a `unique_rgb=1..3` sin geometria visible en `CB0`.
+- Causa raiz:
+  - `rust/shader-lifter/src/ir.rs:717` inicializaba `vgpr[0]` y `vgpr[8]` con `VertexIndex` pero dejaba `vgpr[5]` en cero, colapsando vertices cuando `instanced == 0`; en Fragment `inline_ud` requeria `>= 2` dwords.
+  - `fill_vs_smem_regions` y `fill_indirect_smem_table_from_snapshot` en `rust/hle/src/pm4.rs` leian en vivo los CBVs efimeros `0x20106cxxxx` al drenar; ademas `capture_draw_snapshot` no saltaba descriptores `T#` de 8 dwords ni priorizaba `sub_ptr` de 64 bits sobre `V#` inline.
+- Solucion:
+  - Subido `LIFTER_ABI_VERSION` a `30` (`abi=0xde17def6e2faa78c`): inicializado `vgpr[5] = Some(vid)` en prologo Vertex y ajustado `inline_ud >= 2` en Fragment.
+  - Capturados al submit en `Pm4DrawSnapPool.extra` los CBVs efimeros de `PS_IND` y `VS_SRT` (`PM4_VS_SRT_SNAP_KEY`), conectados a `fill_vs_smem_regions` y `fill_indirect_smem_table_from_snapshot`; actualizado `capture_draw_snapshot` para saltar `T#` de 8 dwords y priorizar `sub_ptr` de 64 bits sin limpiar `ps_ud` al cambiar `ps_pgm`.
+- Archivos afectados: `rust/shader-lifter/src/{ir,cache_key,lib}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`.
+- Verificacion:
+  - `cargo test --workspace`: `135/135` ok (`0` warnings, `spirv-val.exe` en verde).
+  - Release 160 s (`p26_b3_late_frame.log`, `EXIT=0`, `validation_msgs=0`): `CB0` sube a `unique_rgb=286` (`39.5%` no dominante), `WASAPI drops=0`, `underruns=13`, `snap_miss=(0,0)`, `flips=8306`.
+
+### [BLK-091] Texto UI invisible en `vs=0x80003f9700`/`ps=0x80003e2700` (`ABI v31` y snapshot SRT submit-time)
+
+- ID: `BLK-091`
+- Fecha: 2026-12-27
+- Categoria: Shader Lifter ABI v31 / FFI Snapshot (`rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,cache_key,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`)
+- Commit: (Fase 26 B3, sin commitear)
+- Sintoma:
+  - En `phase21_cb0_capture.png`, los draws activos de texto e iconos UI (`vs=0x80003f9700`, `ps=0x80003e2700`, `v=120/1230/6`) no producian quads visibles (`unique_rgb=3`) y en la primera corrida ABI v31 `slots` quedaba vacio (`slots=[]`).
+- Causa raiz:
+  - Cinco defectos en `rust/shader-lifter/`: opcodes `MUBUF` `0x0E`/`0x0F` y `0x1E`/`0x1F` intercambiados, ausencia de `VOP3 0x16C` (`v_mul_hi_u32`), `VOP1 0x11..0x14` (`v_cvt_f32_ubyte0..3`), `SOP1 0x1F` (`s_getpc_b64`) + `s_addc_u32` y tabla constante PC-relativa `MUBUF` (`+0x230`), `omod` SDWA, y `DPP quad_perm` (`0x00`/`0x55`) colapsando `dFdx(u,v)` a `0`.
+  - En `yotei_runtime_resolve_vs_ssbo_slot` (`rust/ffi/src/lib.rs`), para `kind == 1` con `ud_sgpr != 0`, se leia directo RAM viva via `read_guest_vsharp_at` ignorando el snapshot submit-time (`PM4_VS_SRT_SNAP_KEY` / `srt_bytes`), fallando cuando el ring buffer SRT del invitado ya habia sido reciclado antes del drenaje.
+- Solucion:
+  - Subido `LIFTER_ABI_VERSION` a `31` corrigiendo `MUBUF 14/15/30/31` e implementando `GetpcB64`, `AddcU32`, tabla constante PC-relativa `MUBUF`, `CvtF32Ubyte0..3`, `MulHiU32`, `omod` SDWA y `DPP` hacia `OpDPdx`/`OpDPdy` con test `p26_b3_abi_v31_ui_text_mubuf_x3x4_getpc_mulhi_ubyte_omod_dpp_validate` validado con `spirv-val.exe --target-env vulkan1.3`.
+  - Extendido `yotei_runtime_resolve_vs_ssbo_slot` (`rust/ffi/src/lib.rs`) y su llamada (`cpp/main.cpp`) para priorizar `PM4_VS_SRT_SNAP_KEY` (`extra_snap`) y `srt_bytes` cuando coincide el puntero base antes de caer a RAM viva, con test unitario cubriendo SRT vivo en cero.
+- Archivos afectados: `rust/shader-lifter/src/{rdna2_decode,ir,spirv_emit,cache_key,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`.
+- Verificacion:
+  - `cargo test --workspace`: `136/136` ok (`0` warnings, `spirv-val.exe` en verde).
+  - Release 185 s (`p26_b3_abi_v31_snapfix.log`, `EXIT=0`, `validation_msgs=0`): `slots` resueltos en todos los draws de texto (`sz=2240/22960/112, st=28`), `WASAPI drops=0`, `underruns=8`, `snap_miss=(0,0)`, y `phase21_cb0_capture.png` muestra por primera vez el layout completo de texto UI (`unique_rgb=888`, `non_dominant=7.55%`, titulo blanco y cuerpo dorado).
+
+### [BLK-092] Doble submuestreo `256x256` en composicion `CB0` y atlas `T#` UI (muestreo nativo + cache GPU HD)
+
+- ID: `BLK-092`
+- Fecha: 2026-12-27
+- Categoria: Vulkan 1.3 / PM4 / FFI (`cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`)
+- Commit: (Fase 26 B3, sin commitear)
+- Sintoma:
+  - Tras habilitar los quads de texto e iconos UI (`BLK-091`), los glifos e iconos en `phase21_cb0_capture.png` salian fuertemente pixelados en bloques gruesos.
+- Causa raiz:
+  - Doble downscale a `256x256`: en GPU (`vk_swapchain.cpp`) el encadenado de `src_cb0` (`0x5000860000`, `1920x1080`) pasaba siempre por blit a `rdna2_tex_images_[t]` de `256x256`, y en CPU (`cpp/main.cpp`) los atlas `T#` de fuentes e iconos (`2048x2048` `R8` SDF y `1024x1024` `BC3`) se decodificaban siempre a `kTSharpW=256`, `kTSharpH=256`.
+- Solucion:
+  - Implementado muestreo nativo directo de `Cb0Surface::view` en `Set 0` `binding 1` (`VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`) para lecturas no excluidas de extension completa, con seguimiento `rdna2_slot_has_custom_tex2d_` y transiciones `synchronization2` en todas las rutas de barrera de `Cb0Surface`.
+  - Implementada cache GPU persistente `hd_tex_cache_` (`HdTexSurface` `RGBA8` hasta `2048x2048`, max `16` entradas / `128 MiB`, staging perezoso `16 MiB`/frame y retiro diferido `RetiredHdTexSurface`) con hash crudo rapido `Rdna2ImageDesc::quick_raw_hash` (`1024` muestras), FFI `yotei_runtime_hash_srt_bytes_tsharp` y fast-paths 1:1 `R8`/`BCn` en `rust/hle/src/pm4.rs`.
+  - Integrado en `cpp/main.cpp` el enrutamiento HD para draws exact-SRT (`>256` y `<=2048`, max 1 decode nuevo/tick fuera de `kMaxBatchTex = 24`) con bypass de decode CPU via `has_hd_tex_surface`.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`.
+- Verificacion:
+  - `cargo test --workspace`: `137/137` ok (`0` warnings).
+  - Debug `--boot-window-smoke` (`p26_b3_hd_debug_smoke.log`): `Validation: ON`, `validation_msgs=0`, `chain_hits=752`.
+  - Release 155 s (`p26_b3_hd_ui_155s.log`) y 220 s (`p26_b3_hd_ui_220s.log`): `validation_msgs=0`, `WASAPI drops=0`, `underruns=8`, iconos UI completamente nitidos (`unique_rgb=1366`) y texto fino confirmado en vivo; el ajuste fino de detile/UVs del atlas SDF `2048x2048` `R8` `sw_mode=5` queda para Fase 27.

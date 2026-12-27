@@ -254,6 +254,8 @@ pub struct VideoOutState {
     pub last_registered_format: u32,
     pub last_flip_buffer_index: i32,
     pub last_flip_arg: i64,
+    /// Fase 26: marca temporal (us) del ultimo flip regulado por el limitador cooperativo VSync.
+    pub last_paced_flip_us: u64,
     /// Snapshot forense del ultimo flip completado (para telemetria y puente Vulkan 1.3).
     pub last_flip_snapshot: VideoOutFramebufferSnapshot,
 }
@@ -628,6 +630,34 @@ fn hle_video_out_is_flip_pending(_state: &mut HleRuntimeState, _args: &[u64]) ->
     0
 }
 
+/// Fase 26: aplica un limitador cooperativo VSync (`16_000 us` = 62,5 Hz) fuera de
+/// `dispatcher.lock()` via `PendingBlockingOp::Sleep` solo cuando `--boot-window` interactivo
+/// esta activo y `Videodec2` no esta reproduciendo video.
+pub(crate) fn maybe_schedule_vsync_pacing(state: &mut HleRuntimeState, elapsed_us: u64) {
+    const MIN_FLIP_INTERVAL_US: u64 = 16_000;
+    if !state.interactive_vsync_pacing {
+        return;
+    }
+    if state.videodec2.shared.is_actively_decoding(elapsed_us) {
+        state.video_out.last_paced_flip_us = elapsed_us;
+        return;
+    }
+    let prev = state.video_out.last_paced_flip_us;
+    if prev > 0 {
+        let delta = elapsed_us.saturating_sub(prev);
+        if delta < MIN_FLIP_INTERVAL_US {
+            let rem_us = MIN_FLIP_INTERVAL_US - delta;
+            state.video_out.last_paced_flip_us = elapsed_us.saturating_add(rem_us);
+            state.pending_blocking_op = Some(crate::sync::PendingBlockingOp::Sleep {
+                engine: std::sync::Arc::clone(&state.sync),
+                duration: std::time::Duration::from_micros(rem_us),
+            });
+            return;
+        }
+    }
+    state.video_out.last_paced_flip_us = elapsed_us;
+}
+
 /// `sceVideoOutSubmitFlip(int32_t handle, int32_t bufferIndex, uint32_t flipMode, int64_t flipArg)`.
 fn hle_video_out_submit_flip(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let handle = args.first().copied().unwrap_or(0) as i32;
@@ -638,6 +668,7 @@ fn hle_video_out_submit_flip(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     state
         .video_out
         .record_flip(handle, buffer_index, flip_arg, elapsed, &state.sync);
+    maybe_schedule_vsync_pacing(state, elapsed);
     SCE_OK
 }
 

@@ -402,6 +402,7 @@ int main(int argc, char** argv) {
                   << " (insts=" << cold_cs_stats.decoded_instructions << "/" << cold_cs_stats.total_instructions
                   << " unknown=" << cold_cs_stats.unknown_opcodes
                   << " key=0x" << std::hex << cold_cs_stats.shader_key << std::dec << ")\n";
+        std::cout.flush();
     }
 
     // 3) Ventana Win32 + Swapchain Vulkan 1.3 (Dynamic Rendering + synchronization2).
@@ -456,6 +457,7 @@ int main(int argc, char** argv) {
               << " format=" << vk_format_label(swapchain.color_format())
               << " (" << static_cast<int>(swapchain.color_format()) << ")"
               << " present_mode=" << vk_present_mode_label(swapchain.present_mode()) << "\n";
+    std::cout.flush();
 
     // 4) Etapa 2: LoadingScreen (compilacion sincronizada del pipeline grafico RDNA2
     //    con seguimiento atomico de progreso completed/total).
@@ -497,6 +499,7 @@ int main(int argc, char** argv) {
                   << " (insts=" << fs_stats.decoded_instructions << "/" << fs_stats.total_instructions
                   << " exp=" << fs_stats.export_count << " pc=" << (fs_stats.uses_push_constants ? "16B" : "0")
                   << " unk=" << fs_stats.unknown_opcodes << ")\n";
+        std::cout.flush();
     }
 
     // 5) Runtime Rust FFI.
@@ -535,6 +538,7 @@ int main(int argc, char** argv) {
     }
     std::cout << "\n";
     std::cout << "PRX/SPRX modules found: " << probe.prx_count << "\n";
+    std::cout.flush();
 
     // Modo --boot-window / --boot-window-smoke (Fase 9): puente grafico vivo que ejecuta
     // eboot.bin con LLE libc.prx + hilos reales en un hilo dedicado bajo VEH mientras el hilo
@@ -585,14 +589,15 @@ int main(int argc, char** argv) {
             enum : std::uint32_t {
                 kTSharpW = 256,
                 kTSharpH = 256,
-                kMaxBatchDispatches = 128,
-                kMaxBatchGdsOps = 256,
+                kMaxBatchDispatches = 256,
+                kMaxBatchGdsOps = 1024,
                 kMaxBatchDraws = 128,
-                kMaxBatchTex = 16,
+                kMaxBatchTex = 24,
                 kMaxBatchTex3D = 8,
                 kMaxVSharpPayload = 8192,
-                kMaxSmemBytes = 4096,
-                kMaxIndexPayload = 16384
+                kMaxSmemBytes = 8192,
+                kMaxIndexPayload = 16384,
+                kMaxDrawExtraSnap = 4096
             };
             std::vector<std::uint8_t> tsharp_rgba_buf;
             YoteiTSharpDecodedInfo last_tsharp_info{};
@@ -615,16 +620,19 @@ int main(int argc, char** argv) {
             std::vector<std::uint8_t> batch_draw_vsharp_flat;
             std::vector<std::uint8_t> batch_draw_vs_vsharps_flat;
             std::vector<std::uint8_t> batch_draw_index_flat;
+            std::vector<std::uint8_t> batch_draw_extra_flat;
             std::vector<std::size_t> draw_srt_lens_buf;
             std::vector<std::size_t> draw_vsharp_lens_buf;
             std::vector<std::size_t> draw_vs_vsharp_lens_buf;
             std::vector<std::size_t> draw_index_lens_buf;
+            std::vector<std::size_t> draw_extra_lens_buf;
             std::vector<std::uint8_t> draw_snap_ok_buf;
             bool pm4_batch_has_more = false;
             std::uint32_t pm4_has_more_streak = 0;
             std::uint64_t disp_snap_misses = 0;
             std::uint64_t draw_snap_misses = 0;
             std::array<std::vector<std::uint8_t>, kMaxBatchTex> batch_draw_tsharp;
+            std::vector<std::uint8_t> hd_tsharp_buf;
             std::array<std::vector<std::uint16_t>, kMaxBatchTex3D> batch_tex3d_bufs;
             std::vector<yotei::gpu::GuestFramePresentData::Tex3DSlotBind> batch_tex3d_uploads;
             std::vector<yotei::gpu::GuestFramePresentData::GuestDispatchCmd> batch_disp_cmds;
@@ -703,10 +711,13 @@ int main(int argc, char** argv) {
             static_cast<std::size_t>(LiveBridgeState::kMaxBatchDraws) * 4u * LiveBridgeState::kMaxVSharpPayload, 0u);
         live.batch_draw_index_flat.resize(
             static_cast<std::size_t>(LiveBridgeState::kMaxBatchDraws) * LiveBridgeState::kMaxIndexPayload, 0u);
+        live.batch_draw_extra_flat.resize(
+            static_cast<std::size_t>(LiveBridgeState::kMaxBatchDraws) * LiveBridgeState::kMaxDrawExtraSnap, 0u);
         live.draw_srt_lens_buf.resize(LiveBridgeState::kMaxBatchDraws, 0u);
         live.draw_vsharp_lens_buf.resize(LiveBridgeState::kMaxBatchDraws, 0u);
         live.draw_vs_vsharp_lens_buf.resize(static_cast<std::size_t>(LiveBridgeState::kMaxBatchDraws) * 4u, 0u);
         live.draw_index_lens_buf.resize(LiveBridgeState::kMaxBatchDraws, 0u);
+        live.draw_extra_lens_buf.resize(LiveBridgeState::kMaxBatchDraws, 0u);
         live.draw_snap_ok_buf.resize(LiveBridgeState::kMaxBatchDraws, std::uint8_t{0});
         for (auto& b : live.batch_draw_tsharp) {
             b.resize(static_cast<std::size_t>(LiveBridgeState::kTSharpW) * LiveBridgeState::kTSharpH * 4u, 0u);
@@ -822,9 +833,21 @@ int main(int argc, char** argv) {
             } else if (st->has_valid_video_rgba && have_vd2 && vd2.flush_calls > 0 &&
                        st->last_video_frame_tick_ms != 0 &&
                        (GetTickCount64() - st->last_video_frame_tick_ms) >= 1500ULL) {
-                // Fase 13: al finalizar el video del splash (flush + 1.5 s sin nuevos cuadros),
-                // liberar el ultimo frame negro para permitir la composicion [LIVE] (T#) o [CLEAR].
+                // Fase 13/26: al finalizar el video del splash (flush + 1.5 s sin nuevos cuadros),
+                // liberar el ultimo frame negro y avanzar cursores PM4 acumulados en el borde.
                 st->has_valid_video_rgba = false;
+                std::uint64_t adv_d = st->last_pm4_dispatch_seq;
+                std::uint64_t adv_g = st->last_pm4_gds_op_seq;
+                std::uint64_t adv_dr = st->last_pm4_draw_seq;
+                std::uint64_t adv_dma = st->last_pm4_dma_total;
+                if (yotei_runtime_pm4_advance_all_drained(
+                        rt, &adv_d, &adv_g, &adv_dr, &adv_dma) == YoteiStatus::Ok) {
+                    st->last_pm4_dispatch_seq = adv_d;
+                    st->last_pm4_gds_op_seq = adv_g;
+                    st->last_pm4_draw_seq = adv_dr;
+                    st->last_pm4_dma_total = adv_dma;
+                }
+                st->pm4_batch_has_more = false;
             }
 
             const std::uint64_t flips = have_vo ? vo.flip_seq : 0ULL;
@@ -883,13 +906,17 @@ int main(int argc, char** argv) {
             struct TickDecodedTex {
                 std::uint64_t addr = 0;
                 const std::uint8_t* rgba = nullptr;
+                std::uint32_t w = 0;
+                std::uint32_t h = 0;
                 std::uint64_t hash = 0;
                 bool attempted_exact = false;
+                bool gpu_hd_hit = false;
             };
             constexpr std::uint32_t kMaxTickTexCache = 128u;
             std::array<TickDecodedTex, kMaxTickTexCache> tick_tex_cache{};
             std::uint32_t tick_tex_entries = 0;
             std::uint32_t tex_used = 0;
+            std::uint32_t hd_decoded_this_tick = 0;
             const std::uint64_t tick_tex_now_ms = GetTickCount64();
             // Fase 19 (ABI v18): encola una textura 3D lineal en RAM (`SQ_RSRC_IMG_3D`, `RGBA16F`)
             // para subirse una sola vez por lote hacia `cb0_surface_cache_`.
@@ -1017,10 +1044,14 @@ int main(int argc, char** argv) {
                 TickDecodedTex* existing_slot = nullptr;
                 for (std::uint32_t c = 0; c < tick_tex_entries; ++c) {
                     if (tick_tex_cache[c].addr == taddr) {
+                        if (tick_tex_cache[c].gpu_hd_hit) {
+                            out_bind.hash = tick_tex_cache[c].hash;
+                            return;
+                        }
                         if (tick_tex_cache[c].rgba != nullptr) {
                             out_bind.rgba = tick_tex_cache[c].rgba;
-                            out_bind.rgba_w = LiveBridgeState::kTSharpW;
-                            out_bind.rgba_h = LiveBridgeState::kTSharpH;
+                            out_bind.rgba_w = tick_tex_cache[c].w;
+                            out_bind.rgba_h = tick_tex_cache[c].h;
                             out_bind.hash = tick_tex_cache[c].hash;
                             return;
                         }
@@ -1032,7 +1063,102 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
-                if (tex_used >= LiveBridgeState::kMaxBatchTex) {
+                // Fase 26 B3: ruta HD persistente para atlas UI (`>256` y `<=2048x2048`) en draws.
+                // Valida por hash crudo rapido (`yotei_runtime_hash_srt_bytes_tsharp`) si ya reside en GPU;
+                // si falta, decodifica como maximo 1 atlas HD por tick sin consumir `kMaxBatchTex = 24`.
+                const bool want_hd = !is_dispatch && use_exact_srt &&
+                                     (tw > LiveBridgeState::kTSharpW || th > LiveBridgeState::kTSharpH) &&
+                                     tw <= 2048u && th <= 2048u &&
+                                     st->swapchain != nullptr;
+                if (want_hd) {
+                    std::uint64_t raw_hash = 0;
+                    if (yotei_runtime_hash_srt_bytes_tsharp(srt_bytes, srt_len, srt_dword_offset, &raw_hash) == YoteiStatus::Ok &&
+                        raw_hash != 0) {
+                        if (st->swapchain->has_hd_tex_surface(taddr, tw, th, raw_hash)) {
+                            if (existing_slot != nullptr || tick_tex_entries < kMaxTickTexCache) {
+                                TickDecodedTex& cs = (existing_slot != nullptr)
+                                    ? *existing_slot
+                                    : tick_tex_cache[tick_tex_entries++];
+                                cs.addr = taddr;
+                                cs.hash = raw_hash;
+                                cs.attempted_exact = true;
+                                cs.gpu_hd_hit = true;
+                            }
+                            out_bind.hash = raw_hash;
+                            return;
+                        }
+                        if (hd_decoded_this_tick == 0u) {
+                            LiveBridgeState::NegTexCacheEntry* neg_hit_hd = nullptr;
+                            bool skip_neg_hd = false;
+                            for (auto& ne : st->neg_tex_cache) {
+                                if (ne.addr == taddr) {
+                                    if (tick_tex_now_ms < ne.expire_ms && ne.attempted_exact) {
+                                        skip_neg_hd = true;
+                                    }
+                                    neg_hit_hd = &ne;
+                                    break;
+                                }
+                            }
+                            if (skip_neg_hd) {
+                                return;
+                            }
+                            const std::size_t hd_bytes = static_cast<std::size_t>(tw) * th * 4u;
+                            if (st->hd_tsharp_buf.size() < hd_bytes) {
+                                st->hd_tsharp_buf.resize(hd_bytes, 0u);
+                            }
+                            YoteiTSharpDecodedInfo hd_info{};
+                            const YoteiStatus hd_st = yotei_runtime_copy_srt_bytes_tsharp_rgba8(
+                                srt_bytes,
+                                srt_len,
+                                srt_dword_offset,
+                                st->hd_tsharp_buf.data(),
+                                tw,
+                                th,
+                                &hd_info);
+                            if (hd_st == YoteiStatus::Ok && hd_info.has_nonzero_pixels) {
+                                if (neg_hit_hd != nullptr) {
+                                    neg_hit_hd->addr = 0;
+                                    neg_hit_hd->expire_ms = 0;
+                                    neg_hit_hd->attempted_exact = false;
+                                }
+                                if (existing_slot != nullptr || tick_tex_entries < kMaxTickTexCache) {
+                                    TickDecodedTex& cs = (existing_slot != nullptr)
+                                        ? *existing_slot
+                                        : tick_tex_cache[tick_tex_entries++];
+                                    cs.addr = hd_info.base_addr;
+                                    cs.rgba = st->hd_tsharp_buf.data();
+                                    cs.w = tw;
+                                    cs.h = th;
+                                    cs.hash = raw_hash;
+                                    cs.attempted_exact = true;
+                                    cs.gpu_hd_hit = false;
+                                }
+                                out_bind.rgba = st->hd_tsharp_buf.data();
+                                out_bind.rgba_w = tw;
+                                out_bind.rgba_h = th;
+                                out_bind.addr = hd_info.base_addr;
+                                out_bind.hash = raw_hash;
+                                st->last_tsharp_info = hd_info;
+                                st->has_valid_tsharp = true;
+                                ++hd_decoded_this_tick;
+                                return;
+                            }
+                            LiveBridgeState::NegTexCacheEntry& ne = (neg_hit_hd != nullptr)
+                                ? *neg_hit_hd
+                                : st->neg_tex_cache[st->neg_tex_cursor++ % LiveBridgeState::kMaxNegTexCache];
+                            ne.addr = taddr;
+                            ne.expire_ms = tick_tex_now_ms + LiveBridgeState::kNegTexCacheTtlMs;
+                            ne.attempted_exact = true;
+                            return;
+                        }
+                    }
+                }
+                // Fase 26 B3: reservar 8 slots de `kMaxBatchTex = 24` para draws, evitando que
+                // dispatches posteriores del mismo lote dejen `STALE_UNBOUND` a texturas UI (`0x90228a0000`).
+                const std::uint32_t tex_cap = is_dispatch
+                    ? (LiveBridgeState::kMaxBatchTex - 8u)
+                    : LiveBridgeState::kMaxBatchTex;
+                if (tex_used >= tex_cap) {
                     return;
                 }
                 // Fase 19: consultar cache negativo persistente entre ticks antes de decodificar.
@@ -1080,6 +1206,8 @@ int main(int argc, char** argv) {
                         neg_hit->attempted_exact = false;
                     }
                     cache_slot.rgba = st->batch_draw_tsharp[tex_used].data();
+                    cache_slot.w = LiveBridgeState::kTSharpW;
+                    cache_slot.h = LiveBridgeState::kTSharpH;
                     cache_slot.hash = dinfo.fnv64;
                     out_bind.rgba = cache_slot.rgba;
                     out_bind.rgba_w = LiveBridgeState::kTSharpW;
@@ -1166,6 +1294,9 @@ int main(int argc, char** argv) {
                 batch_req.dst_draw_index_flat = st->batch_draw_index_flat.data();
                 batch_req.draw_index_stride = LiveBridgeState::kMaxIndexPayload;
                 batch_req.out_draw_index_lens = st->draw_index_lens_buf.data();
+                batch_req.dst_draw_extra_flat = st->batch_draw_extra_flat.data();
+                batch_req.draw_extra_stride = LiveBridgeState::kMaxDrawExtraSnap;
+                batch_req.out_draw_extra_lens = st->draw_extra_lens_buf.data();
                 batch_req.out_draw_snap_ok = st->draw_snap_ok_buf.data();
                 YoteiPm4DrainBatchResult batch_res{};
                 if (yotei_runtime_pm4_drain_batch(rt, &batch_req, &batch_res) == YoteiStatus::Ok) {
@@ -1234,6 +1365,7 @@ int main(int argc, char** argv) {
                         bool cs_writes_uav3d = false;
                         std::uint8_t cs_uav3d_slots = 0;
                         std::array<std::int32_t, 4> cs_uav3d_srt_dwords{-1, -1, -1, -1};
+                        yotei::gpu::LiftedSsboMeta cs_ssbo_meta{};
                         if (st->overlay != nullptr && ev.cs_pgm != 0) {
                             cmd_item.pipeline = st->overlay->get_or_compile_guest_compute(
                                 rt,
@@ -1251,7 +1383,8 @@ int main(int argc, char** argv) {
                                 cs_srt3d_dwords.data(),
                                 &cs_writes_uav3d,
                                 &cs_uav3d_slots,
-                                cs_uav3d_srt_dwords.data());
+                                cs_uav3d_srt_dwords.data(),
+                                &cs_ssbo_meta);
                         }
                         // Fase 19/20: snapshot inmutable SRT/V# ya copiado bajo el mismo lock que el drenaje.
                         const std::size_t slen = disp_srt_lens[i];
@@ -1432,6 +1565,34 @@ int main(int argc, char** argv) {
                             cmd_item.smem_bytes = disp_srt_buf;
                             cmd_item.smem_bytes_len = slen;
                         }
+                        // Fase 26 (ABI v26): resolver slots SSBO `Set 0 binding 7[0..7]` desde la SRT de Compute.
+                        if (cs_ssbo_meta.ssbo_slot_count > 0 && disp_srt_bytes != nullptr) {
+                            const std::uint32_t s_cap = std::min<std::uint32_t>(
+                                static_cast<std::uint32_t>(cs_ssbo_meta.ssbo_slot_count),
+                                yotei::gpu::GuestFramePresentData::kMaxSsboSlots);
+                            std::uint32_t active_ssbo = 0u;
+                            for (std::uint32_t k = 0; k < s_cap; ++k) {
+                                if (cs_ssbo_meta.ssbo_slot_kind[k] != 1u || cs_ssbo_meta.ssbo_slot_arg0[k] < 0) {
+                                    continue;
+                                }
+                                YoteiVSharpInfo vinfo{};
+                                if (yotei_runtime_peek_srt_bytes_vsharp(
+                                        disp_srt_bytes, slen, cs_ssbo_meta.ssbo_slot_arg0[k], &vinfo) == YoteiStatus::Ok &&
+                                    vinfo.base_addr >= 0x10000ULL) {
+                                    auto& sb = cmd_item.ssbo_slots[k];
+                                    sb.addr = vinfo.base_addr;
+                                    sb.size = vinfo.byte_size;
+                                    sb.stride = vinfo.stride;
+                                    sb.format_code = vinfo.format_code;
+                                    sb.attr_byte_off = vinfo.attr_byte_off;
+                                    sb.is_write = ((cs_ssbo_meta.ssbo_write_mask >> k) & 1u) != 0u;
+                                    sb.valid = true;
+                                    active_ssbo = k + 1u;
+                                }
+                            }
+                            cmd_item.ssbo_slot_count = active_ssbo;
+                            cmd_item.ssbo_write_mask = cs_ssbo_meta.ssbo_write_mask;
+                        }
                         st->batch_disp_cmds.push_back(cmd_item);
                         if (ev.vsharp_count > 0 || ev.tsharp_count > 0 || ev.ssharp_count > 0) {
                             frame.has_rdna2_descriptors = true;
@@ -1556,6 +1717,9 @@ int main(int argc, char** argv) {
                         cmd_item.instance_count = ev.instance_count;
                         cmd_item.is_indexed = ev.is_indexed;
                         cmd_item.index_type = ev.index_type;
+                        cmd_item.is_indirect = ev.is_indirect;
+                        cmd_item.indirect_addr = ev.indirect_addr;
+                        std::memcpy(cmd_item.indirect_args.data(), ev.indirect_args, sizeof(cmd_item.indirect_args));
                         cmd_item.primitive_type = ev.primitive_type;
                         const bool dims_match_last_cb0 =
                             (ev.cb0_width < 16u || ev.cb0_height < 16u) ||
@@ -1648,13 +1812,16 @@ int main(int argc, char** argv) {
                         std::uint8_t gfx_sampled_slots = 0;
                         std::array<std::int32_t, 16> gfx_srt_dwords{
                             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-                        std::array<std::int32_t, 8> gfx_ind_smem_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
-                        std::array<std::int32_t, 8> gfx_ind_smem_byte_offsets{0, 0, 0, 0, 0, 0, 0, 0};
+                        std::array<std::int32_t, 16> gfx_ind_smem_srt_dwords{
+                            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+                        std::array<std::int32_t, 16> gfx_ind_smem_byte_offsets{
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
                         std::uint8_t gfx_sampled3d_slots = 0;
                         std::array<std::int32_t, 4> gfx_srt3d_dwords{-1, -1, -1, -1};
                         std::int8_t vs_mubuf_srsrc = -1;
                         std::int8_t vs_smem_sbase = -1;
                         std::uint8_t render_att_count = att_count;
+                        yotei::gpu::LiftedSsboMeta gfx_ssbo_meta{};
                         if (st->overlay != nullptr && ev.vs_pgm != 0 && ev.ps_pgm != 0) {
                             cmd_item.pipeline = st->overlay->get_or_compile_guest_graphics(
                                 rt,
@@ -1682,7 +1849,8 @@ int main(int argc, char** argv) {
                                 eff_blend_controls.data(),
                                 pipe_depth_fmt,
                                 ev.db_depth_control,
-                                ev.db_stencil_control);
+                                ev.db_stencil_control,
+                                &gfx_ssbo_meta);
                             cmd_item.color_attachment_count = (att_count == 0u && pipe_depth_fmt != VK_FORMAT_UNDEFINED)
                                 ? 0u
                                 : std::max(att_count, render_att_count);
@@ -1717,6 +1885,9 @@ int main(int argc, char** argv) {
                             st->draw_vs_vsharp_lens_buf.data() + static_cast<std::size_t>(i) * 4u;
                         std::uint8_t* draw_idx_buf =
                             st->batch_draw_index_flat.data() + static_cast<std::size_t>(i) * LiveBridgeState::kMaxIndexPayload;
+                        const std::uint8_t* draw_extra_buf =
+                            st->batch_draw_extra_flat.data() + static_cast<std::size_t>(i) * LiveBridgeState::kMaxDrawExtraSnap;
+                        const std::size_t elen = has_draw_snap ? st->draw_extra_lens_buf[i] : 0u;
                         const std::uint8_t* draw_srt_bytes =
                             (has_draw_snap && slen >= 32) ? draw_srt_buf : nullptr;
                         if (gfx_sampled3d_slots > 0 && draw_srt_bytes != nullptr) {
@@ -1789,25 +1960,115 @@ int main(int argc, char** argv) {
                                 1u,
                                 cmd_item.tex_slots[t]);
                         }
-                        // Pre-resolver la tabla indirecta SMEM despues de leer los T# 2D/3D para no
-                        // pisar dwords >= 256 del snapshot SRT antes de decodificar descriptores.
-                        if (gfx_ind_smem_srt_dwords[0] >= 0 && draw_srt_bytes != nullptr &&
-                            LiveBridgeState::kMaxSmemBytes >= 1536u) {
-                            std::array<std::uint8_t, LiveBridgeState::kMaxSmemBytes> srt_copy{};
-                            const std::size_t copy_n = std::min<std::size_t>(slen, srt_copy.size());
-                            std::memcpy(srt_copy.data(), draw_srt_bytes, copy_n);
-                            if (slen < 1024u) {
-                                std::memset(draw_srt_buf + slen, 0, 1024u - slen);
+                        // Fase 26 (ABI v26): resolver slots SSBO `Set 0 binding 7[0..7]` de VS/PS (SRT, inline, fetch-table, sub-SRT).
+                        if (gfx_ssbo_meta.ssbo_slot_count > 0) {
+                            const std::uint32_t s_cap = std::min<std::uint32_t>(
+                                static_cast<std::uint32_t>(gfx_ssbo_meta.ssbo_slot_count),
+                                yotei::gpu::GuestFramePresentData::kMaxSsboSlots);
+                            std::uint32_t active_ssbo = 0u;
+                            for (std::uint32_t k = 0; k < s_cap; ++k) {
+                                const std::uint8_t kind = gfx_ssbo_meta.ssbo_slot_kind[k];
+                                if (kind == 0u) {
+                                    continue;
+                                }
+                                YoteiVSharpInfo vinfo{};
+                                if (yotei_runtime_resolve_vs_ssbo_slot(
+                                        ev.vs_ud,
+                                        ev.vs_srt_ptr,
+                                        ev.ps_srt_ptr,
+                                        draw_srt_bytes,
+                                        slen,
+                                        elen > 0 ? draw_extra_buf : nullptr,
+                                        elen,
+                                        kind,
+                                        gfx_ssbo_meta.ssbo_slot_arg0[k],
+                                        gfx_ssbo_meta.ssbo_slot_arg1[k],
+                                        &vinfo) == YoteiStatus::Ok &&
+                                    vinfo.base_addr >= 0x10000ULL) {
+                                    auto& sb = cmd_item.ssbo_slots[k];
+                                    sb.addr = vinfo.base_addr;
+                                    sb.size = vinfo.byte_size;
+                                    sb.stride = vinfo.stride;
+                                    sb.format_code = vinfo.format_code;
+                                    sb.attr_byte_off = vinfo.attr_byte_off;
+                                    sb.is_write = ((gfx_ssbo_meta.ssbo_write_mask >> k) & 1u) != 0u;
+                                    sb.valid = true;
+                                    active_ssbo = k + 1u;
+                                }
                             }
-                            if (yotei_runtime_fill_indirect_smem_table_from_bytes(
-                                    srt_copy.data(),
-                                    copy_n,
-                                    gfx_ind_smem_srt_dwords.data(),
-                                    gfx_ind_smem_byte_offsets.data(),
-                                    draw_srt_buf,
-                                    LiveBridgeState::kMaxSmemBytes) == YoteiStatus::Ok) {
+                            cmd_item.ssbo_slot_count = active_ssbo;
+                            cmd_item.ssbo_write_mask = gfx_ssbo_meta.ssbo_write_mask;
+                        }
+                        // Pre-resolver tablas SMEM (16 slots PS indirectos/inline `[256..511]` + multi-CBV/SRT VS
+                        // `[512..1791]`) despues de leer T# 2D/3D y V# para no pisar el snapshot SRT antes de tiempo.
+                        bool any_ind_smem = false;
+                        for (std::int32_t dw : gfx_ind_smem_srt_dwords) {
+                            if (dw != -1) {
+                                any_ind_smem = true;
+                                break;
+                            }
+                        }
+                        bool any_vs_smem_reg = false;
+                        for (std::int8_t sb : gfx_ssbo_meta.vs_cbv_sbases) {
+                            if (sb >= 0) {
+                                any_vs_smem_reg = true;
+                                break;
+                            }
+                        }
+                        if (!any_vs_smem_reg) {
+                            for (std::int8_t sb : gfx_ssbo_meta.vs_srt_sbases) {
+                                if (sb >= 0) {
+                                    any_vs_smem_reg = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if ((any_ind_smem || any_vs_smem_reg) && LiveBridgeState::kMaxSmemBytes >= 7168u) {
+                            const std::size_t valid_head = (draw_srt_bytes != nullptr) ? std::min<std::size_t>(slen, 1024u) : 0u;
+                            std::array<std::uint8_t, 1024> srt_copy{};
+                            if (valid_head > 0) {
+                                std::memcpy(srt_copy.data(), draw_srt_bytes, valid_head);
+                            }
+                            if (valid_head < LiveBridgeState::kMaxSmemBytes) {
+                                std::memset(draw_srt_buf + valid_head, 0, LiveBridgeState::kMaxSmemBytes - valid_head);
+                            }
+                            std::size_t out_smem_len = valid_head;
+                            if (any_ind_smem) {
+                                if (yotei_runtime_fill_indirect_smem_table_from_bytes(
+                                        valid_head > 0 ? srt_copy.data() : nullptr,
+                                        valid_head,
+                                        ev.ps_ud,
+                                        elen > 0 ? draw_extra_buf : nullptr,
+                                        elen,
+                                        gfx_ind_smem_srt_dwords.data(),
+                                        gfx_ind_smem_byte_offsets.data(),
+                                        draw_srt_buf,
+                                        LiveBridgeState::kMaxSmemBytes) == YoteiStatus::Ok) {
+                                    out_smem_len = std::max<std::size_t>(out_smem_len, 2048u);
+                                }
+                            }
+                            if (any_vs_smem_reg) {
+                                if (yotei_runtime_fill_vs_smem_regions(
+                                        ev.vs_ud,
+                                        ev.vs_srt_ptr,
+                                        gfx_ssbo_meta.vs_cbv_sbases.data(),
+                                        gfx_ssbo_meta.vs_srt_sbases.data(),
+                                        has_draw_snap ? draw_vs_base : nullptr,
+                                        LiveBridgeState::kMaxVSharpPayload,
+                                        has_draw_snap ? draw_vs_lens : nullptr,
+                                        elen > 0 ? draw_extra_buf : nullptr,
+                                        elen,
+                                        draw_srt_buf,
+                                        LiveBridgeState::kMaxSmemBytes) == YoteiStatus::Ok) {
+                                    out_smem_len = std::max<std::size_t>(out_smem_len, 7168u);
+                                    // Evitar que la ruta legacy `vs_smem_bytes` sobreescriba `[512..1023]`.
+                                    cmd_item.vs_smem_bytes = nullptr;
+                                    cmd_item.vs_smem_bytes_len = 0;
+                                }
+                            }
+                            if (out_smem_len > 0) {
                                 cmd_item.smem_bytes = draw_srt_buf;
-                                cmd_item.smem_bytes_len = std::max<std::size_t>(slen, 1536u);
+                                cmd_item.smem_bytes_len = out_smem_len;
                             }
                         }
                         if (cmd_item.tex_slot_count > 0 && cmd_item.tex_slots[0].rgba != nullptr) {
@@ -1937,15 +2198,11 @@ int main(int argc, char** argv) {
             if (st->max_flips_limit > 0 && flips >= st->max_flips_limit) {
                 return false;
             }
-            // Si queda backlog PM4 por drenar (`pm4_batch_has_more`), ceder el quantum sin dormir 4 ms;
-            // cada 4 rachas consecutivas dormir 1 ms para no privar de planificacion a workers/audio/video.
+            // Fase 26: si queda backlog PM4 (`pm4_batch_has_more`), ceder 1 ms real (`Sleep(1)`) en
+            // lugar de `SwitchToThread` para no privar de planificacion a los workers de audio/video.
             if (st->pm4_batch_has_more) {
                 ++st->pm4_has_more_streak;
-                if ((st->pm4_has_more_streak & 3u) == 0u) {
-                    Sleep(1);
-                } else {
-                    SwitchToThread();
-                }
+                Sleep(1);
             } else {
                 st->pm4_has_more_streak = 0u;
                 Sleep(4);
@@ -1977,6 +2234,10 @@ int main(int argc, char** argv) {
             std::cout << "[BootWindow] WASAPI audio silenciado ("
                       << (mute_audio ? "--mute" : "--boot-window-smoke") << ")\n";
         }
+
+        // Fase 26: pacing cooperativo VSync (62.5 Hz) activo en `--boot-window` interactivo
+        // (desactivado en `--boot-window-smoke` y automaticamente durante decodificacion activa de video).
+        yotei_runtime_set_interactive_vsync_pacing(runtime, !boot_window_smoke_mode);
 
         const bool probe_ok = yotei::abi::run_boot_probe(
             runtime, false, live_lle, live_max_hle, enable_threads, live_timeout_ms, live_target_flips, &hooks);
@@ -2040,7 +2301,10 @@ int main(int argc, char** argv) {
                   << ", pm4_dispatches_vk=" << swapchain.pm4_dispatches_executed()
                   << " [guest=" << swapchain.pm4_guest_dispatches_executed()
                   << ", ind_vk=" << swapchain.pm4_dispatch_indirect_vk()
+                  << ", ind_ssbo=" << swapchain.pm4_dispatch_indirect_ssbo_vk()
                   << ", ind_miss=" << swapchain.pm4_dispatch_indirect_misses() << "]"
+                  << ", ssbo_cache=(bufs=" << swapchain.pm4_ssbo_buffers_cached()
+                  << ", mem_ops=" << swapchain.pm4_ssbo_mem_ops() << ")"
                   << ", pm4_drops=(draw=" << pm4_draws_dropped
                   << ",disp=" << pm4_disps_dropped
                   << ",gds=" << pm4_gds_dropped << ")"
@@ -2074,7 +2338,8 @@ int main(int argc, char** argv) {
                     ? (100.0 * static_cast<double>(cm.non_clear_pixels) / static_cast<double>(cm.total_pixels))
                     : 0.0;
                 std::cout << "[BootWindow] Captura CB0 guardada: " << cap_path.string()
-                          << " (fmt=" << yotei::gpu::vk_format_short_name(cm.surface_format)
+                          << " (va=0x" << std::hex << cm.surface_va << std::dec
+                          << ", fmt=" << yotei::gpu::vk_format_short_name(cm.surface_format)
                           << ", nonzero_pixels=" << nz_px << "/" << tot_px
                           << ", linear_nonzero=" << cm.linear_nonzero_pixels
                           << ", non_dominant=" << cm.non_clear_pixels << " [" << non_dom_pct << "%]"
