@@ -106,8 +106,11 @@ pub const PM4_UCONFIG_REG_BASE: u32 = 0xC000;
 pub const REG_CB_COLOR0_BASE_OBERON: u32 = 0xA04B;
 pub const REG_CB_COLOR1_BASE_OBERON: u32 = 0xA05A;
 pub const REG_CB_COLOR2_BASE_OBERON: u32 = 0xA069;
+pub const REG_PA_SC_VPORT_SCISSOR_0_TL_OBERON: u32 = 0xA02E;
 pub const REG_PA_SC_VPORT_SCISSOR_0_BR_OBERON: u32 = 0xA02F;
+pub const REG_PA_SC_GENERIC_SCISSOR_TL_OBERON: u32 = 0xA033;
 pub const REG_PA_SC_GENERIC_SCISSOR_BR_OBERON: u32 = 0xA034;
+pub const REG_PA_SC_SCREEN_SCISSOR_TL_OBERON: u32 = 0xA038;
 pub const REG_PA_SC_SCREEN_SCISSOR_BR_OBERON: u32 = 0xA039;
 pub const REG_DB_Z_READ_BASE_OBERON: u32 = 0xA027;
 pub const REG_DB_Z_WRITE_BASE_OBERON: u32 = 0xA028;
@@ -115,8 +118,12 @@ pub const REG_DB_HTILE_BASE_OBERON: u32 = 0xA031;
 
 pub const REG_PA_SC_SCREEN_SCISSOR_TL: u32 = 0xA00C;
 pub const REG_PA_SC_SCREEN_SCISSOR_BR: u32 = 0xA00D;
+pub const REG_PA_SC_GENERIC_SCISSOR_TL: u32 = 0xA090;
 pub const REG_PA_SC_GENERIC_SCISSOR_BR: u32 = 0xA091;
+pub const REG_PA_SC_VPORT_SCISSOR_0_TL: u32 = 0xA094;
 pub const REG_PA_SC_VPORT_SCISSOR_0_BR: u32 = 0xA095;
+/// Fase 27: marcador de payload `"FLIP"` emitido dentro de `IT_NOP` por `hle_agc_set_flip`.
+pub const PM4_NOP_FLIP_MARKER: u32 = 0x464C_4950;
 pub const REG_CB_COLOR0_BASE: u32 = 0xA318;
 pub const REG_CB_COLOR0_PITCH: u32 = 0xA319;
 pub const REG_CB_COLOR0_SLICE: u32 = 0xA31A;
@@ -198,10 +205,15 @@ pub const REG_CB_BLEND_GREEN: u32 = 0xA106;
 pub const REG_CB_BLEND_BLUE: u32 = 0xA107;
 pub const REG_CB_BLEND_ALPHA: u32 = 0xA108;
 pub const REG_PA_SU_SC_MODE_CNTL: u32 = 0xA205;
-/// Fase 19: escala vertical del viewport 0 (`PA_CL_VPORT_YSCALE`, f32). Cuando es negativa
-/// (convencion PS5/DX), Vulkan requiere altura de viewport negativa para preservar tanto
-/// la orientacion vertical como el sentido de winding (`frontFace`/culling).
+/// Fase 19/27: parametros del viewport 0 (`PA_CL_VPORT_X/Y/Z_SCALE/OFFSET`, f32).
+/// Cuando `YSCALE` es negativo (convencion PS5/DX), Vulkan requiere altura de viewport
+/// negativa para preservar tanto la orientacion vertical como el sentido de winding.
+pub const REG_PA_CL_VPORT_XSCALE: u32 = 0xA10F;
+pub const REG_PA_CL_VPORT_XOFFSET: u32 = 0xA110;
 pub const REG_PA_CL_VPORT_YSCALE: u32 = 0xA111;
+pub const REG_PA_CL_VPORT_YOFFSET: u32 = 0xA112;
+pub const REG_PA_CL_VPORT_ZSCALE: u32 = 0xA113;
+pub const REG_PA_CL_VPORT_ZOFFSET: u32 = 0xA114;
 pub const REG_VGT_PRIMITIVE_TYPE: u32 = 0xC242;
 /// Fase 18: registro UCONFIG alternativo observado en PS5 Oberon para topologia de primitivas.
 pub const REG_VGT_PRIMITIVE_TYPE_OBERON: u32 = 0xC003;
@@ -1431,6 +1443,42 @@ impl Rdna2ImageDesc {
         }
     }
 
+    /// Fase 27: calcula el desplazamiento en bytes hasta `mip 0` para texturas GFX10/PS5 con
+    /// cadena de mipmaps (`max_mip = dw5[7:4] > 0`), donde el almacenamiento en memoria coloca
+    /// `mip_tail .. mip1` delante de `mip 0` en bloques de `geom.block_bytes`.
+    fn mip0_byte_offset(&self, geom: &PsDetileGeom) -> u64 {
+        if geom.family == PsTileFamily::Linear || geom.block_bytes == 0 {
+            return 0;
+        }
+        let max_mip = ((self.raw[5] >> 4) & 0xF) as u32;
+        if max_mip == 0 {
+            return 0;
+        }
+        let is_bc = self.bc_format().is_some();
+        let mut prefix_blocks: u64 = 0;
+        let mut has_tail = false;
+        for m in 1..=max_mip {
+            let mw = (self.width >> m).max(1);
+            let mh = (self.height >> m).max(1);
+            let (mwe, mhe) = if is_bc {
+                (mw.div_ceil(4).max(1), mh.div_ceil(4).max(1))
+            } else {
+                (mw, mh)
+            };
+            if mwe < geom.block_w || mhe < geom.block_h {
+                has_tail = true;
+                break;
+            }
+            let tc = u64::from(mwe.div_ceil(geom.block_w));
+            let tr = u64::from(mhe.div_ceil(geom.block_h));
+            prefix_blocks = prefix_blocks.saturating_add(tc.saturating_mul(tr));
+        }
+        if has_tail {
+            prefix_blocks = prefix_blocks.saturating_add(1);
+        }
+        prefix_blocks.saturating_mul(u64::from(geom.block_bytes))
+    }
+
     /// Lee y decodifica de forma segura la textura `T#` desde memoria invitada a un buffer
     /// RGBA8 (`dst_w * dst_h * 4` bytes) con decodificación `BCn`, swizzle `DST_SEL` RDNA2,
     /// formatos HDR (`RGBA16F`/`RG16F`/`R11G11B10F`/`R16F`/`R32F`), detiling y hash FNV-64.
@@ -1470,11 +1518,20 @@ impl Rdna2ImageDesc {
             )?;
             let src_bytes = usize::try_from(geom.total_bytes()).ok()?;
             let check_bytes = src_bytes.min(64 * 1024 * 1024);
-            if check_bytes < blk_bytes || !ensure_guest_range_readable(geom.norm_base, check_bytes) {
+            let mip0_off = self.mip0_byte_offset(&geom);
+            let mip0_base = geom.norm_base.wrapping_add(mip0_off);
+            let read_base = if mip0_off > 0 && ensure_guest_range_readable(mip0_base, check_bytes) {
+                mip0_base
+            } else if ensure_guest_range_readable(geom.norm_base, check_bytes) {
+                geom.norm_base
+            } else {
+                return None;
+            };
+            if check_bytes < blk_bytes {
                 return None;
             }
             let src_slice = unsafe {
-                std::slice::from_raw_parts(geom.norm_base as usize as *const u8, check_bytes)
+                std::slice::from_raw_parts(read_base as usize as *const u8, check_bytes)
             };
             let one_to_one = dst_w == self.width && dst_h == self.height;
             for dy in 0..dst_h {
@@ -1534,7 +1591,10 @@ impl Rdna2ImageDesc {
                     dst_rgba[dst_off] = r;
                     dst_rgba[dst_off + 1] = g;
                     dst_rgba[dst_off + 2] = b;
-                    dst_rgba[dst_off + 3] = if a == 0 && (r | g | b) != 0 { 255 } else { a };
+                    // Fase 27: preservar el canal alfa real en BC1/BC2/BC3/BC7 (los atlas UI usan
+                    // RGB blanco con alpha=0 como color-bleed para filtrado bilineal sin halo).
+                    let preserve_alpha = matches!(bc, BcFormat::Bc1 | BcFormat::Bc2 | BcFormat::Bc3 | BcFormat::Bc7);
+                    dst_rgba[dst_off + 3] = if !preserve_alpha && a == 0 && (r | g | b) != 0 { 255 } else { a };
                     if ((dx ^ dy) & 7) == 0 {
                         let px = u32::from_le_bytes([r, g, b, a]);
                         fnv64 ^= u64::from(px);
@@ -1563,12 +1623,21 @@ impl Rdna2ImageDesc {
         let src_bytes = usize::try_from(geom.total_bytes()).ok()?;
         // Acotar la lectura a 64 MiB para evitar lecturas descontroladas en descriptores corruptos.
         let check_bytes = src_bytes.min(64 * 1024 * 1024);
-        if check_bytes == 0 || !ensure_guest_range_readable(geom.norm_base, check_bytes) {
+        if check_bytes == 0 {
             return None;
         }
+        let mip0_off = self.mip0_byte_offset(&geom);
+        let mip0_base = geom.norm_base.wrapping_add(mip0_off);
+        let read_base = if mip0_off > 0 && ensure_guest_range_readable(mip0_base, check_bytes) {
+            mip0_base
+        } else if ensure_guest_range_readable(geom.norm_base, check_bytes) {
+            geom.norm_base
+        } else {
+            return None;
+        };
 
         let src_slice = unsafe {
-            std::slice::from_raw_parts(geom.norm_base as usize as *const u8, check_bytes)
+            std::slice::from_raw_parts(read_base as usize as *const u8, check_bytes)
         };
 
         // Flags alineados a `kFormatLookup` PS5 (no a la numeracion antigua GFX10.3).
@@ -1749,12 +1818,26 @@ impl Rdna2ImageDesc {
         let geom = PsDetileGeom::new(self.base_addr, w_elems, h_elems, elem_bytes, self.sw_mode)?;
         let src_bytes = usize::try_from(geom.total_bytes()).ok()?;
         let check_bytes = src_bytes.min(64 * 1024 * 1024);
-        if check_bytes < (elem_bytes as usize) || !ensure_guest_range_readable(geom.norm_base, check_bytes) {
+        if check_bytes < (elem_bytes as usize) {
             return None;
         }
-        let src = unsafe { std::slice::from_raw_parts(geom.norm_base as usize as *const u8, check_bytes) };
+        let mip0_off = self.mip0_byte_offset(&geom);
+        let mip0_base = geom.norm_base.wrapping_add(mip0_off);
+        let read_base = if mip0_off > 0 && ensure_guest_range_readable(mip0_base, check_bytes) {
+            mip0_base
+        } else if ensure_guest_range_readable(geom.norm_base, check_bytes) {
+            geom.norm_base
+        } else {
+            return None;
+        };
+        let src = unsafe { std::slice::from_raw_parts(read_base as usize as *const u8, check_bytes) };
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let meta = [self.base_addr, (u64::from(self.width) << 32) | u64::from(self.height), u64::from(self.raw[3]), u64::from(self.format) | (u64::from(self.sw_mode) << 16)];
+        let meta = [
+            self.base_addr,
+            (u64::from(self.width) << 32) | u64::from(self.height),
+            u64::from(self.raw[3]),
+            u64::from(self.format) | (u64::from(self.sw_mode) << 16) | (u64::from(self.raw[5]) << 24),
+        ];
         for m in meta {
             h ^= m;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -3116,6 +3199,17 @@ pub struct Pm4DrawEvent {
     /// `PA_CL_VPORT_YSCALE` (`0xA111`, viewport Vulkan con altura negativa).
     pub front_face_cw: bool,
     pub vport_y_flip: bool,
+    /// Fase 27: viewport 0 (`PA_CL_VPORT_X/Y_SCALE/OFFSET`) y scissor (`PA_SC_*_SCISSOR`) reales.
+    pub has_vport: bool,
+    pub vport_xscale: f32,
+    pub vport_xoffset: f32,
+    pub vport_yscale: f32,
+    pub vport_yoffset: f32,
+    pub has_scissor: bool,
+    pub scissor_tl_x: u32,
+    pub scissor_tl_y: u32,
+    pub scissor_br_x: u32,
+    pub scissor_br_y: u32,
     pub cb0_cleared_before: bool,
     /// Fase 15: punteros SRT/SMEM 64-bit del VS y PS para enlazar constantes > 16 B.
     pub vs_srt_ptr: u64,
@@ -3821,6 +3915,51 @@ impl Pm4QueueState {
             .unwrap_or(false)
     }
 
+    /// Fase 27: devuelve `(has_vport, xscale, xoffset, yscale, yoffset)` del viewport 0.
+    pub fn pa_vport0(&self) -> (bool, f32, f32, f32, f32) {
+        let read_f32 = |reg: u32| -> Option<f32> {
+            let v = *self.context_regs.get(&reg)?;
+            let f = f32::from_bits(v);
+            f.is_finite().then_some(f)
+        };
+        if let (Some(xs), Some(xo), Some(ys), Some(yo)) = (
+            read_f32(REG_PA_CL_VPORT_XSCALE),
+            read_f32(REG_PA_CL_VPORT_XOFFSET),
+            read_f32(REG_PA_CL_VPORT_YSCALE),
+            read_f32(REG_PA_CL_VPORT_YOFFSET),
+        ) {
+            if xs.abs() >= 1.0 && ys.abs() >= 1.0 && xs.abs() <= 16384.0 && ys.abs() <= 16384.0 {
+                return (true, xs, xo, ys, yo);
+            }
+        }
+        (false, 0.0, 0.0, 0.0, 0.0)
+    }
+
+    /// Fase 27: devuelve `(has_scissor, tl_x, tl_y, br_x, br_y)` del scissor activo (GFX10.3/Oberon).
+    pub fn pa_scissor0(&self) -> (bool, u32, u32, u32, u32) {
+        const PAIRS: [(u32, u32); 6] = [
+            (REG_PA_SC_VPORT_SCISSOR_0_TL, REG_PA_SC_VPORT_SCISSOR_0_BR),
+            (REG_PA_SC_VPORT_SCISSOR_0_TL_OBERON, REG_PA_SC_VPORT_SCISSOR_0_BR_OBERON),
+            (REG_PA_SC_GENERIC_SCISSOR_TL, REG_PA_SC_GENERIC_SCISSOR_BR),
+            (REG_PA_SC_GENERIC_SCISSOR_TL_OBERON, REG_PA_SC_GENERIC_SCISSOR_BR_OBERON),
+            (REG_PA_SC_SCREEN_SCISSOR_TL, REG_PA_SC_SCREEN_SCISSOR_BR),
+            (REG_PA_SC_SCREEN_SCISSOR_TL_OBERON, REG_PA_SC_SCREEN_SCISSOR_BR_OBERON),
+        ];
+        for &(tl_reg, br_reg) in &PAIRS {
+            if let Some(&br) = self.context_regs.get(&br_reg) {
+                let br_x = br & 0x7FFF;
+                let br_y = (br >> 16) & 0x7FFF;
+                let tl = self.context_regs.get(&tl_reg).copied().unwrap_or(0);
+                let tl_x = tl & 0x7FFF;
+                let tl_y = (tl >> 16) & 0x7FFF;
+                if br_x > tl_x && br_y > tl_y && br_x <= 16384 && br_y <= 16384 {
+                    return (true, tl_x, tl_y, br_x, br_y);
+                }
+            }
+        }
+        (false, 0, 0, 0, 0)
+    }
+
     /// Devuelve la topologia de primitivas configurada en `VGT_PRIMITIVE_TYPE` (`0xC242` o
     /// offset alternativo Oberon `0xC003`, bits `[5:0]`).
     pub fn primitive_type(&self) -> u32 {
@@ -3990,6 +4129,11 @@ pub const PM4_DISPATCH_SNAPSHOT_POOL_LEN: usize = 1024;
 pub const PM4_SRT_SNAP_MAX_BYTES: usize = 4096;
 pub const PM4_VSHARP_SNAP_MAX_BYTES: usize = 8192;
 pub const PM4_INDEX_SNAP_MAX_BYTES: usize = 16384;
+/// Fase 27: snapshot submit-time dedicado de 32 KiB para el `V#` de vertices dinamico en `VS_SRT`
+/// (p. ej. texto UI SDF `vs=0x80003f9700`, hasta ~23 KiB por draw).
+pub const PM4_VS_SRT_VB_SNAP_MAX_BYTES: usize = 32768;
+/// Pool compacto (256 slots = 8 MiB) solo para draws no-indexados con VB dinamico en `VS_SRT`.
+pub const PM4_VS_SRT_VB_POOL_LEN: usize = 256;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Pm4DrawSnapMeta {
@@ -3999,6 +4143,9 @@ struct Pm4DrawSnapMeta {
     vs_vsharp_lens: [u32; 4],
     index_len: u32,
     extra_len: u32,
+    vs_srt_vb_va: u64,
+    vs_srt_vb_len: u32,
+    vs_srt_vb_slot: u16,
 }
 
 pub struct Pm4DrawSnapPool {
@@ -4008,6 +4155,9 @@ pub struct Pm4DrawSnapPool {
     vs_v: Vec<u8>,
     index_buf: Vec<u8>,
     extra: Vec<u8>,
+    vs_srt_vb_seqs: Vec<u64>,
+    vs_srt_vb: Vec<u8>,
+    vs_srt_vb_cursor: usize,
 }
 
 impl std::fmt::Debug for Pm4DrawSnapPool {
@@ -4027,6 +4177,9 @@ impl Pm4DrawSnapPool {
             vs_v: vec![0u8; PM4_SNAPSHOT_POOL_LEN * 4 * PM4_VSHARP_SNAP_MAX_BYTES],
             index_buf: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_INDEX_SNAP_MAX_BYTES],
             extra: vec![0u8; PM4_SNAPSHOT_POOL_LEN * PM4_DRAW_EXTRA_SNAP_MAX_BYTES],
+            vs_srt_vb_seqs: vec![0u64; PM4_VS_SRT_VB_POOL_LEN],
+            vs_srt_vb: vec![0u8; PM4_VS_SRT_VB_POOL_LEN * PM4_VS_SRT_VB_SNAP_MAX_BYTES],
+            vs_srt_vb_cursor: 0,
         }
     }
 }
@@ -4149,6 +4302,10 @@ pub struct Pm4Tracker {
     /// Fase 25: frontera `op_seq` comun tras cualquier eviccion no drenada para evitar
     /// starvation asimetrica entre colas de distinto tamano (`4096` vs `16384` vs `2048`).
     pub min_live_op_seq: u64,
+    /// Fase 27: marcadores PM4 `IT_NOP` `"FLIP"` (`0x464C_4950`) `(op_seq, fb_va)` para cierre de frame.
+    pub flip_marker_count: u64,
+    pub last_drained_flip_op_seq: u64,
+    pub recent_flip_op_seqs: VecDeque<(u64, u64)>,
     /// Fase 19: pools circulares de snapshots inmutables (SRT/`V#`) capturados antes de EOP/RELEASE_MEM.
     pub draw_snaps: Option<Box<Pm4DrawSnapPool>>,
     pub dispatch_snaps: Option<Box<Pm4DispatchSnapPool>>,
@@ -4179,7 +4336,6 @@ pub fn decode_cb_color_info(raw: u32) -> CbColorInfoDecoded {
 
 impl Pm4Tracker {
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn capture_draw_snapshot(
         &mut self,
         draw_seq: u64,
@@ -4189,6 +4345,7 @@ impl Pm4Tracker {
         vs_ud_vsharps: &[Option<Rdna2BufferDesc>; 4],
         ps_ud: &[u32; GFX_USER_DATA_REG_COUNT],
         vs_srt_ptr: u64,
+        want_vs_srt_vb: bool,
         index_base: u64,
         index_bytes_want: usize,
     ) {
@@ -4236,8 +4393,79 @@ impl Pm4Tracker {
         let extra_off = slot * PM4_DRAW_EXTRA_SNAP_MAX_BYTES;
         let extra_dst = &mut pool.extra[extra_off..extra_off + PM4_DRAW_EXTRA_SNAP_MAX_BYTES];
         let mut extra_cur = 0usize;
+        let mut vs_srt_vb_va = 0u64;
+        let mut vs_srt_vb_len = 0usize;
+        let mut vs_srt_vb_slot = 0u16;
         if vs_srt_ptr >= 0x0001_0000 && vs_srt_ptr != 0x0000_0080_0000_0000 {
-            append_cbv_snap_entry(extra_dst, &mut extra_cur, PM4_VS_SRT_SNAP_KEY, vs_srt_ptr, 512);
+            if append_cbv_snap_entry(extra_dst, &mut extra_cur, PM4_VS_SRT_SNAP_KEY, vs_srt_ptr, 512)
+                && want_vs_srt_vb
+            {
+                // Fase 27: capturar snapshot submit-time (hasta 32 KiB) del V# de vertices dinamico
+                // en VS_SRT solo para draws no-indexados (ej. texto UI SDF en dw_off=84 = 0x150),
+                // evitando 114M escaneos bajo lock y el sesgo de elegir el mayor byte_size.
+                if let Some(vs_snap) = read_cbv_snap_entry(&extra_dst[..extra_cur], PM4_VS_SRT_SNAP_KEY) {
+                    let try_decode_vb = |off: usize| -> Option<Rdna2BufferDesc> {
+                        if off + 16 > vs_snap.len() {
+                            return None;
+                        }
+                        let dw4 = [
+                            u32::from_le_bytes([vs_snap[off], vs_snap[off + 1], vs_snap[off + 2], vs_snap[off + 3]]),
+                            u32::from_le_bytes([vs_snap[off + 4], vs_snap[off + 5], vs_snap[off + 6], vs_snap[off + 7]]),
+                            u32::from_le_bytes([vs_snap[off + 8], vs_snap[off + 9], vs_snap[off + 10], vs_snap[off + 11]]),
+                            u32::from_le_bytes([vs_snap[off + 12], vs_snap[off + 13], vs_snap[off + 14], vs_snap[off + 15]]),
+                        ];
+                        let v = Rdna2BufferDesc::decode(dw4)?;
+                        let bsz = v.byte_size();
+                        if v.stride >= 4
+                            && bsz >= 16
+                            && bsz <= PM4_VS_SRT_VB_SNAP_MAX_BYTES as u64
+                            && is_valid_guest_resource_addr(v.base_addr, 16)
+                        {
+                            Some(v)
+                        } else {
+                            None
+                        }
+                    };
+                    let mut chosen_vb = try_decode_vb(84 * 4);
+                    if chosen_vb.is_none() {
+                        let mut off = 0usize;
+                        while off + 16 <= vs_snap.len() {
+                            let dw3 = u32::from_le_bytes([
+                                vs_snap[off + 12],
+                                vs_snap[off + 13],
+                                vs_snap[off + 14],
+                                vs_snap[off + 15],
+                            ]);
+                            // Saltar T# (type 8..=15 en dw3[31:28], 32 bytes).
+                            if (dw3 >> 28) >= 8 {
+                                off += 32;
+                                continue;
+                            }
+                            if let Some(v) = try_decode_vb(off) {
+                                chosen_vb = Some(v);
+                                break;
+                            }
+                            off += 16;
+                        }
+                    }
+                    if let Some(vb) = chosen_vb {
+                        let vb_slot = pool.vs_srt_vb_cursor % PM4_VS_SRT_VB_POOL_LEN;
+                        let vb_off = vb_slot * PM4_VS_SRT_VB_SNAP_MAX_BYTES;
+                        let n = copy_guest_vsharp_bytes(
+                            vb.base_addr,
+                            vb.byte_size(),
+                            &mut pool.vs_srt_vb[vb_off..vb_off + PM4_VS_SRT_VB_SNAP_MAX_BYTES],
+                        );
+                        if n > 0 {
+                            pool.vs_srt_vb_seqs[vb_slot] = draw_seq;
+                            pool.vs_srt_vb_cursor = pool.vs_srt_vb_cursor.wrapping_add(1);
+                            vs_srt_vb_va = vb.base_addr;
+                            vs_srt_vb_len = n;
+                            vs_srt_vb_slot = vb_slot as u16;
+                        }
+                    }
+                }
+            }
         }
         let mut u = 0usize;
         while u < GFX_USER_DATA_REG_COUNT {
@@ -4316,6 +4544,9 @@ impl Pm4Tracker {
             vs_vsharp_lens: vs_lens,
             index_len: idx_len as u32,
             extra_len: extra_cur as u32,
+            vs_srt_vb_va,
+            vs_srt_vb_len: vs_srt_vb_len as u32,
+            vs_srt_vb_slot,
         };
     }
 
@@ -4467,6 +4698,26 @@ impl Pm4Tracker {
             dst_extra[..extra_len].copy_from_slice(&pool.extra[extra_off..extra_off + extra_len]);
         }
         Some((srt_len, pv_len, vs_lens, idx_len, extra_len))
+    }
+
+    /// Fase 27: copia el snapshot submit-time (hasta 32 KiB) del `V#` de vertices en `VS_SRT`.
+    pub fn copy_draw_vs_srt_vb_snapshot(&self, draw_seq: u64, dst_vb: &mut [u8]) -> Option<(u64, usize)> {
+        let pool = self.draw_snaps.as_ref()?;
+        let slot = (draw_seq as usize) % PM4_SNAPSHOT_POOL_LEN;
+        let meta = pool.metas[slot];
+        if meta.seq != draw_seq || draw_seq == 0 || meta.vs_srt_vb_va < 0x10000 || meta.vs_srt_vb_len == 0 {
+            return None;
+        }
+        let vb_slot = meta.vs_srt_vb_slot as usize;
+        if vb_slot >= PM4_VS_SRT_VB_POOL_LEN || pool.vs_srt_vb_seqs[vb_slot] != draw_seq {
+            return None;
+        }
+        let n = (meta.vs_srt_vb_len as usize).min(dst_vb.len());
+        if n > 0 {
+            let off = vb_slot * PM4_VS_SRT_VB_SNAP_MAX_BYTES;
+            dst_vb[..n].copy_from_slice(&pool.vs_srt_vb[off..off + n]);
+        }
+        Some((meta.vs_srt_vb_va, n))
     }
 
     /// Copia el snapshot inmutable de un `DISPATCH` si su `dispatch_seq` sigue vivo en el pool circular.
@@ -4744,6 +4995,21 @@ impl Pm4Tracker {
         match opcode {
             IT_NOP => {
                 self.nop_packets = self.nop_packets.saturating_add(1);
+                // Fase 27: detectar marcador "FLIP" emitido por `hle_agc_set_flip` para cortar
+                // lotes PM4 exactamente al cierre del frame y sincronizar presentacion Ruta 1B.
+                if payload.first().copied() == Some(PM4_NOP_FLIP_MARKER) {
+                    self.flip_marker_count = self.flip_marker_count.saturating_add(1);
+                    let flip_op = self.next_op_seq();
+                    let flip_fb_va = if payload.len() >= 3 {
+                        (u64::from(payload[2]) << 32) | u64::from(payload[1])
+                    } else {
+                        0
+                    };
+                    if self.recent_flip_op_seqs.len() >= 256 {
+                        let _ = self.recent_flip_op_seqs.pop_front();
+                    }
+                    self.recent_flip_op_seqs.push_back((flip_op, flip_fb_va));
+                }
             }
             IT_SET_CONTEXT_REG | IT_SET_CONTEXT_REG_INDEX => {
                 self.set_context_reg_pkts = self.set_context_reg_pkts.saturating_add(1);
@@ -5298,6 +5564,8 @@ impl Pm4Tracker {
         let cull_mode = q.pa_cull_mode();
         let front_face_cw = q.pa_front_face_cw();
         let vport_y_flip = q.pa_vport_y_flip();
+        let (has_vport, vport_xscale, vport_xoffset, vport_yscale, vport_yoffset) = q.pa_vport0();
+        let (has_scissor, scissor_tl_x, scissor_tl_y, scissor_br_x, scissor_br_y) = q.pa_scissor0();
         let vs_ud = q.user_data_vs();
         let ps_ud = q.user_data_ps();
         let gs_ud = q.user_data_gs();
@@ -5570,6 +5838,7 @@ impl Pm4Tracker {
         } else {
             &vs_ud
         };
+        let want_vs_srt_vb = !is_indexed && count >= 6 && vs_srt_ptr >= 0x0001_0000;
         self.capture_draw_snapshot(
             self.draw_count,
             draw_srt_ptr,
@@ -5578,6 +5847,7 @@ impl Pm4Tracker {
             &vs_ud_vsharps,
             &ps_ud,
             vs_srt_ptr,
+            want_vs_srt_vb,
             index_base,
             index_bytes_want,
         );
@@ -5613,6 +5883,16 @@ impl Pm4Tracker {
             cull_mode,
             front_face_cw,
             vport_y_flip,
+            has_vport,
+            vport_xscale,
+            vport_xoffset,
+            vport_yscale,
+            vport_yoffset,
+            has_scissor,
+            scissor_tl_x,
+            scissor_tl_y,
+            scissor_br_x,
+            scissor_br_y,
             cb0_cleared_before,
             vs_srt_ptr,
             ps_srt_ptr,
@@ -6295,16 +6575,21 @@ impl Pm4Tracker {
     }
 }
 
-/// Fase 24: resultado del calculo de corte `op_seq` compartido entre colas PM4 activas.
+/// Fase 24/27: resultado del calculo de corte `op_seq` compartido entre colas PM4 activas,
+/// incluyendo fronteras de frame marcadas por `IT_NOP` `"FLIP"` (`0x464C_4950`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pm4BatchCutoff {
     pub cutoff_op_seq: u64,
     pub has_more: bool,
+    pub flip_reached: bool,
+    pub flip_op_seq: u64,
+    pub flip_fb_va: u64,
 }
 
 impl Pm4Tracker {
     /// Calcula el techo `cutoff_op_seq` compartido entre las colas PM4 activas (`max_* > 0`)
-    /// para que un drenado atomico nunca adelante una cola respecto a otra en orden `op_seq`.
+    /// para que un drenado atomico nunca adelante una cola respecto a otra en orden `op_seq`,
+    /// deteniendo ademas el lote en el siguiente marcador `IT_NOP` `"FLIP"` pendiente.
     pub fn compute_drain_batch_cutoff(
         &self,
         after_dispatch_seq: u64,
@@ -6365,13 +6650,51 @@ impl Pm4Tracker {
                 }
             }
         }
+        let mut flip_reached = false;
+        let mut flip_op_seq = 0u64;
+        let mut flip_fb_va = 0u64;
+        // Fase 27: si hay backlog con multiples marcadores FLIP dentro del techo del lote,
+        // avanzar hasta el ultimo FLIP <= cutoff para no fragmentar el drenaje en micro-lotes,
+        // manteniendo el corte exacto al cierre del frame mas reciente completo.
+        if let Some(&(target_flip, fb_va)) = self
+            .recent_flip_op_seqs
+            .iter()
+            .rfind(|&&(op, _)| op > self.last_drained_flip_op_seq && op >= floor_op && op <= cutoff)
+        {
+            cutoff = target_flip;
+            flip_reached = true;
+            flip_op_seq = target_flip;
+            flip_fb_va = fb_va;
+            if !has_more {
+                let more_d = max_dispatches > 0
+                    && self
+                        .recent_dispatches
+                        .iter()
+                        .any(|e| e.dispatch_seq > after_dispatch_seq && e.op_seq > cutoff);
+                let more_g = max_gds_ops > 0
+                    && self
+                        .recent_gds_ops
+                        .iter()
+                        .any(|o| o.op_seq > after_gds_op_seq && o.op_seq > cutoff);
+                let more_dr = max_draws > 0
+                    && self
+                        .recent_draws
+                        .iter()
+                        .any(|e| e.draw_seq > after_draw_seq && e.op_seq > cutoff);
+                let more_f = self.recent_flip_op_seqs.iter().any(|&(op, _)| op > cutoff);
+                has_more = more_d || more_g || more_dr || more_f;
+            }
+        }
         Pm4BatchCutoff {
             cutoff_op_seq: cutoff,
             has_more,
+            flip_reached,
+            flip_op_seq,
+            flip_fb_va,
         }
     }
 
-    /// Fase 25: avanza los cursores `last_drained_*` hasta el final actual de las 3 colas
+    /// Fase 25/27: avanza los cursores `last_drained_*` hasta el final actual de las 3 colas
     /// (p. ej. mientras un video a pantalla completa de `Videodec2` cubre la ventana) y devuelve
     /// `(last_dispatch_seq, last_gds_op_seq, last_draw_seq, dma_total_pkts)`.
     pub fn advance_all_drained_to_latest(&mut self) -> (u64, u64, u64, u64) {
@@ -6390,9 +6713,16 @@ impl Pm4Tracker {
             .back()
             .map(|e| e.draw_seq)
             .unwrap_or(self.last_drained_draw_seq);
+        let last_f = self
+            .recent_flip_op_seqs
+            .back()
+            .map(|&(op, _)| op)
+            .unwrap_or(self.last_drained_flip_op_seq);
         self.last_drained_dispatch_seq = self.last_drained_dispatch_seq.max(last_d);
         self.last_drained_gds_op_seq = self.last_drained_gds_op_seq.max(last_g);
         self.last_drained_draw_seq = self.last_drained_draw_seq.max(last_dr);
+        self.last_drained_flip_op_seq = self.last_drained_flip_op_seq.max(last_f);
+        self.recent_flip_op_seqs.clear();
         (
             self.last_drained_dispatch_seq,
             self.last_drained_gds_op_seq,
@@ -6815,6 +7145,181 @@ mod tests {
         back3[p_mut] ^= 0x5A;
         let h_after = d3.quick_raw_hash().expect("quick_raw_hash tras mutacion");
         assert_ne!(h_before, h_after);
+    }
+
+    #[test]
+    fn fase27_ps_detile_geom_standard4kb_1bpp_bijection_and_multitile() {
+        // 1) Biyeccion completa dentro de un tile Standard4KB 64x64 a 1 BPP (sw_mode=5).
+        let mut seen = vec![false; 4096];
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let off = ps_standard_offset(1, x, y) as usize;
+                assert!(off < 4096, "offset fuera de rango: {off} en ({x},{y})");
+                assert!(!seen[off], "colision Standard4KB 1 BPP en offset {off} para ({x},{y})");
+                seen[off] = true;
+            }
+        }
+        assert!(seen.iter().all(|&v| v), "Standard4KB 1 BPP debe cubrir todos los 4096 bytes");
+        // Verificar propiedad de bloques de 256 B (16x16 pixeles dentro de cada cuarto de microtile).
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                assert!(ps_standard_offset(1, x, y) < 256);
+            }
+        }
+
+        // 2) Textura multi-tile 256x128 (4x2 tiles de 64x64) 1 BPP sw_mode=5 + decode_to_rgba8 1:1.
+        let w = 256u32;
+        let h = 128u32;
+        let mut back = vec![0u8; (w * h) as usize + 4096];
+        let (addr, off0) = aligned_offset(back.as_ptr() as usize, 256);
+        let g = PsDetileGeom::new(addr as u64, w, h, 1, 5).expect("geom 256x128 1 BPP sw=5");
+        assert_eq!(g.element_bytes, 1);
+        assert_eq!((g.block_w, g.block_h, g.block_bytes), (64, 64, 4096));
+        for y in 0..h {
+            for x in 0..w {
+                let p = off0 + g.tiled_offset(x, y);
+                back[p] = ((x.wrapping_mul(7) ^ y.wrapping_mul(13) ^ 0x5A) & 0xFF) as u8;
+            }
+        }
+        let _guard = ScopedGuestReadable::new(back.as_ptr() as u64, back.len());
+        let dw = [
+            (((addr as u64) >> 8) & 0xFFFF_FFFF) as u32,
+            ((((addr as u64) >> 40) & 0xFF) as u32) | (0x01u32 << 20) | (((w - 1) & 0x3) << 30),
+            (((w - 1) >> 2) & 0x0FFF) | (((h - 1) & 0x3FFF) << 14),
+            (9u32 << 28) | (5u32 << 20) | 0x0924,
+            0, 0, 0, 0,
+        ];
+        let desc = Rdna2ImageDesc::decode(dw).expect("T# 256x128 R8 Standard4KB valido");
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        let info = desc.decode_to_rgba8(&mut out, w, h).expect("decode 256x128 1 BPP ok");
+        assert!(info.has_nonzero_pixels);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let expected = (((x as u32).wrapping_mul(7) ^ (y as u32).wrapping_mul(13) ^ 0x5A) & 0xFF) as u8;
+                let o = (y * w as usize + x) * 4;
+                assert_eq!(&out[o..o + 4], &[expected, expected, expected, expected]);
+            }
+        }
+
+        // 3) Cadena de mips GFX10/PS5 (`max_mip > 0` en dw5[7:4]): 256x256 R8 sw_mode=5
+        //    prefix = mip1(128x128 -> 4 tiles) + mip2(64x64 -> 1 tile) + mip_tail(1 tile) = 6 tiles = 0x6000 B.
+        let mw = 256u32;
+        let mh = 256u32;
+        let expected_mip0_off = 6usize * 4096;
+        let mut mback = vec![0xAAu8; expected_mip0_off + (mw * mh) as usize + 4096];
+        let (maddr, moff0) = aligned_offset(mback.as_ptr() as usize, 4096);
+        let mg = PsDetileGeom::new(maddr as u64, mw, mh, 1, 5).expect("geom 256x256 1 BPP sw=5");
+        for y in 0..mh {
+            for x in 0..mw {
+                let p = moff0 + expected_mip0_off + mg.tiled_offset(x, y);
+                mback[p] = ((x.wrapping_mul(3) ^ y.wrapping_mul(11) ^ 0x33) & 0xFF) as u8;
+            }
+        }
+        let _mguard = ScopedGuestReadable::new(mback.as_ptr() as u64, mback.len());
+        let mdw = [
+            (((maddr as u64) >> 8) & 0xFFFF_FFFF) as u32,
+            ((((maddr as u64) >> 40) & 0xFF) as u32) | (0x01u32 << 20) | (((mw - 1) & 0x3) << 30),
+            (((mw - 1) >> 2) & 0x0FFF) | (((mh - 1) & 0x3FFF) << 14),
+            (9u32 << 28) | (5u32 << 20) | (8u32 << 16) | 0x0924,
+            0,
+            0x80, // max_mip = 8
+            0,
+            0,
+        ];
+        let mdesc = Rdna2ImageDesc::decode(mdw).expect("T# 256x256 mip-chain valido");
+        assert_eq!(mdesc.mip0_byte_offset(&mg), expected_mip0_off as u64);
+        let mut mout = vec![0u8; (mw * mh * 4) as usize];
+        let minfo = mdesc.decode_to_rgba8(&mut mout, mw, mh).expect("decode mip0 ok");
+        assert!(minfo.has_nonzero_pixels);
+        for y in 0..mh as usize {
+            for x in 0..mw as usize {
+                let expected = (((x as u32).wrapping_mul(3) ^ (y as u32).wrapping_mul(11) ^ 0x33) & 0xFF) as u8;
+                let o = (y * mw as usize + x) * 4;
+                assert_eq!(&mout[o..o + 4], &[expected, expected, expected, expected]);
+            }
+        }
+
+        // 4) BC3 con RGB blanco y alpha=0 (color-bleed de atlas UI): no debe forzarse alpha=255.
+        let mut bc3_back = vec![0u8; 4096];
+        let (baddr, boff0) = aligned_offset(bc3_back.as_ptr() as usize, 256);
+        // Bloque BC3 4x4 (16 B): alpha0=0, alpha1=0, indices=0; color0=0xFFFF (blanco), color1=0xFFFF, indices=0.
+        bc3_back[boff0..boff0 + 8].copy_from_slice(&[0u8; 8]);
+        bc3_back[boff0 + 8..boff0 + 16].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+        let _bguard = ScopedGuestReadable::new(bc3_back.as_ptr() as u64, bc3_back.len());
+        let bdw = [
+            (((baddr as u64) >> 8) & 0xFFFF_FFFF) as u32,
+            ((((baddr as u64) >> 40) & 0xFF) as u32) | (0xADu32 << 20) | ((3u32 & 0x3) << 30),
+            ((3u32 >> 2) & 0x0FFF) | ((3u32 & 0x3FFF) << 14),
+            (9u32 << 28) | 0x0FAC,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let bdesc = Rdna2ImageDesc::decode(bdw).expect("T# BC3 4x4 lineal valido");
+        let mut bout = vec![0u8; 4 * 4 * 4];
+        let _ = bdesc.decode_to_rgba8(&mut bout, 4, 4).expect("decode BC3 ok");
+        assert_eq!(&bout[0..4], &[255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn fase27_flip_marker_cutoff_viewport_scissor_and_vs_srt_vb_snap() {
+        let mut tr = Pm4Tracker::default();
+        // 1) Configurar viewport 3840x2160 con YSCALE negativo + scissor Oberon y emitir draw + IT_NOP "FLIP" + draw.
+        let mut pkt: Vec<u32> = Vec::new();
+        let push_ctx = |v: &mut Vec<u32>, reg: u32, vals: &[u32]| {
+            let cnt = vals.len() as u32;
+            v.push((3u32 << 30) | (cnt << 16) | ((IT_SET_CONTEXT_REG as u32) << 8));
+            v.push(reg - PM4_CONTEXT_REG_BASE);
+            v.extend_from_slice(vals);
+        };
+        push_ctx(
+            &mut pkt,
+            REG_PA_CL_VPORT_XSCALE,
+            &[
+                1920.0f32.to_bits(),
+                1920.0f32.to_bits(),
+                (-1080.0f32).to_bits(),
+                1080.0f32.to_bits(),
+            ],
+        );
+        push_ctx(&mut pkt, REG_PA_SC_VPORT_SCISSOR_0_TL_OBERON, &[0x0010_0020, (2160u32 << 16) | 3840u32]);
+        // DRAW_INDEX_AUTO (0x2D): count=6
+        pkt.push((3u32 << 30) | (1u32 << 16) | ((IT_DRAW_INDEX_AUTO as u32) << 8));
+        pkt.push(6);
+        pkt.push(0);
+        // IT_NOP "FLIP" (0x464C_4950) con fb_va=0x5007190000
+        pkt.push(0xC002_1000);
+        pkt.push(PM4_NOP_FLIP_MARKER);
+        pkt.push(0x0719_0000);
+        pkt.push(0x0000_0050);
+        // Segundo DRAW tras el flip
+        pkt.push((3u32 << 30) | (1u32 << 16) | ((IT_DRAW_INDEX_AUTO as u32) << 8));
+        pkt.push(12);
+        pkt.push(0);
+
+        let _ = tr.process_words(&pkt, false, 0, &|_| false);
+        assert_eq!(tr.flip_marker_count, 1);
+        assert_eq!(tr.recent_draws.len(), 2);
+        let d0 = tr.recent_draws[0];
+        assert!(d0.has_vport && d0.vport_y_flip);
+        assert_eq!((d0.vport_xscale, d0.vport_xoffset, d0.vport_yscale, d0.vport_yoffset), (1920.0, 1920.0, -1080.0, 1080.0));
+        assert!(d0.has_scissor);
+        assert_eq!((d0.scissor_tl_x, d0.scissor_tl_y, d0.scissor_br_x, d0.scissor_br_y), (0x20, 0x10, 3840, 2160));
+
+        // El primer lote debe cortar justo en el FLIP (op_seq=2) y dejar has_more=true para el draw 2 (op_seq=3).
+        let c1 = tr.compute_drain_batch_cutoff(0, 10, 0, 10, 0, 10);
+        assert!(c1.flip_reached);
+        assert!(c1.has_more);
+        assert!(c1.cutoff_op_seq >= d0.op_seq && c1.cutoff_op_seq < tr.recent_draws[1].op_seq);
+        assert_eq!(c1.flip_op_seq, c1.cutoff_op_seq);
+        assert_eq!(c1.flip_fb_va, 0x0000_0050_0719_0000);
+
+        // Al consumir el flip, el segundo lote llega hasta el final sin flip pendiente.
+        tr.last_drained_flip_op_seq = c1.flip_op_seq;
+        let c2 = tr.compute_drain_batch_cutoff(0, 10, 0, 10, d0.draw_seq, 10);
+        assert!(!c2.flip_reached);
+        assert!(!c2.has_more);
     }
 
     #[test]
@@ -7986,23 +8491,23 @@ mod tests {
         tr.recent_draws.push_back(Pm4DrawEvent { draw_seq: 2, op_seq: 5, ..Pm4DrawEvent::default() });
 
         let c_full = tr.compute_drain_batch_cutoff(0, 10, 0, 10, 0, 10);
-        assert_eq!(c_full, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false });
+        assert_eq!(c_full, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false, flip_reached: false, flip_op_seq: 0, flip_fb_va: 0 });
 
         let c_disp = tr.compute_drain_batch_cutoff(0, 1, 0, 10, 0, 10);
-        assert_eq!(c_disp, Pm4BatchCutoff { cutoff_op_seq: 1, has_more: true });
+        assert_eq!(c_disp, Pm4BatchCutoff { cutoff_op_seq: 1, has_more: true, flip_reached: false, flip_op_seq: 0, flip_fb_va: 0 });
 
         let c_gds = tr.compute_drain_batch_cutoff(1, 10, 0, 1, 0, 10);
-        assert_eq!(c_gds, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false });
+        assert_eq!(c_gds, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false, flip_reached: false, flip_op_seq: 0, flip_fb_va: 0 });
 
         let c_draw = tr.compute_drain_batch_cutoff(0, 10, 0, 10, 0, 1);
-        assert_eq!(c_draw, Pm4BatchCutoff { cutoff_op_seq: 3, has_more: true });
+        assert_eq!(c_draw, Pm4BatchCutoff { cutoff_op_seq: 3, has_more: true, flip_reached: false, flip_op_seq: 0, flip_fb_va: 0 });
 
         tr.recent_gds_ops.push_back(Pm4GdsOp { op_seq: 6, ..Pm4GdsOp::default() });
         let c_gds_cap = tr.compute_drain_batch_cutoff(0, 10, 0, 1, 0, 10);
-        assert_eq!(c_gds_cap, Pm4BatchCutoff { cutoff_op_seq: 2, has_more: true });
+        assert_eq!(c_gds_cap, Pm4BatchCutoff { cutoff_op_seq: 2, has_more: true, flip_reached: false, flip_op_seq: 0, flip_fb_va: 0 });
 
         let c_skip_disp = tr.compute_drain_batch_cutoff(0, 0, 0, 10, 0, 10);
-        assert_eq!(c_skip_disp, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false });
+        assert_eq!(c_skip_disp, Pm4BatchCutoff { cutoff_op_seq: u64::MAX, has_more: false, flip_reached: false, flip_op_seq: 0, flip_fb_va: 0 });
     }
 
     #[test]
@@ -8016,12 +8521,12 @@ mod tests {
 
         // Sin frontera comun, el cutoff queda retenido en los dispatches viejos (op_seq=10).
         let c_before = tr.compute_drain_batch_cutoff(0, 1, 0, 10, 0, 10);
-        assert_eq!(c_before, Pm4BatchCutoff { cutoff_op_seq: 10, has_more: true });
+        assert_eq!(c_before, Pm4BatchCutoff { cutoff_op_seq: 10, has_more: true, flip_reached: false, flip_op_seq: 0, flip_fb_va: 0 });
 
         // Tras una eviccion no drenada hasta op_seq=49, la frontera avanza a 50 y libera los draws.
         tr.min_live_op_seq = 50;
         let c_after = tr.compute_drain_batch_cutoff(0, 1, 0, 10, 0, 10);
-        assert_eq!(c_after, Pm4BatchCutoff { cutoff_op_seq: 50, has_more: true });
+        assert_eq!(c_after, Pm4BatchCutoff { cutoff_op_seq: 50, has_more: true, flip_reached: false, flip_op_seq: 0, flip_fb_va: 0 });
 
         // advance_all_drained_to_latest sincroniza los 3 cursores sin perder la coherencia de dma_total.
         tr.dma_fill_pkts = 3;
@@ -8262,7 +8767,7 @@ mod tests {
         let mut tracker = Pm4Tracker::default();
         let mut vs_vsharps = [None; 4];
         vs_vsharps[0] = Rdna2BufferDesc::decode([vs_ud[0], vs_ud[1], vs_ud[2], vs_ud[3]]);
-        tracker.capture_draw_snapshot(1, 0, &ps_ud, None, &vs_vsharps, &ps_ud, 0, 0, 0);
+        tracker.capture_draw_snapshot(1, 0, &ps_ud, None, &vs_vsharps, &ps_ud, 0, false, 0, 0);
 
         // Sobrescribir la RAM viva como hace el ring buffer efimero del motor.
         vs_cbv0_live.fill(0);
@@ -8345,7 +8850,7 @@ mod tests {
         ps_ud_9a[30] = 0x0000_0010; // sticky != 0 que antes disparaba falso V# inline en u=28
         ps_ud_9a[31] = 0x0000_0000;
 
-        tracker.capture_draw_snapshot(2, 0, &ps_ud_9a, None, &[None; 4], &ps_ud_9a, 0, 0, 0);
+        tracker.capture_draw_snapshot(2, 0, &ps_ud_9a, None, &[None; 4], &ps_ud_9a, 0, false, 0, 0);
         cbv_sub0.fill(0);
         cbv_sub4.fill(0);
         cbv_inl24.fill(0);

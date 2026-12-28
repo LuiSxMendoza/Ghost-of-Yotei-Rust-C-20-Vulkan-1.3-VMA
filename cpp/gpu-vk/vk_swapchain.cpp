@@ -1503,43 +1503,51 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
     ds_conv_next_slot_ = 0;
     ind_san_next_slot_ = 0;
 
+    const bool can_blit = frame.rgba_pixels != nullptr && frame.width > 0 && frame.height > 0 &&
+                          supports_transfer_dst_ && ensure_upload_slot(current_frame_, frame.width, frame.height);
+    // Fase 27: lotes PM4 intermedios (`!frame.present_commit`) se ejecutan offscreen sin
+    // adquirir ni presentar swapchain, evitando mostrar pases parciales o parpadeos.
+    const bool do_present = frame.present_commit || can_blit;
+
     std::uint32_t image_index = 0;
-    const VkResult acq = acquire_next_image_pumped(dev, window, &image_index);
+    if (do_present) {
+        const VkResult acq = acquire_next_image_pumped(dev, window, &image_index);
 
-    if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
-        needs_recreate_ = true;
-        return recreate(window);
-    }
-    if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
-        if (last_error_.empty()) {
-            last_error_ = "vkAcquireNextImageKHR fallo (VkResult=" + std::to_string(static_cast<int>(acq)) + ")";
+        if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+            needs_recreate_ = true;
+            return recreate(window);
         }
-        return false;
-    }
-
-    if (images_in_flight_[image_index] != VK_NULL_HANDLE && images_in_flight_[image_index] != frame_fence) {
-        const VkResult img_wait = wait_fence_pumped(
-            dev, images_in_flight_[image_index], window, "render_guest_frame:image_in_flight");
-        if (img_wait != VK_SUCCESS) {
+        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+            if (last_error_.empty()) {
+                last_error_ = "vkAcquireNextImageKHR fallo (VkResult=" + std::to_string(static_cast<int>(acq)) + ")";
+            }
             return false;
         }
+
+        if (images_in_flight_[image_index] != VK_NULL_HANDLE && images_in_flight_[image_index] != frame_fence) {
+            const VkResult img_wait = wait_fence_pumped(
+                dev, images_in_flight_[image_index], window, "render_guest_frame:image_in_flight");
+            if (img_wait != VK_SUCCESS) {
+                return false;
+            }
+        }
+        images_in_flight_[image_index] = frame_fence;
     }
-    images_in_flight_[image_index] = frame_fence;
 
     if (vkResetFences(dev, 1, &frame_fence) != VK_SUCCESS) {
         last_error_ = "vkResetFences fallo";
         return false;
     }
 
-    const bool can_blit = frame.rgba_pixels != nullptr && frame.width > 0 && frame.height > 0 &&
-                          supports_transfer_dst_ && ensure_upload_slot(current_frame_, frame.width, frame.height);
-
     const VkCommandBuffer cmd = command_buffers_[current_frame_];
-    active_preferred_cb0_va_ = frame.preferred_cb0_va;
-    if (frame.preferred_cb0_va != 0 && !is_known_videoout_va(frame.preferred_cb0_va) &&
-        known_videoout_va_count_ < known_videoout_vas_.size()) {
-        known_videoout_vas_[known_videoout_va_count_++] = frame.preferred_cb0_va;
-    }
+    active_preferred_cb0_va_ = (frame.flip_fb_va != 0) ? frame.flip_fb_va : frame.preferred_cb0_va;
+    auto register_vo_va = [&](std::uint64_t va) {
+        if (va != 0 && !is_known_videoout_va(va) && known_videoout_va_count_ < known_videoout_vas_.size()) {
+            known_videoout_vas_[known_videoout_va_count_++] = va;
+        }
+    };
+    register_vo_va(frame.preferred_cb0_va);
+    register_vo_va(frame.flip_fb_va);
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) {
         last_error_ = "vkResetCommandBuffer fallo";
         return false;
@@ -2906,9 +2914,42 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 if (k >= cap || !slots[k].valid || slots[k].addr < 0x10000ULL) {
                     continue;
                 }
-                // Fase 26 B3 (ABI v29): V# RO de draw se aislan en staging por frame salvo que
-                // pertenezcan a un buffer Compute `gpu_written`, evitando thrashing en `ssbo_buffer_cache_`.
+                // Fase 26 B3 / Fase 27: V# RO de draw con snapshot submit-time inmutable se copian
+                // directo al staging sin deduplicar por VA (`staged_ro_ssbo_map`), evitando leer
+                // vertices sobreescritos del ring `VS_SRT` en texto UI SDF.
                 if (is_draw && !slots[k].is_write) {
+                    if (slots[k].snap_bytes != nullptr && slots[k].snap_bytes_len > 0 &&
+                        rdna2_ssbo_staging_buffers_[current_frame_] != VK_NULL_HANDLE &&
+                        rdna2_ssbo_staging_mapped_[current_frame_] != nullptr) {
+                        const VkDeviceSize want_snap = static_cast<VkDeviceSize>(
+                            std::max<std::size_t>(slots[k].snap_bytes_len, 16u));
+                        const VkDeviceSize stage_range = (want_snap + 15u) & ~static_cast<VkDeviceSize>(15u);
+                        const VkDeviceSize aligned_stg = (ssbo_staging_cursor + (align - 1u)) & ~(align - 1u);
+                        if (stage_range <= kMaxRoStageSingleBytes &&
+                            aligned_stg + stage_range <= kRdna2SsboStagingBytes) {
+                            auto* dst = static_cast<std::uint8_t*>(rdna2_ssbo_staging_mapped_[current_frame_]) + aligned_stg;
+                            std::memcpy(dst, slots[k].snap_bytes, slots[k].snap_bytes_len);
+                            if (slots[k].snap_bytes_len < static_cast<std::size_t>(stage_range)) {
+                                std::memset(
+                                    dst + slots[k].snap_bytes_len,
+                                    0,
+                                    static_cast<std::size_t>(stage_range) - slots[k].snap_bytes_len);
+                            }
+                            ssbo_staging_cursor = aligned_stg + stage_range;
+                            b_infos[k].buffer = rdna2_ssbo_staging_buffers_[current_frame_];
+                            b_infos[k].offset = aligned_stg;
+                            b_infos[k].range = stage_range;
+                            meta_dws[k * 4u + 0u] = 0u;
+                            meta_dws[k * 4u + 1u] = slots[k].stride;
+                            meta_dws[k * 4u + 2u] = slots[k].format_code;
+                            meta_dws[k * 4u + 3u] = slots[k].attr_byte_off;
+                            if (out_bound_vas != nullptr) {
+                                (*out_bound_vas)[k] = slots[k].addr;
+                            }
+                            any_custom = true;
+                            continue;
+                        }
+                    }
                     GpuSsboBuffer* gw = find_ssbo_containing(slots[k].addr);
                     if (gw != nullptr && gw->buffer != VK_NULL_HANDLE && gw->gpu_written) {
                         const VkDeviceSize raw_off = static_cast<VkDeviceSize>(slots[k].addr - gw->base_va);
@@ -3104,6 +3145,10 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 VkFormat fmt = VK_FORMAT_UNDEFINED;
             };
             std::unordered_map<std::uint64_t, SurfaceReq> uav_max_extents;
+            auto allow_4k_surface = [&](std::uint64_t va) noexcept -> bool {
+                return va >= 0x10000ULL &&
+                       (is_known_videoout_va(va) || va == active_preferred_cb0_va_ || va == frame.flip_fb_va);
+            };
             for (std::size_t i = 0; i < n_disp; ++i) {
                 const auto& d = frame.pm4_dispatches[i];
                 const std::uint32_t u_count = std::min(d.uav_slot_count, kMaxUavImageSlots);
@@ -3111,17 +3156,20 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     if (d.uav_addrs[u] < 0x10000ULL) {
                         continue;
                     }
-                    // Fase 21: preservar dimensiones exactas de UAVs 2D pequeños (<16x16, p. ej. 1x1 auto-exposure)
-                    // en lugar de inflarlos al tamaño dummy 256x256.
+                    // Fase 21/27: preservar dimensiones exactas de UAVs 2D pequenos (<16x16) y reservar 4K
+                    // solo para superficies VideoOut presentables, acotando intermedias 3D/UAV a 1920x1080.
+                    const bool is_4k = allow_4k_surface(d.uav_addrs[u]);
+                    const std::uint32_t max_w = is_4k ? 3840u : 1920u;
+                    const std::uint32_t max_h = is_4k ? 2160u : 1080u;
                     const std::uint32_t raw_uw = d.uav_widths[u];
                     const std::uint32_t raw_uh = d.uav_heights[u];
                     const bool small_exact = (raw_uw > 0u && raw_uh > 0u && (raw_uw < 16u || raw_uh < 16u));
                     const std::uint32_t uw = small_exact
-                        ? std::clamp(raw_uw, 1u, 1920u)
-                        : ((raw_uw >= 16u) ? std::clamp(raw_uw, 64u, 1920u) : kRdna2TexWidth);
+                        ? std::clamp(raw_uw, 1u, max_w)
+                        : ((raw_uw >= 16u) ? std::clamp(raw_uw, 64u, max_w) : kRdna2TexWidth);
                     const std::uint32_t uh = small_exact
-                        ? std::clamp(raw_uh, 1u, 1080u)
-                        : ((raw_uh >= 16u) ? std::clamp(raw_uh, 64u, 1080u) : kRdna2TexHeight);
+                        ? std::clamp(raw_uh, 1u, max_h)
+                        : ((raw_uh >= 16u) ? std::clamp(raw_uh, 64u, max_h) : kRdna2TexHeight);
                     auto& ext = uav_max_extents[d.uav_addrs[u]];
                     ext.w = std::max(ext.w, uw);
                     ext.h = std::max(ext.h, uh);
@@ -3159,10 +3207,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         continue;
                     }
                     bound_vas[t] = va;
+                    const bool is_4k = allow_4k_surface(va);
                     const std::uint32_t raw_w = (dc.cb_widths[t] >= 16u) ? dc.cb_widths[t] : dc.cb0_width;
                     const std::uint32_t raw_h = (dc.cb_heights[t] >= 16u) ? dc.cb_heights[t] : dc.cb0_height;
-                    const std::uint32_t rw = (raw_w >= 16u) ? std::min(raw_w, 1920u) : extent_.width;
-                    const std::uint32_t rh = (raw_h >= 16u) ? std::min(raw_h, 1080u) : extent_.height;
+                    const std::uint32_t rw = (raw_w >= 16u) ? std::min(raw_w, is_4k ? 3840u : 1920u) : extent_.width;
+                    const std::uint32_t rh = (raw_h >= 16u) ? std::min(raw_h, is_4k ? 2160u : 1080u) : extent_.height;
                     const VkFormat req_fmt = (dc.cb_vk_formats[t] != VK_FORMAT_UNDEFINED)
                         ? dc.cb_vk_formats[t]
                         : map_cb_color_info_to_vk_format(dc.cb_infos[t], cb_format_caps_);
@@ -4533,9 +4582,12 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             std::array<std::uint64_t, 8> att_vas{};
             std::array<std::uint32_t, 8> att_req_w{};
             std::array<std::uint32_t, 8> att_req_h{};
+            std::array<std::uint32_t, 8> att_raw_w{};
+            std::array<std::uint32_t, 8> att_raw_h{};
             std::array<std::uint64_t, 10> exclude_vas{};
             std::uint32_t exclude_count = 0u;
             bool any_att_va = false;
+            bool any_att_4k = false;
             for (std::uint32_t t = 0; t < att_count; ++t) {
                 const bool t_on = ((dc.cb_target_mask >> (4u * t)) & 0xFu) != 0u;
                 const bool s_on = ((dc.cb_shader_mask >> (4u * t)) & 0xFu) != 0u;
@@ -4549,10 +4601,16 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     continue;
                 }
                 att_vas[t] = va;
+                const bool is_4k = (is_known_videoout_va(va) || va == active_preferred_cb0_va_ || va == frame.flip_fb_va);
+                if (is_4k) {
+                    any_att_4k = true;
+                }
                 const std::uint32_t raw_w = (dc.cb_widths[t] >= 16u) ? dc.cb_widths[t] : dc.cb0_width;
                 const std::uint32_t raw_h = (dc.cb_heights[t] >= 16u) ? dc.cb_heights[t] : dc.cb0_height;
-                att_req_w[t] = (raw_w >= 16u) ? std::min(raw_w, 1920u) : extent_.width;
-                att_req_h[t] = (raw_h >= 16u) ? std::min(raw_h, 1080u) : extent_.height;
+                att_raw_w[t] = (raw_w >= 16u) ? std::min(raw_w, 3840u) : extent_.width;
+                att_raw_h[t] = (raw_h >= 16u) ? std::min(raw_h, 2160u) : extent_.height;
+                att_req_w[t] = (raw_w >= 16u) ? std::min(raw_w, is_4k ? 3840u : 1920u) : extent_.width;
+                att_req_h[t] = (raw_h >= 16u) ? std::min(raw_h, is_4k ? 2160u : 1080u) : extent_.height;
                 exclude_vas[exclude_count++] = va;
                 any_att_va = true;
             }
@@ -4753,8 +4811,8 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             if (has_valid_ds) {
                 const std::uint32_t raw_dw = (dc.db_width >= 16u) ? dc.db_width : ((cb0 != nullptr) ? req_w : extent_.width);
                 const std::uint32_t raw_dh = (dc.db_height >= 16u) ? dc.db_height : ((cb0 != nullptr) ? req_h : extent_.height);
-                const std::uint32_t ds_req_w = std::min(raw_dw, 1920u);
-                const std::uint32_t ds_req_h = std::min(raw_dh, 1080u);
+                const std::uint32_t ds_req_w = std::min(raw_dw, any_att_4k ? 3840u : 1920u);
+                const std::uint32_t ds_req_h = std::min(raw_dh, any_att_4k ? 2160u : 1080u);
                 ds = ensure_depth_surface(depth_va, ds_req_w, ds_req_h, req_ds_fmt);
                 if (ds != nullptr && ds->ds_view != VK_NULL_HANDLE) {
                     if (ds->has_stencil) {
@@ -5060,10 +5118,52 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay_pipeline->layout(), 0, 1, &dset, 0, nullptr);
                 ++pm4_descriptor_bind_counter_;
             }
-            const VkViewport vp = dc.vport_y_flip
+            // Fase 27: aplicar viewport 0 (`PA_CL_VPORT_*`) y scissor reales del draw cuando son
+            // finitos y validos, escalando proporcionalmente si la superficie intermedia fue clampada
+            // a 1920x1080 y preservando `vport_y_flip` (winding CCW + `-H` en Vulkan 1.3).
+            const std::uint32_t ref_raw_w = (cb0 != nullptr && att_raw_w[primary_idx] >= 16u)
+                ? att_raw_w[primary_idx]
+                : ((dc.db_width >= 16u) ? std::min(dc.db_width, 3840u) : draw_w);
+            const std::uint32_t ref_raw_h = (cb0 != nullptr && att_raw_h[primary_idx] >= 16u)
+                ? att_raw_h[primary_idx]
+                : ((dc.db_height >= 16u) ? std::min(dc.db_height, 2160u) : draw_h);
+            const float vp_scale_x = (ref_raw_w > 0u && ref_raw_w != draw_w)
+                ? (static_cast<float>(draw_w) / static_cast<float>(ref_raw_w))
+                : 1.0f;
+            const float vp_scale_y = (ref_raw_h > 0u && ref_raw_h != draw_h)
+                ? (static_cast<float>(draw_h) / static_cast<float>(ref_raw_h))
+                : 1.0f;
+            VkViewport vp = dc.vport_y_flip
                 ? VkViewport{0.0f, static_cast<float>(draw_h), static_cast<float>(draw_w), -static_cast<float>(draw_h), 0.0f, 1.0f}
                 : VkViewport{0.0f, 0.0f, static_cast<float>(draw_w), static_cast<float>(draw_h), 0.0f, 1.0f};
+            if (dc.has_vport) {
+                const float vp_w = 2.0f * std::fabs(dc.vport_xscale) * vp_scale_x;
+                const float vp_x = (dc.vport_xoffset - std::fabs(dc.vport_xscale)) * vp_scale_x;
+                const float vp_h = 2.0f * dc.vport_yscale * vp_scale_y;
+                const float vp_y = (dc.vport_yoffset - dc.vport_yscale) * vp_scale_y;
+                if (std::isfinite(vp_x) && std::isfinite(vp_y) &&
+                    std::isfinite(vp_w) && std::isfinite(vp_h) &&
+                    vp_w >= 1.0f && vp_w <= 16384.0f &&
+                    std::fabs(vp_h) >= 1.0f && std::fabs(vp_h) <= 16384.0f &&
+                    std::fabs(vp_x) <= 16384.0f && std::fabs(vp_y) <= 16384.0f) {
+                    vp = VkViewport{vp_x, vp_y, vp_w, vp_h, 0.0f, 1.0f};
+                }
+            }
             VkRect2D sc{{0, 0}, {draw_w, draw_h}};
+            if (dc.has_scissor && dc.scissor_br_x > dc.scissor_tl_x && dc.scissor_br_y > dc.scissor_tl_y) {
+                const std::uint32_t s_tl_x = static_cast<std::uint32_t>(std::floor(static_cast<float>(dc.scissor_tl_x) * vp_scale_x));
+                const std::uint32_t s_tl_y = static_cast<std::uint32_t>(std::floor(static_cast<float>(dc.scissor_tl_y) * vp_scale_y));
+                const std::uint32_t s_br_x = static_cast<std::uint32_t>(std::ceil(static_cast<float>(dc.scissor_br_x) * vp_scale_x));
+                const std::uint32_t s_br_y = static_cast<std::uint32_t>(std::ceil(static_cast<float>(dc.scissor_br_y) * vp_scale_y));
+                const std::uint32_t sx0 = std::min(s_tl_x, draw_w);
+                const std::uint32_t sy0 = std::min(s_tl_y, draw_h);
+                const std::uint32_t sx1 = std::min(s_br_x, draw_w);
+                const std::uint32_t sy1 = std::min(s_br_y, draw_h);
+                if (sx1 > sx0 && sy1 > sy0) {
+                    sc = VkRect2D{{static_cast<std::int32_t>(sx0), static_cast<std::int32_t>(sy0)},
+                                  {sx1 - sx0, sy1 - sy0}};
+                }
+            }
             vkCmdSetViewport(cmd, 0, 1, &vp);
             vkCmdSetScissor(cmd, 0, 1, &sc);
             // Fase 21: aplicar constantes dinamicas de blending (`CB_BLEND_RED..ALPHA`).
@@ -5476,7 +5576,9 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
     VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkPipelineStageFlags2 signal_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 
-    if (can_blit) {
+    if (!do_present) {
+        // Fase 27: lote PM4 offscreen sin blit ni presentacion al swapchain.
+    } else if (can_blit) {
         // Ruta 1 (Fase 9): subida de framebuffer invitado RGBA8 por staging VMA y blit lineal al swapchain.
         UploadSlot& slot = upload_slots_[current_frame_];
         const std::size_t bytes = static_cast<std::size_t>(frame.width) * static_cast<std::size_t>(frame.height) * 4u;
@@ -5589,9 +5691,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                               !it->second.is_3d && (it->second.initialized || it->second.gpu_written) &&
                               it->second.current_layout != VK_IMAGE_LAYOUT_UNDEFINED;
                    };
-                   return ok_surf(frame.preferred_cb0_va) || ok_surf(last_cb0_rendered_va_);
+                   return ok_surf(frame.flip_fb_va) || ok_surf(last_presented_cb0_va_) ||
+                          ok_surf(frame.preferred_cb0_va) || ok_surf(last_cb0_rendered_va_);
                }()) {
-        // Ruta 1B (Fase 14/19/26): priorizar el buffer real de flip `libSceVideoOut` si es 2D valido en cache CB0.
+        // Ruta 1B (Fase 14/19/26/27): priorizar el buffer exacto de `IT_NOP "FLIP"` / `libSceVideoOut`
+        // y sostener el ultimo buffer presentado completo ante ticks sin nuevo flip.
         auto is_valid_present_cb0 = [&](std::uint64_t va) -> bool {
             if (va == 0) {
                 return false;
@@ -5602,7 +5706,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                    it->second.current_layout != VK_IMAGE_LAYOUT_UNDEFINED;
         };
         const std::uint64_t present_va =
-            is_valid_present_cb0(frame.preferred_cb0_va) ? frame.preferred_cb0_va : last_cb0_rendered_va_;
+            is_valid_present_cb0(frame.flip_fb_va) ? frame.flip_fb_va
+            : (is_valid_present_cb0(last_presented_cb0_va_) ? last_presented_cb0_va_
+               : (is_valid_present_cb0(frame.preferred_cb0_va) ? frame.preferred_cb0_va
+                  : last_cb0_rendered_va_));
+        last_presented_cb0_va_ = present_va;
         Cb0Surface& cb0 = cb0_surface_cache_.at(present_va);
         cb0.last_used_frame = frame_counter_;
         VkImageMemoryBarrier2 prep_cb0_blit[2]{};
@@ -5813,17 +5921,19 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
 
     VkSemaphoreSubmitInfo signal_sem{};
     signal_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    signal_sem.semaphore = render_finished_semaphores_[image_index];
-    signal_sem.stageMask = signal_stage;
+    if (do_present) {
+        signal_sem.semaphore = render_finished_semaphores_[image_index];
+        signal_sem.stageMask = signal_stage;
+    }
 
     VkSubmitInfo2 submit_info{};
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    submit_info.waitSemaphoreInfoCount = 1;
-    submit_info.pWaitSemaphoreInfos = &wait_sem;
+    submit_info.waitSemaphoreInfoCount = do_present ? 1u : 0u;
+    submit_info.pWaitSemaphoreInfos = do_present ? &wait_sem : nullptr;
     submit_info.commandBufferInfoCount = 1;
     submit_info.pCommandBufferInfos = &cmd_info;
-    submit_info.signalSemaphoreInfoCount = 1;
-    submit_info.pSignalSemaphoreInfos = &signal_sem;
+    submit_info.signalSemaphoreInfoCount = do_present ? 1u : 0u;
+    submit_info.pSignalSemaphoreInfos = do_present ? &signal_sem : nullptr;
 
     if (vkQueueSubmit2(ctx_->graphics_queue(), 1, &submit_info, frame_fence) != VK_SUCCESS) {
         for (auto& item : trace_pending) {
@@ -5998,21 +6108,24 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         }
     }
 
-    VkSemaphore present_wait = render_finished_semaphores_[image_index];
-    VkPresentInfoKHR present_info{};
-    present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    present_info.waitSemaphoreCount = 1;
-    present_info.pWaitSemaphores = &present_wait;
-    present_info.swapchainCount = 1;
-    present_info.pSwapchains = &swapchain_;
-    present_info.pImageIndices = &image_index;
+    if (do_present) {
+        VkSemaphore present_wait = render_finished_semaphores_[image_index];
+        VkPresentInfoKHR present_info{};
+        present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        present_info.waitSemaphoreCount = 1;
+        present_info.pWaitSemaphores = &present_wait;
+        present_info.swapchainCount = 1;
+        present_info.pSwapchains = &swapchain_;
+        present_info.pImageIndices = &image_index;
 
-    const VkResult pres = vkQueuePresentKHR(present_queue_, &present_info);
-    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || window.was_resized()) {
-        needs_recreate_ = true;
-    } else if (pres != VK_SUCCESS) {
-        last_error_ = "vkQueuePresentKHR fallo (VkResult=" + std::to_string(static_cast<int>(pres)) + ")";
-        return false;
+        const VkResult pres = vkQueuePresentKHR(present_queue_, &present_info);
+        if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || window.was_resized()) {
+            needs_recreate_ = true;
+        } else if (pres != VK_SUCCESS) {
+            last_error_ = "vkQueuePresentKHR fallo (VkResult=" + std::to_string(static_cast<int>(pres)) + ")";
+            return false;
+        }
+        ++present_counter_;
     }
 
     current_frame_ = (current_frame_ + 1) % kMaxFramesInFlight;
@@ -6024,7 +6137,8 @@ bool VkSwapchain::evict_one_lru_cb0_surface() noexcept {
     auto victim = cb0_surface_cache_.end();
     for (auto it = cb0_surface_cache_.begin(); it != cb0_surface_cache_.end(); ++it) {
         const std::uint64_t va = it->first;
-        if (va == last_cb0_rendered_va_ || va == active_preferred_cb0_va_ || is_known_videoout_va(va)) {
+        if (va == last_cb0_rendered_va_ || va == active_preferred_cb0_va_ ||
+            va == last_presented_cb0_va_ || is_known_videoout_va(va)) {
             continue;
         }
         // Nunca desalojar una superficie ya referenciada en el frame en curso.
@@ -6061,6 +6175,9 @@ bool VkSwapchain::evict_one_lru_cb0_surface() noexcept {
             }
         }
     }
+    cb0_cache_total_bytes_ = (cb0_cache_total_bytes_ > victim->second.est_bytes)
+        ? (cb0_cache_total_bytes_ - victim->second.est_bytes)
+        : 0ULL;
     retired_cb0_surfaces_.push_back(RetiredCb0Surface{
         victim->second,
         frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL,
@@ -6119,15 +6236,25 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
         }
         // Fase 15/26: nunca destruir VkImage/VkImageView durante la grabacion del VkCommandBuffer;
         // retirar la superficie anterior para liberarla tras kMaxFramesInFlight + 1 frames completados.
+        cb0_cache_total_bytes_ = (cb0_cache_total_bytes_ > it->second.est_bytes)
+            ? (cb0_cache_total_bytes_ - it->second.est_bytes)
+            : 0ULL;
         retired_cb0_surfaces_.push_back(RetiredCb0Surface{
             it->second,
             frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL,
         });
         cb0_surface_cache_.erase(it);
     }
-    if (cb0_surface_cache_.size() >= kMaxCb0Surfaces) {
+    const VkDeviceSize est_bytes =
+        static_cast<VkDeviceSize>(target_w) * static_cast<VkDeviceSize>(target_h) *
+        static_cast<VkDeviceSize>(std::max<std::uint32_t>(vk_format_bytes_per_pixel(target_fmt), 4u));
+    while (cb0_surface_cache_.size() >= kMaxCb0Surfaces ||
+           (cb0_cache_total_bytes_ + est_bytes > kMaxCb0CacheTotalBytes && !cb0_surface_cache_.empty())) {
         if (!evict_one_lru_cb0_surface()) {
-            return nullptr;
+            if (cb0_surface_cache_.size() >= kMaxCb0Surfaces) {
+                return nullptr;
+            }
+            break;
         }
     }
 
@@ -6143,6 +6270,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     surf.is_storage_uav = true;
     surf.gpu_written = false;
     surf.last_used_frame = frame_counter_;
+    surf.est_bytes = est_bytes;
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -6201,6 +6329,9 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_cb0_surface(
     }
 
     auto [inserted_it, ok] = cb0_surface_cache_.emplace(guest_va, surf);
+    if (ok) {
+        cb0_cache_total_bytes_ += est_bytes;
+    }
     return ok ? &inserted_it->second : nullptr;
 }
 
@@ -6234,15 +6365,25 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_uav3d_surface(
         for (std::uint32_t fi = 0; fi < kMaxFramesInFlight; ++fi) {
             rdna2_slot_has_custom_3d_[fi].fill(true);
         }
+        cb0_cache_total_bytes_ = (cb0_cache_total_bytes_ > it->second.est_bytes)
+            ? (cb0_cache_total_bytes_ - it->second.est_bytes)
+            : 0ULL;
         retired_cb0_surfaces_.push_back(RetiredCb0Surface{
             it->second,
             frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL,
         });
         cb0_surface_cache_.erase(it);
     }
-    if (cb0_surface_cache_.size() >= kMaxCb0Surfaces) {
+    const VkDeviceSize est_bytes =
+        static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) *
+        static_cast<VkDeviceSize>(depth) * 8ULL;
+    while (cb0_surface_cache_.size() >= kMaxCb0Surfaces ||
+           (cb0_cache_total_bytes_ + est_bytes > kMaxCb0CacheTotalBytes && !cb0_surface_cache_.empty())) {
         if (!evict_one_lru_cb0_surface()) {
-            return nullptr;
+            if (cb0_surface_cache_.size() >= kMaxCb0Surfaces) {
+                return nullptr;
+            }
+            break;
         }
     }
 
@@ -6256,6 +6397,7 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_uav3d_surface(
     surf.is_3d = true;
     surf.gpu_written = false;
     surf.last_used_frame = frame_counter_;
+    surf.est_bytes = est_bytes;
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -6289,6 +6431,9 @@ VkSwapchain::Cb0Surface* VkSwapchain::ensure_uav3d_surface(
     }
 
     auto [inserted_it, ok] = cb0_surface_cache_.emplace(guest_va, surf);
+    if (ok) {
+        cb0_cache_total_bytes_ += est_bytes;
+    }
     return ok ? &inserted_it->second : nullptr;
 }
 
@@ -6459,6 +6604,8 @@ void VkSwapchain::destroy_cb0_surfaces() noexcept {
         cb0_surface_cache_.clear();
         last_cb0_rendered_va_ = 0;
         active_preferred_cb0_va_ = 0;
+        last_presented_cb0_va_ = 0;
+        cb0_cache_total_bytes_ = 0;
         known_videoout_vas_.fill(0);
         known_videoout_va_count_ = 0;
         primary_cb0_pixels_ = 0;
@@ -6481,6 +6628,8 @@ void VkSwapchain::destroy_cb0_surfaces() noexcept {
     cb0_surface_cache_.clear();
     last_cb0_rendered_va_ = 0;
     active_preferred_cb0_va_ = 0;
+    last_presented_cb0_va_ = 0;
+    cb0_cache_total_bytes_ = 0;
     known_videoout_vas_.fill(0);
     known_videoout_va_count_ = 0;
     primary_cb0_pixels_ = 0;
@@ -6994,6 +7143,59 @@ static constexpr std::uint32_t kIndirectDrawSanitizeSpv[974] = {
 
 } // namespace
 
+bool VkSwapchain::evict_one_lru_depth_surface(std::uint64_t protected_va) noexcept {
+    auto victim = depth_surface_cache_.end();
+    for (auto it = depth_surface_cache_.begin(); it != depth_surface_cache_.end(); ++it) {
+        if (it->first == protected_va || it->second.last_used_frame >= frame_counter_) {
+            continue;
+        }
+        if (victim == depth_surface_cache_.end() ||
+            it->second.last_used_frame < victim->second.last_used_frame) {
+            victim = it;
+        }
+    }
+    if (victim == depth_surface_cache_.end()) {
+        return false;
+    }
+    const std::uint64_t victim_va = victim->first;
+    for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
+        if (rdna2_tex_cached_addrs_[t] == victim_va) {
+            rdna2_tex_cached_addrs_[t] = 1ULL;
+            rdna2_tex_cached_hashes_[t] = 0;
+            rdna2_tex_cached_gens_[t] = 0;
+            rdna2_tex_cached_src_w_[t] = 0;
+            rdna2_tex_cached_src_h_[t] = 0;
+            rdna2_tex_cached_kind_[t] = 0;
+        }
+    }
+    for (auto sit = stencil_va_to_depth_va_.begin(); sit != stencil_va_to_depth_va_.end();) {
+        if (sit->second == victim_va) {
+            for (std::uint32_t t = 0; t < kMaxSampledTexSlots; ++t) {
+                if (rdna2_tex_cached_addrs_[t] == sit->first) {
+                    rdna2_tex_cached_addrs_[t] = 1ULL;
+                    rdna2_tex_cached_hashes_[t] = 0;
+                    rdna2_tex_cached_gens_[t] = 0;
+                    rdna2_tex_cached_src_w_[t] = 0;
+                    rdna2_tex_cached_src_h_[t] = 0;
+                    rdna2_tex_cached_kind_[t] = 0;
+                }
+            }
+            sit = stencil_va_to_depth_va_.erase(sit);
+        } else {
+            ++sit;
+        }
+    }
+    depth_cache_total_bytes_ = (depth_cache_total_bytes_ > victim->second.est_bytes)
+        ? (depth_cache_total_bytes_ - victim->second.est_bytes)
+        : 0ULL;
+    retired_depth_surfaces_.push_back(RetiredDepthSurface{
+        victim->second,
+        frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL,
+    });
+    depth_surface_cache_.erase(victim);
+    return true;
+}
+
 VkSwapchain::DepthSurface* VkSwapchain::ensure_depth_surface(
     std::uint64_t depth_va,
     std::uint32_t width,
@@ -7009,6 +7211,7 @@ VkSwapchain::DepthSurface* VkSwapchain::ensure_depth_surface(
         const bool same_fmt = (it->second.format == requested_format) ||
                               (it->second.has_stencil && !req_has_stencil);
         if (same_fmt && it->second.width >= width && it->second.height >= height) {
+            it->second.last_used_frame = frame_counter_;
             return &it->second;
         }
         const std::uint32_t next_w = std::max(width, it->second.width);
@@ -7043,26 +7246,41 @@ VkSwapchain::DepthSurface* VkSwapchain::ensure_depth_surface(
                 ++sit;
             }
         }
+        depth_cache_total_bytes_ = (depth_cache_total_bytes_ > it->second.est_bytes)
+            ? (depth_cache_total_bytes_ - it->second.est_bytes)
+            : 0ULL;
         retired_depth_surfaces_.push_back(RetiredDepthSurface{
             it->second,
-            frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight),
+            frame_counter_ + static_cast<std::uint64_t>(kMaxFramesInFlight) + 1ULL,
         });
         depth_surface_cache_.erase(it);
         width = next_w;
         height = next_h;
         requested_format = next_fmt;
-    } else if (depth_surface_cache_.size() >= kMaxDepthSurfaces) {
-        return nullptr;
     }
 
     DepthSurface surf{};
-    surf.width = std::clamp(width, 16u, 1920u);
-    surf.height = std::clamp(height, 16u, 1080u);
+    surf.width = std::clamp(width, 16u, 3840u);
+    surf.height = std::clamp(height, 16u, 2160u);
     surf.active_w = surf.width;
     surf.active_h = surf.height;
     surf.format = requested_format;
     surf.has_stencil = vk_format_has_stencil(requested_format);
     surf.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    surf.last_used_frame = frame_counter_;
+    const VkDeviceSize est_bytes =
+        static_cast<VkDeviceSize>(surf.width) * static_cast<VkDeviceSize>(surf.height) *
+        static_cast<VkDeviceSize>(surf.has_stencil ? 8u : 4u);
+    surf.est_bytes = est_bytes;
+    while (depth_surface_cache_.size() >= kMaxDepthSurfaces ||
+           (depth_cache_total_bytes_ + est_bytes > kMaxDepthCacheTotalBytes && !depth_surface_cache_.empty())) {
+        if (!evict_one_lru_depth_surface(depth_va)) {
+            if (depth_surface_cache_.size() >= kMaxDepthSurfaces) {
+                return nullptr;
+            }
+            break;
+        }
+    }
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -7123,6 +7341,9 @@ VkSwapchain::DepthSurface* VkSwapchain::ensure_depth_surface(
     }
 
     auto [inserted_it, ok] = depth_surface_cache_.emplace(depth_va, surf);
+    if (ok) {
+        depth_cache_total_bytes_ += est_bytes;
+    }
     return ok ? &inserted_it->second : fail_cleanup();
 }
 
@@ -7960,6 +8181,7 @@ void VkSwapchain::destroy_depth_surfaces() noexcept {
     }
     depth_surface_cache_.clear();
     stencil_va_to_depth_va_.clear();
+    depth_cache_total_bytes_ = 0;
 }
 
 bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
@@ -7989,7 +8211,9 @@ bool VkSwapchain::capture_last_cb0_to_png(const std::string& png_path,
                cit->second.current_layout != VK_IMAGE_LAYOUT_UNDEFINED;
     };
     std::uint64_t capture_va = 0;
-    if (is_capturable_cb0(active_preferred_cb0_va_)) {
+    if (is_capturable_cb0(last_presented_cb0_va_)) {
+        capture_va = last_presented_cb0_va_;
+    } else if (is_capturable_cb0(active_preferred_cb0_va_)) {
         capture_va = active_preferred_cb0_va_;
     } else if (is_capturable_cb0(last_cb0_rendered_va_)) {
         capture_va = last_cb0_rendered_va_;

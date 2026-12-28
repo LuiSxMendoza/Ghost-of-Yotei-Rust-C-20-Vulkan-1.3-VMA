@@ -597,7 +597,8 @@ int main(int argc, char** argv) {
                 kMaxVSharpPayload = 8192,
                 kMaxSmemBytes = 8192,
                 kMaxIndexPayload = 16384,
-                kMaxDrawExtraSnap = 4096
+                kMaxDrawExtraSnap = 4096,
+                kMaxVsSrtVbSnap = 32768
             };
             std::vector<std::uint8_t> tsharp_rgba_buf;
             YoteiTSharpDecodedInfo last_tsharp_info{};
@@ -621,13 +622,18 @@ int main(int argc, char** argv) {
             std::vector<std::uint8_t> batch_draw_vs_vsharps_flat;
             std::vector<std::uint8_t> batch_draw_index_flat;
             std::vector<std::uint8_t> batch_draw_extra_flat;
+            std::vector<std::uint8_t> batch_draw_vs_srt_vb_flat;
             std::vector<std::size_t> draw_srt_lens_buf;
             std::vector<std::size_t> draw_vsharp_lens_buf;
             std::vector<std::size_t> draw_vs_vsharp_lens_buf;
             std::vector<std::size_t> draw_index_lens_buf;
             std::vector<std::size_t> draw_extra_lens_buf;
+            std::vector<std::uint64_t> draw_vs_srt_vb_vas_buf;
+            std::vector<std::size_t> draw_vs_srt_vb_lens_buf;
             std::vector<std::uint8_t> draw_snap_ok_buf;
             bool pm4_batch_has_more = false;
+            bool seen_pm4_flip_marker = false;
+            std::uint64_t last_present_tick_ms = 0;
             std::uint32_t pm4_has_more_streak = 0;
             std::uint64_t disp_snap_misses = 0;
             std::uint64_t draw_snap_misses = 0;
@@ -713,11 +719,15 @@ int main(int argc, char** argv) {
             static_cast<std::size_t>(LiveBridgeState::kMaxBatchDraws) * LiveBridgeState::kMaxIndexPayload, 0u);
         live.batch_draw_extra_flat.resize(
             static_cast<std::size_t>(LiveBridgeState::kMaxBatchDraws) * LiveBridgeState::kMaxDrawExtraSnap, 0u);
+        live.batch_draw_vs_srt_vb_flat.resize(
+            static_cast<std::size_t>(LiveBridgeState::kMaxBatchDraws) * LiveBridgeState::kMaxVsSrtVbSnap, 0u);
         live.draw_srt_lens_buf.resize(LiveBridgeState::kMaxBatchDraws, 0u);
         live.draw_vsharp_lens_buf.resize(LiveBridgeState::kMaxBatchDraws, 0u);
         live.draw_vs_vsharp_lens_buf.resize(static_cast<std::size_t>(LiveBridgeState::kMaxBatchDraws) * 4u, 0u);
         live.draw_index_lens_buf.resize(LiveBridgeState::kMaxBatchDraws, 0u);
         live.draw_extra_lens_buf.resize(LiveBridgeState::kMaxBatchDraws, 0u);
+        live.draw_vs_srt_vb_vas_buf.resize(LiveBridgeState::kMaxBatchDraws, 0u);
+        live.draw_vs_srt_vb_lens_buf.resize(LiveBridgeState::kMaxBatchDraws, 0u);
         live.draw_snap_ok_buf.resize(LiveBridgeState::kMaxBatchDraws, std::uint8_t{0});
         for (auto& b : live.batch_draw_tsharp) {
             b.resize(static_cast<std::size_t>(LiveBridgeState::kTSharpW) * LiveBridgeState::kTSharpH * 4u, 0u);
@@ -1033,8 +1043,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 out_bind.addr = taddr;
-                out_bind.req_w = use_exact_srt ? std::min(tw, 1920u) : 0u;
-                out_bind.req_h = use_exact_srt ? std::min(th, 1080u) : 0u;
+                out_bind.req_w = use_exact_srt ? std::min(tw, 3840u) : 0u;
+                out_bind.req_h = use_exact_srt ? std::min(th, 2160u) : 0u;
                 if (taddr < 0x10000ULL || is_excluded || tw < 1u || th < 1u) {
                     return;
                 }
@@ -1239,6 +1249,8 @@ int main(int argc, char** argv) {
             std::uint32_t d_count = 0;
             std::uint32_t g_count = 0;
             std::uint32_t dr_count = 0;
+            bool batch_flip_reached = false;
+            std::uint64_t batch_flip_fb_va = 0;
             if (have_pm4 && (pm4.dispatch_count > st->last_pm4_dispatch_seq ||
                              pm4.draw_count > st->last_pm4_draw_seq ||
                              (pm4.dma_fill_pkts + pm4.dma_copy_pkts) > st->last_pm4_dma_total ||
@@ -1264,6 +1276,9 @@ int main(int argc, char** argv) {
                 std::fill(st->draw_vsharp_lens_buf.begin(), st->draw_vsharp_lens_buf.end(), 0u);
                 std::fill(st->draw_vs_vsharp_lens_buf.begin(), st->draw_vs_vsharp_lens_buf.end(), 0u);
                 std::fill(st->draw_index_lens_buf.begin(), st->draw_index_lens_buf.end(), 0u);
+                std::fill(st->draw_extra_lens_buf.begin(), st->draw_extra_lens_buf.end(), 0u);
+                std::fill(st->draw_vs_srt_vb_vas_buf.begin(), st->draw_vs_srt_vb_vas_buf.end(), 0u);
+                std::fill(st->draw_vs_srt_vb_lens_buf.begin(), st->draw_vs_srt_vb_lens_buf.end(), 0u);
                 std::fill(st->draw_snap_ok_buf.begin(), st->draw_snap_ok_buf.end(), std::uint8_t{0});
                 YoteiPm4DrainBatchBuffers batch_req{};
                 batch_req.after_dispatch_seq = st->last_pm4_dispatch_seq;
@@ -1297,6 +1312,10 @@ int main(int argc, char** argv) {
                 batch_req.dst_draw_extra_flat = st->batch_draw_extra_flat.data();
                 batch_req.draw_extra_stride = LiveBridgeState::kMaxDrawExtraSnap;
                 batch_req.out_draw_extra_lens = st->draw_extra_lens_buf.data();
+                batch_req.dst_draw_vs_srt_vb_flat = st->batch_draw_vs_srt_vb_flat.data();
+                batch_req.draw_vs_srt_vb_stride = LiveBridgeState::kMaxVsSrtVbSnap;
+                batch_req.out_draw_vs_srt_vb_vas = st->draw_vs_srt_vb_vas_buf.data();
+                batch_req.out_draw_vs_srt_vb_lens = st->draw_vs_srt_vb_lens_buf.data();
                 batch_req.out_draw_snap_ok = st->draw_snap_ok_buf.data();
                 YoteiPm4DrainBatchResult batch_res{};
                 if (yotei_runtime_pm4_drain_batch(rt, &batch_req, &batch_res) == YoteiStatus::Ok) {
@@ -1306,6 +1325,11 @@ int main(int argc, char** argv) {
                     st->disp_snap_misses += batch_res.disp_snap_misses;
                     st->draw_snap_misses += batch_res.draw_snap_misses;
                     st->pm4_batch_has_more = batch_res.has_more;
+                    batch_flip_reached = batch_res.flip_reached;
+                    batch_flip_fb_va = batch_res.flip_fb_va;
+                    if (batch_res.flip_reached) {
+                        st->seen_pm4_flip_marker = true;
+                    }
                     if (!batch_res.has_more) {
                         st->last_pm4_dma_total = batch_res.dma_total_pkts;
                     }
@@ -1713,6 +1737,16 @@ int main(int argc, char** argv) {
                         cmd_item.cull_mode = ev.cull_mode;
                         cmd_item.front_face_cw = ev.front_face_cw;
                         cmd_item.vport_y_flip = ev.vport_y_flip;
+                        cmd_item.has_vport = ev.has_vport;
+                        cmd_item.vport_xscale = ev.vport_xscale;
+                        cmd_item.vport_xoffset = ev.vport_xoffset;
+                        cmd_item.vport_yscale = ev.vport_yscale;
+                        cmd_item.vport_yoffset = ev.vport_yoffset;
+                        cmd_item.has_scissor = ev.has_scissor;
+                        cmd_item.scissor_tl_x = ev.scissor_tl_x;
+                        cmd_item.scissor_tl_y = ev.scissor_tl_y;
+                        cmd_item.scissor_br_x = ev.scissor_br_x;
+                        cmd_item.scissor_br_y = ev.scissor_br_y;
                         cmd_item.vertex_count = ev.count;
                         cmd_item.instance_count = ev.instance_count;
                         cmd_item.is_indexed = ev.is_indexed;
@@ -1992,6 +2026,19 @@ int main(int argc, char** argv) {
                                     sb.format_code = vinfo.format_code;
                                     sb.attr_byte_off = vinfo.attr_byte_off;
                                     sb.is_write = ((gfx_ssbo_meta.ssbo_write_mask >> k) & 1u) != 0u;
+                                    // Fase 27: enlazar snapshot submit-time `VS_SRT` `V#` (hasta 32 KiB)
+                                    // para que los vertices de texto UI SDF no lean el ring sobreescrito.
+                                    const std::uint64_t vb_snap_va = st->draw_vs_srt_vb_vas_buf[i];
+                                    const std::size_t vb_snap_len = st->draw_vs_srt_vb_lens_buf[i];
+                                    if (!sb.is_write && vb_snap_va >= 0x10000ULL && vb_snap_len > 0 &&
+                                        sb.addr >= vb_snap_va &&
+                                        (sb.addr - vb_snap_va) < static_cast<std::uint64_t>(vb_snap_len)) {
+                                        const std::size_t vb_off = static_cast<std::size_t>(sb.addr - vb_snap_va);
+                                        sb.snap_bytes = st->batch_draw_vs_srt_vb_flat.data() +
+                                                        static_cast<std::size_t>(i) * LiveBridgeState::kMaxVsSrtVbSnap +
+                                                        vb_off;
+                                        sb.snap_bytes_len = vb_snap_len - vb_off;
+                                    }
                                     sb.valid = true;
                                     active_ssbo = k + 1u;
                                 }
@@ -2153,11 +2200,44 @@ int main(int argc, char** argv) {
                 frame.pm4_tex3d_uploads = st->batch_tex3d_uploads.data();
                 frame.pm4_tex3d_uploads_count = st->batch_tex3d_uploads.size();
             }
-            if (!st->swapchain->render_guest_frame(*st->window, frame, st->overlay)) {
-                std::cerr << "[ERROR] VkSwapchain::render_guest_frame: "
-                          << st->swapchain->last_error() << "\n";
-                st->render_error = true;
-                return false;
+            // Fase 27: sincronizar presentacion Ruta 1B al marcador `IT_NOP "FLIP"`.
+            // Lotes PM4 intermedios se ejecutan offscreen (`present_commit = false`) sin mostrar
+            // pases parciales ni pantallas negras; al alcanzar FLIP se presenta el buffer completo.
+            const std::uint64_t pre_tick_ms = GetTickCount64();
+            const bool has_direct_pixels = (frame.rgba_pixels != nullptr);
+            const bool has_pm4_work =
+                !st->batch_draw_cmds.empty() || !st->batch_disp_cmds.empty() || !st->batch_gds_ops.empty();
+            if (batch_flip_reached && batch_flip_fb_va >= 0x10000ULL) {
+                frame.flip_fb_va = batch_flip_fb_va;
+            }
+            if (has_direct_pixels) {
+                frame.present_commit = true;
+            } else if (batch_flip_reached) {
+                frame.present_commit = true;
+            } else if (st->pm4_batch_has_more) {
+                frame.present_commit = false;
+            } else if (st->seen_pm4_flip_marker) {
+                // Con marcadores FLIP activos, los lotes sin FLIP corren offscreen; si no hay trabajo
+                // PM4 pendiente, refrescar el ultimo buffer completo solo por resize o heartbeat.
+                if (has_pm4_work) {
+                    frame.present_commit = false;
+                } else {
+                    frame.present_commit =
+                        st->window->was_resized() || (pre_tick_ms - st->last_present_tick_ms) >= 100ULL;
+                }
+            } else {
+                frame.present_commit = true;
+            }
+            if (frame.present_commit || has_pm4_work) {
+                if (!st->swapchain->render_guest_frame(*st->window, frame, st->overlay)) {
+                    std::cerr << "[ERROR] VkSwapchain::render_guest_frame: "
+                              << st->swapchain->last_error() << "\n";
+                    st->render_error = true;
+                    return false;
+                }
+                if (frame.present_commit) {
+                    st->last_present_tick_ms = pre_tick_ms;
+                }
             }
 
             const std::uint64_t now_ms = GetTickCount64();
@@ -2198,8 +2278,8 @@ int main(int argc, char** argv) {
             if (st->max_flips_limit > 0 && flips >= st->max_flips_limit) {
                 return false;
             }
-            // Fase 26: si queda backlog PM4 (`pm4_batch_has_more`), ceder 1 ms real (`Sleep(1)`) en
-            // lugar de `SwitchToThread` para no privar de planificacion a los workers de audio/video.
+            // Fase 26/27: si queda backlog PM4 (`pm4_batch_has_more`), ceder 1 ms real (`Sleep(1)`)
+            // para no privar de planificacion a los workers de audio/video (evita underruns WASAPI).
             if (st->pm4_batch_has_more) {
                 ++st->pm4_has_more_streak;
                 Sleep(1);
@@ -2289,7 +2369,8 @@ int main(int argc, char** argv) {
         yotei_runtime_pm4_undrained_drop_counts(
             runtime, &pm4_undrained_draws, &pm4_undrained_disps, &pm4_undrained_gds);
         std::cout << "[BootWindow] Vulkan frames presented: " << swapchain.frames_presented()
-                  << " (guest_blits=" << swapchain.guest_blits_presented()
+                  << " (swaps=" << swapchain.swaps_presented()
+                  << ", guest_blits=" << swapchain.guest_blits_presented()
                   << ", cb0_blits=" << swapchain.cb0_blits_presented()
                   << ", cb0_surfaces=" << swapchain.cb0_surfaces_cached()
                   << ", ds_surfaces=" << swapchain.depth_surfaces_cached()

@@ -1836,8 +1836,27 @@ fn hle_agc_set_flip(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     state
         .video_out
         .record_flip(handle, buffer_index, flip_arg, elapsed_us, &state.sync);
-    let pkt: [u32; 2] = [0xC000_1000, 0x464C_4950]; // "FLIP" marker dentro de NOP PM4
-    let _ = emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, true);
+    let flip_addr = state.video_out.last_flip_snapshot.buffer_addr;
+    if flip_addr >= 0x10000 {
+        // Fase 27: incluir `flip_fb_va` (lo, hi) dentro del `IT_NOP "FLIP"` (3 dwords de payload).
+        // Si el chunk actual solo tiene 2-3 dwords libres, caer al marcador compacto de 2 dwords
+        // antes de disparar `AgcExpandAndEmit`, preservando `maybe_schedule_vsync_pacing`.
+        let pkt4: [u32; 4] = [
+            0xC002_1000,
+            0x464C_4950,
+            flip_addr as u32,
+            (flip_addr >> 32) as u32,
+        ];
+        if try_emit_pm4_dwords_direct(cmdbuf_ptr, &pkt4, true) == 0 {
+            let pkt2: [u32; 2] = [0xC000_1000, 0x464C_4950];
+            if try_emit_pm4_dwords_direct(cmdbuf_ptr, &pkt2, true) == 0 {
+                let _ = emit_pm4_or_expand(state, cmdbuf_ptr, &pkt4, AgcEmitFallback::None, true);
+            }
+        }
+    } else {
+        let pkt: [u32; 2] = [0xC000_1000, 0x464C_4950]; // "FLIP" marker dentro de NOP PM4
+        let _ = emit_pm4_or_expand(state, cmdbuf_ptr, &pkt, AgcEmitFallback::None, true);
+    }
     if state.pending_blocking_op.is_none() {
         crate::video_out::maybe_schedule_vsync_pacing(state, elapsed_us);
     }

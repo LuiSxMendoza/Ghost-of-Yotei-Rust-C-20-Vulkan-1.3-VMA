@@ -643,6 +643,17 @@ pub struct YoteiPm4DrawEvent {
     pub cull_mode: u8,
     pub front_face_cw: bool,
     pub vport_y_flip: bool,
+    /// Fase 27: viewport 0 (`PA_CL_VPORT_X/Y_SCALE/OFFSET`) y scissor (`PA_SC_*_SCISSOR`) reales.
+    pub has_vport: bool,
+    pub vport_xscale: f32,
+    pub vport_xoffset: f32,
+    pub vport_yscale: f32,
+    pub vport_yoffset: f32,
+    pub has_scissor: bool,
+    pub scissor_tl_x: u32,
+    pub scissor_tl_y: u32,
+    pub scissor_br_x: u32,
+    pub scissor_br_y: u32,
     pub cb0_cleared_before: bool,
     pub count: u32,
     pub instance_count: u32,
@@ -2232,6 +2243,16 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         cull_mode: ev.cull_mode,
         front_face_cw: ev.front_face_cw,
         vport_y_flip: ev.vport_y_flip,
+        has_vport: ev.has_vport,
+        vport_xscale: ev.vport_xscale,
+        vport_xoffset: ev.vport_xoffset,
+        vport_yscale: ev.vport_yscale,
+        vport_yoffset: ev.vport_yoffset,
+        has_scissor: ev.has_scissor,
+        scissor_tl_x: ev.scissor_tl_x,
+        scissor_tl_y: ev.scissor_tl_y,
+        scissor_br_x: ev.scissor_br_x,
+        scissor_br_y: ev.scissor_br_y,
         cb0_cleared_before: ev.cb0_cleared_before,
         count: ev.count,
         instance_count: ev.instance_count,
@@ -2697,10 +2718,15 @@ pub struct YoteiPm4DrainBatchBuffers {
     pub dst_draw_extra_flat: *mut u8,
     pub draw_extra_stride: usize,
     pub out_draw_extra_lens: *mut usize,
+    /// Fase 27: snapshot submit-time dedicado (hasta 32 KiB) del `V#` de vertices en `VS_SRT`.
+    pub dst_draw_vs_srt_vb_flat: *mut u8,
+    pub draw_vs_srt_vb_stride: usize,
+    pub out_draw_vs_srt_vb_vas: *mut u64,
+    pub out_draw_vs_srt_vb_lens: *mut usize,
     pub out_draw_snap_ok: *mut u8,
 }
 
-/// Fase 24/25: resultado del drenado atomico de las 3 colas PM4 bajo un unico lock.
+/// Fase 24/25/27: resultado del drenado atomico de las 3 colas PM4 bajo un unico lock.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct YoteiPm4DrainBatchResult {
@@ -2708,6 +2734,10 @@ pub struct YoteiPm4DrainBatchResult {
     pub gds_count: u32,
     pub draw_count: u32,
     pub has_more: bool,
+    /// Fase 27: `true` cuando el lote alcanzo exactamente un marcador `IT_NOP` `"FLIP"`.
+    pub flip_reached: bool,
+    pub flip_op_seq: u64,
+    pub flip_fb_va: u64,
     pub disp_snap_misses: u64,
     pub draw_snap_misses: u64,
     pub last_dispatch_seq: u64,
@@ -2803,6 +2833,14 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
             && r.draw_extra_stride > 0
             && max_dr
                 .checked_mul(r.draw_extra_stride)
+                .map_or(true, |n| n > isize::MAX as usize)
+        {
+            return YoteiStatus::InvalidArg;
+        }
+        if !r.dst_draw_vs_srt_vb_flat.is_null()
+            && r.draw_vs_srt_vb_stride > 0
+            && max_dr
+                .checked_mul(r.draw_vs_srt_vb_stride)
                 .map_or(true, |n| n > isize::MAX as usize)
         {
             return YoteiStatus::InvalidArg;
@@ -2953,6 +2991,7 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
             || !r.dst_draw_vs_vsharps_flat.is_null()
             || !r.dst_draw_index_flat.is_null()
             || !r.dst_draw_extra_flat.is_null()
+            || !r.dst_draw_vs_srt_vb_flat.is_null()
             || !r.out_draw_snap_ok.is_null();
         for ev in &pm4.recent_draws {
             if ev.draw_seq <= r.after_draw_seq {
@@ -3065,6 +3104,29 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
                     if !r.out_draw_extra_lens.is_null() {
                         *r.out_draw_extra_lens.add(written) = elen;
                     }
+                    if !r.dst_draw_vs_srt_vb_flat.is_null() && r.draw_vs_srt_vb_stride > 0 {
+                        let vb_slice = std::slice::from_raw_parts_mut(
+                            r.dst_draw_vs_srt_vb_flat.add(written * r.draw_vs_srt_vb_stride),
+                            r.draw_vs_srt_vb_stride,
+                        );
+                        if let Some((vb_va, vb_len)) =
+                            pm4.copy_draw_vs_srt_vb_snapshot(ev.draw_seq, vb_slice)
+                        {
+                            if !r.out_draw_vs_srt_vb_vas.is_null() {
+                                *r.out_draw_vs_srt_vb_vas.add(written) = vb_va;
+                            }
+                            if !r.out_draw_vs_srt_vb_lens.is_null() {
+                                *r.out_draw_vs_srt_vb_lens.add(written) = vb_len;
+                            }
+                        } else {
+                            if !r.out_draw_vs_srt_vb_vas.is_null() {
+                                *r.out_draw_vs_srt_vb_vas.add(written) = 0;
+                            }
+                            if !r.out_draw_vs_srt_vb_lens.is_null() {
+                                *r.out_draw_vs_srt_vb_lens.add(written) = 0;
+                            }
+                        }
+                    }
                     if !r.out_draw_snap_ok.is_null() {
                         *r.out_draw_snap_ok.add(written) = 1;
                     }
@@ -3086,6 +3148,12 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
                     if !r.out_draw_extra_lens.is_null() {
                         *r.out_draw_extra_lens.add(written) = 0;
                     }
+                    if !r.out_draw_vs_srt_vb_vas.is_null() {
+                        *r.out_draw_vs_srt_vb_vas.add(written) = 0;
+                    }
+                    if !r.out_draw_vs_srt_vb_lens.is_null() {
+                        *r.out_draw_vs_srt_vb_lens.add(written) = 0;
+                    }
                     if !r.out_draw_snap_ok.is_null() {
                         *r.out_draw_snap_ok.add(written) = 0;
                     }
@@ -3099,6 +3167,19 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
         res.draw_snap_misses = misses;
     }
 
+    if cut.flip_reached {
+        res.flip_reached = true;
+        res.flip_op_seq = cut.flip_op_seq;
+        res.flip_fb_va = cut.flip_fb_va;
+        pm4.last_drained_flip_op_seq = pm4.last_drained_flip_op_seq.max(cut.flip_op_seq);
+        while let Some(&(front_op, _)) = pm4.recent_flip_op_seqs.front() {
+            if front_op <= pm4.last_drained_flip_op_seq {
+                let _ = pm4.recent_flip_op_seqs.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
     res.has_more = has_more;
     res.dma_total_pkts = pm4.dma_fill_pkts.saturating_add(pm4.dma_copy_pkts);
     *out_result = res;
@@ -5528,9 +5609,19 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_shader_with_mrt(
             })
             .unwrap_or(4096)
     };
-    let max_len = catalog_size.clamp(64, 16384) & !3;
-    // Determinar rango legible seguro (en pasos descendentes si la pagina termina antes).
-    let mut readable_len = max_len;
+    // Fase 27: extender lectura mas alla de `catalog_size` (hasta +4096 B, tope 16384 B) para
+    // incluir tablas PC-relativas posteriores a `s_endpgm` (ej. `vs=0x80003f9700` tabla `[0,1,2,0,2,3]`
+    // en `+0x230..+0x248` tras `code_size=0x22c`), degradando a `+512` / `catalog_size` ante borde de pagina.
+    let base_len = catalog_size.clamp(64, 16384) & !3;
+    let ext_len = catalog_size.saturating_add(4096).clamp(base_len, 16384) & !3;
+    let mid_len = catalog_size.saturating_add(512).clamp(base_len, 16384) & !3;
+    let mut readable_len = if ensure_guest_range_readable(guest_addr, ext_len) {
+        ext_len
+    } else if ensure_guest_range_readable(guest_addr, mid_len) {
+        mid_len
+    } else {
+        base_len
+    };
     while readable_len >= 64 && !ensure_guest_range_readable(guest_addr, readable_len) {
         readable_len = (readable_len / 2) & !3;
     }
@@ -5612,8 +5703,17 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_compute_shader(
             })
             .unwrap_or(4096)
     };
-    let max_len = catalog_size.clamp(64, 16384) & !3;
-    let mut readable_len = max_len;
+    // Fase 27: extender lectura mas alla de `catalog_size` para tablas PC-relativas post-`s_endpgm`.
+    let base_len = catalog_size.clamp(64, 16384) & !3;
+    let ext_len = catalog_size.saturating_add(4096).clamp(base_len, 16384) & !3;
+    let mid_len = catalog_size.saturating_add(512).clamp(base_len, 16384) & !3;
+    let mut readable_len = if ensure_guest_range_readable(guest_addr, ext_len) {
+        ext_len
+    } else if ensure_guest_range_readable(guest_addr, mid_len) {
+        mid_len
+    } else {
+        base_len
+    };
     while readable_len >= 64 && !ensure_guest_range_readable(guest_addr, readable_len) {
         readable_len = (readable_len / 2) & !3;
     }
@@ -6434,6 +6534,10 @@ mod tests {
             dst_draw_extra_flat: ptr::null_mut(),
             draw_extra_stride: 0,
             out_draw_extra_lens: ptr::null_mut(),
+            dst_draw_vs_srt_vb_flat: ptr::null_mut(),
+            draw_vs_srt_vb_stride: 0,
+            out_draw_vs_srt_vb_vas: ptr::null_mut(),
+            out_draw_vs_srt_vb_lens: ptr::null_mut(),
             out_draw_snap_ok: ptr::null_mut(),
         };
         assert_eq!(
@@ -6583,6 +6687,10 @@ mod tests {
             dst_draw_extra_flat: ptr::null_mut(),
             draw_extra_stride: 0,
             out_draw_extra_lens: ptr::null_mut(),
+            dst_draw_vs_srt_vb_flat: ptr::null_mut(),
+            draw_vs_srt_vb_stride: 0,
+            out_draw_vs_srt_vb_vas: ptr::null_mut(),
+            out_draw_vs_srt_vb_lens: ptr::null_mut(),
             out_draw_snap_ok: ptr::null_mut(),
         };
         assert_eq!(
@@ -6635,6 +6743,10 @@ mod tests {
             dst_draw_extra_flat: ptr::null_mut(),
             draw_extra_stride: 0,
             out_draw_extra_lens: ptr::null_mut(),
+            dst_draw_vs_srt_vb_flat: ptr::null_mut(),
+            draw_vs_srt_vb_stride: 0,
+            out_draw_vs_srt_vb_vas: ptr::null_mut(),
+            out_draw_vs_srt_vb_lens: ptr::null_mut(),
             out_draw_snap_ok: draw_snap_ok.as_mut_ptr(),
         };
         assert_eq!(

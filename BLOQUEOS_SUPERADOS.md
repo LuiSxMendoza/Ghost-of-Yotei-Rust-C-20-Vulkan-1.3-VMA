@@ -100,6 +100,9 @@
 | [BLK-090](#blk-090) | 2026-12-27 | Lifter ABI v30 / PM4 Snapshots (`ir.rs`, `cache_key.rs`, `pm4.rs`, `ffi/lib.rs`, `main.cpp`) | `CB0` plano (`unique_rgb=1..3`) por `vgpr[5]` sin `VertexIndex`, `inline_ud` Fragment y CBVs efimeros VS/PS leidos en vivo | (Fase 26 B3) |
 | [BLK-091](#blk-091) | 2026-12-27 | Lifter ABI v31 / FFI Snapshot VS (`rust/shader-lifter/`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`) | Texto UI invisible en `vs=0x80003f9700`/`ps=0x80003e2700` por 5 defectos de lifting y lectura en vivo de SRT reciclado | (Fase 26 B3) |
 | [BLK-092](#blk-092) | 2026-12-27 | Vulkan 1.3 / PM4 / FFI (`vk_swapchain.{hpp,cpp}`, `main.cpp`, `pm4.rs`, `ffi/lib.rs`) | Doble submuestreo `256x256` en composicion `CB0` y atlas `T#` UI resuelto con muestreo nativo directo y cache GPU HD (`<= 2048x2048`) | (Fase 26 B3) |
+| [BLK-093](#blk-093) | 2026-12-28 | PM4 / FFI / Vulkan (`pm4.rs`, `ffi/lib.rs`, `vk_swapchain.cpp`, `main.cpp`) | Texto UI SDF desplazado/multi-glifo e icono `BC3` con recuadro blanco por recorte ISA, `VS_SRT` `V#` reciclado, prefijo `mip_tail..mip1` (`mip0_byte_offset`) y forzado alfa en `BCn` | (Fase 27) |
+| [BLK-094](#blk-094) | 2026-12-28 | AGC / PM4 / Present Sync (`agc.rs`, `pm4.rs`, `vk_swapchain.{hpp,cpp}`, `main.cpp`) | Presentacion de frames a medio hornear y regresion de `WASAPI underruns` resueltos con `IT_NOP` `FLIP` compacto, corte al ultimo `FLIP <= cutoff`, lotes offscreen y `Sleep(1)` | (Fase 27) |
+| [BLK-095](#blk-095) | 2026-12-28 | Vulkan 1.3 Viewport / VRAM (`vk_swapchain.{hpp,cpp}`, `pm4.rs`, `main.cpp`) | Desalineacion de resolucion/viewport `1920x1080` vs `3840x2160` y `depth_surface_cache_` sin LRU resueltos con 4K selectivo, escalado proporcional `vp`/`sc` y LRU de profundidad | (Fase 27) |
 
 ---
 
@@ -1302,3 +1305,61 @@
   - `cargo test --workspace`: `137/137` ok (`0` warnings).
   - Debug `--boot-window-smoke` (`p26_b3_hd_debug_smoke.log`): `Validation: ON`, `validation_msgs=0`, `chain_hits=752`.
   - Release 155 s (`p26_b3_hd_ui_155s.log`) y 220 s (`p26_b3_hd_ui_220s.log`): `validation_msgs=0`, `WASAPI drops=0`, `underruns=8`, iconos UI completamente nitidos (`unique_rgb=1366`) y texto fino confirmado en vivo; el ajuste fino de detile/UVs del atlas SDF `2048x2048` `R8` `sw_mode=5` queda para Fase 27.
+
+### [BLK-093] Texto UI SDF desplazado/multi-glifo e icono `BC3` con recuadro blanco (`mip0_byte_offset`, `VS_SRT` `V#` y alfa `BCn`)
+
+- ID: `BLK-093`
+- Fecha: 2026-12-28
+- Categoria: PM4 / FFI / Vulkan (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.cpp`, `cpp/main.cpp`)
+- Commit: (Fase 27, sin commitear)
+- Sintoma:
+  - En los draws UI SDF (`vs=0x80003f9700`/`ps=0x80003e2700`, atlas `T#0=0x8000881000`/`0x8000dd7000` `2048x2048` `R8` `sw_mode=5` y `T#1=0x800132d000` `1024x1024` `BC3` `sw_mode=5`), los glifos salian desplazados/repetidos y el icono del boton X aparecia rodeado por un recuadro blanco solido.
+- Causa raiz:
+  - `rust/ffi/src/lib.rs` truncaba la ventana ISA en `catalog_size=0x22c`, cortando la tabla constante PC-relativa `[0,1,2,0,2,3]` en `+0x230..+0x248`.
+  - El `V#` de vertices en `VS_SRT` (`dw_off=84`, `stride=28`, hasta 22960 B) se leia tarde desde RAM reciclada y colisionaba con la deduplicacion por VA `staged_ro_ssbo_map`.
+  - `Rdna2ImageDesc::decode_to_rgba8` y `quick_raw_hash` leian desde `base_addr + 0` ignorando el prefijo `mip_tail..mip1` que PS5/GFX10 antepone a `mip 0` cuando `dw5[7:4] > 0` (`342` tiles / `0x156000` B en `T#0`, `86` tiles / `0x56000` B en `T#1`; MAE `0.26` y `0.61` frente a `>50` y `>7.5` en tiles adyacentes).
+  - `decode_to_rgba8` forzaba `alpha=255` cuando `a == 0 && (r | g | b) != 0`, exponiendo el color-bleed blanco de los texeles transparentes en atlas `BC3`.
+- Solucion:
+  - Extendida la ventana ISA `+4096 B` tras `catalog_size` en `rust/ffi/src/lib.rs`.
+  - Implementado pool compacto `PM4_VS_SRT_VB_POOL_LEN=256` (8 MiB) acotado a draws no-indexados (`count >= 6`, `vs_srt_ptr >= 0x10000`) con `copy_draw_vs_srt_vb_snapshot` y bypass de `staged_ro_ssbo_map` para `snap_bytes` en `cpp/gpu-vk/vk_swapchain.cpp`.
+  - Implementado `Rdna2ImageDesc::mip0_byte_offset` para `max_mip > 0` (`dw5[7:4]`) en `decode_to_rgba8` (`BCn` y sin comprimir) y `quick_raw_hash`, y preservado el canal alfa real en `BC1`/`BC2`/`BC3`/`BC7`.
+  - Cubiertos biyeccion 64x64, multi-tile 256x128, cadena `max_mip=8` y alfa 0 en `BC3` en `fase27_ps_detile_geom_standard4kb_1bpp_bijection_and_multitile`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificacion:
+  - `cargo test --workspace`: 139/139 ok (0 fallos, 0 warnings); `p27_final_rel_160s_warm.log` y `G:\Ghost of Yotei\phase21_cb0_capture.png` (`3840x2160`) confirman texto `DIGITAL DELUXE BONUS` 100% legible e icono X con transparencia limpia sin recuadro blanco.
+
+### [BLK-094] Presentacion de frames a medio hornear y regresion de `WASAPI underruns` en sincronizacion `FLIP`
+
+- ID: `BLK-094`
+- Fecha: 2026-12-28
+- Categoria: AGC / PM4 / Present Sync (`rust/hle/src/agc.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`)
+- Commit: (Fase 27, sin commitear)
+- Sintoma:
+  - La ruta 1B presentaba `CB0` en cada sub-lote drenado (frames a medio componer y parpadeo), y las primeras iteraciones con `IT_NOP` de 4 dwords, pool `vs_srt_vb` de 128 MiB y `SwitchToThread()` elevaron `WASAPI underruns` hasta 57 y 201.
+- Causa raiz:
+  - Sin marcador `FLIP` con `flip_fb_va` en PM4 ni separacion entre submits offscreen y `present_commit`, cada lote intermedio adquiria y presentaba swapchain; ademas `SwitchToThread()` y `AgcExpandAndEmit` por `IT_NOP` de 4 dwords privaban de planificacion a los hilos de audio/invitado.
+- Solucion:
+  - `hle_agc_set_flip` intenta emitir `IT_NOP` `0x464C_4950` con `flip_fb_va` (lo, hi) y usa fallback compacto de 2 dwords para preservar `maybe_schedule_vsync_pacing`.
+  - `compute_drain_batch_cutoff` avanza hasta el ultimo `FLIP <= cutoff` cuando hay backlog y expone `flip_reached`/`flip_fb_va`.
+  - `VkSwapchain::render_guest_frame` ejecuta lotes con `!present_commit` en modo offscreen sin adquirir/presentar swapchain y alinea la presentacion y captura `CB0` a `frame.flip_fb_va`; `cpp/main.cpp` restaura `Sleep(1)` bajo `pm4_batch_has_more` con heartbeat cada 100 ms.
+- Archivos afectados: `rust/hle/src/agc.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificacion:
+  - Debug Gate 4 (`p27_final_dbg_gate4.log`): `Validation: ON`, `flips=5`, `swaps=109`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`, `validation_msgs=0`.
+  - Release 160 s calentamiento (`p27_final_rel_160s_warmup.log`, `WASAPI drops=0`, `underruns=12`) y caliente (`p27_final_rel_160s_warm.log`, `WASAPI drops=0`, `underruns=9`, `flips=8267`, `frames=6423`, `swaps=6148`, `snap_miss=(0,0)`, `validation_msgs=0`).
+
+### [BLK-095] Desalineacion de viewport/resolucion `1920x1080` vs `3840x2160` y `depth_surface_cache_` sin LRU
+
+- ID: `BLK-095`
+- Fecha: 2026-12-28
+- Categoria: Vulkan 1.3 Viewport / VRAM (`cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/main.cpp`)
+- Commit: (Fase 27, sin commitear)
+- Sintoma:
+  - Los clamps globales `1920x1080` encogian los targets presentables `3840x2160` y desalineaban el viewport/scissor respecto al framebuffer `VideoOut`, mientras elevar todas las superficies intermedias a 4K disparaba la presion VRAM y `depth_surface_cache_` carecia de eviccion LRU.
+- Causa raiz:
+  - `vk_swapchain.cpp` no diferenciaba entre superficies presentables `VideoOut`/`flip_fb_va` y targets auxiliares 3D/UAV/depth, ni escalaba `PA_CL_VPORT_*`/`PA_SC_*_SCISSOR` proporcionalmente a la resolucion materializada.
+- Solucion:
+  - Captura de `pa_vport0`/`pa_scissor0` (`REG_PA_SC_VPORT_SCISSOR_0_TL_OBERON`) en `pm4.rs` y paso por FFI.
+  - 4K selectivo (`allow_4k_surface`) solo para superficies `VideoOut`, `active_preferred_cb0_va_` y `frame.flip_fb_va`, manteniendo intermedias/depth en `1920x1080` con escalado proporcional de viewport/scissor preservando `vport_y_flip` (`CCW` + `-H`), y eviccion LRU `evict_one_lru_depth_surface` en `ensure_depth_surface`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificacion:
+  - `phase21_cb0_capture.png` (`3840x2160`, `va=0x5007190000`) muestra el cuadro UI centrado (`bright_bbox=(1369, 624, 2469, 1519)`) sin inversion vertical ni recortes, `cb0_surfaces=511`, `ds_surfaces=8` y `validation_msgs=0`.

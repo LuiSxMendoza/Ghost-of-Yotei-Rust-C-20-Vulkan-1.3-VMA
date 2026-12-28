@@ -88,6 +88,10 @@ struct GuestFramePresentData {
     std::uint32_t pm4_cb0_height = 0;
     /// Fase 14: promover la superficie CB0 renderizada al swapchain cuando no hay video/FB.
     bool present_cb0_surface = false;
+    /// Fase 27: si es `false`, ejecuta el lote PM4 offscreen sin adquirir ni presentar swapchain.
+    bool present_commit = true;
+    /// Fase 27: VA explicita del framebuffer marcada por `IT_NOP "FLIP"` al cierre del frame.
+    std::uint64_t flip_fb_va = 0;
 
     /// Fase 17 (ABI v6): descriptor de un slot de textura muestreada en `Set 0` binding 1 (`sampler2D[8]`).
     static constexpr std::uint32_t kMaxSampledTexSlots = 16;
@@ -104,6 +108,9 @@ struct GuestFramePresentData {
         std::uint32_t stride = 0;
         std::uint32_t format_code = 0;
         std::uint32_t attr_byte_off = 0;
+        /// Fase 27: payload submit-time inmutable (bypass de RAM viva y `staged_ro_ssbo_map`).
+        const std::uint8_t* snap_bytes = nullptr;
+        std::size_t snap_bytes_len = 0;
         bool is_write = false;
         bool valid = false;
     };
@@ -231,6 +238,17 @@ struct GuestFramePresentData {
         std::uint8_t cull_mode = 0;
         bool front_face_cw = false;
         bool vport_y_flip = false;
+        /// Fase 27: viewport 0 (`PA_CL_VPORT_*`) y scissor (`PA_SC_*_SCISSOR`) reales del draw.
+        bool has_vport = false;
+        float vport_xscale = 0.0f;
+        float vport_xoffset = 0.0f;
+        float vport_yscale = 0.0f;
+        float vport_yoffset = 0.0f;
+        bool has_scissor = false;
+        std::uint32_t scissor_tl_x = 0;
+        std::uint32_t scissor_tl_y = 0;
+        std::uint32_t scissor_br_x = 0;
+        std::uint32_t scissor_br_y = 0;
         /// Fase 22 (Bloque 1): estado crudo de los productores MRT `CB_COLOR0..7` y depth `DB_Z`
         /// del draw (solo telemetria de traza; no crea attachments Vulkan). El nibble `i` de
         /// `cb_target_mask`/`cb_shader_mask` (4 bits por target) habilita el target `CBi`.
@@ -354,6 +372,7 @@ public:
     [[nodiscard]] VkExtent2D extent() const noexcept { return extent_; }
     [[nodiscard]] std::uint32_t image_count() const noexcept { return static_cast<std::uint32_t>(images_.size()); }
     [[nodiscard]] std::uint64_t frames_presented() const noexcept { return frame_counter_; }
+    [[nodiscard]] std::uint64_t swaps_presented() const noexcept { return present_counter_; }
     [[nodiscard]] std::uint64_t guest_blits_presented() const noexcept { return guest_blit_counter_; }
     [[nodiscard]] std::uint64_t pm4_draws_executed() const noexcept { return pm4_draw_counter_; }
     [[nodiscard]] std::uint64_t pm4_dispatches_executed() const noexcept { return pm4_dispatch_counter_; }
@@ -473,6 +492,8 @@ private:
         std::uint64_t draw_count = 0;
         /// Fase 26: ultimo `frame_counter_` en que esta superficie fue consultada o escrita (LRU seguro).
         std::uint64_t last_used_frame = 0;
+        /// Fase 27: huella VRAM estimada en bytes para control de presupuesto al escalar a 3840x2160.
+        VkDeviceSize est_bytes = 0;
     };
     struct RetiredCb0Surface {
         Cb0Surface surface{};
@@ -501,6 +522,9 @@ private:
         std::uint64_t write_gen = 0;
         std::uint64_t stencil_write_gen = 0;
         std::uint64_t draw_count = 0;
+        /// Fase 27: LRU seguro y huella VRAM estimada en `depth_surface_cache_`.
+        std::uint64_t last_used_frame = 0;
+        VkDeviceSize est_bytes = 0;
     };
     struct RetiredDepthSurface {
         DepthSurface surface{};
@@ -549,8 +573,11 @@ private:
     VkResult wait_fence_pumped(VkDevice dev, VkFence fence, Win32Window& window, const char* stage_label) noexcept;
     VkResult acquire_next_image_pumped(VkDevice dev, Win32Window& window, std::uint32_t* out_image_index) noexcept;
     static constexpr std::size_t kMaxCb0Surfaces = 512;
+    static constexpr VkDeviceSize kMaxCb0CacheTotalBytes = 2560ULL * 1024ULL * 1024ULL;
     static constexpr std::size_t kMaxDepthSurfaces = 64;
+    static constexpr VkDeviceSize kMaxDepthCacheTotalBytes = 512ULL * 1024ULL * 1024ULL;
     static constexpr std::uint32_t kMaxDepthConvSetsPerFrame = 128;
+    bool evict_one_lru_depth_surface(std::uint64_t protected_va) noexcept;
     DepthSurface* ensure_depth_surface(
         std::uint64_t depth_va,
         std::uint32_t width,
@@ -755,6 +782,10 @@ private:
 
     std::uint32_t current_frame_ = 0;
     std::uint64_t frame_counter_ = 0;
+    std::uint64_t present_counter_ = 0;
+    std::uint64_t last_presented_cb0_va_ = 0;
+    VkDeviceSize cb0_cache_total_bytes_ = 0;
+    VkDeviceSize depth_cache_total_bytes_ = 0;
     std::uint64_t guest_blit_counter_ = 0;
     std::uint64_t pm4_draw_counter_ = 0;
     std::uint64_t pm4_dispatch_counter_ = 0;
