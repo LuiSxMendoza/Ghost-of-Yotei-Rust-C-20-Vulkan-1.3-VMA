@@ -2493,6 +2493,56 @@ pub fn read_inline_vsharp_from_ud(ud: &[u32], idx: usize) -> Option<Rdna2BufferD
     Some(desc)
 }
 
+/// Fase 29: detecta una sola vez por draw si `vs_ud[0..2]` aloja el puntero SRT 64-bit y los CBVs
+/// inline estan desplazados `+2 dwords` (`ud_idx=2/6/10/14`).
+#[inline]
+pub fn is_vs_ud_shifted_mode(vs_ud: &[u32], vs_srt_ptr: u64) -> bool {
+    vs_srt_ptr >= 0x10000
+        && read_ud_ptr64(vs_ud, 0) == Some(vs_srt_ptr)
+        && (read_inline_vsharp_from_ud(vs_ud, 2).is_some()
+            || read_inline_vsharp_from_ud(vs_ud, 6).is_some())
+}
+
+#[inline]
+pub fn select_vs_ud_vsharp_slot_with_mode(
+    vs_ud: &[u32],
+    shifted_mode: bool,
+    slot: usize,
+) -> Option<(usize, Rdna2BufferDesc)> {
+    let aligned = slot * 4;
+    let shifted = aligned + 2;
+    if shifted_mode {
+        if let Some(buf) = read_inline_vsharp_from_ud(vs_ud, shifted) {
+            return Some((shifted, buf));
+        }
+        if slot > 0 {
+            if let Some(buf) = read_inline_vsharp_from_ud(vs_ud, aligned) {
+                return Some((aligned, buf));
+            }
+        }
+        return None;
+    }
+    if let Some(buf) = read_inline_vsharp_from_ud(vs_ud, aligned) {
+        return Some((aligned, buf));
+    }
+    if let Some(buf) = read_inline_vsharp_from_ud(vs_ud, shifted) {
+        return Some((shifted, buf));
+    }
+    None
+}
+
+/// Fase 29: selecciona el `V#` inline asociado a `slot` (0..4) en `vs_ud`, priorizando offsets
+/// desplazados `+2 dwords` (`ud_idx=2/6/10/14`) cuando `vs_ud[0..2]` es el puntero SRT 64-bit.
+#[inline]
+pub fn select_vs_ud_vsharp_slot(
+    vs_ud: &[u32],
+    vs_srt_ptr: u64,
+    slot: usize,
+) -> Option<(usize, Rdna2BufferDesc)> {
+    let shifted_mode = is_vs_ud_shifted_mode(vs_ud, vs_srt_ptr);
+    select_vs_ud_vsharp_slot_with_mode(vs_ud, shifted_mode, slot)
+}
+
 /// Fase 26: lee 4 dwords desde memoria invitada y los decodifica como `Rdna2BufferDesc`.
 pub fn read_guest_vsharp_at(addr: u64) -> Option<Rdna2BufferDesc> {
     if addr < 0x0001_0000 || (addr & 0x3) != 0 {
@@ -2749,8 +2799,19 @@ pub fn fill_vs_smem_regions(
             continue;
         };
         let dst_off = VS_CBV_BASE_BYTES + slot * VS_CBV_SLOT_BYTES;
-        if ud_idx % 4 == 0 && (ud_idx / 4) < 4 {
-            let snap = vs_cbv_snaps[ud_idx / 4];
+        // Fase 29: usar snapshot submit-time si `select_vs_ud_vsharp_slot` mapeo exactamente `ud_idx`
+        // al slot `ud_idx / 4` (cubre tanto `ud_idx % 4 == 0` como CBVs desplazados `+2` en `s10/s14`).
+        let sidx_cand = ud_idx / 4;
+        let snap_slot = if sidx_cand < 4
+            && select_vs_ud_vsharp_slot(vs_ud, vs_srt_ptr, sidx_cand).map(|(idx, _)| idx)
+                == Some(ud_idx)
+        {
+            Some(sidx_cand)
+        } else {
+            None
+        };
+        if let Some(sidx) = snap_slot {
+            let snap = vs_cbv_snaps[sidx];
             if !snap.is_empty() {
                 let n = snap.len().min(VS_CBV_SLOT_BYTES);
                 dst[dst_off..dst_off + n].copy_from_slice(&snap[..n]);
@@ -4428,6 +4489,10 @@ pub struct Pm4Tracker {
     /// Fase 16: direcciones VRAM de superficies escritas por GPU (CB0 o UAV de Compute)
     /// para priorizar el encadenamiento GPU-to-GPU sobre texturas vacias en RAM.
     pub gpu_written_surfaces: HashSet<u64>,
+    /// Fase 29 (Bloque C): paginas de 64 KiB (`va >> 16`) de buffers `V#` de Compute y direcciones
+    /// indirectas observadas en PM4 para filtrar `MEM_FILL`/`MEM_WRITE`/`MEM_COPY` irrelevantes.
+    pub gpu_ssbo_page_hints: HashSet<u64>,
+    pub gpu_ssbo_hints_active: bool,
     /// Fase 19: memoria GDS de 64 KiB (Global Data Share) compartida para `DMA_DATA` (`0x50`).
     pub gds_mem: Vec<u8>,
     /// Fase 19 (ABI v12): generacion de escrituras CPU->GDS (`DMA_DATA`) para sincronizar `Set 0 binding 4`.
@@ -5845,13 +5910,10 @@ impl Pm4Tracker {
         }
         // En draws graficos, priorizar V# del Vertex/NGG shader (vertex buffer) sobre PS.
         let mut vs_ud_vsharps: [Option<Rdna2BufferDesc>; 4] = [None; 4];
-        for (slot, chunk) in vs_ud.chunks_exact(4).take(4).enumerate() {
-            let dw4 = [chunk[0], chunk[1], chunk[2], chunk[3]];
-            if let Some(buf) = Rdna2BufferDesc::decode(dw4) {
-                if is_valid_guest_resource_addr(buf.base_addr, 16) {
-                    vs_ud_vsharps[slot] = Some(buf);
-                }
-            }
+        let vs_shifted_mode = is_vs_ud_shifted_mode(&vs_ud, vs_srt_ptr);
+        for slot in 0..4 {
+            vs_ud_vsharps[slot] =
+                select_vs_ud_vsharp_slot_with_mode(&vs_ud, vs_shifted_mode, slot).map(|(_, b)| b);
         }
         let primary_vsharp = vs_res
             .buffers
@@ -5899,6 +5961,9 @@ impl Pm4Tracker {
         }
         if let Some(s) = primary_ssharp {
             self.last_ssharp = Some(s);
+        }
+        if is_indirect && indirect_addr >= 0x10000 {
+            self.register_gpu_ssbo_hint_range(indirect_addr, 64);
         }
         if raw_cb0_base != 0 {
             self.last_cb0_base = raw_cb0_base;
@@ -6232,6 +6297,17 @@ impl Pm4Tracker {
         if let Some(v) = primary_vsharp {
             self.last_vsharp = Some(v);
         }
+        // Fase 29 (Bloque C): registrar paginas 64 KiB de V# Compute y args indirectos
+        // para filtrar `MEM_FILL`/`MEM_WRITE`/`MEM_COPY` que no tocan SSBOs en GPU.
+        if !cs_res.buffers.is_empty() {
+            self.gpu_ssbo_hints_active = true;
+            for buf in &cs_res.buffers {
+                self.register_gpu_ssbo_hint_range(buf.base_addr, buf.byte_size());
+            }
+        }
+        if indirect_addr_out >= 0x10000 {
+            self.register_gpu_ssbo_hint_range(indirect_addr_out, 64);
+        }
         if let Some(s) = primary_ssharp {
             self.last_ssharp = Some(s);
         }
@@ -6408,8 +6484,8 @@ impl Pm4Tracker {
                     data.len(),
                 );
             }
-            // Fase 26: encolar escrituras pequenas (<= 64 B) para coherencia con `ssbo_buffer_cache_`.
-            if dst_addr >= 0x10000 && bytes <= 64 {
+            // Fase 26/29: encolar escrituras pequenas (<= 64 B) solo si tocan paginas SSBO Compute.
+            if dst_addr >= 0x10000 && bytes <= 64 && self.is_gpu_ssbo_hint(dst_addr) {
                 let mut inline_data = [0u8; 64];
                 for (i, &w) in data.iter().enumerate() {
                     inline_data[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
@@ -6484,6 +6560,30 @@ impl Pm4Tracker {
     fn next_op_seq(&mut self) -> u64 {
         self.op_seq = self.op_seq.saturating_add(1);
         self.op_seq
+    }
+
+    #[inline]
+    fn register_gpu_ssbo_hint_range(&mut self, addr: u64, byte_size: u64) {
+        const MAX_HINT_PAGES: usize = 8192;
+        if addr < 0x10000 || self.gpu_ssbo_page_hints.len() >= MAX_HINT_PAGES {
+            return;
+        }
+        let start_page = addr >> 16;
+        let span = byte_size.clamp(1, 1024 * 1024); // hasta 16 paginas (1 MiB) por V#
+        let end_page = addr.saturating_add(span.saturating_sub(1)) >> 16;
+        let mut p = start_page;
+        while p <= end_page && self.gpu_ssbo_page_hints.len() < MAX_HINT_PAGES {
+            self.gpu_ssbo_page_hints.insert(p);
+            p = p.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn is_gpu_ssbo_hint(&self, addr: u64) -> bool {
+        if !self.gpu_ssbo_hints_active {
+            return true;
+        }
+        addr >= 0x10000 && self.gpu_ssbo_page_hints.contains(&(addr >> 16))
     }
 
     fn push_gds_op(&mut self, mut op: Pm4GdsOp) {
@@ -6577,8 +6677,8 @@ impl Pm4Tracker {
                         }
                     }
                     applied = true;
-                    // Fase 26: encolar rellenos de memoria <= 65536 B para coherencia con `ssbo_buffer_cache_`.
-                    if dst_addr >= 0x10000 && count_usize <= 65536 {
+                    // Fase 26/29: encolar rellenos de memoria <= 65536 B solo si tocan paginas SSBO Compute.
+                    if dst_addr >= 0x10000 && count_usize <= 65536 && self.is_gpu_ssbo_hint(dst_addr) {
                         self.push_gds_op(Pm4GdsOp {
                             kind: PM4_GDS_OP_MEM_FILL,
                             mem_va: dst_addr,
@@ -6683,9 +6783,16 @@ impl Pm4Tracker {
                     );
                 }
                 applied = true;
-                // Fase 28: propagar copias DMA Mem->Mem <= 65536 B hacia `ssbo_buffer_cache_` en GPU
-                // para evitar ceros e `ind_miss` cuando un CS escribio el buffer origen en GPU.
-                if src_or_pattern >= 0x10000 && dst_addr >= 0x10000 && count_usize <= 65536 {
+                // Fase 28/29: propagar copias DMA Mem->Mem <= 65536 B solo si el origen toca
+                // una pagina SSBO Compute conocida (evita saturar `recent_gds_ops` con copias CPU).
+                if src_or_pattern >= 0x10000
+                    && dst_addr >= 0x10000
+                    && count_usize <= 65536
+                    && self.is_gpu_ssbo_hint(src_or_pattern)
+                {
+                    if self.gpu_ssbo_hints_active {
+                        self.register_gpu_ssbo_hint_range(dst_addr, byte_count as u64);
+                    }
                     self.push_gds_op(Pm4GdsOp {
                         kind: PM4_GDS_OP_MEM_COPY,
                         src_mem_va: src_or_pattern,
@@ -6763,51 +6870,30 @@ impl Pm4Tracker {
         let mut has_more = false;
         let floor_op = self.min_live_op_seq;
         if max_dispatches > 0 {
-            let mut seen = 0usize;
-            let mut cap_op = u64::MAX;
-            for ev in &self.recent_dispatches {
-                if ev.dispatch_seq > after_dispatch_seq && ev.op_seq >= floor_op {
-                    if seen == max_dispatches - 1 {
-                        cap_op = ev.op_seq;
-                    } else if seen == max_dispatches {
-                        cutoff = cutoff.min(cap_op);
-                        has_more = true;
-                        break;
-                    }
-                    seen += 1;
-                }
+            let start = self
+                .recent_dispatches
+                .partition_point(|ev| ev.dispatch_seq <= after_dispatch_seq || ev.op_seq < floor_op);
+            if self.recent_dispatches.len().saturating_sub(start) > max_dispatches {
+                cutoff = cutoff.min(self.recent_dispatches[start + max_dispatches - 1].op_seq);
+                has_more = true;
             }
         }
         if max_gds_ops > 0 {
-            let mut seen = 0usize;
-            let mut cap_op = u64::MAX;
-            for op in &self.recent_gds_ops {
-                if op.op_seq > after_gds_op_seq && op.op_seq >= floor_op {
-                    if seen == max_gds_ops - 1 {
-                        cap_op = op.op_seq;
-                    } else if seen == max_gds_ops {
-                        cutoff = cutoff.min(cap_op);
-                        has_more = true;
-                        break;
-                    }
-                    seen += 1;
-                }
+            let start = self
+                .recent_gds_ops
+                .partition_point(|op| op.op_seq <= after_gds_op_seq || op.op_seq < floor_op);
+            if self.recent_gds_ops.len().saturating_sub(start) > max_gds_ops {
+                cutoff = cutoff.min(self.recent_gds_ops[start + max_gds_ops - 1].op_seq);
+                has_more = true;
             }
         }
         if max_draws > 0 {
-            let mut seen = 0usize;
-            let mut cap_op = u64::MAX;
-            for ev in &self.recent_draws {
-                if ev.draw_seq > after_draw_seq && ev.op_seq >= floor_op {
-                    if seen == max_draws - 1 {
-                        cap_op = ev.op_seq;
-                    } else if seen == max_draws {
-                        cutoff = cutoff.min(cap_op);
-                        has_more = true;
-                        break;
-                    }
-                    seen += 1;
-                }
+            let start = self
+                .recent_draws
+                .partition_point(|ev| ev.draw_seq <= after_draw_seq || ev.op_seq < floor_op);
+            if self.recent_draws.len().saturating_sub(start) > max_draws {
+                cutoff = cutoff.min(self.recent_draws[start + max_draws - 1].op_seq);
+                has_more = true;
             }
         }
         let mut flip_reached = false;
@@ -6830,18 +6916,18 @@ impl Pm4Tracker {
                 let more_d = max_dispatches > 0
                     && self
                         .recent_dispatches
-                        .iter()
-                        .any(|e| e.dispatch_seq > after_dispatch_seq && e.op_seq > cutoff);
+                        .back()
+                        .is_some_and(|e| e.dispatch_seq > after_dispatch_seq && e.op_seq > cutoff);
                 let more_g = max_gds_ops > 0
                     && self
                         .recent_gds_ops
-                        .iter()
-                        .any(|o| o.op_seq > after_gds_op_seq && o.op_seq > cutoff);
+                        .back()
+                        .is_some_and(|o| o.op_seq > after_gds_op_seq && o.op_seq > cutoff);
                 let more_dr = max_draws > 0
                     && self
                         .recent_draws
-                        .iter()
-                        .any(|e| e.draw_seq > after_draw_seq && e.op_seq > cutoff);
+                        .back()
+                        .is_some_and(|e| e.draw_seq > after_draw_seq && e.op_seq > cutoff);
                 let more_f = self.recent_flip_op_seqs.iter().any(|&(op, _)| op > cutoff);
                 has_more = more_d || more_g || more_dr || more_f;
             }
@@ -9230,5 +9316,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fase29_vs_cbv_unaligned_snapshot_and_ssbo_hint_filter() {
+        // 1) CBV VS en s10/s14 (ud_idx=2/6 tras puntero SRT en s8:s9): captura y lectura desde snapshot.
+        let mut cbv0_live = [0x4120_0000u32; 16]; // 10.0f
+        let mut cbv1_live = [0x4248_0000u32; 16]; // 50.0f
+        let srt_dummy = [0u32; 16];
+        let _g0 = ScopedGuestReadable::new(cbv0_live.as_ptr() as u64, 64);
+        let _g1 = ScopedGuestReadable::new(cbv1_live.as_ptr() as u64, 64);
+        let _g2 = ScopedGuestReadable::new(srt_dummy.as_ptr() as u64, 64);
+        let mut vs_ud = [0u32; GFX_USER_DATA_REG_COUNT];
+        let srt_ptr = srt_dummy.as_ptr() as u64;
+        vs_ud[0] = srt_ptr as u32;
+        vs_ud[1] = (srt_ptr >> 32) as u32;
+        let make_vsharp = |base: u64, num_records: u32, stride: u32, format: u8| -> [u32; 4] {
+            [
+                base as u32,
+                (((base >> 32) as u32) & 0xFFFF) | ((stride & 0x3FFF) << 16),
+                num_records,
+                ((u32::from(format) & 0x7F) << 12) | 0x0FAC,
+            ]
+        };
+        vs_ud[2..6].copy_from_slice(&make_vsharp(cbv0_live.as_ptr() as u64, 16, 4, 74));
+        vs_ud[6..10].copy_from_slice(&make_vsharp(cbv1_live.as_ptr() as u64, 16, 4, 74));
+        let mut vs_ud_vsharps = [None; 4];
+        for slot in 0..4 {
+            vs_ud_vsharps[slot] = select_vs_ud_vsharp_slot(&vs_ud, srt_ptr, slot).map(|(_, b)| b);
+        }
+        assert!(vs_ud_vsharps[0].is_some() && vs_ud_vsharps[1].is_some());
+        let mut tr = Pm4Tracker::default();
+        let ps_ud = [0u32; GFX_USER_DATA_REG_COUNT];
+        tr.capture_draw_snapshot(1, 0, &ps_ud, None, &vs_ud_vsharps, &ps_ud, srt_ptr, false, 0, 0);
+        // Destruir la RAM viva despues del submit: fill_vs_smem_regions debe leer el snapshot.
+        cbv0_live.fill(0);
+        cbv1_live.fill(0);
+        let mut srt_out = vec![0u8; PM4_SRT_SNAP_MAX_BYTES];
+        let mut pv_out = vec![0u8; PM4_VSHARP_SNAP_MAX_BYTES];
+        let mut vs0 = vec![0u8; PM4_VSHARP_SNAP_MAX_BYTES];
+        let mut vs1 = vec![0u8; PM4_VSHARP_SNAP_MAX_BYTES];
+        let mut vs2 = vec![0u8; PM4_VSHARP_SNAP_MAX_BYTES];
+        let mut vs3 = vec![0u8; PM4_VSHARP_SNAP_MAX_BYTES];
+        let mut vs_slices: [&mut [u8]; 4] = [&mut vs0, &mut vs1, &mut vs2, &mut vs3];
+        let mut idx_out = vec![0u8; PM4_INDEX_SNAP_MAX_BYTES];
+        let mut extra_out = vec![0u8; PM4_DRAW_EXTRA_SNAP_MAX_BYTES];
+        let (_, _, vs_lens, _, _) = tr
+            .copy_draw_snapshot_all(1, &mut srt_out, &mut pv_out, &mut vs_slices, &mut idx_out, &mut extra_out)
+            .expect("snapshot draw 1");
+        assert_eq!(vs_lens[0], 64);
+        assert_eq!(vs_lens[1], 64);
+        let snaps: [&[u8]; 4] = [&vs0[..vs_lens[0]], &vs1[..vs_lens[1]], &[], &[]];
+        let mut smem = vec![0u8; 7168];
+        assert!(fill_vs_smem_regions(&vs_ud, srt_ptr, &[10, 14, -1, -1], &[-1, -1], &snaps, &[], &mut smem));
+        assert_eq!(u32::from_le_bytes(smem[2048..2052].try_into().unwrap()), 0x4120_0000);
+        assert_eq!(u32::from_le_bytes(smem[3072..3076].try_into().unwrap()), 0x4248_0000);
+
+        // 2) Filtrado `gpu_ssbo_page_hints`: ignora VAs ajenos y deja pasar paginas Compute.
+        tr.gpu_ssbo_hints_active = true;
+        tr.register_gpu_ssbo_hint_range(0x50_0100_0000, 4096);
+        assert!(tr.is_gpu_ssbo_hint(0x50_0100_0100));
+        assert!(!tr.is_gpu_ssbo_hint(0x50_0900_0000));
     }
 }

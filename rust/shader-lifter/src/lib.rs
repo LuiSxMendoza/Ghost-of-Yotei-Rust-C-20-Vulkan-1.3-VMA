@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 31);
+        assert_eq!(LIFTER_ABI_VERSION, 32);
 
         // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
         // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
@@ -1925,7 +1925,7 @@ mod tests {
 
     #[test]
     fn p26_b2_abi_v26_binding7_atomics_fetch_table_and_ps_inline_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 31);
+        assert_eq!(LIFTER_ABI_VERSION, 32);
 
         // 1) Compute multi-V# en Set 0 binding 7[0..7]: s_load_dwordx4 desde s0+0x14, s0+0x24, s0+0x70,
         //    seguidos de MUBUF 0x32 AtomicAdd, 0x1e StoreDwordx4 y 0x3a AtomicOr.
@@ -2030,7 +2030,7 @@ mod tests {
 
     #[test]
     fn p26_b3_abi_v29_vcc_ptr_and_vs_indirect_cbv_binding7_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 31);
+        assert_eq!(LIFTER_ABI_VERSION, 32);
         // s_load_dwordx4 s[16:19], s[0:1], 0x40 (V# origin = (0, 0x40))
         // s_mov_b64 s[106:107], s[16:17] (no-bool -> debe preservar tsharp_origin en s106)
         // s_buffer_load_dwordx4 s[20:23], s[106:109], 0x10 (VS indirecto -> binding 7 slot 0 + LoadSsboSlotU32)
@@ -2054,7 +2054,7 @@ mod tests {
 
     #[test]
     fn p26_b3_abi_v30_vs_v5_vertex_index_and_ps_inline_s2_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 31);
+        assert_eq!(LIFTER_ABI_VERSION, 32);
         // 1) VS NGG patron 0x8001a4ae00: v_cndmask_b32 v0, v8, v5, s14 seguido de exp pos0.
         // v5 debe iniciar con VertexIndex (no cero) para evitar colapso al vertice 0.
         let vs_words: [u32; 6] = [
@@ -2066,25 +2066,31 @@ mod tests {
         let vs_bytes: Vec<u8> = vs_words[..5].iter().flat_map(|w| w.to_le_bytes()).collect();
         let vs_dec = decode_rdna2(&vs_bytes);
         let vs_ir = ir::lower_decoded_to_ir(ShaderStage::Vertex, &vs_dec).expect("ir vs v30");
-        // El Select de v_cndmask_b32 debe recibir ambos operandos derivados del mismo VertexIndex (via Bitcast U32->F32).
+        // ABI v32: v5 inicia con VertexIndex y v8 con InstanceIndex.
         let vid_id = vs_ir
             .insts
             .iter()
             .find(|inst| matches!(inst.op, ir::IrOp::LoadInput(ir::InputSemantic::VertexIndex)))
             .expect("LoadInput(VertexIndex)")
             .id;
-        let traces_to_vid = |id: ir::ValueId| -> bool {
-            if id == vid_id {
+        let iid_id = vs_ir
+            .insts
+            .iter()
+            .find(|inst| matches!(inst.op, ir::IrOp::LoadInput(ir::InputSemantic::InstanceIndex)))
+            .expect("LoadInput(InstanceIndex)")
+            .id;
+        let traces_to = |id: ir::ValueId, target: ir::ValueId| -> bool {
+            if id == target {
                 return true;
             }
             vs_ir.insts.iter().any(|inst| {
-                inst.id == id && matches!(inst.op, ir::IrOp::Bitcast(_, src) if src == vid_id)
+                inst.id == id && matches!(inst.op, ir::IrOp::Bitcast(_, src) if src == target)
             })
         };
-        let has_vid_select = vs_ir.insts.iter().any(|inst| {
-            matches!(inst.op, ir::IrOp::Select { on_true, on_false, .. } if traces_to_vid(on_true) && traces_to_vid(on_false))
+        let has_vid_iid_select = vs_ir.insts.iter().any(|inst| {
+            matches!(inst.op, ir::IrOp::Select { on_true, on_false, .. } if traces_to(on_true, vid_id) && traces_to(on_false, iid_id))
         });
-        assert!(has_vid_select, "v5 y v8 deben inicializar ambos con VertexIndex");
+        assert!(has_vid_iid_select, "v5 debe iniciar con VertexIndex y v8 con InstanceIndex");
         let vs_lifted = lift_rdna2_stage(ShaderStage::Vertex, &vs_bytes).expect("lift vs v30");
         validate_with_spirv_val("p26_b3_abi_v30_vs_v5_vid", &vs_lifted.spirv_words);
 
@@ -2103,7 +2109,7 @@ mod tests {
 
     #[test]
     fn p26_b3_abi_v31_ui_text_mubuf_x3x4_getpc_mulhi_ubyte_omod_dpp_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 31);
+        assert_eq!(LIFTER_ABI_VERSION, 32);
 
         // 1) Patron real de `vs=0x80003f9700`: v_mul_hi_u32 + s_getpc_b64 + s_add_u32 + s_addc_u32 +
         //    MUBUF PC-relativo sobre tabla [0,1,2,0,2,3] + LoadDwordx4 (0x0E) + LoadDwordx3 (0x0F) +
@@ -2187,5 +2193,97 @@ mod tests {
         // Verificar emision de OpDPdx (opcode 207) en SPIR-V.
         assert!(ps_lifted.spirv_words.iter().skip(5).any(|w| (w & 0xFFFF) == 207));
         validate_with_spirv_val("p26_b3_abi_v31_ps_sdf_dpp_omod", &ps_lifted.spirv_words);
+    }
+
+    #[test]
+    fn p29_abi_v32_instance_index_24_ssbo_sad_vop3p_cs_ind_smem_validate() {
+        assert_eq!(LIFTER_ABI_VERSION, 32);
+        assert_eq!(ir::MAX_SSBO_SLOTS, 24);
+        assert_eq!(ir::SSBO_META_BASE_DWORD, 1920);
+
+        // 1) VS: v8 usa InstanceIndex (BuiltIn 43), v_sad_u32 (VOP3 0x15D) y >8 slots SSBO (10 slots).
+        let mut vs_words: Vec<u32> = Vec::new();
+        // Cargar 10 V# distintos desde SRT s[0:1] y hacer 10 buffer_load_dword sobre s[4..44].
+        for i in 0u32..10u32 {
+            let sdata = 4 + i * 4;
+            let srt_off = i * 16;
+            vs_words.push(0xF408_0000 | ((sdata & 0x7F) << 6)); // s_load_dwordx4 s[sdata:+4], s[0:1], srt_off
+            vs_words.push(0xFA00_0000 | srt_off);
+            vs_words.push(0xE030_2000); // buffer_load_dword v0, v8, s[sdata:+4], 0 idxen
+            vs_words.push(0x8000_0008 | (((sdata / 4) & 0x1F) << 16));
+        }
+        // v_sad_u32 v1, v0, v8, v5 (VOP3 op=0x15D: w0 = 0xD55D_0001, src0=0x100, src1=0x108, src2=0x105)
+        vs_words.push(0xD55D_0001);
+        vs_words.push(0x0416_1100);
+        vs_words.push(0xF800_08CF); // exp pos0 v0, v1, v2, v3
+        vs_words.push(0x0302_0100);
+        vs_words.push(0xBF81_0000); // s_endpgm
+        let vs_bytes: Vec<u8> = vs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let vs_dec = decode_rdna2(&vs_bytes);
+        assert!(vs_dec.instructions.iter().any(|i| matches!(
+            i.kind,
+            rdna2_decode::DecodedKind::Vop3 { op: rdna2_decode::Vop3Op::SadU32, .. }
+        )));
+        let vs_lifted = lift_rdna2_stage(ShaderStage::Vertex, &vs_bytes).expect("lift vs v32");
+        assert_eq!(vs_lifted.stats.ssbo_slot_count, 10);
+        validate_with_spirv_val("p29_v32_vs_10ssbo_sad_iid", &vs_lifted.spirv_words);
+
+        // 2) PS: VOP3P v_fma_mix_f32 (0x20) con op_sel_hi=0b011 (src0/src1 f16, src2 f32)
+        //    + v_pk_mul_lo_u16 (0x01) + v_pk_fma_f16 (0x0E).
+        let ps_words: [u32; 9] = [
+            // v_fma_mix_f32 v0, v0, v1, v2 (raw_op=0x20, op_sel=0b010, op_sel_hi01=0b11, neg_lo=0, neg_hi=0)
+            0xCC20_1000, 0x1C0A_0300,
+            // v_pk_mul_lo_u16 v1, v0, v1 (raw_op=0x01, op_sel=0, op_sel_hi=0b011)
+            0xCC01_0001, 0x1800_0300,
+            // v_pk_fma_f16 v2, v0, v1, v2 (raw_op=0x0E, op_sel=0, op_sel_hi=0b111)
+            0xCC0E_4002, 0x1C0A_0300,
+            0xF800_080F, 0x0302_0100, // exp mrt0 v0, v1, v2, v3
+            0xBF81_0000,              // s_endpgm
+        ];
+        let ps_bytes: Vec<u8> = ps_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ps_ir = ir::lower_decoded_to_ir(ShaderStage::Fragment, &decode_rdna2(&ps_bytes))
+            .expect("ir ps v32");
+        assert!(ps_ir.insts.iter().any(|i| matches!(i.op, ir::IrOp::PackHalf2x16 { .. })));
+        assert!(ps_ir.insts.iter().any(|i| matches!(i.op, ir::IrOp::FmaF32(_, _, _))));
+        let ps_lifted = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift ps v32");
+        validate_with_spirv_val("p29_v32_ps_vop3p", &ps_lifted.spirv_words);
+
+        // 3) Compute: SMEM indirecto desde puntero 64-bit cargado de SRT `s[0:1]` (+0x180 -> s[2:3], luego s[2:3]+0x10).
+        let cs_words: [u32; 5] = [
+            0xF404_0080, 0xFA00_0180, // s_load_dwordx2 s[2:3], s[0:1], 0x180
+            0xF408_0101, 0xFA00_0010, // s_load_dwordx4 s[4:7], s[2:3], 0x10 (sbase=2>>1=1)
+            0xBF81_0000,              // s_endpgm
+        ];
+        let cs_bytes: Vec<u8> = cs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cs_lifted = lift_rdna2_stage(ShaderStage::Compute, &cs_bytes).expect("lift cs v32");
+        assert_eq!(cs_lifted.stats.ind_smem_srt_dwords[0], 96);
+        assert_eq!(cs_lifted.stats.ind_smem_byte_offsets[0], 0x10);
+        validate_with_spirv_val("p29_v32_cs_ind_smem", &cs_lifted.spirv_words);
+    }
+
+    #[test]
+    fn p29_spirv_emission_is_bit_deterministic_with_cfg_mrt() {
+        // Shader Fragment con salto CFG (2 bloques) y 4 MRTs (`mrt0..mrt3`) para ejercitar
+        // el bucle de inicializacion de `out_color_vars` en CFG y verificar determinismo exacto.
+        let ps_words: [u32; 12] = [
+            0xBF84_0001,              // s_cbranch_scc0 +1 (fuerza CFG con multiples bloques)
+            0xBF80_0000,              // s_nop 0
+            0xF800_000F, 0x0302_0100, // exp mrt0 v0, v1, v2, v3
+            0xF800_001F, 0x0302_0100, // exp mrt1 v0, v1, v2, v3
+            0xF800_002F, 0x0302_0100, // exp mrt2 v0, v1, v2, v3
+            0xF800_083F, 0x0302_0100, // exp mrt3 v0, v1, v2, v3 done
+            0xBF81_0000,              // s_endpgm
+            0xBF80_0000,              // pad
+        ];
+        let ps_bytes: Vec<u8> = ps_words[..11].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let first = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift ps cfg 0");
+        for i in 1..8 {
+            let next = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift ps cfg n");
+            assert_eq!(
+                first.spirv_words, next.spirv_words,
+                "emision SPIR-V no determinista en iteracion {i}"
+            );
+        }
+        validate_with_spirv_val("p29_ps_cfg_mrt_deterministic", &first.spirv_words);
     }
 }

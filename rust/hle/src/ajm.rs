@@ -317,10 +317,12 @@ pub struct AjmInstance {
     pub host_handle: Arc<Mutex<HostAt9Handle>>,
 }
 
-/// Estado global del subsistema `libSceAjm` dentro de `HleRuntimeState`.
+/// Estado global del subsistema `libSceAjm` (protegido por su propio `Mutex` fuera de `HleDispatcher`).
 #[derive(Debug, Default)]
 pub struct AjmState {
     pub contexts_created: u64,
+    /// Asignador de handles de contexto disjunto (`0x5000_0001..=0x5FFF_FFFF`).
+    pub next_context_id: u32,
     pub next_instance_id: u32,
     pub next_batch_id: u32,
     pub instances: HashMap<u32, AjmInstance>,
@@ -338,6 +340,14 @@ pub struct AjmState {
 }
 
 impl AjmState {
+    fn alloc_context_id(&mut self) -> u32 {
+        if self.next_context_id < 0x5000_0001 || self.next_context_id >= 0x5FFF_FFFF {
+            self.next_context_id = 0x5000_0001;
+        }
+        let id = self.next_context_id;
+        self.next_context_id = self.next_context_id.wrapping_add(1);
+        id
+    }
     fn alloc_instance_id(&mut self) -> u32 {
         self.next_instance_id = self.next_instance_id.wrapping_add(1);
         if self.next_instance_id == 0 || self.next_instance_id == u32::MAX {
@@ -417,33 +427,29 @@ fn bump_batch_size(batch_ptr: u64, delta: u64) {
 }
 
 /// `sceAjmInitialize(int64_t reserved, SceAjmContextId *pContext)` (`dl+4eHSzUu4`).
-fn hle_ajm_initialize(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_initialize_inner(ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let out_ctx = args.get(1).copied().unwrap_or(0);
-    let handle = state.alloc_handle() as u32;
-    state.ajm.contexts_created += 1;
+    let handle = ajm.alloc_context_id();
+    ajm.contexts_created += 1;
     if ensure_guest_range_writable(out_ctx, 4) {
         unsafe {
             std::ptr::write_unaligned(out_ctx as usize as *mut u32, handle);
         }
     }
-    0
-}
-
-fn hle_ajm_return_zero(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
-    0
+    (0, None)
 }
 
 /// `sceAjmInstanceCreate(uiContext, uiCodec, uiFlags, SceAjmInstanceId *pInstance)` (`AxoDrINp4J8`).
 ///
 /// En `eboot+0x34ff43`, un valor distinto de `0` provoca `[decoder+0x1E0] = -12` (`0xF4`)
 /// y aborta la decodificacion de audio de SCREAM/MoviePlayer.
-fn hle_ajm_instance_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_instance_create_inner(ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let context_id = args.first().copied().unwrap_or(0) as u32;
     let codec = args.get(1).copied().unwrap_or(0) as u32;
     let flags = args.get(2).copied().unwrap_or(0);
     let out_instance = args.get(3).copied().unwrap_or(0);
 
-    let id = state.ajm.alloc_instance_id();
+    let id = ajm.alloc_instance_id();
     // En eboot+0x34fee1..0x34fefc, SCREAM codifica `numChannels` en `flags & 0x7F`
     // (p. ej. 12 canales para el stream principal del splash y 2 para el secundario).
     let flags_channels = (flags & 0x7F) as u32;
@@ -454,19 +460,19 @@ fn hle_ajm_instance_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     };
     let (frame_samples, superframe_bytes) = match codec {
         SCE_AJM_CODEC_MP3_DEC => {
-            state.ajm.codecs_mask |= 1 << 0;
+            ajm.codecs_mask |= 1 << 0;
             (1152, 417)
         }
         SCE_AJM_CODEC_AT9_DEC => {
-            state.ajm.codecs_mask |= 1 << 1;
+            ajm.codecs_mask |= 1 << 1;
             (1024, 512)
         }
         SCE_AJM_CODEC_AAC_DEC => {
-            state.ajm.codecs_mask |= 1 << 2;
+            ajm.codecs_mask |= 1 << 2;
             (1024, 512)
         }
         SCE_AJM_CODEC_OPUS_DEC => {
-            state.ajm.codecs_mask |= 1 << 3;
+            ajm.codecs_mask |= 1 << 3;
             (960, 256)
         }
         _ => (1024, 512),
@@ -483,7 +489,7 @@ fn hle_ajm_instance_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         None
     };
 
-    state.ajm.instances.insert(
+    ajm.instances.insert(
         id,
         AjmInstance {
             id,
@@ -506,14 +512,14 @@ fn hle_ajm_instance_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             std::ptr::write_unaligned(out_instance as usize as *mut u32, id);
         }
     }
-    0
+    (0, None)
 }
 
 /// `sceAjmInstanceDestroy(uiContext, uiInstance)` (`RbLbuKv8zho`).
-fn hle_ajm_instance_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_instance_destroy_inner(ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let instance_id = args.get(1).copied().unwrap_or(0) as u32;
-    if let Some(inst) = state.ajm.instances.remove(&instance_id) {
-        let hooks = state.ajm.host_shared.hooks();
+    if let Some(inst) = ajm.instances.remove(&instance_id) {
+        let hooks = ajm.host_shared.hooks();
         if let Some(destroy_fn) = hooks.destroy_fn {
             let mut hh = inst.host_handle.lock().unwrap_or_else(|e| e.into_inner());
             if hh.handle != 0 {
@@ -522,11 +528,11 @@ fn hle_ajm_instance_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             }
         }
     }
-    0
+    (0, None)
 }
 
 /// `sceAjmDecAt9ParseConfigData(const uint8_t *pConfigData, SceAjmDecAt9CodecInfo *pInfo)` (`1t3ixYNXyuc`).
-fn hle_ajm_dec_at9_parse_config_data(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_dec_at9_parse_config_data_inner(_ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let cfg_ptr = args.first().copied().unwrap_or(0);
     let info_ptr = args.get(1).copied().unwrap_or(0);
 
@@ -548,11 +554,11 @@ fn hle_ajm_dec_at9_parse_config_data(_state: &mut HleRuntimeState, args: &[u64])
             std::ptr::write_unaligned(base.add(4), info.superframe_size);
         }
     }
-    0
+    (0, None)
 }
 
 /// `sceAjmDecMp3ParseFrame(pFrame, szFrame, iOffset, SceAjmDecMp3CodecInfo *pInfo)` (`eDFeTyi+G3Y`).
-fn hle_ajm_dec_mp3_parse_frame(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_dec_mp3_parse_frame_inner(_ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let info_ptr = args.get(3).copied().unwrap_or(0);
     if ensure_guest_range_writable(info_ptr, 24) {
         unsafe {
@@ -565,16 +571,16 @@ fn hle_ajm_dec_mp3_parse_frame(_state: &mut HleRuntimeState, args: &[u64]) -> u6
             std::ptr::write_unaligned(base.add(5), 0); // uiHeaderOffset
         }
     }
-    0
+    (0, None)
 }
 
 /// `sceAjmBatchInitialize(void *pBuffer, size_t szBuffer, SceAjmBatchInfo *pBatch)` (`MmpF1XsQiHw`).
-fn hle_ajm_batch_initialize(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_batch_initialize_inner(ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let buf_ptr = args.first().copied().unwrap_or(0);
     let buf_sz = args.get(1).copied().unwrap_or(0);
     let batch_ptr = args.get(2).copied().unwrap_or(0);
 
-    state.ajm.batch_inits += 1;
+    ajm.batch_inits += 1;
     if ensure_guest_range_writable(batch_ptr, 24) {
         unsafe {
             let base = batch_ptr as usize as *mut u64;
@@ -583,11 +589,11 @@ fn hle_ajm_batch_initialize(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             std::ptr::write_unaligned(base.add(2), buf_sz); // iCapacity
         }
     }
-    0
+    (0, None)
 }
 
 /// `sceAjmBatchJobControl(pBatch, uiInstance, uiFlags, pInput, szInput, pOutput, szOutput)` (`7FZsbyVRM4U`).
-fn hle_ajm_batch_job_control(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_batch_job_control_inner(ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let batch_ptr = args.first().copied().unwrap_or(0);
     let instance_id = args.get(1).copied().unwrap_or(0) as u32;
     let _job_flags = args.get(2).copied().unwrap_or(0);
@@ -597,7 +603,7 @@ fn hle_ajm_batch_job_control(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     let output_sz = args.get(6).copied().unwrap_or(0) as usize;
 
     // Extraer metadatos del codec pasados desde eboot+0x350200..0x35027c.
-    if let Some(inst) = state.ajm.instances.get_mut(&instance_id) {
+    if let Some(inst) = ajm.instances.get_mut(&instance_id) {
         if input_ptr != 0 && input_sz >= 8 && ensure_guest_range_readable(input_ptr, input_sz.min(32)) {
             unsafe {
                 let raw = std::slice::from_raw_parts(input_ptr as usize as *const u8, input_sz.min(32));
@@ -656,7 +662,7 @@ fn hle_ajm_batch_job_control(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
     }
 
     bump_batch_size(batch_ptr, 16);
-    0
+    (0, None)
 }
 
 /// `sceAjmBatchJobRunSplit(pBatch, uiInstance, uiFlags, pInBufs, numIn, pOutBufs, numOut, pSideband, szSideband)` (`Z9NVCesiP0Q`).
@@ -665,7 +671,7 @@ fn hle_ajm_batch_job_control(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
 /// PCM S16LE en `pOutBufs` y actualiza `SceAjmSidebandResult` + `SceAjmSidebandStream`
 /// (`iSizeConsumed`, `iSizeProduced`, `iTotalDecodedSamples`) para que el ring PCM y el
 /// reloj de voces de SCREAM avancen de forma continua.
-fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_batch_job_run_split_inner(ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let batch_ptr = args.first().copied().unwrap_or(0);
     let instance_id = args.get(1).copied().unwrap_or(0) as u32;
     let in_bufs_ptr = args.get(3).copied().unwrap_or(0);
@@ -675,7 +681,7 @@ fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64
     let sideband_ptr = args.get(7).copied().unwrap_or(0);
     let sideband_sz = args.get(8).copied().unwrap_or(0) as usize;
 
-    state.ajm.run_split_calls += 1;
+    ajm.run_split_calls += 1;
 
     // Recolectar descriptores SceAjmBuffer { pAddress: u64, szSize: u64 } de entrada.
     let mut in_descs: Vec<(u64, usize)> = Vec::with_capacity(num_in);
@@ -711,7 +717,7 @@ fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64
         }
     }
 
-    let inst = state.ajm.instances.entry(instance_id).or_insert_with(|| {
+    let inst = ajm.instances.entry(instance_id).or_insert_with(|| {
         let cfg = At9Config::default_stereo_48k(2, 512, 1024);
         AjmInstance {
             id: instance_id,
@@ -732,9 +738,7 @@ fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64
     let bytes_per_sample_frame = (inst.channels.max(1) as usize) * 2; // PCM S16LE
     let max_out_samples = total_out / bytes_per_sample_frame;
 
-    // Fase 13: decodificacion real ATRAC9 fuera de `Mutex<HleDispatcher>` mediante
-    // `PendingBlockingOp::AjmDecode` (BLK-015). Copiamos el bitstream de entrada de forma
-    // segura mientras tenemos la memoria validada y diferimos la sintesis IMDCT.
+    // Fase 13/29: decodificacion real ATRAC9 fuera de todo mutex mediante `AjmDecodeJob`.
     if inst.codec == SCE_AJM_CODEC_AT9_DEC && total_in > 0 && max_out_samples > 0 {
         let cap_in = total_in.min(256 * 1024);
         let mut in_bytes = Vec::with_capacity(cap_in);
@@ -773,27 +777,29 @@ fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64
             let out_channels = inst.channels.max(1);
             let superframe_bytes = inst.superframe_bytes.max(16) as usize;
             let frame_samples = inst.frame_samples.max(256) as usize;
-            let counters_arc = Arc::clone(&state.ajm.shared_counters);
-            let host_shared_arc = Arc::clone(&state.ajm.host_shared);
-            state.pending_blocking_op = Some(PendingBlockingOp::AjmDecode(AjmDecodeJob {
-                decoder: dec_arc,
-                host_shared: host_shared_arc,
-                host_handle: host_handle_arc,
-                config_bytes: cfg_bytes,
-                out_channels,
-                superframe_bytes,
-                frame_samples,
-                total_decoded_samples: total_decoded_arc,
-                counters: counters_arc,
-                in_bytes,
-                out_descs,
-                max_out_samples,
-                bytes_per_sample_frame,
-                sideband_ptr,
-                sideband_sz,
-                batch_ptr,
-            }));
-            return 0;
+            let counters_arc = Arc::clone(&ajm.shared_counters);
+            let host_shared_arc = Arc::clone(&ajm.host_shared);
+            return (
+                0,
+                Some(AjmDecodeJob {
+                    decoder: dec_arc,
+                    host_shared: host_shared_arc,
+                    host_handle: host_handle_arc,
+                    config_bytes: cfg_bytes,
+                    out_channels,
+                    superframe_bytes,
+                    frame_samples,
+                    total_decoded_samples: total_decoded_arc,
+                    counters: counters_arc,
+                    in_bytes,
+                    out_descs,
+                    max_out_samples,
+                    bytes_per_sample_frame,
+                    sideband_ptr,
+                    sideband_sz,
+                    batch_ptr,
+                }),
+            );
         }
     }
 
@@ -876,9 +882,9 @@ fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64
         .fetch_add(samples_out as u32, Ordering::Relaxed);
     let total_decoded = prev_total.wrapping_add(samples_out as u32);
 
-    state.ajm.total_bytes_consumed += consumed as u64;
-    state.ajm.total_bytes_produced += produced as u64;
-    state.ajm.total_samples_produced += samples_out as u64;
+    ajm.total_bytes_consumed += consumed as u64;
+    ajm.total_bytes_produced += produced as u64;
+    ajm.total_samples_produced += samples_out as u64;
 
     // Rellenar SceAjmSidebandResult (8B) + SceAjmSidebandStream (12B+) en sideband_ptr.
     let sb_len = sideband_sz.min(64);
@@ -895,52 +901,153 @@ fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64
     }
 
     bump_batch_size(batch_ptr, 32);
-    0
+    (0, None)
 }
 
 /// `3cAg7xN995U` (`sceAjmBatchJobStatistics` / inline status en `eboot+0x350d6d`).
 /// Limpia el bloque de resultados/estadisticas (`[batch_slot+8]`) para que `eboot+0x350b90`
 /// lea `iResult = 0` y carga DSP `0.0f`.
-fn hle_ajm_batch_job_stats(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_batch_job_stats_inner(_ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let stats_ptr = args.get(1).copied().unwrap_or(0);
     if stats_ptr != 0 && ensure_guest_range_writable(stats_ptr, 16) {
         unsafe {
             std::ptr::write_bytes(stats_ptr as usize as *mut u8, 0, 16);
         }
     }
-    0
+    (0, None)
 }
 
 /// `sceAjmBatchStart(uiContext, pBatch, uiPriority, pBatchError, pBatchId)` (`5tOfnaClcqM`).
-fn hle_ajm_batch_start(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_batch_start_inner(ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let err_ptr = args.get(3).copied().unwrap_or(0);
     let out_batch_id = args.get(4).copied().unwrap_or(0);
 
-    state.ajm.batch_starts += 1;
+    ajm.batch_starts += 1;
     if err_ptr != 0 && ensure_guest_range_writable(err_ptr, 16) {
         unsafe {
             std::ptr::write_bytes(err_ptr as usize as *mut u8, 0, 16);
         }
     }
     if out_batch_id != 0 && ensure_guest_range_writable(out_batch_id, 4) {
-        let batch_id = state.ajm.alloc_batch_id();
+        let batch_id = ajm.alloc_batch_id();
         unsafe {
             std::ptr::write_unaligned(out_batch_id as usize as *mut u32, batch_id);
         }
     }
-    0
+    (0, None)
 }
 
 /// `sceAjmBatchWait(uiContext, uiBatch, uiTimeout, pBatchError)` (`-qLsfDAywIY`).
-fn hle_ajm_batch_wait(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn ajm_batch_wait_inner(ajm: &mut AjmState, args: &[u64]) -> (u64, Option<AjmDecodeJob>) {
     let err_ptr = args.get(3).copied().unwrap_or(0);
-    state.ajm.batch_waits += 1;
+    ajm.batch_waits += 1;
     if err_ptr != 0 && ensure_guest_range_writable(err_ptr, 16) {
         unsafe {
             std::ptr::write_bytes(err_ptr as usize as *mut u8, 0, 16);
         }
     }
+    (0, None)
+}
+
+fn dispatch_ajm_locked(ajm: &mut AjmState, nid: &str, args: &[u64]) -> Option<(u64, Option<AjmDecodeJob>)> {
+    match nid {
+        "dl+4eHSzUu4" => Some(ajm_initialize_inner(ajm, args)),
+        "MHur6qCsUus" | "Q3dyFuwGn64" | "Wi7DtlLV+KI" | "bkRHEYG6lEM" | "pIpGiaYkHkM" | "WfAiBW8Wcek" => {
+            Some((0, None))
+        }
+        "AxoDrINp4J8" => Some(ajm_instance_create_inner(ajm, args)),
+        "RbLbuKv8zho" => Some(ajm_instance_destroy_inner(ajm, args)),
+        "1t3ixYNXyuc" => Some(ajm_dec_at9_parse_config_data_inner(ajm, args)),
+        "eDFeTyi+G3Y" => Some(ajm_dec_mp3_parse_frame_inner(ajm, args)),
+        "MmpF1XsQiHw" => Some(ajm_batch_initialize_inner(ajm, args)),
+        "7FZsbyVRM4U" => Some(ajm_batch_job_control_inner(ajm, args)),
+        "Z9NVCesiP0Q" => Some(ajm_batch_job_run_split_inner(ajm, args)),
+        "3cAg7xN995U" => Some(ajm_batch_job_stats_inner(ajm, args)),
+        "5tOfnaClcqM" => Some(ajm_batch_start_inner(ajm, args)),
+        "-qLsfDAywIY" => Some(ajm_batch_wait_inner(ajm, args)),
+        _ => None,
+    }
+}
+
+/// Fase 29: fast-path concurrente de `libSceAjm` fuera de `Mutex<HleDispatcher>`.
+/// Adquiere unicamente `Mutex<AjmState>`, libera el lock antes de decodificar ATRAC9
+/// (`AjmDecodeJob::execute`) y elimina la contencion contra los hilos graficos.
+pub fn try_fast_path_ajm(
+    ajm_mutex: &Mutex<AjmState>,
+    nid: &str,
+    args: &[u64],
+) -> Option<u64> {
+    let (ret, pending_job) = {
+        let mut ajm = ajm_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        dispatch_ajm_locked(&mut ajm, nid, args)?
+    };
+    if let Some(job) = pending_job {
+        return Some(job.execute());
+    }
+    Some(ret)
+}
+
+fn run_ajm_handler(
+    state: &mut HleRuntimeState,
+    args: &[u64],
+    func: fn(&mut AjmState, &[u64]) -> (u64, Option<AjmDecodeJob>),
+) -> u64 {
+    let (ret, pending_job) = {
+        let mut ajm = state.ajm.lock().unwrap_or_else(|e| e.into_inner());
+        func(&mut ajm, args)
+    };
+    if let Some(job) = pending_job {
+        state.pending_blocking_op = Some(PendingBlockingOp::AjmDecode(job));
+    }
+    ret
+}
+
+fn hle_ajm_initialize(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_initialize_inner)
+}
+
+fn hle_ajm_return_zero(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
     0
+}
+
+fn hle_ajm_instance_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_instance_create_inner)
+}
+
+fn hle_ajm_instance_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_instance_destroy_inner)
+}
+
+fn hle_ajm_dec_at9_parse_config_data(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_dec_at9_parse_config_data_inner)
+}
+
+fn hle_ajm_dec_mp3_parse_frame(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_dec_mp3_parse_frame_inner)
+}
+
+fn hle_ajm_batch_initialize(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_batch_initialize_inner)
+}
+
+fn hle_ajm_batch_job_control(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_batch_job_control_inner)
+}
+
+fn hle_ajm_batch_job_run_split(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_batch_job_run_split_inner)
+}
+
+fn hle_ajm_batch_job_stats(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_batch_job_stats_inner)
+}
+
+fn hle_ajm_batch_start(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_batch_start_inner)
+}
+
+fn hle_ajm_batch_wait(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_ajm_handler(state, args, ajm_batch_wait_inner)
 }
 
 const fn entry(

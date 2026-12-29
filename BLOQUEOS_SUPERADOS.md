@@ -104,6 +104,9 @@
 | [BLK-094](#blk-094) | 2026-12-28 | AGC / PM4 / Present Sync (`agc.rs`, `pm4.rs`, `vk_swapchain.{hpp,cpp}`, `main.cpp`) | Presentacion de frames a medio hornear y regresion de `WASAPI underruns` resueltos con `IT_NOP` `FLIP` compacto, corte al ultimo `FLIP <= cutoff`, lotes offscreen y `Sleep(1)` | (Fase 27) |
 | [BLK-095](#blk-095) | 2026-12-28 | Vulkan 1.3 Viewport / VRAM (`vk_swapchain.{hpp,cpp}`, `pm4.rs`, `main.cpp`) | Desalineacion de resolucion/viewport `1920x1080` vs `3840x2160` y `depth_surface_cache_` sin LRU resueltos con 4K selectivo, escalado proporcional `vp`/`sc` y LRU de profundidad | (Fase 27) |
 | [BLK-096](#blk-096) | 2026-12-28 | PM4 / Vulkan 1.3 3D (`pm4.rs`, `ffi/lib.rs`, `vk_swapchain.{hpp,cpp}`, `vk_lifted_pipeline.cpp`, `vk_cb_format.hpp`, `vk_context.{hpp,cpp}`, `main.cpp`) | Pipeline 3D indirecto `0x24`/`0x25`, Null-PS Z-only (`ps_pgm == 0`), `BC6H`/`BC7` nativo Vulkan y corte al primer `FLIP` para evitar mezclar frames y saturar `cb0_surfaces`/`UPLOAD_CAP` | (Fase 28) |
+| [BLK-097](#blk-097) | 2026-12-29 | `shader-lifter` (`ABI v32`) / PM4 / UDS (`rust/shader-lifter/`, `pm4.rs`, `subsystems.rs`, `cpp/gpu-vk/`) | Mosaico `(0,0)`, corrupcion HDR fucsia en G-Buffer/compositor 3D y 2 fallbacks de `libSceNpUniversalDataSystem::YE4dbtbz6OE` | (Fase 29) |
+| [BLK-098](#blk-098) | 2026-12-29 | `shader-lifter` (`spirv_emit.rs`) / Vulkan 1.3 (`vk_swapchain.{hpp,cpp}`, `main.cpp`) | Ventana "No responde" (`max_poll_gap_ms=3.55 s`) y crecimiento continuo de `pipelines.vkcache` por emision SPIR-V no determinista (`HashMap`) y thrashing `hd_tex_cache_` | (Fase 29) |
+| [BLK-099](#blk-099) | 2026-12-29 | Audio / HLE Concurrencia (`audio_out2.rs`, `ajm.rs`, `agc.rs`, `dispatcher.rs`, `ffi/lib.rs`, `wasapi_audio_out.hpp`, `guest_threads.cpp`) | `WASAPI underruns=36..49` en escena 3D caliente por contencion de `AudioOut2`/`AJM` sobre `Mutex<HleDispatcher>` (`26.98 s`), `kRebufferFrames=1024` y prioridad `NORMAL` | (Fase 29) |
 
 ---
 
@@ -1388,3 +1391,54 @@
   - `cargo test --workspace`: 141/141 ok (`0` fallos, `0` warnings).
   - Debug Gates 1..4 secuenciales (`VK_LOADER_LAYERS_DISABLE=~implicit~`): todos `EXIT=0`, `Validation: ON`, `validation_msgs=0`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`.
   - Release build 0 warnings y Release 160 s (`p28_close_rel_160s_pass1.log` y `p28_close_rel_160s_pass2.log`): `EXIT=0`, `WASAPI drops=0`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `validation_msgs=0`; en pasada 2 caliente `pm4_draws_vk=243130` (`z_only=105580`, `ds_conv=34623`, `ind_vk=13170`, `ind_ssbo=11256`), `pm4_dispatches_vk=562103`, `undrained_drops` compute cae -59.2% (1639724 -> 668201) y `bcn_native=145` (429 en pasada 1).
+
+### [BLK-097] Mosaico `(0,0)`, corrupcion HDR fucsia en G-Buffer/compositor 3D (`ABI v32`) y stubs `libSceNpUniversalDataSystem`
+
+- ID: `BLK-097`
+- Fecha: 2026-12-29
+- Categoria: `shader-lifter` (`ABI v32`) / PM4 / HLE UDS (`rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/hle/src/{pm4,subsystems}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/{vk_cb_format.hpp,vk_lifted_pipeline.{hpp,cpp},vk_swapchain.{hpp,cpp}}`, `cpp/main.cpp`)
+- Commit: (Fase 29, sin commitear)
+- Sintoma:
+  - `cs=0x800036ed00` producia un recuadro cuadriculado en `(0,0)` sobre `0x5000860000`, los draws G-Buffer 3D dejaban saturacion fucsia/rosa HDR (`max_rgba=(255,0,107,255)`, `max_lin=(6.16406, -8.6e-5, 0.147705)`) en `CB0` y `libSceNpUniversalDataSystem::YE4dbtbz6OE` registraba 2 llamadas en `fallback`.
+- Causa raiz:
+  - Diseno confirmado via `@arquitecto` (`ses_d4007e8b6ffegvJe92qdvZDSTm`): faltaban `InstanceIndex`, 24 SSBOs, `SAD`/`VOP3P` y `CS` `ind_smem` en `shader-lifter`, captura de CBVs VS no alineados y filtro de hints SSBO en `pm4.rs`, y registro de NIDs extendidos de `libSceNpUniversalDataSystem`.
+- Solucion:
+  - Subido `LIFTER_ABI_VERSION` a `32` (`abi=0x55dcca089c7bea75`) implementando Bloques A..D con validacion `spirv-val.exe --target-env vulkan1.3`, snapshot de CBVs VS no alineados, enlace de 24 SSBOs/`CS` `ind_smem` en `vk_lifted_pipeline`/`vk_swapchain`/`main.cpp`, y stubs UDS (`YE4dbtbz6OE` y hermanos) en `subsystems.rs`.
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,rdna2_decode,ir,spirv_emit,lib}.rs`, `rust/hle/src/{pm4,subsystems}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/{vk_cb_format.hpp,vk_lifted_pipeline.{hpp,cpp},vk_swapchain.{hpp,cpp}}`, `cpp/main.cpp`.
+- Verificacion:
+  - Tests nuevos en verde (`p29_abi_v32_instance_index_24_ssbo_sad_vop3p_cs_ind_smem_validate`, `fase29_vs_cbv_unaligned_snapshot_and_ssbo_hint_filter`, `np_universal_data_system_extended_nids_registered_and_return_zero`); en Release 160 s caliente (`p29_close_rel_160s_pass2.log`) desaparece el mosaico `(0,0)` y la saturacion fucsia (`max_rgba=(255,255,255,255)`, `unique_rgb=896`), `fallbacks=0` y `validation_msgs=0`.
+
+### [BLK-098] Bloqueo temporal "No responde" (`max_poll_gap_ms=3.55 s`) por SPIR-V no determinista (`HashMap`) y thrashing `hd_tex_cache_`
+
+- ID: `BLK-098`
+- Fecha: 2026-12-29
+- Categoria: `shader-lifter` (`spirv_emit.rs`) / Vulkan 1.3 (`vk_swapchain.{hpp,cpp}`, `main.cpp`)
+- Commit: (Fase 29, sin commitear)
+- Sintoma:
+  - Durante el arranque en escena 3D la ventana se quedaba colgada mostrando "No responde" (`compile_gfx_ms=25.89 s`, `max_poll_gap_ms=3552 ms` en `p29_rel_240s_sonda.log`) y `pipelines.vkcache` crecia en cada ejecucion (`+3.5 MB` por corrida, hasta `130.78 MiB` en `pre-v0.29`), ademas de `hd_tex` evictions (`346`) y `tsharp_uploads=64049`.
+- Causa raiz:
+  - Aislado mediante `[SONDA_MAIN]`/`[SONDA_VK]` y `@arquitecto` (`ses_d3f3469e6ffeDqaFEIkYG3W7YE`): `rust/shader-lifter/src/spirv_emit.rs` iteraba `out_param_vars` y `out_color_vars` sobre `HashMap` con orden aleatorio por proceso, invalidando la coincidencia de `VkPipelineCache` entre ejecuciones; en paralelo `hd_tex_cache_` (`64` entradas / `256 MiB`) y `kMaxBatchBcn=1` provocaban decodes CPU redundantes y sin bombeo Win32 dentro de bucles largos.
+- Solucion:
+  - Sustituidos `HashMap` de salidas en `spirv_emit.rs` por `BTreeMap` con test `p29_spirv_emission_is_bit_deterministic_with_cfg_mrt`.
+  - Aplicado paquete `(3) A`: soporte nativo `BC1..BC7`, `kMaxHdTexSurfaces=512`, `kMaxHdTexCacheTotalBytes=512 MiB`, `kRdna2HdTexStagingBytes=24 MiB`, `kMaxBatchBcn=4` y bombeo `window->poll_events()` periodico dentro de los bucles de lote en `cpp/main.cpp`.
+- Archivos afectados: `rust/shader-lifter/src/{spirv_emit,lib}.rs`, `cpp/gpu-vk/{vk_cb_format.hpp,vk_swapchain.{hpp,cpp}}`, `cpp/main.cpp`.
+- Verificacion:
+  - En `p29_rel_240s_fix_pass2.log`: `compile_gfx_ms` cae `25.89 s -> 0.48 s` (`-98.1%`), `max_poll_gap_ms` `3552 ms -> 223 ms`, `build_batch_ms` `120.56 s -> 53.66 s` y `tsharp_uploads` `64049 -> 25331`. En las pasadas limpias de cierre (`p29_close_rel_160s_pass1/2.log`), `pipelines.vkcache` permanece bit-estable en `38105258 B` y `tsharp_uploads` cae `-71.1%` vs `pre-v0.29` (`44467 -> 12839`).
+
+### [BLK-099] `WASAPI underruns=36..49` en escena 3D caliente por contencion `AudioOut2`/`AJM` sobre `Mutex<HleDispatcher>`
+
+- ID: `BLK-099`
+- Fecha: 2026-12-29
+- Categoria: Audio / Concurrencia HLE (`rust/hle/src/{audio_out2,ajm,agc,dispatcher,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/audio/wasapi_audio_out.hpp`, `cpp/abi-sys/guest_threads.cpp`)
+- Commit: (Fase 29, sin commitear)
+- Sintoma:
+  - Pese a eliminar el cuelgue de ventana y reducir `compile_gfx_ms`, las corridas 3D calientes mantenian `WASAPI underruns=36` (160 s `pre-v0.29`) y `49` (240 s `p29_rel_240s_fix_pass2.log`, `drops=0`).
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d3eb7cb7effe41YMHOmUQzav76`) y `[SONDA_RUST]`: los hilos de audio soportaban `26.98 s` acumulados de espera sobre `Mutex<HleDispatcher>` (`1002006` llamadas, `4269` > 1 ms, max `33.24 ms`) mas `~319k` segundos locks tras `PendingBlockingOp`; `kRebufferFrames=1024` (`21.3 ms`) colapsaba bajo picos de `33..40 ms`; y los 5 hilos invitados de audio corrian a prioridad `NORMAL`.
+- Solucion:
+  - Eje 1: extraidos `AudioOut2State` y `AjmState` a `Arc<Mutex<...>>` independientes con handles disjuntos (`0x4000_0001+` / `0x5000_0001+`) y fast-path concurrente `try_fast_path_audio_out2`/`try_fast_path_ajm` (ejecutando `AudioOut2PushJob` y `AjmDecodeJob` tras soltar su mutex, sin anidar con `Mutex<HleDispatcher>`).
+  - Eje 2: anadidos a `try_fast_path_concurrent` `sceKernelUsleep`, `scePthreadCond*`, `sceKernel*Sema` y 19 emisores/parcheadores puros de `libSceAgc` en `try_fast_path_agc`.
+  - Eje 3: subidos `kPrebufferFrames=4096` y `kRebufferFrames=3072` en `cpp/audio/wasapi_audio_out.hpp` y asignado `THREAD_PRIORITY_ABOVE_NORMAL` a `NCA::PumpThread`, `ScreamWorker1`, `ScreamWorker2`, `snd_stream_parsing_thread` y `snd_stream_reader_thread` en `cpp/abi-sys/guest_threads.cpp`.
+- Archivos afectados: `rust/hle/src/{audio_out2,ajm,agc,dispatcher,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/audio/wasapi_audio_out.hpp`, `cpp/abi-sys/guest_threads.cpp`.
+- Verificacion:
+  - Test `fase29_audio_ajm_kernel_agc_fast_path_concurrent_handles_disjoint` en verde (`cargo test --workspace` 146/146, 0 warnings); `SONDA_AUDIO_LOCK` pasa de `1002006` llamadas (`26.98 s`) a `0`; `WASAPI underruns` cae de `49` a `4` en 240 s (`p29_rel_240s_audio3axes.log`) y de `36` a `5` en 160 s caliente limpio (`p29_close_rel_160s_pass2.log`, `1` en pasada 1), manteniendo `drops=0`, `played_frames == pushed_frames`, `snap_miss=(0,0)` y `validation_msgs=0`.

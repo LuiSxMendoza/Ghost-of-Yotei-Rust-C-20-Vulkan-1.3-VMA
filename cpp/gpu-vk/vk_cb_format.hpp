@@ -86,7 +86,17 @@ struct CbFormatCaps {
     VkFormat depth_f32 = VK_FORMAT_UNDEFINED;
     VkFormat depth_f32_s8 = VK_FORMAT_UNDEFINED;
     VkFormat depth_u16 = VK_FORMAT_UNDEFINED;
-    /// Fase 28: formatos BC6H/BC7 muestreados nativamente en hardware.
+    /// Fase 28/29: formatos BC1..BC7 muestreados nativamente en hardware.
+    bool supports_bc1_rgba_unorm = false;
+    bool supports_bc1_rgba_srgb = false;
+    bool supports_bc2_unorm = false;
+    bool supports_bc2_srgb = false;
+    bool supports_bc3_unorm = false;
+    bool supports_bc3_srgb = false;
+    bool supports_bc4_unorm = false;
+    bool supports_bc4_snorm = false;
+    bool supports_bc5_unorm = false;
+    bool supports_bc5_snorm = false;
     bool supports_bc6h_ufloat = false;
     bool supports_bc6h_sfloat = false;
     bool supports_bc7_unorm = false;
@@ -151,6 +161,16 @@ struct CbFormatCaps {
         if (c.depth_u16 == VK_FORMAT_UNDEFINED) {
             c.depth_u16 = c.depth_f32;
         }
+        c.supports_bc1_rgba_unorm = check_sampled_bc(phys, VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
+        c.supports_bc1_rgba_srgb = check_sampled_bc(phys, VK_FORMAT_BC1_RGBA_SRGB_BLOCK);
+        c.supports_bc2_unorm = check_sampled_bc(phys, VK_FORMAT_BC2_UNORM_BLOCK);
+        c.supports_bc2_srgb = check_sampled_bc(phys, VK_FORMAT_BC2_SRGB_BLOCK);
+        c.supports_bc3_unorm = check_sampled_bc(phys, VK_FORMAT_BC3_UNORM_BLOCK);
+        c.supports_bc3_srgb = check_sampled_bc(phys, VK_FORMAT_BC3_SRGB_BLOCK);
+        c.supports_bc4_unorm = check_sampled_bc(phys, VK_FORMAT_BC4_UNORM_BLOCK);
+        c.supports_bc4_snorm = check_sampled_bc(phys, VK_FORMAT_BC4_SNORM_BLOCK);
+        c.supports_bc5_unorm = check_sampled_bc(phys, VK_FORMAT_BC5_UNORM_BLOCK);
+        c.supports_bc5_snorm = check_sampled_bc(phys, VK_FORMAT_BC5_SNORM_BLOCK);
         c.supports_bc6h_ufloat = check_sampled_bc(phys, VK_FORMAT_BC6H_UFLOAT_BLOCK);
         c.supports_bc6h_sfloat = check_sampled_bc(phys, VK_FORMAT_BC6H_SFLOAT_BLOCK);
         c.supports_bc7_unorm = check_sampled_bc(phys, VK_FORMAT_BC7_UNORM_BLOCK);
@@ -188,7 +208,7 @@ struct CbFormatCaps {
     }
 };
 
-/// Fase 28: mapea formatos `T#` PS5 BC6H (`0xB3`/`0xB4`) y BC7 (`0xB5`/`0xB6`) a `VkFormat` nativo.
+/// Fase 28/29: mapea formatos `T#` PS5 BC1..BC7 (`0xA9..0xB6`) a `VkFormat` nativo.
 inline VkFormat map_tsharp_bcn_to_vk_format(
     std::uint16_t tsharp_fmt,
     const CbFormatCaps& caps,
@@ -197,6 +217,16 @@ inline VkFormat map_tsharp_bcn_to_vk_format(
         return VK_FORMAT_UNDEFINED;
     }
     switch (tsharp_fmt) {
+        case 0xA9u: return caps.supports_bc1_rgba_unorm ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xAAu: return caps.supports_bc1_rgba_srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xABu: return caps.supports_bc2_unorm ? VK_FORMAT_BC2_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xACu: return caps.supports_bc2_srgb ? VK_FORMAT_BC2_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xADu: return caps.supports_bc3_unorm ? VK_FORMAT_BC3_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xAEu: return caps.supports_bc3_srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xAFu: return caps.supports_bc4_unorm ? VK_FORMAT_BC4_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xB0u: return caps.supports_bc4_snorm ? VK_FORMAT_BC4_SNORM_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xB1u: return caps.supports_bc5_unorm ? VK_FORMAT_BC5_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xB2u: return caps.supports_bc5_snorm ? VK_FORMAT_BC5_SNORM_BLOCK : VK_FORMAT_UNDEFINED;
         case 0xB3u: return caps.supports_bc6h_ufloat ? VK_FORMAT_BC6H_UFLOAT_BLOCK : VK_FORMAT_UNDEFINED;
         case 0xB4u: return caps.supports_bc6h_sfloat ? VK_FORMAT_BC6H_SFLOAT_BLOCK : VK_FORMAT_UNDEFINED;
         case 0xB5u: return caps.supports_bc7_unorm ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
@@ -205,11 +235,31 @@ inline VkFormat map_tsharp_bcn_to_vk_format(
     }
 }
 
-inline bool vk_format_is_bcn_16b(VkFormat fmt) noexcept {
-    return fmt == VK_FORMAT_BC6H_UFLOAT_BLOCK ||
-           fmt == VK_FORMAT_BC6H_SFLOAT_BLOCK ||
-           fmt == VK_FORMAT_BC7_UNORM_BLOCK ||
-           fmt == VK_FORMAT_BC7_SRGB_BLOCK;
+inline std::uint32_t vk_format_bcn_block_bytes(VkFormat fmt) noexcept {
+    switch (fmt) {
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+        case VK_FORMAT_BC4_UNORM_BLOCK:
+        case VK_FORMAT_BC4_SNORM_BLOCK:
+            return 8u;
+        case VK_FORMAT_BC2_UNORM_BLOCK:
+        case VK_FORMAT_BC2_SRGB_BLOCK:
+        case VK_FORMAT_BC3_UNORM_BLOCK:
+        case VK_FORMAT_BC3_SRGB_BLOCK:
+        case VK_FORMAT_BC5_UNORM_BLOCK:
+        case VK_FORMAT_BC5_SNORM_BLOCK:
+        case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+        case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+        case VK_FORMAT_BC7_UNORM_BLOCK:
+        case VK_FORMAT_BC7_SRGB_BLOCK:
+            return 16u;
+        default:
+            return 0u;
+    }
+}
+
+inline bool vk_format_is_bcn(VkFormat fmt) noexcept {
+    return vk_format_bcn_block_bytes(fmt) != 0u;
 }
 
 /// Fase 28: convierte `SQ_IMG_RSRC_WORD3[11:0]` (`dst_sel`) a `VkComponentMapping`.

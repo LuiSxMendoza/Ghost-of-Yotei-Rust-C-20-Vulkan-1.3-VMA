@@ -1130,6 +1130,30 @@ pub const SUBSYSTEM_ENTRIES: &[HleStubEntry] = &[
         "sceNpUniversalDataSystemDestroyEvent",
         stub_return_zero,
     ),
+    entry(
+        "libSceNpUniversalDataSystem",
+        "YE4dbtbz6OE",
+        "sceNpUniversalDataSystemEventPropertyObjectSetInt32",
+        stub_return_zero,
+    ),
+    entry(
+        "libSceNpUniversalDataSystem",
+        "AUIHb7jUX3I",
+        "sceNpUniversalDataSystemDestroyHandle",
+        stub_return_zero,
+    ),
+    entry(
+        "libSceNpUniversalDataSystem",
+        "47UAEuQl+iI",
+        "sceNpUniversalDataSystemTerminate",
+        stub_return_zero,
+    ),
+    entry(
+        "libSceNpUniversalDataSystem",
+        "wB7IWzGp2v0",
+        "sceNpUniversalDataSystemDestroyContext",
+        stub_return_zero,
+    ),
     // libSceNet (25 imports de eboot.bin, modo offline coherente)
     entry("libSceNet", "dgJBaeJnGpo", "sceNetPoolCreate", hle_net_alloc_id),
     entry("libSceNet", "K7RlrTkI-mw", "sceNetPoolDestroy", stub_return_zero),
@@ -1308,5 +1332,23 @@ mod tests {
 
         assert_eq!(hle_save_data_dialog_terminate(&mut state, &[]), 0);
         assert_eq!(hle_save_data_dialog_update_status(&mut state, &[]), 0);
+    }
+
+    #[test]
+    fn np_universal_data_system_extended_nids_registered_and_return_zero() {
+        let mut state = HleRuntimeState::default();
+        for (nid, expected_name) in [
+            ("YE4dbtbz6OE", "sceNpUniversalDataSystemEventPropertyObjectSetInt32"),
+            ("AUIHb7jUX3I", "sceNpUniversalDataSystemDestroyHandle"),
+            ("47UAEuQl+iI", "sceNpUniversalDataSystemTerminate"),
+            ("wB7IWzGp2v0", "sceNpUniversalDataSystemDestroyContext"),
+        ] {
+            let entry = SUBSYSTEM_ENTRIES
+                .iter()
+                .find(|e| e.module == "libSceNpUniversalDataSystem" && e.nid == nid)
+                .unwrap_or_else(|| panic!("falta NID {nid}"));
+            assert_eq!(entry.symbol_name, expected_name);
+            assert_eq!((entry.handler)(&mut state, &[1, 2, 3]), 0);
+        }
     }
 }

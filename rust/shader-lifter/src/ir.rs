@@ -61,8 +61,8 @@ pub const MAX_INDIRECT_SMEM_SLOTS: usize = 16;
 pub const INDIRECT_SMEM_BASE_DWORD: u32 = 256;
 pub const INDIRECT_SMEM_SLOT_DWORDS: u32 = 16;
 
-/// Fase 26 Bloque 2 (ABI v26): hasta 8 slots SSBO `V#` RAW independientes en `Set 0 binding 7[0..7]`.
-pub const MAX_SSBO_SLOTS: usize = 8;
+/// Fase 29 (ABI v32): hasta 24 slots SSBO `V#` RAW independientes en `Set 0 binding 7[0..23]`.
+pub const MAX_SSBO_SLOTS: usize = 24;
 /// Tamaño total del SSBO de constantes SMEM/SRT en `Set 0 binding 2` (8 KiB = 2048 dwords).
 pub const SMEM_SSBO_MAX_DWORDS: u32 = 2048;
 /// Hasta 4 CBVs independientes de Vertex en `binding 2[512..1535]` (256 dwords = 1 KiB cada uno).
@@ -73,9 +73,9 @@ pub const VS_CBV_STRIDE_DWORDS: u32 = 256;
 pub const MAX_VS_SRT_SLOTS: usize = 2;
 pub const VS_SRT_BASE_DWORD: u32 = 1536;
 pub const VS_SRT_STRIDE_DWORDS: u32 = 128;
-/// Tabla de metadatos para `binding 7[0..7]` en `binding 2[1984..2015]` (4 dwords por slot:
+/// Tabla de metadatos para `binding 7[0..23]` en `binding 2[1920..2015]` (4 dwords por slot:
 /// `[0]=base_dword_bias`, `[1]=stride_bytes`, `[2]=format_code`, `[3]=attr_byte_off`).
-pub const SSBO_META_BASE_DWORD: u32 = 1984;
+pub const SSBO_META_BASE_DWORD: u32 = 1920;
 pub const SSBO_META_STRIDE_DWORDS: u32 = 4;
 
 /// Origen de un slot `V#` en `Set 0 binding 7[0..7]` (compartido por ABI FFI con `pm4.rs`/`main.cpp`).
@@ -145,6 +145,8 @@ impl LiftOptions {
 pub enum InputSemantic {
     /// `gl_VertexIndex` (`BuiltIn VertexIndex`, tipo `U32`).
     VertexIndex,
+    /// Fase 29 (ABI v32): `gl_InstanceIndex` (`BuiltIn InstanceIndex`, tipo `U32`, `v8` en VS NGG PS5).
+    InstanceIndex,
     /// Parámetro interpolado recibido en Fragment (`Location(index)`, componente `0..3`, `F32`).
     FragParam { index: u8, component: u8 },
     /// Dword dentro del bloque PushConstant de 16 bytes (`0..3`, `F32`).
@@ -219,6 +221,8 @@ pub enum IrOp {
     /// GLSL.std.450, ID 62): `hi=false` devuelve el medio inferior (`.x`, R) y `hi=true`
     /// el superior (`.y`, G) como `F32`.
     UnpackHalf2x16 { src: ValueId, hi: bool },
+    /// Fase 29 (ABI v32): empaqueta dos `F32` (`lo`, `hi`) en un `u32` `f16x2` (`PackHalf2x16`, ID 58).
+    PackHalf2x16 { lo: ValueId, hi: ValueId },
 
     /// Fase 17: muestreo de textura 2D en `Set 0` binding 1 (`sampler2D[8]`, slot `0..7`),
     /// devolviendo el componente `0..3`.
@@ -481,9 +485,9 @@ pub struct IrStats {
     pub color_export_mask: u8,
     /// Fase 25 (ABI v24): `true` si el Fragment Shader emite `exp mrtz` (`BuiltIn FragDepth`).
     pub exports_depth: bool,
-    /// Fase 26 Bloque 2 (ABI v26): slots SSBO `V#` independientes en `Set 0 binding 7[0..7]`.
+    /// Fase 29 (ABI v32): slots SSBO `V#` independientes en `Set 0 binding 7[0..23]`.
     pub ssbo_slot_count: u8,
-    pub ssbo_write_mask: u8,
+    pub ssbo_write_mask: u32,
     pub ssbo_slot_kind: [u8; MAX_SSBO_SLOTS],
     pub ssbo_slot_arg0: [i32; MAX_SSBO_SLOTS],
     pub ssbo_slot_arg1: [i32; MAX_SSBO_SLOTS],
@@ -500,6 +504,7 @@ pub struct IrModule {
     pub exports: Vec<IrExport>,
     pub uses_push_constants: bool,
     pub uses_vertex_index: bool,
+    pub uses_instance_index: bool,
     pub uses_global_invocation_id: bool,
     /// Fase 17: indica si el Compute Shader lee `BuiltIn LocalInvocationId`.
     pub uses_local_invocation_id: bool,
@@ -529,9 +534,9 @@ pub struct IrModule {
     pub uses_ssbo: bool,
     /// Fase 16: indica si el Compute Shader escribe en el SSBO RW (`Set 0` binding 0, sin `NonWritable`).
     pub writes_ssbo: bool,
-    /// Fase 26 Bloque 2 (ABI v26): slots SSBO RAW en `Set 0 binding 7[0..7]`.
+    /// Fase 29 (ABI v32): slots SSBO RAW en `Set 0 binding 7[0..23]`.
     pub ssbo_slot_count: u8,
-    pub ssbo_write_mask: u8,
+    pub ssbo_write_mask: u32,
     /// Fase 15/26: indica si el shader lee constantes SMEM/SRT desde Set 0 binding 2 (8 KiB).
     pub uses_smem_ssbo: bool,
     /// Fase 19 (ABI v12): indica si el shader usa memoria atomica GDS (`Set 0 binding 4`, 64 KiB).
@@ -594,6 +599,7 @@ struct LowerCtx {
     dirty_exec: bool,
     uses_push_constants: bool,
     uses_vertex_index: bool,
+    uses_instance_index: bool,
     uses_global_invocation_id: bool,
     uses_local_invocation_id: bool,
     uses_workgroup_id: bool,
@@ -628,7 +634,7 @@ struct LowerCtx {
     sgpr_ssbo_slot: [Option<u8>; 108],
     /// Tabla de descriptores de slots en `binding 7[0..7]`: `(kind, arg0, arg1)`.
     ssbo_slots: Vec<(u8, i32, i32)>,
-    ssbo_write_mask: u8,
+    ssbo_write_mask: u32,
     /// Hasta 4 CBVs de VS (`binding 2[512..1535]`) y 2 SRT/fetch de VS (`binding 2[1536..1791]`).
     vs_cbv_sbases: Vec<u8>,
     vs_srt_sbases: Vec<u8>,
@@ -682,6 +688,7 @@ impl LowerCtx {
             dirty_exec: false,
             uses_push_constants: false,
             uses_vertex_index: false,
+            uses_instance_index: false,
             uses_global_invocation_id: false,
             uses_local_invocation_id: false,
             uses_workgroup_id: false,
@@ -723,12 +730,14 @@ impl LowerCtx {
         // Inicialización de registros ABI por etapa de ejecución.
         match stage {
             ShaderStage::Vertex => {
-                // En RDNA2 Vertex Shader, v0 (VS clásico), v5 (NGG PS5 no instanciado) y v8 (NGG PS5 con fetch-table) portan SV_VertexID.
+                // Fase 29 (ABI v32): en RDNA2 NGG/VS PS5, v0 y v5 portan SV_VertexID y v8 porta SV_InstanceID.
                 let vid = ctx.emit(ValueType::U32, IrOp::LoadInput(InputSemantic::VertexIndex));
+                let iid = ctx.emit(ValueType::U32, IrOp::LoadInput(InputSemantic::InstanceIndex));
                 ctx.vgpr[0] = Some(vid);
                 ctx.vgpr[5] = Some(vid);
-                ctx.vgpr[8] = Some(vid);
+                ctx.vgpr[8] = Some(iid);
                 ctx.uses_vertex_index = true;
+                ctx.uses_instance_index = true;
             }
             ShaderStage::Fragment => {
                 // En RDNA2 Pixel Shader, los parámetros interpolados (param0) llegan en v0..v3.
@@ -2955,9 +2964,13 @@ pub fn lower_decoded_to_ir_with_options(
                     }
                 }
 
-                // Caso Fragment `s_buffer_load*`: soporta hasta 16 slots indirectos (desde SRT `s0` o `ps_ud[k]`)
-                // y `V#` inline en `ps_ud[0..31]` (`srt_dw = -(ud_base + 1)`).
-                if stage == ShaderStage::Fragment && is_buffer_load && *soffset == 125 {
+                // Caso Fragment/Compute indirecto: soporta hasta 16 slots indirectos en `binding 2[256..511]`
+                // (desde `V#` en SRT/`ud` con `s_buffer_load*`, o en Compute desde puntero 64-bit sub-SRT `s_load_dword*`).
+                let is_ind_smem_candidate = *soffset == 125
+                    && ((stage == ShaderStage::Fragment && is_buffer_load)
+                        || (stage == ShaderStage::Compute
+                            && (is_buffer_load || parent_sub_srt.is_some())));
+                if is_ind_smem_candidate {
                     let ind_key_opt = if let Some((orig_ud, srt_off_bytes)) = sbase_tsharp_origin {
                         if srt_off_bytes >= 0 && (srt_off_bytes & 3) == 0 {
                             let dw = srt_off_bytes / 4;
@@ -2967,6 +2980,22 @@ pub fn lower_decoded_to_ir_with_options(
                                 (i32::from(orig_ud) << 16) | (dw & 0xFFFF)
                             };
                             Some((encoded_dw, (*offset).max(0)))
+                        } else {
+                            None
+                        }
+                    } else if stage == ShaderStage::Compute && !is_buffer_load {
+                        if let Some((orig_ud, srt_off_bytes)) = parent_sub_srt {
+                            if srt_off_bytes >= 0 && (srt_off_bytes & 3) == 0 {
+                                let dw = srt_off_bytes / 4;
+                                let encoded_dw = if orig_ud == 0 {
+                                    dw
+                                } else {
+                                    (i32::from(orig_ud) << 16) | (dw & 0xFFFF)
+                                };
+                                Some((encoded_dw, (*offset).max(0)))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -3228,6 +3257,17 @@ pub fn lower_decoded_to_ir_with_options(
                                 if count == 2 && base_idx < ctx.sgpr_sub_srt_ptr.len() {
                                     ctx.sgpr_sub_srt_ptr[base_idx] = Some((src_ud, *offset));
                                 }
+                            }
+                        }
+                    } else if stage == ShaderStage::Compute && count == 2 && *offset >= 0 && (*offset & 3) == 0 {
+                        let src_ud_opt = if *sbase == 0 {
+                            Some(0u8)
+                        } else {
+                            ud_base.filter(|&u| (u & 1) == 0)
+                        };
+                        if let Some(src_ud) = src_ud_opt {
+                            if base_idx < ctx.sgpr_sub_srt_ptr.len() {
+                                ctx.sgpr_sub_srt_ptr[base_idx] = Some((src_ud, *offset));
                             }
                         }
                     }
@@ -4019,6 +4059,17 @@ pub fn lower_decoded_to_ir_with_options(
                         let hi_c = ctx.emit(ValueType::U32, IrOp::Select { cond: hi_lt_c, on_true: hi, on_false: c });
                         let lo_gt_hic = ctx.emit(ValueType::Bool, IrOp::CmpU32 { op: CmpOp::Gt, lhs: lo, rhs: hi_c });
                         ctx.emit(ValueType::U32, IrOp::Select { cond: lo_gt_hic, on_true: lo, on_false: hi_c })
+                    }
+                    Vop3Op::SadU32 => {
+                        // Fase 29 (ABI v32): `v_sad_u32`: `abs(src0 - src1) + src2` sin signo.
+                        let a = ctx.read_src(*src0, ValueType::U32);
+                        let b = ctx.read_src(*src1, ValueType::U32);
+                        let c = ctx.read_src(*src2, ValueType::U32);
+                        let a_ge_b = ctx.emit(ValueType::Bool, IrOp::CmpU32 { op: CmpOp::Ge, lhs: a, rhs: b });
+                        let diff_ab = ctx.emit(ValueType::U32, IrOp::SubU32(a, b));
+                        let diff_ba = ctx.emit(ValueType::U32, IrOp::SubU32(b, a));
+                        let abs_diff = ctx.emit(ValueType::U32, IrOp::Select { cond: a_ge_b, on_true: diff_ab, on_false: diff_ba });
+                        ctx.emit(ValueType::U32, IrOp::AddU32(abs_diff, c))
                     }
                     Vop3Op::CmpGtU64 => {
                         let read_u64 = |ctx: &mut LowerCtx, src: SrcOperand| -> (ValueId, ValueId) {
@@ -5228,7 +5279,7 @@ pub fn lower_decoded_to_ir_with_options(
                     ctx.write_vgpr(*vdata, extracted);
                 } else if store_dwords > 0 {
                     if let Some(slot) = ssbo_slot {
-                        ctx.ssbo_write_mask |= 1u8 << slot;
+                        ctx.ssbo_write_mask |= 1u32 << slot;
                         let (base_idx, _) = resolve_slot_addr(&mut ctx, slot);
                         for i in 0..store_dwords {
                             let idx = if i == 0 {
@@ -5275,7 +5326,7 @@ pub fn lower_decoded_to_ir_with_options(
                     }
                 } else if let Some(aop) = atomic_op_opt {
                     if let Some(slot) = ssbo_slot {
-                        ctx.ssbo_write_mask |= 1u8 << slot;
+                        ctx.ssbo_write_mask |= 1u32 << slot;
                         let (idx, _) = resolve_slot_addr(&mut ctx, slot);
                         let val_u32 = ctx.read_vgpr(*vdata, ValueType::U32);
                         let cmp_opt = if aop == SsboAtomicOp::CmpSwap {
@@ -5415,10 +5466,129 @@ pub fn lower_decoded_to_ir_with_options(
                 }
             }
 
-            DecodedKind::Vop3p { vdst, src0, .. } => {
-                // Operacion empaquetada 16-bit: propagamos src0 como respaldo determinista.
-                let v = ctx.read_src(*src0, ValueType::F32);
-                ctx.write_vgpr(*vdst, v);
+            DecodedKind::Vop3p {
+                raw_op,
+                vdst,
+                src0,
+                src1,
+                src2,
+                op_sel,
+                op_sel_hi,
+                neg_lo,
+                neg_hi,
+                clamp,
+            } => {
+                // Fase 29 (ABI v32): decodificacion real de VOP3P en GFX10.3.
+                match *raw_op {
+                    // `v_fma_mix_f32` (0x20), `v_fma_mixlo_f16` (0x21), `v_fma_mixhi_f16` (0x22):
+                    // op_sel_hi[i]=1 => f16 (op_sel[i] selecciona hi/lo), op_sel_hi[i]=0 => f32;
+                    // neg_hi[i]=abs, neg_lo[i]=neg.
+                    0x20 | 0x21 | 0x22 => {
+                        let read_mix = |ctx: &mut LowerCtx, src: SrcOperand, idx: u8| -> ValueId {
+                            let is_f16 = ((op_sel_hi >> idx) & 1) != 0;
+                            let mut v = if is_f16 {
+                                let hi = ((op_sel >> idx) & 1) != 0;
+                                let raw = ctx.read_src(src, ValueType::U32);
+                                ctx.emit(ValueType::F32, IrOp::UnpackHalf2x16 { src: raw, hi })
+                            } else {
+                                ctx.read_src(src, ValueType::F32)
+                            };
+                            if ((neg_hi >> idx) & 1) != 0 {
+                                v = ctx.emit(ValueType::F32, IrOp::AbsF32(v));
+                            }
+                            if ((neg_lo >> idx) & 1) != 0 {
+                                v = ctx.emit(ValueType::F32, IrOp::NegF32(v));
+                            }
+                            v
+                        };
+                        let a = read_mix(&mut ctx, *src0, 0);
+                        let b = read_mix(&mut ctx, *src1, 1);
+                        let c = read_mix(&mut ctx, *src2, 2);
+                        let fma = ctx.emit(ValueType::F32, IrOp::FmaF32(a, b, c));
+                        let res_f32 = ctx.apply_f32_clamp(fma, *clamp);
+                        if *raw_op == 0x20 {
+                            ctx.write_vgpr(*vdst, res_f32);
+                        } else {
+                            let prev = ctx.read_vgpr(*vdst, ValueType::U32);
+                            let (lo, hi) = if *raw_op == 0x21 {
+                                let old_hi = ctx.emit(ValueType::F32, IrOp::UnpackHalf2x16 { src: prev, hi: true });
+                                (res_f32, old_hi)
+                            } else {
+                                let old_lo = ctx.emit(ValueType::F32, IrOp::UnpackHalf2x16 { src: prev, hi: false });
+                                (old_lo, res_f32)
+                            };
+                            let pk = ctx.emit(ValueType::U32, IrOp::PackHalf2x16 { lo, hi });
+                            ctx.write_vgpr(*vdst, pk);
+                            ctx.packed_f16[*vdst as usize] = Some((lo, hi));
+                        }
+                    }
+                    // `v_pk_mul_lo_u16` (0x01): dos multiplicaciones u16 independientes (lo/hi).
+                    0x01 => {
+                        let extract_u16 = |ctx: &mut LowerCtx, src: SrcOperand, hi: bool| -> ValueId {
+                            let raw = ctx.read_src(src, ValueType::U32);
+                            let shifted = if hi {
+                                let c16 = ctx.emit(ValueType::U32, IrOp::ConstU32(16));
+                                ctx.emit(ValueType::U32, IrOp::Lshr(raw, c16))
+                            } else {
+                                raw
+                            };
+                            let m16 = ctx.emit(ValueType::U32, IrOp::ConstU32(0xFFFF));
+                            ctx.emit(ValueType::U32, IrOp::BitAnd(shifted, m16))
+                        };
+                        let a_lo = extract_u16(&mut ctx, *src0, (op_sel & 1) != 0);
+                        let b_lo = extract_u16(&mut ctx, *src1, (op_sel & 2) != 0);
+                        let a_hi = extract_u16(&mut ctx, *src0, (op_sel_hi & 1) != 0);
+                        let b_hi = extract_u16(&mut ctx, *src1, (op_sel_hi & 2) != 0);
+                        let m16 = ctx.emit(ValueType::U32, IrOp::ConstU32(0xFFFF));
+                        let c16 = ctx.emit(ValueType::U32, IrOp::ConstU32(16));
+                        let p_lo_raw = ctx.emit(ValueType::U32, IrOp::MulI32(a_lo, b_lo));
+                        let p_lo = ctx.emit(ValueType::U32, IrOp::BitAnd(p_lo_raw, m16));
+                        let p_hi_raw = ctx.emit(ValueType::U32, IrOp::MulI32(a_hi, b_hi));
+                        let p_hi_sh = ctx.emit(ValueType::U32, IrOp::Shl(p_hi_raw, c16));
+                        let packed = ctx.emit(ValueType::U32, IrOp::BitOr(p_lo, p_hi_sh));
+                        ctx.write_vgpr(*vdst, packed);
+                    }
+                    // `v_pk_fma_f16` (0x0E), `v_pk_add_f16` (0x0F), `v_pk_mul_f16` (0x10),
+                    // `v_pk_min_f16` (0x11), `v_pk_max_f16` (0x12).
+                    0x0E | 0x0F | 0x10 | 0x11 | 0x12 => {
+                        let read_pk_f16 = |ctx: &mut LowerCtx, src: SrcOperand, idx: u8, lane_hi: bool| -> ValueId {
+                            let sel = if lane_hi { op_sel_hi } else { op_sel };
+                            let neg = if lane_hi { neg_hi } else { neg_lo };
+                            let hi = ((sel >> idx) & 1) != 0;
+                            let raw = ctx.read_src(src, ValueType::U32);
+                            let mut v = ctx.emit(ValueType::F32, IrOp::UnpackHalf2x16 { src: raw, hi });
+                            if ((neg >> idx) & 1) != 0 {
+                                v = ctx.emit(ValueType::F32, IrOp::NegF32(v));
+                            }
+                            v
+                        };
+                        let eval_lane = |ctx: &mut LowerCtx, lane_hi: bool| -> ValueId {
+                            let a = read_pk_f16(ctx, *src0, 0, lane_hi);
+                            let b = read_pk_f16(ctx, *src1, 1, lane_hi);
+                            let r = match *raw_op {
+                                0x0E => {
+                                    let c = read_pk_f16(ctx, *src2, 2, lane_hi);
+                                    ctx.emit(ValueType::F32, IrOp::FmaF32(a, b, c))
+                                }
+                                0x0F => ctx.emit(ValueType::F32, IrOp::AddF32(a, b)),
+                                0x10 => ctx.emit(ValueType::F32, IrOp::MulF32(a, b)),
+                                0x11 => ctx.emit(ValueType::F32, IrOp::MinF32(a, b)),
+                                _ => ctx.emit(ValueType::F32, IrOp::MaxF32(a, b)),
+                            };
+                            ctx.apply_f32_clamp(r, *clamp)
+                        };
+                        let lo = eval_lane(&mut ctx, false);
+                        let hi = eval_lane(&mut ctx, true);
+                        let pk = ctx.emit(ValueType::U32, IrOp::PackHalf2x16 { lo, hi });
+                        ctx.write_vgpr(*vdst, pk);
+                        ctx.packed_f16[*vdst as usize] = Some((lo, hi));
+                    }
+                    _ => {
+                        // Resto de VOP3P: propagar src0 como respaldo determinista.
+                        let v = ctx.read_src(*src0, ValueType::F32);
+                        ctx.write_vgpr(*vdst, v);
+                    }
+                }
             }
 
             DecodedKind::Ds {
@@ -5940,6 +6110,7 @@ pub fn lower_decoded_to_ir_with_options(
         exports: ctx.exports,
         uses_push_constants: ctx.uses_push_constants,
         uses_vertex_index: ctx.uses_vertex_index,
+        uses_instance_index: ctx.uses_instance_index,
         uses_global_invocation_id: ctx.uses_global_invocation_id,
         uses_local_invocation_id: ctx.uses_local_invocation_id,
         uses_workgroup_id: ctx.uses_workgroup_id,

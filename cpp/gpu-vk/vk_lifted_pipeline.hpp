@@ -26,13 +26,13 @@ struct LiftedPushConstants {
 };
 static_assert(sizeof(LiftedPushConstants) == 16, "LiftedPushConstants debe medir exactamente 16 bytes");
 
-/// Fase 26 (ABI v26): metadatos de slots SSBO `Set 0 binding 7[0..7]` y regiones SMEM de VS.
+/// Fase 29 (ABI v32): metadatos de slots SSBO `Set 0 binding 7[0..23]` y regiones SMEM de VS.
 struct LiftedSsboMeta {
     std::uint8_t ssbo_slot_count = 0;
-    std::uint8_t ssbo_write_mask = 0;
-    std::array<std::uint8_t, 8> ssbo_slot_kind{};
-    std::array<std::int32_t, 8> ssbo_slot_arg0{};
-    std::array<std::int32_t, 8> ssbo_slot_arg1{};
+    std::uint32_t ssbo_write_mask = 0;
+    std::array<std::uint8_t, 24> ssbo_slot_kind{};
+    std::array<std::int32_t, 24> ssbo_slot_arg0{};
+    std::array<std::int32_t, 24> ssbo_slot_arg1{};
     std::array<std::int8_t, 4> vs_cbv_sbases{-1, -1, -1, -1};
     std::array<std::int8_t, 2> vs_srt_sbases{-1, -1};
 };
@@ -125,7 +125,9 @@ public:
         bool* out_writes_uav3d = nullptr,
         std::uint8_t* out_uav3d_image_slots = nullptr,
         std::int32_t* out_uav3d_srt_dwords = nullptr,
-        LiftedSsboMeta* out_ssbo_meta = nullptr);
+        LiftedSsboMeta* out_ssbo_meta = nullptr,
+        std::int32_t* out_ind_smem_srt_dwords = nullptr,
+        std::int32_t* out_ind_smem_byte_offsets = nullptr);
 
     /// Fase 14: asigna la `VkPipelineCache` persistente principal para la compilacion
     /// bajo demanda de shaders RDNA2 invitados (evita usar handles temporales de workers).
@@ -281,8 +283,11 @@ private:
         bool writes_storage_image_3d = false;
         std::uint8_t uav3d_image_slots = 0;
         std::array<std::int32_t, 4> uav3d_srt_dwords{-1, -1, -1, -1};
-        /// Fase 26 (ABI v26): slots SSBO multi-V# (`binding 7[0..7]`) para Compute.
+        /// Fase 29 (ABI v32): slots SSBO multi-V# (`binding 7[0..23]`) y SMEM indirectos para Compute.
         LiftedSsboMeta ssbo_meta{};
+        std::array<std::int32_t, 16> ind_smem_srt_dwords{
+            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        std::array<std::int32_t, 16> ind_smem_byte_offsets{};
     };
 
     std::unordered_map<GfxKey, CachedGfxEntry, GfxKeyHash> guest_gfx_cache_;

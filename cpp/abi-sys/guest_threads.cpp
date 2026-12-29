@@ -220,6 +220,17 @@ bool GuestThreadManager::spawn_thread(std::uint64_t guest_tid,
         out_error = "CreateThread fallo al lanzar hilo invitado";
         return false;
     }
+    // Fase 29: elevar prioridad Win32 unicamente en los 5 hilos invitados del pipeline
+    // de audio (SCREAM/NCA) para reducir jitter y evitar underruns WASAPI bajo carga 3D.
+    const bool is_audio_thread =
+        entry->name == "NCA::PumpThread" ||
+        entry->name == "ScreamWorker1" ||
+        entry->name == "ScreamWorker2" ||
+        entry->name == "snd_stream_parsing_thread" ||
+        entry->name == "snd_stream_reader_thread";
+    if (is_audio_thread) {
+        SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     {
         std::lock_guard<std::mutex> st(entry->state_mutex);
         entry->os_handle = h;

@@ -16,8 +16,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use yotei_hle::ajm::{AjmAt9HostHooks, AjmHostShared};
-use yotei_hle::audio_out2::{AudioOut2HostHooks, AudioOut2Shared};
+use yotei_hle::ajm::{AjmAt9HostHooks, AjmHostShared, AjmState};
+use yotei_hle::audio_out2::{AudioOut2HostHooks, AudioOut2Shared, AudioOut2State};
 use yotei_hle::dispatcher::HleDispatcher;
 use yotei_hle::guest_heap::{
     ensure_guest_range_readable, guest_range_cache_stats, register_guest_readable_range,
@@ -124,12 +124,12 @@ pub struct YoteiLiftStats {
     pub color_export_mask: u8,
     /// Fase 25 (ABI v24): verdadero si el Fragment Shader emite `exp mrtz` (`BuiltIn FragDepth`).
     pub exports_depth: bool,
-    /// Fase 26 (ABI v26): metadatos de slots SSBO `Set 0 binding 7[0..7]` y regiones SMEM de VS.
+    /// Fase 29 (ABI v32): metadatos de slots SSBO `Set 0 binding 7[0..23]` y regiones SMEM de VS.
     pub ssbo_slot_count: u8,
-    pub ssbo_write_mask: u8,
-    pub ssbo_slot_kind: [u8; 8],
-    pub ssbo_slot_arg0: [i32; 8],
-    pub ssbo_slot_arg1: [i32; 8],
+    pub ssbo_write_mask: u32,
+    pub ssbo_slot_kind: [u8; 24],
+    pub ssbo_slot_arg0: [i32; 24],
+    pub ssbo_slot_arg1: [i32; 24],
     pub vs_cbv_sbases: [i8; 4],
     pub vs_srt_sbases: [i8; 2],
     pub shader_key: u64,
@@ -954,8 +954,12 @@ pub struct YoteiRuntime {
     videodec2_shared: Arc<Videodec2Shared>,
     /// Fase 12: referencia directa a `AudioOut2Shared` para hooks WASAPI y telemetria PCM sin bloquear HLE.
     audio_out2_shared: Arc<AudioOut2Shared>,
+    /// Fase 29: mutex dedicado de `libSceAudioOut2` fuera de `Mutex<HleDispatcher>`.
+    audio_out2_state: Arc<Mutex<AudioOut2State>>,
     /// Fase 13: referencia directa a `AjmHostShared` para hooks LibAtrac9 sin bloquear HLE.
     ajm_host_shared: Arc<AjmHostShared>,
+    /// Fase 29: mutex dedicado de `libSceAjm` fuera de `Mutex<HleDispatcher>`.
+    ajm_state: Arc<Mutex<AjmState>>,
     /// Fase 13: referencia directa a `PadSharedState` para entrada XInput/teclado lock-free.
     pad_shared: Arc<PadSharedState>,
     probe: Option<GameRootSummary>,
@@ -1022,8 +1026,16 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
         .set_game_root_dir(Path::new(&game_root).to_path_buf());
     let sync = Arc::clone(&dispatcher.state.sync);
     let videodec2_shared = Arc::clone(&dispatcher.state.videodec2.shared);
-    let audio_out2_shared = Arc::clone(&dispatcher.state.audio_out2.shared);
-    let ajm_host_shared = Arc::clone(&dispatcher.state.ajm.host_shared);
+    let audio_out2_state = Arc::clone(&dispatcher.state.audio_out2);
+    let ajm_state = Arc::clone(&dispatcher.state.ajm);
+    let audio_out2_shared = {
+        let a = audio_out2_state.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&a.shared)
+    };
+    let ajm_host_shared = {
+        let j = ajm_state.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&j.host_shared)
+    };
     let pad_shared = Arc::clone(&dispatcher.state.pad_shared);
 
     let runtime = Box::new(YoteiRuntime {
@@ -1035,7 +1047,9 @@ pub unsafe extern "C" fn yotei_runtime_create(config: *const YoteiConfig) -> *mu
         sync,
         videodec2_shared,
         audio_out2_shared,
+        audio_out2_state,
         ajm_host_shared,
+        ajm_state,
         pad_shared,
         probe: None,
         mapped_image: None,
@@ -1987,9 +2001,14 @@ pub unsafe extern "C" fn yotei_runtime_dispatch_jmprel_slot(
     } else {
         std::slice::from_raw_parts(args6, arg_count)
     };
-    if let Some(fast_val) =
-        HleDispatcher::try_fast_path_concurrent(&runtime.sync, &slot.module, &slot.nid, args)
-    {
+    if let Some(fast_val) = HleDispatcher::try_fast_path_concurrent(
+        &runtime.sync,
+        &runtime.audio_out2_state,
+        &runtime.ajm_state,
+        &slot.module,
+        &slot.nid,
+        args,
+    ) {
         *out_value = fast_val;
         return YoteiStatus::Ok;
     }
@@ -2021,6 +2040,15 @@ pub unsafe extern "C" fn yotei_runtime_boot_probe_stats(
     let Some(img) = runtime.mapped_image.as_ref() else {
         *out_report = YoteiBootProbeReport::default();
         return YoteiStatus::NotFound;
+    };
+    let (audio_out2_contexts, audio_out2_ports, audio_out2_pushes, audio_out2_advances) = {
+        let audio = runtime.audio_out2_state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            audio.contexts_created_total,
+            audio.ports_created_total,
+            audio.pushes_total,
+            audio.advances_total,
+        )
     };
     let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
     let heap_stats = disp.state.guest_heap.stats;
@@ -2084,10 +2112,10 @@ pub unsafe extern "C" fn yotei_runtime_boot_probe_stats(
         agc_cmd_bytes: disp.state.agc.total_cmd_bytes,
         agc_pm4_packets: disp.state.agc.pm4_packets_parsed,
         agc_suspend_points: disp.state.agc.suspend_points,
-        audio_out2_contexts: disp.state.audio_out2.contexts_created_total,
-        audio_out2_ports: disp.state.audio_out2.ports_created_total,
-        audio_out2_pushes: disp.state.audio_out2.pushes_total,
-        audio_out2_advances: disp.state.audio_out2.advances_total,
+        audio_out2_contexts,
+        audio_out2_ports,
+        audio_out2_pushes,
+        audio_out2_advances,
         target_flips_reached: disp.state.target_flips_reached,
     };
     YoteiStatus::Ok
@@ -2865,6 +2893,8 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
     *out_result = res;
 
     let runtime = &*runtime;
+    // Fase 29 (Bloque C): drenado atomico bajo un unico `runtime.dispatcher.lock()` con saltos O(log N)
+    // (`partition_point`), consumiendo `cut.flip_reached` al cierre del lote para evitar evicciones inter-chunk.
     let mut disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
     let pm4 = &mut disp.state.agc.pm4;
     let floor_op = pm4.min_live_op_seq;
@@ -2879,12 +2909,52 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
     res.cutoff_op_seq = cut.cutoff_op_seq;
     let mut has_more = cut.has_more;
 
+    if max_g > 0 {
+        let dst = std::slice::from_raw_parts_mut(r.out_gds_ops, max_g);
+        let mut written = 0usize;
+        let mut max_seq = pm4.last_drained_gds_op_seq;
+        let start_idx = pm4
+            .recent_gds_ops
+            .partition_point(|op| op.op_seq <= r.after_gds_op_seq);
+        for op in pm4.recent_gds_ops.iter().skip(start_idx) {
+            if op.op_seq <= r.after_gds_op_seq {
+                continue;
+            }
+            if op.op_seq < floor_op {
+                if op.op_seq > res.last_gds_op_seq {
+                    res.last_gds_op_seq = op.op_seq;
+                }
+                if op.op_seq > max_seq {
+                    max_seq = op.op_seq;
+                }
+                continue;
+            }
+            if op.op_seq > cut.cutoff_op_seq || written >= dst.len() {
+                has_more = true;
+                break;
+            }
+            dst[written] = map_pm4_gds_op(op);
+            if op.op_seq > res.last_gds_op_seq {
+                res.last_gds_op_seq = op.op_seq;
+            }
+            if op.op_seq > max_seq {
+                max_seq = op.op_seq;
+            }
+            written += 1;
+        }
+        pm4.last_drained_gds_op_seq = max_seq;
+        res.gds_count = written as u32;
+    }
+
     if max_d > 0 {
         let dst = std::slice::from_raw_parts_mut(r.out_dispatches, max_d);
         let mut written = 0usize;
         let mut misses = 0u64;
         let mut max_seq = pm4.last_drained_dispatch_seq;
-        for ev in &pm4.recent_dispatches {
+        let start_idx = pm4
+            .recent_dispatches
+            .partition_point(|ev| ev.dispatch_seq <= r.after_dispatch_seq);
+        for ev in pm4.recent_dispatches.iter().skip(start_idx) {
             if ev.dispatch_seq <= r.after_dispatch_seq {
                 continue;
             }
@@ -2908,14 +2978,15 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
             if ev.dispatch_seq > max_seq {
                 max_seq = ev.dispatch_seq;
             }
-            let srt_slice: &mut [u8] = if !r.dst_disp_srt_flat.is_null() && r.disp_srt_stride > 0 {
-                std::slice::from_raw_parts_mut(
-                    r.dst_disp_srt_flat.add(written * r.disp_srt_stride),
-                    r.disp_srt_stride,
-                )
-            } else {
-                &mut []
-            };
+            let srt_slice: &mut [u8] =
+                if !r.dst_disp_srt_flat.is_null() && r.disp_srt_stride > 0 {
+                    std::slice::from_raw_parts_mut(
+                        r.dst_disp_srt_flat.add(written * r.disp_srt_stride),
+                        r.disp_srt_stride,
+                    )
+                } else {
+                    &mut []
+                };
             let v_slice: &mut [u8] =
                 if !r.dst_disp_vsharp_flat.is_null() && r.disp_vsharp_stride > 0 {
                     std::slice::from_raw_parts_mut(
@@ -2956,40 +3027,6 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
         res.disp_snap_misses = misses;
     }
 
-    if max_g > 0 {
-        let dst = std::slice::from_raw_parts_mut(r.out_gds_ops, max_g);
-        let mut written = 0usize;
-        let mut max_seq = pm4.last_drained_gds_op_seq;
-        for op in &pm4.recent_gds_ops {
-            if op.op_seq <= r.after_gds_op_seq {
-                continue;
-            }
-            if op.op_seq < floor_op {
-                if op.op_seq > res.last_gds_op_seq {
-                    res.last_gds_op_seq = op.op_seq;
-                }
-                if op.op_seq > max_seq {
-                    max_seq = op.op_seq;
-                }
-                continue;
-            }
-            if op.op_seq > cut.cutoff_op_seq || written >= dst.len() {
-                has_more = true;
-                break;
-            }
-            dst[written] = map_pm4_gds_op(op);
-            if op.op_seq > res.last_gds_op_seq {
-                res.last_gds_op_seq = op.op_seq;
-            }
-            if op.op_seq > max_seq {
-                max_seq = op.op_seq;
-            }
-            written += 1;
-        }
-        pm4.last_drained_gds_op_seq = max_seq;
-        res.gds_count = written as u32;
-    }
-
     if max_dr > 0 {
         let dst = std::slice::from_raw_parts_mut(r.out_draws, max_dr);
         let mut written = 0usize;
@@ -3002,7 +3039,10 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
             || !r.dst_draw_extra_flat.is_null()
             || !r.dst_draw_vs_srt_vb_flat.is_null()
             || !r.out_draw_snap_ok.is_null();
-        for ev in &pm4.recent_draws {
+        let start_idx = pm4
+            .recent_draws
+            .partition_point(|ev| ev.draw_seq <= r.after_draw_seq);
+        for ev in pm4.recent_draws.iter().skip(start_idx) {
             if ev.draw_seq <= r.after_draw_seq {
                 continue;
             }
@@ -3069,16 +3109,17 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
                         (&mut [], &mut [], &mut [], &mut [])
                     };
                 let mut vs_slices: [&mut [u8]; 4] = [vs0, vs1, vs2, vs3];
-                let idx_slice: &mut [u8] =
-                    if ev.is_indexed && !r.dst_draw_index_flat.is_null() && r.draw_index_stride > 0
-                    {
-                        std::slice::from_raw_parts_mut(
-                            r.dst_draw_index_flat.add(written * r.draw_index_stride),
-                            r.draw_index_stride,
-                        )
-                    } else {
-                        &mut []
-                    };
+                let idx_slice: &mut [u8] = if ev.is_indexed
+                    && !r.dst_draw_index_flat.is_null()
+                    && r.draw_index_stride > 0
+                {
+                    std::slice::from_raw_parts_mut(
+                        r.dst_draw_index_flat.add(written * r.draw_index_stride),
+                        r.draw_index_stride,
+                    )
+                } else {
+                    &mut []
+                };
                 let extra_slice: &mut [u8] =
                     if !r.dst_draw_extra_flat.is_null() && r.draw_extra_stride > 0 {
                         std::slice::from_raw_parts_mut(
@@ -3115,7 +3156,8 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
                     }
                     if !r.dst_draw_vs_srt_vb_flat.is_null() && r.draw_vs_srt_vb_stride > 0 {
                         let vb_slice = std::slice::from_raw_parts_mut(
-                            r.dst_draw_vs_srt_vb_flat.add(written * r.draw_vs_srt_vb_stride),
+                            r.dst_draw_vs_srt_vb_flat
+                                .add(written * r.draw_vs_srt_vb_stride),
                             r.draw_vs_srt_vb_stride,
                         );
                         if let Some((vb_va, vb_len)) =
@@ -3189,8 +3231,8 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
             }
         }
     }
-    res.has_more = has_more;
     res.dma_total_pkts = pm4.dma_fill_pkts.saturating_add(pm4.dma_copy_pkts);
+    res.has_more = has_more;
     *out_result = res;
     YoteiStatus::Ok
 }
@@ -3553,17 +3595,15 @@ pub unsafe extern "C" fn yotei_runtime_audio_out2_report(
     let runtime = &*runtime;
     let t = runtime.audio_out2_shared.telemetry();
     let (ajm_run_split_calls, ajm_samples_produced, ajm_codecs_mask) = {
-        let disp = runtime.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
-        let async_samples = disp
-            .state
-            .ajm
+        let ajm = runtime.ajm_state.lock().unwrap_or_else(|e| e.into_inner());
+        let async_samples = ajm
             .shared_counters
             .samples_produced
             .load(std::sync::atomic::Ordering::Relaxed);
         (
-            disp.state.ajm.run_split_calls,
-            disp.state.ajm.total_samples_produced.saturating_add(async_samples),
-            disp.state.ajm.codecs_mask,
+            ajm.run_split_calls,
+            ajm.total_samples_produced.saturating_add(async_samples),
+            ajm.codecs_mask,
         )
     };
     *out_report = YoteiAudioOut2Report {
@@ -5360,9 +5400,14 @@ pub unsafe extern "C" fn yotei_runtime_dispatch_libc_jmprel_slot(
     } else {
         std::slice::from_raw_parts(args6, arg_count)
     };
-    if let Some(fast_val) =
-        HleDispatcher::try_fast_path_concurrent(&runtime.sync, &slot.module, &slot.nid, args)
-    {
+    if let Some(fast_val) = HleDispatcher::try_fast_path_concurrent(
+        &runtime.sync,
+        &runtime.audio_out2_state,
+        &runtime.ajm_state,
+        &slot.module,
+        &slot.nid,
+        args,
+    ) {
         *out_value = fast_val;
         return YoteiStatus::Ok;
     }

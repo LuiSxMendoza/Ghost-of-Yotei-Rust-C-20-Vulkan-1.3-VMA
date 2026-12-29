@@ -100,8 +100,8 @@ struct GuestFramePresentData {
     /// Fase 19 (ABI v18): numero maximo de texturas 3D (`binding 5`) y UAVs 3D (`binding 6`).
     static constexpr std::uint32_t kMaxSampledTex3DSlots = 4;
     static constexpr std::uint32_t kMaxUav3DImageSlots = 4;
-    /// Fase 26 (ABI v26): numero maximo de slots SSBO persistentes por VA en `Set 0 binding 7[0..7]`.
-    static constexpr std::uint32_t kMaxSsboSlots = 8;
+    /// Fase 29 (ABI v32): numero maximo de slots SSBO persistentes por VA en `Set 0 binding 7[0..23]`.
+    static constexpr std::uint32_t kMaxSsboSlots = 24;
     struct SsboSlotBind {
         std::uint64_t addr = 0;
         std::uint64_t size = 0;
@@ -174,9 +174,9 @@ struct GuestFramePresentData {
         std::array<std::uint32_t, kMaxUav3DImageSlots> uav3d_widths{};
         std::array<std::uint32_t, kMaxUav3DImageSlots> uav3d_heights{};
         std::array<std::uint32_t, kMaxUav3DImageSlots> uav3d_depths{};
-        /// Fase 26 (ABI v26): slots SSBO multi-V# persistentes por VA (`Set 0 binding 7[0..7]`).
+        /// Fase 29 (ABI v32): slots SSBO multi-V# persistentes por VA (`Set 0 binding 7[0..23]`).
         std::uint32_t ssbo_slot_count = 0;
-        std::uint8_t ssbo_write_mask = 0;
+        std::uint32_t ssbo_write_mask = 0;
         std::array<SsboSlotBind, kMaxSsboSlots> ssbo_slots{};
         /// Metadatos de traza (YOTEI_TRACE_FRAME=1):
         std::uint64_t trace_seq = 0;
@@ -226,9 +226,9 @@ struct GuestFramePresentData {
         /// Fase 19 (ABI v18): texturas 3D muestreadas (`Set 0` binding 5, `sampler3D[4]`).
         std::uint32_t tex3d_slot_count = 0;
         std::array<std::uint64_t, kMaxSampledTex3DSlots> tex3d_addrs{};
-        /// Fase 26 (ABI v26): slots SSBO multi-V# persistentes por VA (`Set 0 binding 7[0..7]`).
+        /// Fase 29 (ABI v32): slots SSBO multi-V# persistentes por VA (`Set 0 binding 7[0..23]`).
         std::uint32_t ssbo_slot_count = 0;
-        std::uint8_t ssbo_write_mask = 0;
+        std::uint32_t ssbo_write_mask = 0;
         std::array<SsboSlotBind, kMaxSsboSlots> ssbo_slots{};
         /// Metadatos de traza (YOTEI_TRACE_FRAME=1):
         std::uint64_t trace_seq = 0;
@@ -571,7 +571,7 @@ private:
         std::uint64_t retire_after_frame = 0;
     };
     static constexpr std::size_t kMaxSsboCacheBuffers = 512;
-    static constexpr VkDeviceSize kMaxSsboCacheTotalBytes = 128ULL * 1024ULL * 1024ULL;
+    static constexpr VkDeviceSize kMaxSsboCacheTotalBytes = 384ULL * 1024ULL * 1024ULL;
     static constexpr VkDeviceSize kMaxSsboSingleBytes = 16ULL * 1024ULL * 1024ULL;
     static constexpr VkDeviceSize kMinSsboSingleBytes = 4096ULL;
     static constexpr std::uint32_t kMaxIndSanSetsPerFrame = 1024;
@@ -642,10 +642,10 @@ private:
         HdTexSurface surface{};
         std::uint64_t retire_after_frame = 0;
     };
-    static constexpr std::size_t kMaxHdTexSurfaces = 64;
+    static constexpr std::size_t kMaxHdTexSurfaces = 512;
     static constexpr std::uint32_t kMaxHdTexDim = 2048;
-    static constexpr VkDeviceSize kMaxHdTexCacheTotalBytes = 256ULL * 1024ULL * 1024ULL;
-    static constexpr VkDeviceSize kRdna2HdTexStagingBytes = 16ULL * 1024ULL * 1024ULL;
+    static constexpr VkDeviceSize kMaxHdTexCacheTotalBytes = 512ULL * 1024ULL * 1024ULL;
+    static constexpr VkDeviceSize kRdna2HdTexStagingBytes = 24ULL * 1024ULL * 1024ULL;
     bool ensure_hd_tex_staging() noexcept;
     bool evict_one_lru_hd_tex_surface() noexcept;
     HdTexSurface* ensure_hd_tex_surface(
@@ -703,7 +703,7 @@ private:
     static constexpr VkDeviceSize kRdna2SsboBytes = 16384;
     static constexpr VkDeviceSize kRdna2SmemBytes = 8192;
     static constexpr VkDeviceSize kRdna2DummySsboBytes = 4096;
-    static constexpr VkDeviceSize kRdna2SsboStagingBytes = 16u * 1024u * 1024u;
+    static constexpr VkDeviceSize kRdna2SsboStagingBytes = 32u * 1024u * 1024u;
     static constexpr VkDeviceSize kRdna2GdsBytes = 65536;
     static constexpr std::uint32_t kRdna2IndirectSlots = 1024;
     static constexpr VkDeviceSize kRdna2IndirectStride = 16;
@@ -739,6 +739,37 @@ private:
     std::array<VkImage, kMaxSampledTexSlots> rdna2_tex_images_{};
     std::array<VmaAllocation, kMaxSampledTexSlots> rdna2_tex_allocs_{};
     std::array<VkImageView, kMaxSampledTexSlots> rdna2_tex_views_{};
+    /// Fase 29 (Bloque B): pool acotado de texturas scratch a resolucion nativa (hasta 1920x1080)
+    /// en `rdna2_tex_format_` (`RGBA16F`) para `GPU_SNAP_UAV`/`GPU_CONV_STENCIL` sin recorte 256x256.
+    struct NativeScratchTex {
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation alloc = nullptr;
+        VkImageView view = VK_NULL_HANDLE;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        std::uint64_t cached_va = 0;
+        std::uint64_t cached_gen = 0;
+        std::uint32_t cached_src_w = 0;
+        std::uint32_t cached_src_h = 0;
+        std::uint8_t cached_kind = 0;
+        std::uint64_t last_used_seq = 0;
+    };
+    static constexpr std::size_t kMaxNativeScratchTex = 16;
+    static constexpr std::uint32_t kMaxNativeScratchW = 1920;
+    static constexpr std::uint32_t kMaxNativeScratchH = 1080;
+    std::array<NativeScratchTex, kMaxNativeScratchTex> native_scratch_pool_{};
+    std::uint64_t native_scratch_use_seq_ = 0;
+    NativeScratchTex* acquire_native_scratch_tex(
+        std::uint64_t guest_va,
+        std::uint64_t gen,
+        std::uint32_t src_w,
+        std::uint32_t src_h,
+        std::uint8_t kind,
+        std::uint32_t& io_in_use_mask,
+        bool& out_cache_hit) noexcept;
+    void invalidate_native_scratch_va(std::uint64_t guest_va) noexcept;
+    void destroy_native_scratch_pool() noexcept;
     VkFormat rdna2_tex_format_ = VK_FORMAT_R8G8B8A8_UNORM;
     CbFormatCaps cb_format_caps_{};
     /// Fase 16: imagen UAV de respaldo (`R8G8B8A8_UNORM`, `STORAGE_BIT`) para Set 0 binding 3.
@@ -756,7 +787,8 @@ private:
     std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_tex2d_{};
     std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_3d_{};
     std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_uav2d_{};
-    std::array<std::array<bool, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_ssbo_{};
+    std::array<std::array<std::uint8_t, kMaxRdna2SlotsPerFrame>, kMaxFramesInFlight> rdna2_slot_has_custom_ssbo_{};
+    std::array<std::uint32_t, kMaxFramesInFlight> rdna2_used_slots_{};
     VkSampler rdna2_sampler_ = VK_NULL_HANDLE;
     std::array<VkBuffer, kMaxFramesInFlight> rdna2_tex_staging_buffers_{};
     std::array<VmaAllocation, kMaxFramesInFlight> rdna2_tex_staging_allocs_{};
@@ -805,6 +837,14 @@ private:
     VmaAllocation ind_draw_san_dst_alloc_ = nullptr;
     std::array<std::array<VkDescriptorSet, kMaxIndSanSetsPerFrame>, kMaxFramesInFlight> ind_san_desc_sets_{};
     std::array<std::uint32_t, kMaxFramesInFlight> ind_san_used_count_{};
+    /// Fase 29 (Bloque C): cache de estado enlazado por slot sanitizador para deduplicar `vkUpdateDescriptorSets`.
+    struct IndSanBoundState {
+        VkBuffer src_buf = VK_NULL_HANDLE;
+        VkDeviceSize src_range = 0;
+        VkBuffer dst_buf = VK_NULL_HANDLE;
+    };
+    std::array<std::array<IndSanBoundState, kMaxIndSanSetsPerFrame>, kMaxFramesInFlight> ind_san_bound_state_{};
+    std::array<bool, kMaxFramesInFlight> ind_san_dirty_{};
     std::uint32_t ind_san_next_slot_ = 0;
     bool ind_san_init_attempted_ = false;
 

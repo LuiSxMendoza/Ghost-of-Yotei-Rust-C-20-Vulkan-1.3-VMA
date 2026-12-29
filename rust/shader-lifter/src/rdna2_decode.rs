@@ -383,6 +383,8 @@ pub enum Vop3Op {
     Med3F32,
     Med3I32,
     Med3U32,
+    /// Fase 29 (ABI v32): `v_sad_u32` (op 0x15D en GFX10.3): `abs(src0 - src1) + src2`.
+    SadU32,
     CmpGtU64,
     AddCoU32,
     AddCoCiU32,
@@ -654,12 +656,18 @@ pub enum DecodedKind {
         idxen: bool,
         glc: bool,
     },
-    /// Operaciones empaquetadas 16-bit (`VOP3P`, 64 bits en GFX10.3, `0b110011`).
+    /// Operaciones empaquetadas 16-bit y mixtas (`VOP3P`, 64 bits en GFX10.3, `0b110011`).
     Vop3p {
         raw_op: u8,
         vdst: Vgpr,
         src0: SrcOperand,
         src1: SrcOperand,
+        src2: SrcOperand,
+        op_sel: u8,
+        op_sel_hi: u8,
+        neg_lo: u8,
+        neg_hi: u8,
+        clamp: bool,
     },
     /// Acceso a memoria local compartida LDS/GDS (`DS`, 64 bits en GFX10.3, `0b110110`).
     Ds {
@@ -1458,6 +1466,7 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 0x157 => Vop3Op::Med3F32,
                 0x158 => Vop3Op::Med3I32,
                 0x159 => Vop3Op::Med3U32,
+                0x15D => Vop3Op::SadU32,
                 0x169 => Vop3Op::MulLoU32,
                 0x16C => Vop3Op::MulHiU32,
                 0x178 => Vop3Op::Xor3B32,
@@ -1645,9 +1654,16 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
         0b1100_11 => {
             let raw_op = ((w0 >> 16) & 0x7F) as u8;
             let vdst = (w0 & 0xFF) as u8;
+            let neg_hi = ((w0 >> 8) & 0x7) as u8;
+            let op_sel = ((w0 >> 11) & 0x7) as u8;
+            let op_sel_hi2 = ((w0 >> 14) & 0x1) as u8;
+            let clamp = ((w0 >> 15) & 0x1) != 0;
             let src0_code = (w1 & 0x1FF) as u16;
             let src1_code = ((w1 >> 9) & 0x1FF) as u16;
             let src2_code = ((w1 >> 18) & 0x1FF) as u16;
+            let op_sel_hi01 = ((w1 >> 27) & 0x3) as u8;
+            let op_sel_hi = op_sel_hi01 | (op_sel_hi2 << 2);
+            let neg_lo = ((w1 >> 29) & 0x7) as u8;
             let has_lit = SrcOperand::uses_literal(src0_code)
                 || SrcOperand::uses_literal(src1_code)
                 || SrcOperand::uses_literal(src2_code);
@@ -1675,6 +1691,12 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                     vdst,
                     src0: SrcOperand::from_code(src0_code, lit),
                     src1: SrcOperand::from_code(src1_code, lit),
+                    src2: SrcOperand::from_code(src2_code, lit),
+                    op_sel,
+                    op_sel_hi,
+                    neg_lo,
+                    neg_hi,
+                    clamp,
                 },
             }
         }

@@ -1491,8 +1491,11 @@ mod tests {
         // Push y Advance contabilizan actividad y Destroy limpia recursos.
         assert_eq!(disp.dispatch_nid("libSceAudioOut2", "aII9h5nli9U", &[ctx_h, 0, 1]).value, 0);
         assert_eq!(disp.dispatch_nid("libSceAudioOut2", "PE2zHMqLSHs", &[ctx_h]).value, 0);
-        assert_eq!(disp.state.audio_out2.pushes_total, 1);
-        assert_eq!(disp.state.audio_out2.advances_total, 1);
+        {
+            let audio = disp.state.audio_out2.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(audio.pushes_total, 1);
+            assert_eq!(audio.advances_total, 1);
+        }
         assert_eq!(disp.dispatch_nid("libSceAudioOut2", "cd+Rtw+D1x8", &[port_h]).value, 0);
         assert_eq!(disp.dispatch_nid("libSceAudioOut2", "IaZXJ9M79uo", &[user_h]).value, 0);
         assert_eq!(disp.dispatch_nid("libSceAudioOut2", "on6ZH7Abo10", &[ctx_h]).value, 0);
@@ -2250,5 +2253,153 @@ mod tests {
         assert_eq!(last_d.count, 3);
         let last_c = tracker.recent_dispatches.back().expect("dispatch registrado");
         assert_eq!((last_c.groups_x, last_c.groups_y, last_c.groups_z), (8, 4, 1));
+    }
+
+    #[test]
+    fn fase29_audio_ajm_kernel_agc_fast_path_concurrent_handles_disjoint() {
+        use std::sync::{Arc, Mutex};
+
+        let sync = Arc::new(sync::SyncEngine::new());
+        let audio_out2 = Arc::new(Mutex::new(audio_out2::AudioOut2State::default()));
+        let ajm = Arc::new(Mutex::new(ajm::AjmState::default()));
+
+        // Sin fast-path habilitado debe devolver None.
+        assert_eq!(
+            dispatcher::HleDispatcher::try_fast_path_concurrent(
+                &sync,
+                &audio_out2,
+                &ajm,
+                "libSceAudioOut2",
+                "g2tViFIohHE",
+                &[],
+            ),
+            None
+        );
+        unsafe extern "C" fn dummy_spawn(
+            _guest_tid: u64,
+            _entry_rip: u64,
+            _arg: u64,
+            _stack_size: u64,
+            _name_utf8: *const std::ffi::c_char,
+            _user_ctx: *mut std::ffi::c_void,
+        ) -> i32 {
+            0
+        }
+        let mut hooks = sync::ThreadHostHooks::default();
+        hooks.spawn_fn = Some(dummy_spawn);
+        sync.set_host_hooks(hooks, true);
+        sync.set_fast_path_allowed(true);
+
+        // 1. AudioOut2 y AJM deben despachar via fast-path con handles disjuntos.
+        let mut audio_ctx: u64 = 0;
+        let mut audio_port: u64 = 0;
+        let mut ajm_ctx: u32 = 0;
+        assert_eq!(
+            dispatcher::HleDispatcher::try_fast_path_concurrent(
+                &sync,
+                &audio_out2,
+                &ajm,
+                "libSceAudioOut2",
+                "0x6o1VVAYSY",
+                &[0, 0, 0, (&mut audio_ctx as *mut u64) as usize as u64],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            dispatcher::HleDispatcher::try_fast_path_concurrent(
+                &sync,
+                &audio_out2,
+                &ajm,
+                "libSceAudioOut2",
+                "JK2wamZPzwM",
+                &[audio_ctx, 0, (&mut audio_port as *mut u64) as usize as u64],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            dispatcher::HleDispatcher::try_fast_path_concurrent(
+                &sync,
+                &audio_out2,
+                &ajm,
+                "libSceAjm",
+                "dl+4eHSzUu4",
+                &[0, (&mut ajm_ctx as *mut u32) as usize as u64],
+            ),
+            Some(0)
+        );
+        assert!((0x4000_0001..=0x4FFF_FFFF).contains(&(audio_ctx as u32)));
+        assert!((0x4000_0001..=0x4FFF_FFFF).contains(&(audio_port as u32)));
+        assert!((0x5000_0001..=0x5FFF_FFFF).contains(&ajm_ctx));
+        assert_ne!(audio_ctx as u32, ajm_ctx);
+
+        // 2. Primitivas libkernel (usleep, sema signal/poll/wait, cond signal).
+        let sema_h = sync.create_sema(0, 4);
+        assert_eq!(
+            dispatcher::HleDispatcher::try_fast_path_concurrent(
+                &sync,
+                &audio_out2,
+                &ajm,
+                "libkernel",
+                "1jfXLRVzisc",
+                &[0],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            dispatcher::HleDispatcher::try_fast_path_concurrent(
+                &sync,
+                &audio_out2,
+                &ajm,
+                "libkernel",
+                "4czppHBiriw",
+                &[sema_h, 1],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            dispatcher::HleDispatcher::try_fast_path_concurrent(
+                &sync,
+                &audio_out2,
+                &ajm,
+                "libkernel",
+                "12wOHk8ywb0",
+                &[sema_h, 1],
+            ),
+            Some(0)
+        );
+
+        // 3. Nuevos emisores puros libSceAgc en fast-path.
+        let mut buf = [0u32; 64];
+        let begin = buf.as_mut_ptr() as usize as u64;
+        let end = begin + (buf.len() * 4) as u64;
+        let mut cmdbuf: [u64; 7] = [begin, end, begin, end, 0, 0, 0];
+        let cb_ptr = cmdbuf.as_mut_ptr() as usize as u64;
+        assert_eq!(
+            dispatcher::HleDispatcher::try_fast_path_concurrent(
+                &sync,
+                &audio_out2,
+                &ajm,
+                "libSceAgc",
+                "tSBxhAPyytQ",
+                &[cb_ptr, 4],
+            ),
+            Some(begin)
+        );
+        assert_eq!(buf[0], 0xC000_2F00);
+        assert_eq!(buf[1], 4);
+
+        // 4. Guarda de stop_requested bloquea el fast-path.
+        sync.request_stop();
+        assert_eq!(
+            dispatcher::HleDispatcher::try_fast_path_concurrent(
+                &sync,
+                &audio_out2,
+                &ajm,
+                "libSceAudioOut2",
+                "g2tViFIohHE",
+                &[],
+            ),
+            None
+        );
     }
 }

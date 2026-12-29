@@ -267,10 +267,12 @@ impl AudioOut2PushJob {
     }
 }
 
-/// Estado persistente de `libSceAudioOut2` dentro de `HleRuntimeState`.
+/// Estado persistente de `libSceAudioOut2` (protegido por su propio `Mutex` fuera de `HleDispatcher`).
 #[derive(Debug, Default)]
 pub struct AudioOut2State {
     pub initialized: bool,
+    /// Asignador de handles disjunto para `libSceAudioOut2` (`0x4000_0001..=0x4FFF_FFFF`).
+    pub next_handle: u32,
     pub shared: Arc<AudioOut2Shared>,
     pub contexts: BTreeMap<u32, AudioOut2Context>,
     pub users: BTreeMap<u32, AudioOut2User>,
@@ -289,6 +291,16 @@ pub struct AudioOut2State {
 }
 
 impl AudioOut2State {
+    /// Asigna un handle unico en el rango exclusivo `0x4000_0001..=0x4FFF_FFFF`
+    /// (disjunto de `HleRuntimeState::next_handle` y de `AjmState`).
+    pub fn alloc_handle(&mut self) -> u32 {
+        if self.next_handle < 0x4000_0001 || self.next_handle >= 0x4FFF_FFFF {
+            self.next_handle = 0x4000_0001;
+        }
+        let h = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1);
+        h
+    }
     /// Mezcla un bloque PCM (S16LE o Float32, 1..N canales) dentro del grano estereo actual.
     pub fn mix_port_pcm(
         &mut self,
@@ -527,16 +539,18 @@ pub fn decode_audio_out2_format(fmt: u32) -> (u32, bool) {
     }
 }
 
+const AUDIO2_INITIAL_USER_ID: i32 = 0x1000_0001;
+
 /// `sceAudioOut2Initialize()`.
-fn hle_audio2_initialize(state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
-    state.audio_out2.initialized = true;
-    SCE_OK
+fn audio2_initialize_inner(audio: &mut AudioOut2State, _args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
+    audio.initialized = true;
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2ContextQueryMemory(const SceAudioOut2ContextParam *param, size_t *outSize)`.
 /// Firma PS5 verificada en `eboot.bin` (`0x342c79`, `0x344a90`): el segundo parametro es un unico
 /// `uint64_t*` (`size_t`) de 8 bytes ubicado en pila justo antes de `SceAudioOut2ContextParam`.
-fn hle_audio2_context_query_memory(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn audio2_context_query_memory_inner(_audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
     let out_ptr = if ensure_guest_range_writable(args.get(1).copied().unwrap_or(0), 8) {
         args[1]
     } else if ensure_guest_range_writable(args.first().copied().unwrap_or(0), 8) {
@@ -549,12 +563,12 @@ fn hle_audio2_context_query_memory(_state: &mut HleRuntimeState, args: &[u64]) -
             std::ptr::write_unaligned(out_ptr as usize as *mut u64, 64 * 1024);
         }
     }
-    SCE_OK
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2ContextCreate(const SceAudioOut2ContextParam *param, void *mem, size_t size, SceAudioOut2ContextHandle *outHandle)`.
-fn hle_audio2_context_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
-    let handle = state.alloc_handle() as u32;
+fn audio2_context_create_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
+    let handle = audio.alloc_handle();
     let param_ptr = args.first().copied().unwrap_or(0);
     let mut queue_depth = AUDIO2_QUEUE_MAX_GRAINS;
     if param_ptr >= 0x10000 && ensure_guest_range_readable(param_ptr, 24) {
@@ -564,9 +578,9 @@ fn hle_audio2_context_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             queue_depth = raw_depth;
         }
     }
-    state.audio_out2.initialized = true;
-    state.audio_out2.contexts_created_total = state.audio_out2.contexts_created_total.saturating_add(1);
-    state.audio_out2.contexts.insert(
+    audio.initialized = true;
+    audio.contexts_created_total = audio.contexts_created_total.saturating_add(1);
+    audio.contexts.insert(
         handle,
         AudioOut2Context {
             handle,
@@ -589,34 +603,33 @@ fn hle_audio2_context_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             std::ptr::write_unaligned(args[1] as usize as *mut u32, handle);
         }
     }
-    SCE_OK
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2ContextDestroy(SceAudioOut2ContextHandle handle)`.
-fn hle_audio2_context_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn audio2_context_destroy_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
     let handle = args.first().copied().unwrap_or(0) as u32;
-    state.audio_out2.contexts.remove(&handle);
-    SCE_OK
+    audio.contexts.remove(&handle);
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2ContextSetAttributes(handle, attrs, numAttrs)`.
-fn hle_audio2_context_set_attributes(_state: &mut HleRuntimeState, _args: &[u64]) -> u64 {
-    SCE_OK
+fn audio2_context_set_attributes_inner(_audio: &mut AudioOut2State, _args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2ContextPush(handle, const SceAudioOut2ContextPushData *data, uint32_t numData)` (`aII9h5nli9U`).
 ///
 /// Inspecciona de forma segura los descriptores `SceAudioOut2ContextPushData` (puerto, puntero PCM,
-/// tamano) y encola un `PendingBlockingOp::AudioOut2Push` para reenviar el bloque PCM a WASAPI
-/// fuera de `Mutex<HleDispatcher>`.
-fn hle_audio2_context_push(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
-    state.audio_out2.pushes_total = state.audio_out2.pushes_total.saturating_add(1);
+/// tamano) y devuelve un `AudioOut2PushJob` para reenviar el bloque PCM a WASAPI fuera de todo mutex.
+fn audio2_context_push_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
+    audio.pushes_total = audio.pushes_total.saturating_add(1);
     let ctx_handle = args.first().copied().unwrap_or(0) as u32;
     let push_ptr = args.get(1).copied().unwrap_or(0);
     let num_data = (args.get(2).copied().unwrap_or(1) as usize).clamp(1, 8);
+    let mut pending_job = None;
 
-    let (ctx_sr, ctx_grain) = state
-        .audio_out2
+    let (ctx_sr, ctx_grain) = audio
         .contexts
         .get(&ctx_handle)
         .map(|c| (c.sample_rate, c.grain_samples))
@@ -642,7 +655,7 @@ fn hle_audio2_context_push(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
                 if w1 >= 0x10000 && w2 >= 64 && (w2 as usize) <= AUDIO2_MAX_PUSH_BYTES {
                     let len = w2 as usize;
                     if ensure_guest_range_readable(w1, len) {
-                        let port = state.audio_out2.ports.get(&(w0 as u32));
+                        let port = audio.ports.get(&(w0 as u32));
                         let channels = port.map(|p| p.channels).unwrap_or(2).max(1);
                         let is_f32 = port.map(|p| p.is_float32).unwrap_or(true);
                         let sr = port.map(|p| p.sample_rate).unwrap_or(ctx_sr).max(8_000);
@@ -695,28 +708,28 @@ fn hle_audio2_context_push(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         }
 
         if let Some((pcm_bytes, sample_rate, channels, is_float32, volume)) = extracted {
-            state.pending_blocking_op = Some(PendingBlockingOp::AudioOut2Push(AudioOut2PushJob {
-                shared: Arc::clone(&state.audio_out2.shared),
+            pending_job = Some(AudioOut2PushJob {
+                shared: Arc::clone(&audio.shared),
                 pcm_bytes,
                 sample_rate,
                 channels,
                 is_float32,
                 volume,
-            }));
+            });
         }
     }
-    SCE_OK
+    (SCE_OK, pending_job)
 }
 
 /// `sceAudioOut2ContextAdvance(handle, const SceAudioOut2Data *data, uint32_t numData)`.
 /// En PS5 SDK, `SceAudioOut2Data` ocupa 16 bytes: `{ SceAudioOut2PortHandle handle (u64), const void *data }`
 /// (el tamano del bloque es 1 grano del puerto/contexto: `grain_samples * channels * sample_bytes`).
-/// Si el puntero `data` es legible, copia el grano PCM y lo reenvia a WASAPI fuera de `Mutex<HleDispatcher>`.
-fn hle_audio2_context_advance(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+/// Si el puntero `data` es legible, copia el grano PCM y lo reenvia a WASAPI fuera de todo mutex.
+fn audio2_context_advance_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
     let handle = args.first().copied().unwrap_or(0) as u32;
-    state.audio_out2.advances_total = state.audio_out2.advances_total.saturating_add(1);
+    audio.advances_total = audio.advances_total.saturating_add(1);
     let now = Instant::now();
-    let (ctx_sr, ctx_grain) = if let Some(ctx) = state.audio_out2.contexts.get_mut(&handle) {
+    let (ctx_sr, ctx_grain) = if let Some(ctx) = audio.contexts.get_mut(&handle) {
         ctx.enqueue_grain(now);
         (ctx.sample_rate, ctx.grain_samples)
     } else {
@@ -738,8 +751,7 @@ fn hle_audio2_context_advance(state: &mut HleRuntimeState, args: &[u64]) -> u64 
                 continue;
             }
             let port_handle = w0 as u32;
-            let (sr, channels, is_f32, grain, vol) = state
-                .audio_out2
+            let (sr, channels, is_f32, grain, vol) = audio
                 .ports
                 .get(&port_handle)
                 .map(|p| {
@@ -776,23 +788,20 @@ fn hle_audio2_context_advance(state: &mut HleRuntimeState, args: &[u64]) -> u64 
             }
         }
         if let Some((pcm_bytes, sample_rate, channels, is_float32, volume, _)) = best {
-            state.audio_out2.mix_port_pcm(&pcm_bytes, sample_rate, channels, is_float32, volume);
+            audio.mix_port_pcm(&pcm_bytes, sample_rate, channels, is_float32, volume);
         }
     }
-    if let Some(job) = state.audio_out2.take_mixed_grain_job() {
-        state.pending_blocking_op = Some(PendingBlockingOp::AudioOut2Push(job));
-    }
-    SCE_OK
+    (SCE_OK, audio.take_mixed_grain_job())
 }
 
 /// `sceAudioOut2UserCreate(SceUserServiceUserId userId, SceAudioOut2UserHandle *outHandle)`.
-fn hle_audio2_user_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
-    let handle = state.alloc_handle() as u32;
-    state.audio_out2.users.insert(
+fn audio2_user_create_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
+    let handle = audio.alloc_handle();
+    audio.users.insert(
         handle,
         AudioOut2User {
             handle,
-            user_id: state.initial_user_id as i32,
+            user_id: AUDIO2_INITIAL_USER_ID,
         },
     );
     let out_ptr = args.get(1).copied().unwrap_or(0);
@@ -805,21 +814,21 @@ fn hle_audio2_user_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             std::ptr::write_unaligned(out_ptr as usize as *mut u32, handle);
         }
     }
-    SCE_OK
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2UserDestroy(SceAudioOut2UserHandle handle)`.
-fn hle_audio2_user_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn audio2_user_destroy_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
     let handle = args.first().copied().unwrap_or(0) as u32;
-    state.audio_out2.users.remove(&handle);
-    SCE_OK
+    audio.users.remove(&handle);
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2PortCreate(userOrCtx, const SceAudioOut2PortParam *param, SceAudioOut2PortHandle *outHandle)`.
-fn hle_audio2_port_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn audio2_port_create_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
     let owner = args.first().copied().unwrap_or(0) as u32;
     let param_ptr = args.get(1).copied().unwrap_or(0);
-    let handle = state.alloc_handle() as u32;
+    let handle = audio.alloc_handle();
 
     let mut channels = 2u32;
     let mut is_float32 = true;
@@ -845,8 +854,8 @@ fn hle_audio2_port_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
         }
     }
 
-    state.audio_out2.ports_created_total = state.audio_out2.ports_created_total.saturating_add(1);
-    state.audio_out2.ports.insert(
+    audio.ports_created_total = audio.ports_created_total.saturating_add(1);
+    audio.ports.insert(
         handle,
         AudioOut2Port {
             handle,
@@ -869,35 +878,32 @@ fn hle_audio2_port_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
             std::ptr::write_unaligned(out_ptr as usize as *mut u32, handle);
         }
     }
-    SCE_OK
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2PortDestroy(SceAudioOut2PortHandle handle)`.
-fn hle_audio2_port_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn audio2_port_destroy_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
     let handle = args.first().copied().unwrap_or(0) as u32;
-    state.audio_out2.ports.remove(&handle);
-    SCE_OK
+    audio.ports.remove(&handle);
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2PortSetAttributes(port, const SceAudioOut2Attribute *attrs, size_t numAttrs)`.
 ///
 /// En PS5 SDK, `SceAudioOut2Attribute` ocupa 24 bytes: `{ u32 attrId, u32 pad, const void* value, size_t valueSize }`.
 /// Los atributos de datos PCM apuntan a buffers de 256..16384 bytes (p. ej. 256 frames * 2..8 ch * 4 B).
-/// Capturamos el primer bloque PCM legible en `PendingBlockingOp::AudioOut2Push` para reenviarlo
-/// a WASAPI fuera de `Mutex<HleDispatcher>`.
-fn hle_audio2_port_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn audio2_port_set_attributes_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
     let port_handle = args.first().copied().unwrap_or(0) as u32;
     let attrs_ptr = args.get(1).copied().unwrap_or(0);
     let num_attrs = (args.get(2).copied().unwrap_or(0) as usize).min(16);
     if attrs_ptr < 0x10000 || num_attrs == 0 {
-        return SCE_OK;
+        return (SCE_OK, None);
     }
     if !ensure_guest_range_readable(attrs_ptr, num_attrs.saturating_mul(24)) {
-        return SCE_OK;
+        return (SCE_OK, None);
     }
 
-    let (channels, sample_rate, is_float32, volume) = state
-        .audio_out2
+    let (channels, sample_rate, is_float32, volume) = audio
         .ports
         .get(&port_handle)
         .map(|p| (p.channels.max(1), p.sample_rate.max(8_000), p.is_float32, p.volume))
@@ -917,7 +923,7 @@ fn hle_audio2_port_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> 
         if val_size == 4 && val_ptr >= 0x10000 && ensure_guest_range_readable(val_ptr, 4) {
             let v = unsafe { std::ptr::read_unaligned(val_ptr as usize as *const f32) };
             if v.is_finite() && (0.0..=2.0).contains(&v) && (attr_id == 0x20 || attr_id == 0x21) {
-                if let Some(port) = state.audio_out2.ports.get_mut(&port_handle) {
+                if let Some(port) = audio.ports.get_mut(&port_handle) {
                     port.volume = v;
                 }
             }
@@ -926,8 +932,7 @@ fn hle_audio2_port_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> 
         // 1) Directo: `val_size >= 256` (buffer PCM completo)
         // 2) Indirecto 8 B (`const void*` al grano PCM del puerto)
         // 3) Indirecto 16 B (`{ const void* ptr, size_t size }` o `{ size_t size, const void* ptr }`)
-        let grain_bytes = (state
-            .audio_out2
+        let grain_bytes = (audio
             .ports
             .get(&port_handle)
             .map(|p| p.grain_samples)
@@ -977,7 +982,7 @@ fn hle_audio2_port_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> 
                     });
                 // Fase 13: acumular en el mezclador de grano en lugar de empujar 1 bloque por
                 // puerto directamente a WASAPI (evita saturar 6x el ring buffer de 48 kHz).
-                state.audio_out2.mix_port_pcm(
+                audio.mix_port_pcm(
                     &buf,
                     sample_rate,
                     channels,
@@ -988,7 +993,7 @@ fn hle_audio2_port_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> 
             }
         }
     }
-    SCE_OK
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2PortGetState(port, SceAudioOut2PortState *state)`.
@@ -997,7 +1002,7 @@ fn hle_audio2_port_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> 
 /// - `+0x02 (u8) `: `channel` (`2` canales estereo; `0x344bcc` hace `movzx eax, byte ptr [rbp-0x6e]`)
 /// - `+0x04 (i16)`: `volume` (`100`)
 /// - `+0x06 (u16)`: `flag` (`0`)
-fn hle_audio2_port_get_state(_state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn audio2_port_get_state_inner(_audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
     let out_state = args.get(1).copied().unwrap_or(0);
     if ensure_guest_range_writable(out_state, 24) {
         unsafe {
@@ -1009,12 +1014,12 @@ fn hle_audio2_port_get_state(_state: &mut HleRuntimeState, args: &[u64]) -> u64 
             std::ptr::write_unaligned(base.add(6) as *mut u16, 0);
         }
     }
-    SCE_OK
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2GetSpeakerInfo(user, SceAudioOut2SpeakerInfo *info)`.
-fn hle_audio2_get_speaker_info(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
-    state.audio_out2.speaker_queries_total = state.audio_out2.speaker_queries_total.saturating_add(1);
+fn audio2_get_speaker_info_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
+    audio.speaker_queries_total = audio.speaker_queries_total.saturating_add(1);
     let out_info = if ensure_guest_range_writable(args.get(1).copied().unwrap_or(0), 64) {
         args[1]
     } else if ensure_guest_range_writable(args.first().copied().unwrap_or(0), 64) {
@@ -1031,17 +1036,17 @@ fn hle_audio2_get_speaker_info(state: &mut HleRuntimeState, args: &[u64]) -> u64
             std::ptr::write_unaligned(base.add(4) as *mut u32, 48_000);
         }
     }
-    SCE_OK
+    (SCE_OK, None)
 }
 
 /// `sceAudioOut2ContextGetQueueLevel(ctx, uint32_t *outQueued, uint32_t *outAvailable)` (`R7d0F1g2qsU`).
-fn hle_audio2_context_get_queue_level(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+fn audio2_context_get_queue_level_inner(audio: &mut AudioOut2State, args: &[u64]) -> (u64, Option<AudioOut2PushJob>) {
     let handle = args.first().copied().unwrap_or(0) as u32;
     let out_cur = args.get(1).copied().unwrap_or(0);
     let out_avail = args.get(2).copied().unwrap_or(0);
 
     let now = Instant::now();
-    let (queued, available) = if let Some(ctx) = state.audio_out2.contexts.get_mut(&handle) {
+    let (queued, available) = if let Some(ctx) = audio.contexts.get_mut(&handle) {
         ctx.queue_level(now)
     } else {
         (0, 1)
@@ -1057,7 +1062,122 @@ fn hle_audio2_context_get_queue_level(state: &mut HleRuntimeState, args: &[u64])
             std::ptr::write_unaligned(out_avail as usize as *mut u32, available);
         }
     }
-    SCE_OK
+    (SCE_OK, None)
+}
+
+fn dispatch_audio2_locked(audio: &mut AudioOut2State, nid: &str, args: &[u64]) -> Option<(u64, Option<AudioOut2PushJob>)> {
+    match nid {
+        "g2tViFIohHE" => Some(audio2_initialize_inner(audio, args)),
+        "XHl38ZNknbs" | "TViD1EZXkNI" | "t5YrizufpQc" => Some((SCE_OK, None)),
+        "DImz2Ft9E2g" => Some(audio2_get_speaker_info_inner(audio, args)),
+        "pDmme7Bgm6E" => Some(audio2_context_query_memory_inner(audio, args)),
+        "0x6o1VVAYSY" => Some(audio2_context_create_inner(audio, args)),
+        "on6ZH7Abo10" => Some(audio2_context_destroy_inner(audio, args)),
+        "4dq2rblWlg0" => Some(audio2_context_set_attributes_inner(audio, args)),
+        "PE2zHMqLSHs" => Some(audio2_context_advance_inner(audio, args)),
+        "aII9h5nli9U" => Some(audio2_context_push_inner(audio, args)),
+        "R7d0F1g2qsU" => Some(audio2_context_get_queue_level_inner(audio, args)),
+        "JK2wamZPzwM" => Some(audio2_port_create_inner(audio, args)),
+        "cd+Rtw+D1x8" => Some(audio2_port_destroy_inner(audio, args)),
+        "8XTArSPyWHk" => Some(audio2_port_set_attributes_inner(audio, args)),
+        "gatEUKG+Ea4" => Some(audio2_port_get_state_inner(audio, args)),
+        "xywYcRB7nbQ" => Some(audio2_user_create_inner(audio, args)),
+        "IaZXJ9M79uo" => Some(audio2_user_destroy_inner(audio, args)),
+        _ => None,
+    }
+}
+
+/// Fase 29: fast-path concurrente de `libSceAudioOut2` fuera de `Mutex<HleDispatcher>`.
+/// Adquiere unicamente `Mutex<AudioOut2State>`, libera el lock antes de ejecutar el envio
+/// PCM a WASAPI (`AudioOut2PushJob::execute`) y elimina la doble adquisicion de lock.
+pub fn try_fast_path_audio_out2(
+    audio_mutex: &Mutex<AudioOut2State>,
+    nid: &str,
+    args: &[u64],
+) -> Option<u64> {
+    let (ret, pending_job) = {
+        let mut audio = audio_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        dispatch_audio2_locked(&mut audio, nid, args)?
+    };
+    if let Some(job) = pending_job {
+        return Some(job.execute());
+    }
+    Some(ret)
+}
+
+fn run_audio2_handler(
+    state: &mut HleRuntimeState,
+    args: &[u64],
+    func: fn(&mut AudioOut2State, &[u64]) -> (u64, Option<AudioOut2PushJob>),
+) -> u64 {
+    let (ret, pending_job) = {
+        let mut audio = state.audio_out2.lock().unwrap_or_else(|e| e.into_inner());
+        func(&mut audio, args)
+    };
+    if let Some(job) = pending_job {
+        state.pending_blocking_op = Some(PendingBlockingOp::AudioOut2Push(job));
+    }
+    ret
+}
+
+fn hle_audio2_initialize(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_initialize_inner)
+}
+
+fn hle_audio2_context_query_memory(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_context_query_memory_inner)
+}
+
+fn hle_audio2_context_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_context_create_inner)
+}
+
+fn hle_audio2_context_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_context_destroy_inner)
+}
+
+fn hle_audio2_context_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_context_set_attributes_inner)
+}
+
+fn hle_audio2_context_push(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_context_push_inner)
+}
+
+fn hle_audio2_context_advance(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_context_advance_inner)
+}
+
+fn hle_audio2_user_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_user_create_inner)
+}
+
+fn hle_audio2_user_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_user_destroy_inner)
+}
+
+fn hle_audio2_port_create(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_port_create_inner)
+}
+
+fn hle_audio2_port_destroy(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_port_destroy_inner)
+}
+
+fn hle_audio2_port_set_attributes(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_port_set_attributes_inner)
+}
+
+fn hle_audio2_port_get_state(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_port_get_state_inner)
+}
+
+fn hle_audio2_get_speaker_info(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_get_speaker_info_inner)
+}
+
+fn hle_audio2_context_get_queue_level(state: &mut HleRuntimeState, args: &[u64]) -> u64 {
+    run_audio2_handler(state, args, audio2_context_get_queue_level_inner)
 }
 
 /// Handlers auxiliares seguros para NIDs `libSceAudioOut2` adicionales de PS5.

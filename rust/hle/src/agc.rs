@@ -2415,6 +2415,326 @@ pub fn try_fast_path_agc(nid: &str, args: &[u64]) -> Option<u64> {
             ];
             try_emit(cmdbuf_ptr, &pkt)
         }
+        // Fase 29: emisores y parcheadores puros adicionales de alto volumen para liberar
+        // `Mutex<HleDispatcher>` en escena 3D sostenida.
+        "-HOOCn0JY48" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let regs_addr = args.get(1).copied().unwrap_or(0);
+            let num_regs = (args.get(2).copied().unwrap_or(0) as u32) & 0x3FFF;
+            let pkt: [u32; 5] = [
+                0xC003_6300,
+                (regs_addr & 0xFFFF_FFFC) as u32,
+                (regs_addr >> 32) as u32,
+                0x8000_0000,
+                num_regs,
+            ];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "ZvwO9euwYzc" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let regs_addr = args.get(1).copied().unwrap_or(0);
+            let num_regs = (args.get(2).copied().unwrap_or(0) as u32) & 0x3FFF;
+            let pkt: [u32; 5] = [
+                0xC003_9F00,
+                (regs_addr & 0xFFFF_FFFC) as u32,
+                (regs_addr >> 32) as u32,
+                0x8000_0000,
+                num_regs,
+            ];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "hvUfkUIQcOE" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let regs_addr = args.get(1).copied().unwrap_or(0);
+            let num_regs = (args.get(2).copied().unwrap_or(0) as u32) & 0x3FFF;
+            let mode = (args.get(3).copied().unwrap_or(0) as u32) & 0x1;
+            let pkt: [u32; 5] = [
+                0xC003_6400 | (mode << 2),
+                (regs_addr & 0xFFFF_FFFC) as u32,
+                (regs_addr >> 32) as u32,
+                0x8000_0000,
+                num_regs,
+            ];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "dbOlWdppb4o" => {
+            const SPI_PS_INPUT_CNTL_0_OFF: u32 = 0x0191;
+            const REG_COUNT: usize = 32;
+            let out_regs = args.first().copied().unwrap_or(0);
+            if out_regs != 0 && ensure_guest_range_writable(out_regs, REG_COUNT * 8) {
+                unsafe {
+                    let dst = out_regs as usize as *mut u32;
+                    for i in 0..REG_COUNT {
+                        std::ptr::write_unaligned(dst.add(i * 2), SPI_PS_INPUT_CNTL_0_OFF + i as u32);
+                        std::ptr::write_unaligned(dst.add(i * 2 + 1), 0u32);
+                    }
+                }
+            }
+            Some(0)
+        }
+        "D9sr1xGUriE" => {
+            const VGT_GS_OUT_PRIM_TYPE: u32 = 0x29B;
+            const VGT_SHADER_STAGES_EN: u32 = 0x2D5;
+            const VGT_PRIMITIVE_TYPE: u32 = 0x242;
+            const GE_CNTL: u32 = 0x25B;
+            const GE_USER_VGPR_EN: u32 = 0x262;
+            const VGT_SHADER_STAGES_GS_BIT: u32 = 0x20;
+            const SHADER_MAGIC: u32 = 0x3433_3231;
+
+            let out_cx = args.first().copied().unwrap_or(0);
+            let out_uc = args.get(1).copied().unwrap_or(0);
+            let hs_ptr = args.get(2).copied().unwrap_or(0);
+            let gs_ptr = args.get(3).copied().unwrap_or(0);
+            let prim_type = args.get(4).copied().unwrap_or(0) as u32;
+
+            let mut cx0 = (VGT_SHADER_STAGES_EN, 0u32);
+            let mut cx1 = (VGT_GS_OUT_PRIM_TYPE, graphics_prim_type_to_gs_out(prim_type));
+            let mut uc0 = (GE_CNTL, 0u32);
+            let mut uc1 = (GE_USER_VGPR_EN, 0u32);
+            let uc2 = (VGT_PRIMITIVE_TYPE, prim_type);
+
+            if gs_ptr != 0 && ensure_guest_range_readable(gs_ptr, 0x60) {
+                unsafe {
+                    let gs_hdr = std::ptr::read_unaligned(gs_ptr as usize as *const u32);
+                    let gs_specials = std::ptr::read_unaligned((gs_ptr as usize + 0x28) as *const u64);
+                    if gs_hdr == SHADER_MAGIC
+                        && gs_specials != 0
+                        && ensure_guest_range_readable(gs_specials, 0x30)
+                    {
+                        let ge_cntl = read_shader_reg(gs_specials, 0x00);
+                        let stages = read_shader_reg(gs_specials, 0x08);
+                        let gs_out = read_shader_reg(gs_specials, 0x20);
+                        let uvgpr = read_shader_reg(gs_specials, 0x28);
+                        if stages.0 == VGT_SHADER_STAGES_EN && ge_cntl.0 == GE_CNTL {
+                            cx0 = stages;
+                            uc0 = ge_cntl;
+                            uc1 = uvgpr;
+                            let mut hs_loaded = false;
+                            let mut hs_gs_out = cx1;
+                            let mut hs_uvgpr = uvgpr;
+                            if hs_ptr != 0 && ensure_guest_range_readable(hs_ptr, 0x60) {
+                                let hs_hdr = std::ptr::read_unaligned(hs_ptr as usize as *const u32);
+                                let hs_specials =
+                                    std::ptr::read_unaligned((hs_ptr as usize + 0x28) as *const u64);
+                                if hs_hdr == SHADER_MAGIC
+                                    && hs_specials != 0
+                                    && ensure_guest_range_readable(hs_specials, 0x30)
+                                {
+                                    let h_stages = read_shader_reg(hs_specials, 0x08);
+                                    if h_stages.0 == VGT_SHADER_STAGES_EN {
+                                        cx0.1 |= h_stages.1;
+                                        hs_gs_out = read_shader_reg(hs_specials, 0x20);
+                                        hs_uvgpr = read_shader_reg(hs_specials, 0x28);
+                                        hs_loaded = true;
+                                    }
+                                }
+                            }
+                            if (cx0.1 & VGT_SHADER_STAGES_GS_BIT) != 0 && gs_out.0 == VGT_GS_OUT_PRIM_TYPE {
+                                cx1 = gs_out;
+                            } else if hs_loaded && hs_gs_out.0 == VGT_GS_OUT_PRIM_TYPE {
+                                cx1 = hs_gs_out;
+                            }
+                            if hs_loaded {
+                                uc1 = hs_uvgpr;
+                            }
+                        }
+                    }
+                }
+            }
+            if out_cx != 0 && ensure_guest_range_writable(out_cx, 16) {
+                unsafe {
+                    write_shader_reg(out_cx, 0, cx0.0, cx0.1);
+                    write_shader_reg(out_cx, 1, cx1.0, cx1.1);
+                }
+            }
+            if out_uc != 0 && ensure_guest_range_writable(out_uc, 24) {
+                unsafe {
+                    write_shader_reg(out_uc, 0, uc0.0, uc0.1);
+                    write_shader_reg(out_uc, 1, uc1.0, uc1.1);
+                    write_shader_reg(out_uc, 2, uc2.0, uc2.1);
+                }
+            }
+            Some(0)
+        }
+        "+kSrjIVxKFE" | "cpCILPya5Zk" => Some(0),
+        "VmW0Tdpy420" | "htn36gPnBk4" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let func = (args.get(2).copied().unwrap_or(3) as u32) & 0x7;
+            let addr = args.get(4).copied().unwrap_or(0);
+            let ref_val = args.get(5).copied().unwrap_or(0);
+            let mask_val = args.get(6).copied().unwrap_or(u64::MAX);
+            let pkt: [u32; 9] = [
+                0xC007_9300,
+                0x0000_0010 | func,
+                (addr & 0xFFFF_FFF8) as u32,
+                (addr >> 32) as u32,
+                ref_val as u32,
+                (ref_val >> 32) as u32,
+                mask_val as u32,
+                (mask_val >> 32) as u32,
+                0x0000_0010,
+            ];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "tSBxhAPyytQ" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let num_instances = args.get(1).copied().unwrap_or(1) as u32;
+            let pkt: [u32; 2] = [0xC000_2F00, num_instances];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "i1jyy49AjXU" | "eZ4+17OQz4Q" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let dst_addr = args.get(3).copied().unwrap_or(0);
+            let src_ptr = args.get(4).copied().unwrap_or(0);
+            let raw_count = args.get(5).copied().unwrap_or(2) as usize;
+            let num_dwords = if raw_count == 0 { 2 } else { raw_count.min(256) };
+            let mut payload_words = vec![0u32; num_dwords];
+            let src_bytes = num_dwords.saturating_mul(4);
+            if src_ptr >= 0x10000 && ensure_guest_range_readable(src_ptr, src_bytes) {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_ptr as usize as *const u32,
+                        payload_words.as_mut_ptr(),
+                        num_dwords,
+                    );
+                }
+            } else if num_dwords >= 1 {
+                payload_words[0] = src_ptr as u32;
+                if num_dwords >= 2 {
+                    payload_words[1] = (src_ptr >> 32) as u32;
+                }
+            }
+            let count_field = ((num_dwords as u32).saturating_add(2) & 0x3FFF) << 16;
+            let mut pkt = Vec::with_capacity(4 + num_dwords);
+            pkt.push(0xC000_3700 | count_field);
+            pkt.push(0x0010_0500);
+            pkt.push((dst_addr & 0xFFFF_FFFC) as u32);
+            pkt.push((dst_addr >> 32) as u32);
+            pkt.extend_from_slice(&payload_words);
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "fPSCdQxgpSw" => {
+            let pkt_ptr = args.first().copied().unwrap_or(0);
+            let new_addr = args.get(1).copied().unwrap_or(0);
+            if !ensure_guest_range_writable(pkt_ptr, 16) {
+                return Some(SCE_AGC_ERROR_INVALID_PACKET);
+            }
+            unsafe {
+                let p = pkt_ptr as usize as *mut u32;
+                let hdr = std::ptr::read_unaligned(p);
+                if ((hdr >> 8) & 0xFF) as u8 != crate::pm4::IT_WRITE_DATA {
+                    return Some(SCE_AGC_ERROR_INVALID_PACKET);
+                }
+                std::ptr::write_unaligned(p.add(2), (new_addr & 0xFFFF_FFFC) as u32);
+                std::ptr::write_unaligned(p.add(3), (new_addr >> 32) as u32);
+            }
+            Some(0)
+        }
+        "0fWWK5uG9rQ" => {
+            let pkt_ptr = args.first().copied().unwrap_or(0);
+            let new_addr = args.get(1).copied().unwrap_or(0);
+            if !ensure_guest_range_writable(pkt_ptr, 20) {
+                return Some(SCE_AGC_ERROR_INVALID_PACKET);
+            }
+            unsafe {
+                let p = pkt_ptr as usize as *mut u32;
+                let hdr = std::ptr::read_unaligned(p);
+                if ((hdr >> 8) & 0xFF) as u8 != crate::pm4::IT_RELEASE_MEM {
+                    return Some(SCE_AGC_ERROR_INVALID_PACKET);
+                }
+                let old_lo = std::ptr::read_unaligned(p.add(3));
+                let patched_lo = (old_lo & 0x3) | ((new_addr as u32) & !0x3u32);
+                std::ptr::write_unaligned(p.add(3), patched_lo);
+                std::ptr::write_unaligned(p.add(4), (new_addr >> 32) as u32);
+            }
+            Some(0)
+        }
+        "3KDcnM3lrcU" => {
+            let mut pkt_ptr = args.first().copied().unwrap_or(0);
+            let new_addr = args.get(1).copied().unwrap_or(0);
+            if !ensure_guest_range_writable(pkt_ptr, 16) {
+                return Some(SCE_AGC_ERROR_INVALID_PACKET);
+            }
+            unsafe {
+                let p0 = pkt_ptr as usize as *mut u32;
+                let hdr0 = std::ptr::read_unaligned(p0);
+                let op0 = ((hdr0 >> 8) & 0xFF) as u8;
+                if op0 == crate::pm4::IT_SET_UCONFIG_REG {
+                    let cnt = ((hdr0 >> 16) & 0x3FFF) as u64;
+                    pkt_ptr = pkt_ptr.wrapping_add((cnt + 2) * 4);
+                    if !ensure_guest_range_writable(pkt_ptr, 16) {
+                        return Some(SCE_AGC_ERROR_INVALID_PACKET);
+                    }
+                }
+                let p = pkt_ptr as usize as *mut u32;
+                let hdr = std::ptr::read_unaligned(p);
+                let op = ((hdr >> 8) & 0xFF) as u8;
+                if op != crate::pm4::IT_WAIT_REG_MEM && op != crate::pm4::IT_WAIT_REG_MEM64 {
+                    return Some(SCE_AGC_ERROR_INVALID_PACKET);
+                }
+                let mask = if op == crate::pm4::IT_WAIT_REG_MEM64 { !7u32 } else { !3u32 };
+                let old_lo = std::ptr::read_unaligned(p.add(2));
+                let patched_lo = (old_lo & !mask) | ((new_addr as u32) & mask);
+                std::ptr::write_unaligned(p.add(2), patched_lo);
+                std::ptr::write_unaligned(p.add(3), (new_addr >> 32) as u32);
+            }
+            Some(0)
+        }
+        "RmaJwLtc8rY" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let base_index = (args.get(1).copied().unwrap_or(0) as u32) & 0xF;
+            let addr = args.get(2).copied().unwrap_or(0);
+            let pkt: [u32; 4] = [
+                0xC002_1100,
+                base_index,
+                (addr & 0xFFFF_FFF8) as u32,
+                (addr >> 32) as u32,
+            ];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "u2T2DiA5hRI" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let pkt: [u32; 2] = [0xC000_4200, 0];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
+        "LtTouSCZjHM" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let num_dwords = (args.get(1).copied().unwrap_or(0) as usize).min(4096);
+            if num_dwords == 0 {
+                return Some(0);
+            }
+            let count_field = ((num_dwords as u32).wrapping_sub(2) & 0x3FFF) << 16;
+            if num_dwords <= 64 {
+                let mut pkt = [0u32; 64];
+                pkt[0] = 0xC000_1000 | count_field;
+                try_emit(cmdbuf_ptr, &pkt[..num_dwords])
+            } else {
+                let mut pkt = vec![0u32; num_dwords];
+                pkt[0] = 0xC000_1000 | count_field;
+                try_emit(cmdbuf_ptr, &pkt)
+            }
+        }
+        "wr23dPKyWc0" => {
+            let cmdbuf_ptr = args.first().copied().unwrap_or(0);
+            let event_type = args.get(1).copied().unwrap_or(0x28) as u32;
+            let label_ptr = args.get(5).copied().unwrap_or(0);
+            let raw_data_sel = (args.get(6).copied().unwrap_or(2) as u32) & 0x7;
+            let data_sel = if raw_data_sel == 0 { 2 } else { raw_data_sel };
+            let value64 = args.get(7).copied().unwrap_or(0);
+            let int_sel = (args.get(10).copied().unwrap_or(0) as u32) & 0x7;
+            let int_ctxid = args.get(11).copied().unwrap_or(0) as u32;
+            let pkt: [u32; 8] = [
+                0xC006_4900,
+                event_type,
+                (data_sel << 29) | (int_sel << 24),
+                (label_ptr & 0xFFFF_FFFC) as u32,
+                (label_ptr >> 32) as u32,
+                (value64 & 0xFFFF_FFFF) as u32,
+                (value64 >> 32) as u32,
+                int_ctxid,
+            ];
+            try_emit(cmdbuf_ptr, &pkt)
+        }
         _ => None,
     }
 }

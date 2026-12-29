@@ -145,10 +145,11 @@ pub struct HleRuntimeState {
     pub agc: AgcState,
     /// Fase 8: estado real de puertos, buffers y flips de `libSceVideoOut`.
     pub video_out: VideoOutState,
-    /// Fase 8: estado real de usuarios, contextos y puertos de `libSceAudioOut2`.
-    pub audio_out2: AudioOut2State,
-    /// Fase 11: estado real de `libSceAjm` (instancias y lotes de decodificacion de audio).
-    pub ajm: AjmState,
+    /// Fase 8/29: estado real de usuarios, contextos y puertos de `libSceAudioOut2`
+    /// en mutex dedicado para evitar contencion contra `Mutex<HleDispatcher>`.
+    pub audio_out2: Arc<Mutex<AudioOut2State>>,
+    /// Fase 11/29: estado real de `libSceAjm` en mutex dedicado fuera de `Mutex<HleDispatcher>`.
+    pub ajm: Arc<Mutex<AjmState>>,
     /// Fase 11: solicitudes AIO de `libkernel` (`sceKernelAio*`, drenaje SCREAM).
     pub aio: KernelAioState,
     /// Fase 10: estado real de `libSceVideodec2` (colas compute, decodificadores H.264/HEVC, snapshots RGBA8).
@@ -219,8 +220,8 @@ impl Default for HleRuntimeState {
             agc_config_table_ptr: 0,
             agc: AgcState::default(),
             video_out: VideoOutState::default(),
-            audio_out2: AudioOut2State::default(),
-            ajm: AjmState::default(),
+            audio_out2: Arc::new(Mutex::new(AudioOut2State::default())),
+            ajm: Arc::new(Mutex::new(AjmState::default())),
             aio: KernelAioState::default(),
             videodec2: Videodec2State::default(),
             loaded_sysmodules: BTreeSet::new(),
@@ -915,6 +916,8 @@ impl HleDispatcher {
     /// para continuar por `dispatch_slot_concurrent` con trazabilidad y parada determinista.
     pub fn try_fast_path_concurrent(
         sync: &SyncEngine,
+        audio_out2: &Mutex<AudioOut2State>,
+        ajm: &Mutex<AjmState>,
         module: &str,
         nid_or_full: &str,
         args: &[u64],
@@ -923,6 +926,16 @@ impl HleDispatcher {
             return None;
         }
         let nid = normalize_nid(nid_or_full);
+        if module == "libSceAudioOut2" {
+            let value = crate::audio_out2::try_fast_path_audio_out2(audio_out2, nid, args)?;
+            sync.fast_dispatches_total.fetch_add(1, Ordering::Relaxed);
+            return Some(value);
+        }
+        if module == "libSceAjm" {
+            let value = crate::ajm::try_fast_path_ajm(ajm, nid, args)?;
+            sync.fast_dispatches_total.fetch_add(1, Ordering::Relaxed);
+            return Some(value);
+        }
         if module == "libSceAgc" {
             let value = crate::agc::try_fast_path_agc(nid, args)?;
             sync.fast_dispatches_total.fetch_add(1, Ordering::Relaxed);
@@ -976,6 +989,96 @@ impl HleDispatcher {
                         sync.mutex_locks_total.fetch_add(1, Ordering::Relaxed);
                     }
                     rc
+                }
+            }
+            // `sceKernelUsleep` (sleep cooperativo fuera de `Mutex<HleDispatcher>`)
+            "1jfXLRVzisc" => {
+                let usec = args.first().copied().unwrap_or(0);
+                let capped_us = usec.min(5_000_000);
+                sync.sleep_cooperative(std::time::Duration::from_micros(capped_us))
+            }
+            // `scePthreadCondSignal`
+            "kDh-NfxgMtE" => {
+                let key = crate::sync::resolve_sync_object_key(args.first().copied().unwrap_or(0));
+                if key != 0 {
+                    sync.get_or_create_cond(key).signal();
+                }
+                crate::sync::SCE_OK
+            }
+            // `scePthreadCondBroadcast`
+            "JGgj7Uvrl+A" => {
+                let key = crate::sync::resolve_sync_object_key(args.first().copied().unwrap_or(0));
+                if key != 0 {
+                    sync.get_or_create_cond(key).broadcast();
+                }
+                crate::sync::SCE_OK
+            }
+            // `scePthreadCondWait`
+            "WKAXJ4XBPQ4" => {
+                let cond_key = crate::sync::resolve_sync_object_key(args.first().copied().unwrap_or(0));
+                let mutex_key = crate::sync::resolve_sync_object_key(args.get(1).copied().unwrap_or(0));
+                if cond_key == 0 || mutex_key == 0 {
+                    crate::sync::SCE_KERNEL_ERROR_EINVAL
+                } else {
+                    let tid = sync.current_guest_tid(MAIN_TID_FALLBACK);
+                    let cond = sync.get_or_create_cond(cond_key);
+                    let mutex = sync.get_or_create_mutex(mutex_key);
+                    sync.cond_waits_total.fetch_add(1, Ordering::Relaxed);
+                    cond.wait(&mutex, tid, sync, None)
+                }
+            }
+            // `scePthreadCondTimedwait`
+            "BmMjYxmew1w" => {
+                let cond_key = crate::sync::resolve_sync_object_key(args.first().copied().unwrap_or(0));
+                let mutex_key = crate::sync::resolve_sync_object_key(args.get(1).copied().unwrap_or(0));
+                if cond_key == 0 || mutex_key == 0 {
+                    crate::sync::SCE_KERNEL_ERROR_EINVAL
+                } else {
+                    let usec = args.get(2).copied().unwrap_or(0) as u32;
+                    let tid = sync.current_guest_tid(MAIN_TID_FALLBACK);
+                    let cond = sync.get_or_create_cond(cond_key);
+                    let mutex = sync.get_or_create_mutex(mutex_key);
+                    let deadline = Some(Instant::now() + std::time::Duration::from_micros(u64::from(usec)));
+                    sync.cond_waits_total.fetch_add(1, Ordering::Relaxed);
+                    cond.wait(&mutex, tid, sync, deadline)
+                }
+            }
+            // `sceKernelWaitSema`
+            "Zxa0VhQVTsk" => {
+                let handle = args.first().copied().unwrap_or(0);
+                let need = args.get(1).copied().unwrap_or(1) as i32;
+                let timeout_ptr = args.get(2).copied().unwrap_or(0);
+                if let Some(s) = sync.get_sema(handle) {
+                    let deadline = if timeout_ptr != 0 {
+                        let usec = unsafe { std::ptr::read_unaligned(timeout_ptr as usize as *const u32) };
+                        Some(Instant::now() + std::time::Duration::from_micros(u64::from(usec)))
+                    } else {
+                        None
+                    };
+                    sync.sema_waits_total.fetch_add(1, Ordering::Relaxed);
+                    s.wait(need, sync, deadline)
+                } else {
+                    crate::sync::SCE_KERNEL_ERROR_EINVAL
+                }
+            }
+            // `sceKernelSignalSema`
+            "4czppHBiriw" => {
+                let handle = args.first().copied().unwrap_or(0);
+                let count = args.get(1).copied().unwrap_or(1) as i32;
+                if let Some(s) = sync.get_sema(handle) {
+                    s.signal(count)
+                } else {
+                    crate::sync::SCE_KERNEL_ERROR_EINVAL
+                }
+            }
+            // `sceKernelPollSema`
+            "12wOHk8ywb0" => {
+                let handle = args.first().copied().unwrap_or(0);
+                let need = args.get(1).copied().unwrap_or(1) as i32;
+                if let Some(s) = sync.get_sema(handle) {
+                    s.poll(need)
+                } else {
+                    crate::sync::SCE_KERNEL_ERROR_EINVAL
                 }
             }
             // `sceKernelReadTsc` (~3.5 GHz monotono)

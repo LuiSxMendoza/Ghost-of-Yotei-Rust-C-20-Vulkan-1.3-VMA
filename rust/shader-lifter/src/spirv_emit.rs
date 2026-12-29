@@ -10,7 +10,7 @@
 //! 5. Tipos, constantes deduplicadas y variables globales (`Input`, `Output`, `PushConstant`).
 //! 6. Cuerpo SSA de `main`, construcción de vectores de salida (`OpCompositeConstruct`) y `OpStore`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::ir::{
     CmpOp, ExportTargetIr, InputSemantic, IrModule, IrOp, ShaderStage, SsboAtomicOp, ValueId,
@@ -177,6 +177,7 @@ mod spv {
     pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
     pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
     pub const BUILTIN_VERTEX_INDEX: u32 = 42;
+    pub const BUILTIN_INSTANCE_INDEX: u32 = 43;
 
     // GLSL.std.450 extended instruction IDs
     pub const GLSL_TRUNC: u32 = 3;
@@ -195,6 +196,8 @@ mod spv {
     pub const GLSL_FMAX: u32 = 40;
     pub const GLSL_SMAX: u32 = 42;
     pub const GLSL_FMA: u32 = 50;
+    // GLSLstd450PackHalf2x16 = 58: (vec2<f32>) -> u32 con .x = mitad baja (f16) y .y = alta.
+    pub const GLSL_PACK_HALF2X16: u32 = 58;
     // GLSLstd450UnpackHalf2x16 = 62: (u32) -> vec2<f32> con .x = mitad baja (f16) y .y = alta.
     pub const GLSL_UNPACK_HALF2X16: u32 = 62;
 
@@ -515,6 +518,7 @@ pub fn emit_spirv_from_ir_with_mrt(
     // 1) Declaración de variables globales de entrada/salida/PushConstants.
     // Nota: declaramos primero tipos puntero y constantes índice antes de OpVariable.
     let mut var_vertex_index: Option<u32> = None;
+    let mut var_instance_index: Option<u32> = None;
     let mut var_global_id: Option<u32> = None;
     let mut var_local_id: Option<u32> = None;
     let mut var_workgroup_id: Option<u32> = None;
@@ -581,11 +585,11 @@ pub fn emit_spirv_from_ir_with_mrt(
     // Fase 19: `UnpackHalf2x16` devuelve un `vec2<f32>` aunque el shader no use texturas
     // (p. ej. PS `0x8000418200` con `exp compr` sin MIMG); declaramos `vec2f32` de forma
     // perezosa para no depender de `ir.uses_sampled_image`.
-    let uses_unpack_half2x16 = ir
+    let uses_half2x16 = ir
         .insts
         .iter()
-        .any(|i| matches!(i.op, IrOp::UnpackHalf2x16 { .. }));
-    if uses_unpack_half2x16 && ty_vec2f32_id.is_none() {
+        .any(|i| matches!(i.op, IrOp::UnpackHalf2x16 { .. } | IrOp::PackHalf2x16 { .. }));
+    if uses_half2x16 && ty_vec2f32_id.is_none() {
         let vec2_id = e.alloc_id();
         push_inst(&mut e.types_consts_vars, spv::OP_TYPE_VECTOR, &[vec2_id, e.ty_f32, 2]);
         ty_vec2f32_id = Some(vec2_id);
@@ -931,16 +935,29 @@ pub fn emit_spirv_from_ir_with_mrt(
 
     // Entradas específicas por etapa.
     match ir.stage {
-        ShaderStage::Vertex if ir.uses_vertex_index => {
-            let ptr = e.ptr_in_u32();
-            let v = e.declare_global_var(ptr, spv::STORAGE_INPUT);
-            push_inst(
-                &mut e.annotations,
-                spv::OP_DECORATE,
-                &[v, spv::DEC_BUILT_IN, spv::BUILTIN_VERTEX_INDEX],
-            );
-            var_vertex_index = Some(v);
-            interface_vars.push(v);
+        ShaderStage::Vertex => {
+            if ir.uses_vertex_index {
+                let ptr = e.ptr_in_u32();
+                let v = e.declare_global_var(ptr, spv::STORAGE_INPUT);
+                push_inst(
+                    &mut e.annotations,
+                    spv::OP_DECORATE,
+                    &[v, spv::DEC_BUILT_IN, spv::BUILTIN_VERTEX_INDEX],
+                );
+                var_vertex_index = Some(v);
+                interface_vars.push(v);
+            }
+            if ir.uses_instance_index {
+                let ptr = e.ptr_in_u32();
+                let v = e.declare_global_var(ptr, spv::STORAGE_INPUT);
+                push_inst(
+                    &mut e.annotations,
+                    spv::OP_DECORATE,
+                    &[v, spv::DEC_BUILT_IN, spv::BUILTIN_INSTANCE_INDEX],
+                );
+                var_instance_index = Some(v);
+                interface_vars.push(v);
+            }
         }
         ShaderStage::Fragment => {
             for &loc in &ir.used_frag_params {
@@ -990,14 +1007,13 @@ pub fn emit_spirv_from_ir_with_mrt(
                 interface_vars.push(v);
             }
         }
-        _ => {}
     }
 
     // Salidas por etapa (Vertex siempre declara Position; Fragment declara Color y opcionalmente FragDepth).
     let mut var_out_pos: Option<u32> = None;
     let mut var_out_depth: Option<u32> = None;
-    let mut out_param_vars: HashMap<u8, u32> = HashMap::new();
-    let mut out_color_vars: HashMap<u8, u32> = HashMap::new();
+    let mut out_param_vars: BTreeMap<u8, u32> = BTreeMap::new();
+    let mut out_color_vars: BTreeMap<u8, u32> = BTreeMap::new();
 
     if ir.stage == ShaderStage::Vertex {
         let ptr = e.ptr_out_vec4f32();
@@ -2225,6 +2241,10 @@ pub fn emit_spirv_from_ir_with_mrt(
                     let var = var_vertex_index.ok_or("missing VertexIndex variable")?;
                     push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, res_id, var]);
                 }
+                InputSemantic::InstanceIndex => {
+                    let var = var_instance_index.ok_or("missing InstanceIndex variable")?;
+                    push_inst(&mut e.functions, spv::OP_LOAD, &[res_ty, res_id, var]);
+                }
                 InputSemantic::FragParam { index, component } => {
                     let vec_id = if let Some(&v) = loaded_frag_vecs.get(&index) {
                         v
@@ -2459,6 +2479,22 @@ pub fn emit_spirv_from_ir_with_mrt(
                     &mut e.functions,
                     spv::OP_COMPOSITE_EXTRACT,
                     &[res_ty, res_id, pair_id, if hi { 1 } else { 0 }],
+                );
+            }
+            IrOp::PackHalf2x16 { lo, hi } => {
+                let Some(vec2_ty) = ty_vec2f32_id else {
+                    return Err("missing vec2f32 declaration for PackHalf2x16");
+                };
+                let vec_id = e.alloc_id();
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_COMPOSITE_CONSTRUCT,
+                    &[vec2_ty, vec_id, id_of(lo), id_of(hi)],
+                );
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_PACK_HALF2X16, vec_id],
                 );
             }
             IrOp::GatherTex2DComp { slot, u, v, channel, texel } => {
