@@ -372,6 +372,22 @@ pub struct DecodedTSharpInfo {
     pub fnv64: u64,
 }
 
+/// Fase 28: resultado de linealizar bloques 4x4 BCn (`BC6H`/`BC7`/etc.) para subida nativa Vulkan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DetiledBcnInfo {
+    pub base_addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub blocks_w: u32,
+    pub blocks_h: u32,
+    pub block_bytes: u8,
+    pub format: u16,
+    pub sw_mode: u8,
+    pub dst_sel: u16,
+    pub has_nonzero_blocks: bool,
+    pub fnv64: u64,
+}
+
 /// Convierte un float IEEE-754 de 16 bits (`half`) a `u8` normalizado `[0..255]`.
 #[inline]
 fn f16_to_u8(bits: u16) -> u8 {
@@ -1479,6 +1495,86 @@ impl Rdna2ImageDesc {
         prefix_blocks.saturating_mul(u64::from(geom.block_bytes))
     }
 
+    /// Fase 28: linealiza los bloques 4x4 de una textura BCn (`BC1..BC7`/`BC6H`) reutilizando
+    /// `PsDetileGeom` y `mip0_byte_offset` sin decodificar en CPU, para subida nativa Vulkan.
+    pub fn detile_bcn_blocks(&self, dst_blocks: &mut [u8]) -> Option<DetiledBcnInfo> {
+        let bc = self.bc_format()?;
+        if self.width < 4 || self.height < 4 {
+            return None;
+        }
+        let blk_bytes = bc.block_bytes();
+        let blocks_w = self.width.div_ceil(4).max(1);
+        let blocks_h = self.height.div_ceil(4).max(1);
+        let needed_dst = (blocks_w as usize)
+            .checked_mul(blocks_h as usize)?
+            .checked_mul(blk_bytes)?;
+        if dst_blocks.len() < needed_dst {
+            return None;
+        }
+        let geom = PsDetileGeom::new(
+            self.base_addr,
+            blocks_w,
+            blocks_h,
+            blk_bytes as u32,
+            self.sw_mode,
+        )?;
+        let src_bytes = usize::try_from(geom.total_bytes()).ok()?;
+        let check_bytes = src_bytes.min(64 * 1024 * 1024);
+        if check_bytes < blk_bytes {
+            return None;
+        }
+        let mip0_off = self.mip0_byte_offset(&geom);
+        let mip0_base = geom.norm_base.wrapping_add(mip0_off);
+        let read_base = if mip0_off > 0 && ensure_guest_range_readable(mip0_base, check_bytes) {
+            mip0_base
+        } else if ensure_guest_range_readable(geom.norm_base, check_bytes) {
+            geom.norm_base
+        } else {
+            return None;
+        };
+        let src_slice = unsafe {
+            std::slice::from_raw_parts(read_base as usize as *const u8, check_bytes)
+        };
+        let dst_sel = (self.raw[3] & 0x0FFF) as u16;
+        let mut fnv64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut has_nonzero = false;
+        let row_stride = (blocks_w as usize) * blk_bytes;
+        for by in 0..blocks_h {
+            let row_off = (by as usize) * row_stride;
+            for bx in 0..blocks_w {
+                let src_off = geom.tiled_offset(bx, by);
+                let dst_off = row_off + (bx as usize) * blk_bytes;
+                if src_off + blk_bytes <= check_bytes {
+                    let blk = &src_slice[src_off..src_off + blk_bytes];
+                    dst_blocks[dst_off..dst_off + blk_bytes].copy_from_slice(blk);
+                    if !has_nonzero && blk.iter().any(|&b| b != 0) {
+                        has_nonzero = true;
+                    }
+                    if ((bx ^ by) & 7) == 0 {
+                        let w0 = u64::from_le_bytes([blk[0], blk[1], blk[2], blk[3], blk[4], blk[5], blk[6], blk[7]]);
+                        fnv64 ^= w0;
+                        fnv64 = fnv64.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                } else {
+                    dst_blocks[dst_off..dst_off + blk_bytes].fill(0);
+                }
+            }
+        }
+        Some(DetiledBcnInfo {
+            base_addr: self.base_addr,
+            width: self.width,
+            height: self.height,
+            blocks_w,
+            blocks_h,
+            block_bytes: blk_bytes as u8,
+            format: self.format,
+            sw_mode: self.sw_mode,
+            dst_sel,
+            has_nonzero_blocks: has_nonzero,
+            fnv64,
+        })
+    }
+
     /// Lee y decodifica de forma segura la textura `T#` desde memoria invitada a un buffer
     /// RGBA8 (`dst_w * dst_h * 4` bytes) con decodificación `BCn`, swizzle `DST_SEL` RDNA2,
     /// formatos HDR (`RGBA16F`/`RG16F`/`R11G11B10F`/`R16F`/`R32F`), detiling y hash FNV-64.
@@ -2518,6 +2614,50 @@ pub fn resolve_vs_sub_srt_slot(
     })
 }
 
+/// Fase 28: resuelve un slot `SSBO_SLOT_KIND_VS_SUB_SRT` (kind == 4) en Compute usando `cs_ud[0..15]`.
+pub fn resolve_cs_sub_srt_slot(
+    cs_ud: &[u32; USER_DATA_REG_COUNT],
+    cs_srt_ptr: u64,
+    arg0: i32,
+    arg1: i32,
+) -> Option<ResolvedVsSsboSlot> {
+    if arg1 < 0 || arg1 > 4096 {
+        return None;
+    }
+    let parent_sgpr = ((arg0 >> 16) & 0xFF) as u8;
+    let parent_off = (arg0 & 0xFFFF) as u64;
+    let parent_ptr = if (parent_sgpr as usize) + 2 <= USER_DATA_REG_COUNT {
+        read_ud_ptr64(cs_ud, parent_sgpr as usize)
+            .or_else(|| (cs_srt_ptr >= 0x10000).then_some(cs_srt_ptr))?
+    } else if cs_srt_ptr >= 0x10000 {
+        cs_srt_ptr
+    } else {
+        return None;
+    };
+    let ptr_addr = parent_ptr.checked_add(parent_off)?;
+    let readable = if has_registered_guest_ranges() {
+        is_guest_readable_cached(ptr_addr, 8)
+            || (is_guest_mapped_address(ptr_addr, 8) && ensure_guest_range_readable(ptr_addr, 8))
+    } else {
+        ensure_guest_range_readable(ptr_addr, 8)
+    };
+    if !readable {
+        return None;
+    }
+    let sub_ptr = unsafe { std::ptr::read_unaligned(ptr_addr as usize as *const u64) };
+    if sub_ptr < 0x0001_0000 || sub_ptr >= 0x0000_8000_0000_0000 || (sub_ptr & 0x3) != 0 {
+        return None;
+    }
+    let vsharp_addr = sub_ptr.checked_add(arg1 as u64)?;
+    let desc = read_guest_vsharp_at(vsharp_addr)?;
+    Some(ResolvedVsSsboSlot {
+        desc,
+        format_code: vsharp_format_code(desc.format),
+        attr_byte_off: 0,
+        instanced: false,
+    })
+}
+
 /// Fase 26: clave de snapshot para el SRT principal de Vertex en `extra_snap`.
 pub const PM4_VS_SRT_SNAP_KEY: i32 = -100;
 /// Fase 26: tamano por draw del slab compacto submit-time para CBVs `PS_IND` y `VS_SRT`.
@@ -3170,6 +3310,8 @@ pub struct Pm4DrawEvent {
     /// `0` = `u16` (`VGT_INDEX_16`), `1` = `u32` (`VGT_INDEX_32`).
     pub index_type: u8,
     pub index_base: u64,
+    /// Fase 28: numero de indices totales del index buffer (`INDEX_BUFFER_SIZE` / `DRAW_INDEX_*`).
+    pub index_buffer_size: u32,
     /// Fase 26: soporte real de `DRAW_INDIRECT` (`0x24`) / `DRAW_INDEX_INDIRECT` (`0x25`).
     pub is_indirect: bool,
     pub indirect_addr: u64,
@@ -3289,6 +3431,8 @@ pub struct Pm4DispatchEvent {
     pub cs_srt_ptr: u64,
     /// Fase 19: primeros 4 registros inline `COMPUTE_USER_DATA_0..3` (`s0..s3`, p. ej. base GDS en `s2`).
     pub user_data_head: [u32; 4],
+    /// Fase 28: bloque completo `COMPUTE_USER_DATA_0..15` para resolver SSBOs Compute inline/sub-SRT.
+    pub cs_ud: [u32; USER_DATA_REG_COUNT],
     /// Conteo de descriptores RDNA2 decodificados desde `COMPUTE_USER_DATA_*`.
     pub vsharp_count: u32,
     pub tsharp_count: u32,
@@ -3306,10 +3450,12 @@ pub struct Pm4DispatchEvent {
 #[derive(Debug, Clone, Copy)]
 pub struct Pm4GdsOp {
     pub op_seq: u64,
-    /// 1 = Fill GDS, 2 = Copy GDS -> Mem/IndirectArgs, 3 = Copy Mem -> GDS, 4 = Copy GDS -> GDS.
+    /// 1 = Fill GDS, 2 = Copy GDS -> Mem/IndirectArgs, 3 = Copy Mem -> GDS, 4 = Copy GDS -> GDS,
+    /// 5 = Fill Mem, 6 = Write Mem, 7 = Copy Mem -> Mem.
     pub kind: u8,
     pub src_gds_off: u32,
     pub dst_gds_off: u32,
+    pub src_mem_va: u64,
     pub mem_va: u64,
     pub size_bytes: u32,
     pub fill_value: u32,
@@ -3324,6 +3470,7 @@ impl Default for Pm4GdsOp {
             kind: 0,
             src_gds_off: 0,
             dst_gds_off: 0,
+            src_mem_va: 0,
             mem_va: 0,
             size_bytes: 0,
             fill_value: 0,
@@ -3341,6 +3488,8 @@ pub const PM4_GDS_OP_COPY_GDS_TO_GDS: u8 = 4;
 pub const PM4_GDS_OP_MEM_FILL: u8 = 5;
 /// Fase 26: escritura `WRITE_DATA` hacia memoria GPU (`<= 64 B`) para mantener coherencia con `ssbo_buffer_cache_`.
 pub const PM4_GDS_OP_MEM_WRITE: u8 = 6;
+/// Fase 28: copia `DMA_DATA` Mem -> Mem (`<= 65536 B`) para propagar SSBOs GPU-written hacia buffers indirectos.
+pub const PM4_GDS_OP_MEM_COPY: u8 = 7;
 
 /// Evento `DMA_DATA` (fill o copy) registrado durante el procesamiento de un command buffer.
 #[derive(Debug, Clone, Copy, Default)]
@@ -5506,7 +5655,7 @@ impl Pm4Tracker {
             (self.last_cb0_width, self.last_cb0_height)
         };
         let index_type_raw = (q.index_type & 0x3) as u8;
-        let (is_indexed, index_base, index_bytes_want) = match opcode {
+        let (is_indexed, index_base, index_buffer_size, index_bytes_want) = match opcode {
             IT_DRAW_INDEX_2 => {
                 let max_sz = payload.first().copied().unwrap_or(0);
                 let ib = (u64::from(payload.get(2).copied().unwrap_or(0)) << 32)
@@ -5514,7 +5663,7 @@ impl Pm4Tracker {
                 let elem_bytes: usize = if index_type_raw == 1 { 4 } else { 2 };
                 let eff_cnt = if max_sz > 0 { count.min(max_sz) } else { count };
                 let want = (eff_cnt as usize).saturating_mul(elem_bytes);
-                (ib >= 0x10000 && eff_cnt > 0, ib, want)
+                (ib >= 0x10000 && eff_cnt > 0, ib, eff_cnt, want)
             }
             IT_DRAW_INDEX_OFFSET_2 => {
                 let max_sz = payload.first().copied().unwrap_or(0);
@@ -5525,25 +5674,23 @@ impl Pm4Tracker {
                     .wrapping_add((idx_off as u64).saturating_mul(elem_bytes as u64));
                 let eff_cnt = if max_sz > 0 { count.min(max_sz) } else { count };
                 let want = (eff_cnt as usize).saturating_mul(elem_bytes);
-                (q.index_base >= 0x10000 && eff_cnt > 0, ib, want)
+                (q.index_base >= 0x10000 && eff_cnt > 0, ib, eff_cnt, want)
             }
             IT_DRAW_INDEX_INDIRECT => {
                 let elem_bytes: usize = if index_type_raw == 1 { 4 } else { 2 };
-                let want = if q.index_buffer_size > 0 {
-                    (q.index_buffer_size as usize)
-                        .saturating_mul(elem_bytes)
-                        .min(PM4_INDEX_SNAP_MAX_BYTES)
+                let total_idx = if q.index_buffer_size > 0 {
+                    q.index_buffer_size
                 } else if indirect_args[0] > 0 {
-                    (indirect_args[0] as usize)
-                        .saturating_add(indirect_args[2] as usize)
-                        .saturating_mul(elem_bytes)
-                        .min(PM4_INDEX_SNAP_MAX_BYTES)
+                    indirect_args[0].saturating_add(indirect_args[2])
                 } else {
-                    PM4_INDEX_SNAP_MAX_BYTES
+                    (PM4_INDEX_SNAP_MAX_BYTES / elem_bytes) as u32
                 };
-                (q.index_base >= 0x10000, q.index_base, want)
+                let want = (total_idx as usize)
+                    .saturating_mul(elem_bytes)
+                    .min(PM4_INDEX_SNAP_MAX_BYTES);
+                (q.index_base >= 0x10000, q.index_base, total_idx, want)
             }
-            _ => (false, 0, 0),
+            _ => (false, 0, 0, 0),
         };
         let index_type = if index_type_raw == 1 { 1u8 } else { 0u8 };
         let vs_pgm = q.vs_pgm();
@@ -5862,6 +6009,7 @@ impl Pm4Tracker {
             is_indexed,
             index_type,
             index_base,
+            index_buffer_size,
             is_indirect,
             indirect_addr,
             indirect_args,
@@ -6136,6 +6284,7 @@ impl Pm4Tracker {
             matched_cs_shader: matched_cs,
             cs_srt_ptr,
             user_data_head: [cs_ud[0], cs_ud[1], cs_ud[2], cs_ud[3]],
+            cs_ud,
             vsharp_count,
             tsharp_count,
             ssharp_count,
@@ -6534,6 +6683,17 @@ impl Pm4Tracker {
                     );
                 }
                 applied = true;
+                // Fase 28: propagar copias DMA Mem->Mem <= 65536 B hacia `ssbo_buffer_cache_` en GPU
+                // para evitar ceros e `ind_miss` cuando un CS escribio el buffer origen en GPU.
+                if src_or_pattern >= 0x10000 && dst_addr >= 0x10000 && count_usize <= 65536 {
+                    self.push_gds_op(Pm4GdsOp {
+                        kind: PM4_GDS_OP_MEM_COPY,
+                        src_mem_va: src_or_pattern,
+                        mem_va: dst_addr,
+                        size_bytes: byte_count,
+                        ..Pm4GdsOp::default()
+                    });
+                }
             }
         }
 
@@ -6653,13 +6813,14 @@ impl Pm4Tracker {
         let mut flip_reached = false;
         let mut flip_op_seq = 0u64;
         let mut flip_fb_va = 0u64;
-        // Fase 27: si hay backlog con multiples marcadores FLIP dentro del techo del lote,
-        // avanzar hasta el ultimo FLIP <= cutoff para no fragmentar el drenaje en micro-lotes,
-        // manteniendo el corte exacto al cierre del frame mas reciente completo.
+        // Fase 28: cortar en el PRIMER marcador FLIP <= cutoff para no mezclar 2 frames
+        // invitados en el mismo submit Vulkan (evita agotar `kMaxTexUploadsPerFrame` en el 2o frame
+        // y reduce la latencia por submit para WASAPI). Si el backlog excede 1 frame, `has_more`
+        // permite drenar el siguiente frame en el tick consecutivo.
         if let Some(&(target_flip, fb_va)) = self
             .recent_flip_op_seqs
             .iter()
-            .rfind(|&&(op, _)| op > self.last_drained_flip_op_seq && op >= floor_op && op <= cutoff)
+            .find(|&&(op, _)| op > self.last_drained_flip_op_seq && op >= floor_op && op <= cutoff)
         {
             cutoff = target_flip;
             flip_reached = true;
@@ -8879,5 +9040,195 @@ mod tests {
         assert_eq!(u32::from_le_bytes(smem[256 * 4..256 * 4 + 4].try_into().unwrap()), 0x4040_0000);
         assert_eq!(u32::from_le_bytes(smem[(256 + 16) * 4..(256 + 16) * 4 + 4].try_into().unwrap()), 0x4080_0000);
         assert_eq!(u32::from_le_bytes(smem[(256 + 32) * 4..(256 + 32) * 4 + 4].try_into().unwrap()), 0x3F80_0000);
+    }
+
+    #[test]
+    fn fase28_draw_indirect_0x24_0x25_null_ps_and_dma_mem_copy() {
+        let mut tr = Pm4Tracker::default();
+        let mut ind_mem = [0u32; 16];
+        // Args 0x24 en offset 0: vertexCount=48, instanceCount=2, firstVertex=0, firstInstance=0.
+        ind_mem[0..4].copy_from_slice(&[48, 2, 0, 0]);
+        // Args 0x25 en offset 32 (dw 8): indexCount=12000, instanceCount=1, firstIndex=20000, vtxOff=0, firstInst=0.
+        ind_mem[8..13].copy_from_slice(&[12000, 1, 20000, 0, 0]);
+        let ind_base = ind_mem.as_ptr() as u64;
+        let idx_buf = vec![0u16; 40000];
+        let idx_base = idx_buf.as_ptr() as u64;
+        let dma_src = vec![0xA5u8; 64];
+        let dma_dst = vec![0u8; 64];
+        let _g1 = ScopedGuestReadable::new(ind_base, ind_mem.len() * 4);
+        let _g2 = ScopedGuestReadable::new(idx_base, idx_buf.len() * 2);
+        let _g3 = ScopedGuestReadable::new(dma_src.as_ptr() as u64, dma_src.len());
+        let _g4 = ScopedGuestReadable::new(dma_dst.as_ptr() as u64, dma_dst.len());
+
+        let mut pkt: Vec<u32> = Vec::new();
+        // SET_BASE (0x79) base_index=1 (draw/dispatch indirect base)
+        pkt.push((3u32 << 30) | (2u32 << 16) | ((IT_SET_BASE as u32) << 8));
+        pkt.push(1);
+        pkt.push((ind_base & 0xFFFF_FFFF) as u32);
+        pkt.push((ind_base >> 32) as u32);
+        // SET_SH_REG: VS_PGM=0x8000100000, PS_PGM=0 (Null-PS Z-only)
+        pkt.push((3u32 << 30) | (2u32 << 16) | ((IT_SET_SH_REG as u32) << 8));
+        pkt.push(REG_SPI_SHADER_PGM_LO_VS - PM4_SH_REG_BASE);
+        pkt.push((0x0000_0080_0010_0000u64 >> 8) as u32);
+        pkt.push((0x0000_0080_0010_0000u64 >> 40) as u32);
+        pkt.push((3u32 << 30) | (2u32 << 16) | ((IT_SET_SH_REG as u32) << 8));
+        pkt.push(REG_SPI_SHADER_PGM_LO_PS - PM4_SH_REG_BASE);
+        pkt.push(0);
+        pkt.push(0);
+        // SET_CONTEXT_REG: DB_DEPTH_SIZE_XY_OBERON (3840x2160), DB_Z_INFO, DB_Z_WRITE_BASE, DB_DEPTH_CONTROL
+        let push_ctx = |v: &mut Vec<u32>, reg: u32, vals: &[u32]| {
+            v.push((3u32 << 30) | ((vals.len() as u32) << 16) | ((IT_SET_CONTEXT_REG as u32) << 8));
+            v.push(reg - PM4_CONTEXT_REG_BASE);
+            v.extend_from_slice(vals);
+        };
+        push_ctx(&mut pkt, REG_DB_DEPTH_SIZE_XY_OBERON, &[((2159u32) << 16) | 3839u32]);
+        push_ctx(&mut pkt, REG_DB_Z_INFO, &[0xA000_0183]);
+        push_ctx(&mut pkt, REG_DB_Z_WRITE_BASE, &[(0x50_0287_0000u64 >> 8) as u32]);
+        push_ctx(&mut pkt, REG_DB_DEPTH_CONTROL, &[0x0000_0066]); // Z_EN | Z_WRITE | ZFUNC=GEQUAL(6)
+        // DRAW_INDIRECT (0x24) data_offset=0
+        pkt.push((3u32 << 30) | (3u32 << 16) | ((IT_DRAW_INDIRECT as u32) << 8));
+        pkt.extend_from_slice(&[0, 0, 0, 0]);
+        // INDEX_BASE (0x26) + INDEX_BUFFER_SIZE (0x13) = 40000 + DRAW_INDEX_INDIRECT (0x25) data_offset=32
+        pkt.push((3u32 << 30) | (1u32 << 16) | ((IT_INDEX_BASE as u32) << 8));
+        pkt.push((idx_base & 0xFFFF_FFFF) as u32);
+        pkt.push((idx_base >> 32) as u32);
+        pkt.push((3u32 << 30) | (0u32 << 16) | ((IT_INDEX_BUFFER_SIZE as u32) << 8));
+        pkt.push(40000);
+        pkt.push((3u32 << 30) | (3u32 << 16) | ((IT_DRAW_INDEX_INDIRECT as u32) << 8));
+        pkt.extend_from_slice(&[32, 0, 0, 0]);
+        // DMA_DATA (0x50) Mem -> Mem (64 B)
+        let src_va = dma_src.as_ptr() as u64;
+        let dst_va = dma_dst.as_ptr() as u64;
+        pkt.push((3u32 << 30) | (5u32 << 16) | ((IT_DMA_DATA as u32) << 8));
+        pkt.push(0); // src_sel=0 (MEM), dst_sel=0 (MEM)
+        pkt.push(src_va as u32);
+        pkt.push((src_va >> 32) as u32);
+        pkt.push(dst_va as u32);
+        pkt.push((dst_va >> 32) as u32);
+        pkt.push(64);
+
+        let _ = tr.process_words(&pkt, false, 0, &|_| false);
+        assert_eq!(tr.recent_draws.len(), 2);
+        let d24 = tr.recent_draws[0];
+        assert_eq!(d24.opcode, IT_DRAW_INDIRECT);
+        assert!(d24.is_indirect && !d24.is_indexed);
+        assert_eq!(d24.indirect_addr, ind_base);
+        assert_eq!(d24.indirect_args[0], 48);
+        assert_eq!(d24.ps_pgm, 0);
+        assert_eq!(d24.db_z_write_base, 0x50_0287_0000u64);
+        assert_eq!((d24.db_width, d24.db_height), (3840, 2160));
+        assert_eq!(d24.db_depth_control & 0x76, 0x66);
+
+        let d25 = tr.recent_draws[1];
+        assert_eq!(d25.opcode, IT_DRAW_INDEX_INDIRECT);
+        assert!(d25.is_indirect && d25.is_indexed);
+        assert_eq!(d25.indirect_addr, ind_base + 32);
+        assert_eq!(d25.indirect_args[0], 12000);
+        assert_eq!(d25.indirect_args[2], 20000);
+        assert_eq!(d25.index_base, idx_base);
+        assert_eq!(d25.index_buffer_size, 40000);
+
+        assert_eq!(dma_dst, dma_src);
+        let copy_op = tr
+            .recent_gds_ops
+            .iter()
+            .find(|op| op.kind == PM4_GDS_OP_MEM_COPY)
+            .expect("DMA_DATA MEM->MEM debe encolar PM4_GDS_OP_MEM_COPY");
+        assert_eq!(copy_op.src_mem_va, src_va);
+        assert_eq!(copy_op.mem_va, dst_va);
+        assert_eq!(copy_op.size_bytes, 64);
+    }
+
+    #[test]
+    fn fase28_detile_bcn_blocks_bc6h_and_bc7_mip0() {
+        // 1) BC7 (0xB5) 256x256 (64x64 bloques 4x4 de 16 B) sw_mode=5 (Standard4KB) con max_mip=8.
+        //    bloques_w=64, block_w=16 (4x4 tiles de 16x16 bloques = 4 KiB/tile).
+        //    mip1=32x32 blks (4 tiles) + mip2=16x16 blks (1 tile) + tail (1 tile) = 6 tiles = 0x6000 B.
+        let w = 256u32;
+        let h = 256u32;
+        let bw = w / 4;
+        let bh = h / 4;
+        let expected_mip0_off = 6usize * 4096;
+        let mip0_bytes = (bw * bh * 16) as usize;
+        let mut back = vec![0xEEu8; expected_mip0_off + mip0_bytes + 4096];
+        let (addr, off0) = aligned_offset(back.as_ptr() as usize, 4096);
+        let geom = PsDetileGeom::new(addr as u64, bw, bh, 16, 5).expect("geom BC7 64x64 blk sw=5");
+        assert_eq!((geom.block_w, geom.block_h, geom.block_bytes), (16, 16, 4096));
+        for by in 0..bh {
+            for bx in 0..bw {
+                let p = off0 + expected_mip0_off + geom.tiled_offset(bx, by);
+                for k in 0..16usize {
+                    back[p + k] = ((bx.wrapping_mul(5) ^ by.wrapping_mul(17) ^ (k as u32 * 3)) & 0xFF) as u8;
+                }
+            }
+        }
+        let _g = ScopedGuestReadable::new(back.as_ptr() as u64, back.len());
+        let dw_bc7 = [
+            (((addr as u64) >> 8) & 0xFFFF_FFFF) as u32,
+            ((((addr as u64) >> 40) & 0xFF) as u32) | (0xB5u32 << 20) | (((w - 1) & 0x3) << 30),
+            (((w - 1) >> 2) & 0x0FFF) | (((h - 1) & 0x3FFF) << 14),
+            (9u32 << 28) | (5u32 << 20) | (8u32 << 16) | 0x0FAC,
+            0,
+            0x80, // max_mip = 8
+            0,
+            0,
+        ];
+        let desc_bc7 = Rdna2ImageDesc::decode(dw_bc7).expect("T# BC7 valido");
+        assert_eq!(desc_bc7.mip0_byte_offset(&geom), expected_mip0_off as u64);
+        let mut out_bc7 = vec![0u8; mip0_bytes];
+        let info_bc7 = desc_bc7.detile_bcn_blocks(&mut out_bc7).expect("detile BC7 ok");
+        assert_eq!((info_bc7.width, info_bc7.height, info_bc7.blocks_w, info_bc7.blocks_h), (256, 256, 64, 64));
+        assert_eq!((info_bc7.format, info_bc7.block_bytes, info_bc7.dst_sel), (0xB5, 16, 0x0FAC));
+        assert!(info_bc7.has_nonzero_blocks);
+        for by in 0..bh {
+            for bx in 0..bw {
+                let d = ((by * bw + bx) * 16) as usize;
+                for k in 0..16usize {
+                    let exp = ((bx.wrapping_mul(5) ^ by.wrapping_mul(17) ^ (k as u32 * 3)) & 0xFF) as u8;
+                    assert_eq!(out_bc7[d + k], exp, "mismatch BC7 bloque ({bx},{by}) byte {k}");
+                }
+            }
+        }
+
+        // 2) BC6H UF16 (0xB3) y SF16 (0xB4) 16x16 lineal (4x4 bloques de 16 B), preservando bits exactos.
+        for &fmt in &[0xB3u32, 0xB4u32] {
+            let mut b6 = vec![0u8; 4096];
+            let (a6, o6) = aligned_offset(b6.as_ptr() as usize, 256);
+            let g6 = PsDetileGeom::new(a6 as u64, 4, 4, 16, 0).expect("geom BC6H lineal");
+            for by in 0..4u32 {
+                for bx in 0..4u32 {
+                    let p = o6 + g6.tiled_offset(bx, by);
+                    for k in 0..16usize {
+                        b6[p + k] = ((fmt ^ (bx * 11) ^ (by * 23) ^ (k as u32)) & 0xFF) as u8;
+                    }
+                }
+            }
+            let _g6 = ScopedGuestReadable::new(b6.as_ptr() as u64, b6.len());
+            let dw6 = [
+                (((a6 as u64) >> 8) & 0xFFFF_FFFF) as u32,
+                ((((a6 as u64) >> 40) & 0xFF) as u32) | (fmt << 20) | ((15u32 & 0x3) << 30),
+                ((15u32 >> 2) & 0x0FFF) | ((15u32 & 0x3FFF) << 14),
+                (9u32 << 28) | 0x0FAC,
+                0,
+                0,
+                0,
+                0,
+            ];
+            let d6 = Rdna2ImageDesc::decode(dw6).expect("T# BC6H valido");
+            let mut out6 = vec![0u8; 4 * 4 * 16];
+            let i6 = d6.detile_bcn_blocks(&mut out6).expect("detile BC6H ok");
+            assert_eq!(i6.format, fmt as u16);
+            assert_eq!(i6.block_bytes, 16);
+            assert!(i6.has_nonzero_blocks);
+            for by in 0..4u32 {
+                for bx in 0..4u32 {
+                    let d = ((by * 4 + bx) * 16) as usize;
+                    for k in 0..16usize {
+                        let exp = ((fmt ^ (bx * 11) ^ (by * 23) ^ (k as u32)) & 0xFF) as u8;
+                        assert_eq!(out6[d + k], exp);
+                    }
+                }
+            }
+        }
     }
 }

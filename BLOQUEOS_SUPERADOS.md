@@ -103,6 +103,7 @@
 | [BLK-093](#blk-093) | 2026-12-28 | PM4 / FFI / Vulkan (`pm4.rs`, `ffi/lib.rs`, `vk_swapchain.cpp`, `main.cpp`) | Texto UI SDF desplazado/multi-glifo e icono `BC3` con recuadro blanco por recorte ISA, `VS_SRT` `V#` reciclado, prefijo `mip_tail..mip1` (`mip0_byte_offset`) y forzado alfa en `BCn` | (Fase 27) |
 | [BLK-094](#blk-094) | 2026-12-28 | AGC / PM4 / Present Sync (`agc.rs`, `pm4.rs`, `vk_swapchain.{hpp,cpp}`, `main.cpp`) | Presentacion de frames a medio hornear y regresion de `WASAPI underruns` resueltos con `IT_NOP` `FLIP` compacto, corte al ultimo `FLIP <= cutoff`, lotes offscreen y `Sleep(1)` | (Fase 27) |
 | [BLK-095](#blk-095) | 2026-12-28 | Vulkan 1.3 Viewport / VRAM (`vk_swapchain.{hpp,cpp}`, `pm4.rs`, `main.cpp`) | Desalineacion de resolucion/viewport `1920x1080` vs `3840x2160` y `depth_surface_cache_` sin LRU resueltos con 4K selectivo, escalado proporcional `vp`/`sc` y LRU de profundidad | (Fase 27) |
+| [BLK-096](#blk-096) | 2026-12-28 | PM4 / Vulkan 1.3 3D (`pm4.rs`, `ffi/lib.rs`, `vk_swapchain.{hpp,cpp}`, `vk_lifted_pipeline.cpp`, `vk_cb_format.hpp`, `vk_context.{hpp,cpp}`, `main.cpp`) | Pipeline 3D indirecto `0x24`/`0x25`, Null-PS Z-only (`ps_pgm == 0`), `BC6H`/`BC7` nativo Vulkan y corte al primer `FLIP` para evitar mezclar frames y saturar `cb0_surfaces`/`UPLOAD_CAP` | (Fase 28) |
 
 ---
 
@@ -1363,3 +1364,27 @@
 - Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
 - Verificacion:
   - `phase21_cb0_capture.png` (`3840x2160`, `va=0x5007190000`) muestra el cuadro UI centrado (`bright_bbox=(1369, 624, 2469, 1519)`) sin inversion vertical ni recortes, `cb0_surfaces=511`, `ds_surfaces=8` y `validation_msgs=0`.
+
+### [BLK-096] Pipeline 3D indirecto `0x24`/`0x25`, Null-PS Z-only, `BC6H`/`BC7` nativo y corte al primer `FLIP`
+
+- ID: `BLK-096`
+- Fecha: 2026-12-28
+- Categoria: PM4 / Vulkan 1.3 3D (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_context.{hpp,cpp}`, `cpp/gpu-vk/vk_cb_format.hpp`, `cpp/gpu-vk/vk_lifted_pipeline.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`)
+- Commit: (Fase 28, sin commitear)
+- Sintoma:
+  - En `pre-v0.28`, los draws indirectos `0x24`/`0x25` y los pases de profundidad Null-PS (`ps_pgm == 0`) no se ejecutaban en GPU (`ind_vk=0`, `z_only=0`), las texturas `BC6H`/`BC7` pasaban por decodificacion CPU costosa y el drenaje compute acumulaba `undrained_drops=1639724`.
+  - Al ampliar caps de lote a `768/2048/256/4` con corte `.rfind()` de `FLIP` y `kMaxCb0Surfaces=512`, se saturaba la cache `CB0` (`512/512`), se mezclaban 2 frames invitados en un mismo submit Vulkan (agotando `kMaxTexUploadsPerFrame=24` -> frames negros `0%`) y se disparaban picos de latencia (`WASAPI underruns`).
+- Causa raiz:
+  - Faltaba sanitizacion GPU para argumentos de draw indirecto, enlace de `ssbo_buffer_cache_` como `VK_BUFFER_USAGE_INDEX_BUFFER_BIT`, soporte `PM4_GDS_OP_MEM_COPY = 7` (`DMA_DATA` MEM->MEM), Dynamic Rendering de 1 etapa VS sin PS y subida nativa Vulkan de bloques `BCn` (`textureCompressionBC`).
+  - Confirmado via `@arquitecto` (`ses_d4131cf39ffe4N5JT017YzMalh`) y traza dirigida `p28_vport_menu`: `.rfind()` fusionaba 2 frames completos en el mismo command buffer, `kMaxBatchBcn=4` y lotes `768/256` elevaban el tiempo de frame, y `kMaxCb0Surfaces=512` quedaba corto ante las superficies G-Buffer/3D.
+  - La sonda dirigida `p28_vport_menu` descarto fallo de escalado `PA_CL_VPORT`/4K sobre `VideoOut` (`0x5005160000`/`0x5007190000`, `ps=0x80003f9b00`) y aislo el mosaico en `(0,0)` en `cs=0x800036ed00` (`480x270x1` sobre `0x5000860000`) y los triangulos azul-magenta-rojo en los draws G-Buffer 3D (`CB0=0x5052bd0000`, `MRT3=0x5000860000`), acotandolos al levantamiento de shaders de Fase 29.
+- Solucion:
+  - Implementados `IT_DRAW_INDIRECT` (`0x24`) / `IT_DRAW_INDEX_INDIRECT` (`0x25`) con `kIndirectDrawSanitizeSpv`, `use_ssbo_index`, `PM4_GDS_OP_MEM_COPY = 7`, Compute SSBO `kind == 2`/`4`, 1024 slots/frame y clamp `vkCmdDrawIndexed` a 262144.
+  - Implementado Dynamic Rendering 1-etapa Null-PS (`vs_addr >= 0x10000 && ps_addr == 0`, `has_depth_att`) y ampliadas caches de pipelines invitados a 512.
+  - Implementada carga nativa Vulkan `BCn` (`BC6H`/`BC7` y hermanos) via `Rdna2ImageDesc::detile_bcn_blocks`, `yotei_runtime_copy_srt_bytes_tsharp_bcn`, `VkComponentMapping` por `dst_sel` y `hd_tex_cache_` ampliada a 64 entradas / 256 MiB con fallback CPU.
+  - Cambiado `compute_drain_batch_cutoff` al primer `FLIP <= cutoff` (`.find()`), moderados los caps a `384/1024/192/1` (`kMaxBatchBcn=1`) y ampliado `kMaxCb0Surfaces` de 512 a 768.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_context.{hpp,cpp}`, `cpp/gpu-vk/vk_cb_format.hpp`, `cpp/gpu-vk/vk_lifted_pipeline.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificacion:
+  - `cargo test --workspace`: 141/141 ok (`0` fallos, `0` warnings).
+  - Debug Gates 1..4 secuenciales (`VK_LOADER_LAYERS_DISABLE=~implicit~`): todos `EXIT=0`, `Validation: ON`, `validation_msgs=0`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`.
+  - Release build 0 warnings y Release 160 s (`p28_close_rel_160s_pass1.log` y `p28_close_rel_160s_pass2.log`): `EXIT=0`, `WASAPI drops=0`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `validation_msgs=0`; en pasada 2 caliente `pm4_draws_vk=243130` (`z_only=105580`, `ds_conv=34623`, `ind_vk=13170`, `ind_ssbo=11256`), `pm4_dispatches_vk=562103`, `undrained_drops` compute cae -59.2% (1639724 -> 668201) y `bcn_native=145` (429 en pasada 1).

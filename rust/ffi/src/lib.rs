@@ -661,6 +661,8 @@ pub struct YoteiPm4DrawEvent {
     pub is_indexed: bool,
     pub index_type: u8,
     pub index_base: u64,
+    /// Fase 28: numero de indices totales del index buffer.
+    pub index_buffer_size: u32,
     /// Fase 26: soporte real de `DRAW_INDIRECT` (`0x24`) / `DRAW_INDEX_INDIRECT` (`0x25`).
     pub is_indirect: bool,
     pub indirect_addr: u64,
@@ -752,6 +754,8 @@ pub struct YoteiPm4DispatchEvent {
     pub cs_srt_ptr: u64,
     /// Fase 19: primeros 4 registros inline `COMPUTE_USER_DATA_0..3` (`s0..s3`).
     pub user_data_head: [u32; 4],
+    /// Fase 28: bloque completo `COMPUTE_USER_DATA_0..15` para resolver SSBOs Compute.
+    pub cs_ud: [u32; 16],
     pub vsharp_count: u32,
     pub tsharp_count: u32,
     pub ssharp_count: u32,
@@ -2259,6 +2263,7 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         is_indexed: ev.is_indexed,
         index_type: ev.index_type,
         index_base: ev.index_base,
+        index_buffer_size: ev.index_buffer_size,
         is_indirect: ev.is_indirect,
         indirect_addr: ev.indirect_addr,
         indirect_args: ev.indirect_args,
@@ -2340,6 +2345,7 @@ fn map_pm4_dispatch_event(ev: &yotei_hle::pm4::Pm4DispatchEvent) -> YoteiPm4Disp
         cs_pgm: ev.cs_pgm,
         cs_srt_ptr: ev.cs_srt_ptr,
         user_data_head: ev.user_data_head,
+        cs_ud: ev.cs_ud,
         vsharp_count: ev.vsharp_count,
         tsharp_count: ev.tsharp_count,
         ssharp_count: ev.ssharp_count,
@@ -2365,6 +2371,7 @@ pub struct YoteiPm4GdsOp {
     pub kind: u8,
     pub src_gds_off: u32,
     pub dst_gds_off: u32,
+    pub src_mem_va: u64,
     pub mem_va: u64,
     pub size_bytes: u32,
     pub fill_value: u32,
@@ -2379,6 +2386,7 @@ impl Default for YoteiPm4GdsOp {
             kind: 0,
             src_gds_off: 0,
             dst_gds_off: 0,
+            src_mem_va: 0,
             mem_va: 0,
             size_bytes: 0,
             fill_value: 0,
@@ -2673,6 +2681,7 @@ fn map_pm4_gds_op(op: &yotei_hle::pm4::Pm4GdsOp) -> YoteiPm4GdsOp {
         kind: op.kind,
         src_gds_off: op.src_gds_off,
         dst_gds_off: op.dst_gds_off,
+        src_mem_va: op.src_mem_va,
         mem_va: op.mem_va,
         size_bytes: op.size_bytes,
         fill_value: op.fill_value,
@@ -3591,6 +3600,23 @@ pub struct YoteiTSharpDecodedInfo {
     pub fnv64: u64,
 }
 
+/// Fase 28: metadatos de una textura `T#` BCn linealizada (`BC6H`/`BC7`/etc.) para subida nativa Vulkan.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct YoteiTSharpBcnInfo {
+    pub base_addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub blocks_w: u32,
+    pub blocks_h: u32,
+    pub block_bytes: u8,
+    pub format: u16,
+    pub sw_mode: u8,
+    pub dst_sel: u16,
+    pub has_nonzero_blocks: bool,
+    pub fnv64: u64,
+}
+
 /// Telemetria de entrada `libScePad` (Fase 13).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -4485,6 +4511,74 @@ pub unsafe extern "C" fn yotei_runtime_copy_srt_bytes_tsharp_rgba8(
     YoteiStatus::Ok
 }
 
+/// Fase 28: extrae y linealiza los bloques 4x4 de un `T#` BCn (`BC6H`/`BC7`/etc.)
+/// en `dst_blocks` sin decodificacion CPU para subida nativa a `VkImage` comprimida.
+///
+/// # Safety
+/// `srt_bytes`, `dst_blocks` y `out_info` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_copy_srt_bytes_tsharp_bcn(
+    srt_bytes: *const u8,
+    srt_len: usize,
+    dword_offset: i32,
+    dst_blocks: *mut u8,
+    dst_cap: usize,
+    out_info: *mut YoteiTSharpBcnInfo,
+) -> YoteiStatus {
+    if srt_bytes.is_null() || dst_blocks.is_null() || out_info.is_null() || dst_cap == 0 {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_info = YoteiTSharpBcnInfo::default();
+    let srt = std::slice::from_raw_parts(srt_bytes, srt_len);
+    let Some(t_desc) = yotei_hle::pm4::read_tsharp_from_srt_bytes(srt, dword_offset) else {
+        return YoteiStatus::NotFound;
+    };
+    let dst = std::slice::from_raw_parts_mut(dst_blocks, dst_cap);
+    let Some(info) = t_desc.detile_bcn_blocks(dst) else {
+        return YoteiStatus::NotFound;
+    };
+    *out_info = YoteiTSharpBcnInfo {
+        base_addr: info.base_addr,
+        width: info.width,
+        height: info.height,
+        blocks_w: info.blocks_w,
+        blocks_h: info.blocks_h,
+        block_bytes: info.block_bytes,
+        format: info.format,
+        sw_mode: info.sw_mode,
+        dst_sel: info.dst_sel,
+        has_nonzero_blocks: info.has_nonzero_blocks,
+        fnv64: info.fnv64,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 28: consulta formato y `dst_sel` de un `T#` dentro del snapshot SRT.
+///
+/// # Safety
+/// `srt_bytes`, `out_format` y `out_dst_sel` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_peek_srt_bytes_tsharp_format(
+    srt_bytes: *const u8,
+    srt_len: usize,
+    dword_offset: i32,
+    out_format: *mut u16,
+    out_dst_sel: *mut u16,
+) -> YoteiStatus {
+    if srt_bytes.is_null() || out_format.is_null() || out_dst_sel.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_format = 0;
+    *out_dst_sel = 0;
+    let srt = std::slice::from_raw_parts(srt_bytes, srt_len);
+    let Some(t_desc) = yotei_hle::pm4::read_tsharp_from_srt_bytes(srt, dword_offset) else {
+        return YoteiStatus::NotFound;
+    };
+    *out_format = t_desc.format;
+    *out_dst_sel = (t_desc.raw[3] & 0x0FFF) as u16;
+    YoteiStatus::Ok
+}
+
 /// Fase 26 B3: hash FNV-64 ultrarrapido sobre la memoria cruda del `T#` apuntado por `srt_bytes`
 /// para validar cache GPU persistente de atlas HD (`<= 2048x2048`) sin re-decodificar cada frame.
 ///
@@ -4724,6 +4818,59 @@ pub unsafe extern "C" fn yotei_runtime_resolve_vs_ssbo_slot(
         }
         3 => yotei_hle::pm4::resolve_vs_fetch_table_slot(vs_ud_arr, arg0, arg1),
         4 => yotei_hle::pm4::resolve_vs_sub_srt_slot(vs_ud_arr, vs_srt_ptr, arg0, arg1),
+        _ => None,
+    };
+    let Some(r) = resolved else {
+        return YoteiStatus::NotFound;
+    };
+    *out_info = YoteiVSharpInfo {
+        base_addr: r.desc.base_addr,
+        byte_size: r.desc.byte_size(),
+        stride: r.desc.stride,
+        num_records: r.desc.num_records,
+        format: r.desc.format,
+        format_code: r.format_code,
+        attr_byte_off: r.attr_byte_off,
+        instanced: r.instanced,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 28: resuelve un slot SSBO Compute (`kind == 2` inline UD o `kind == 4` sub-SRT)
+/// usando `cs_ud[0..15]` y `cs_srt_ptr`.
+///
+/// # Safety
+/// `cs_ud` y `out_info` deben ser punteros validos.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_resolve_cs_ssbo_slot(
+    cs_ud: *const u32,
+    cs_srt_ptr: u64,
+    kind: u8,
+    arg0: i32,
+    arg1: i32,
+    out_info: *mut YoteiVSharpInfo,
+) -> YoteiStatus {
+    if cs_ud.is_null() || out_info.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_info = YoteiVSharpInfo::default();
+    let cs_ud_arr: &[u32; 16] = &*(cs_ud as *const [u32; 16]);
+    let resolved = match kind {
+        2 => {
+            if arg0 >= 0 && (arg0 as usize) + 4 <= 16 {
+                yotei_hle::pm4::read_inline_vsharp_from_ud(cs_ud_arr, arg0 as usize).map(|desc| {
+                    yotei_hle::pm4::ResolvedVsSsboSlot {
+                        desc,
+                        format_code: yotei_hle::pm4::vsharp_format_code(desc.format),
+                        attr_byte_off: 0,
+                        instanced: false,
+                    }
+                })
+            } else {
+                None
+            }
+        }
+        4 => yotei_hle::pm4::resolve_cs_sub_srt_slot(cs_ud_arr, cs_srt_ptr, arg0, arg1),
         _ => None,
     };
     let Some(r) = resolved else {

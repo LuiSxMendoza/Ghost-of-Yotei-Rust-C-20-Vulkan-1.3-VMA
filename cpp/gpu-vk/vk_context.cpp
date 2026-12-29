@@ -247,6 +247,7 @@ bool VkContext::pick_physical_device() {
         bool supports_swapchain = false;
         bool supports_descriptor_buffer = false;
         bool supports_memory_budget = false;
+        bool supports_texture_compression_bc = false;
     };
 
     std::vector<Candidate> candidates;
@@ -290,6 +291,7 @@ bool VkContext::pick_physical_device() {
         c.supports_swapchain = has_device_extension(dev, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         c.supports_descriptor_buffer = has_device_extension(dev, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
         c.supports_memory_budget = has_device_extension(dev, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        c.supports_texture_compression_bc = (f2.features.textureCompressionBC == VK_TRUE);
 
         int score = 0;
         if (c.discrete) score += 1000;
@@ -321,6 +323,7 @@ bool VkContext::pick_physical_device() {
     swapchain_enabled_ = surface_enabled_ && best->supports_swapchain;
     descriptor_buffer_enabled_ = best->supports_descriptor_buffer;
     memory_budget_enabled_ = best->supports_memory_budget;
+    texture_compression_bc_enabled_ = best->supports_texture_compression_bc;
 
     return true;
 }
@@ -437,6 +440,9 @@ bool VkContext::create_device_and_queues() {
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.features.independentBlend = VK_TRUE;
     f2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    if (texture_compression_bc_enabled_) {
+        f2.features.textureCompressionBC = VK_TRUE;
+    }
     f2.pNext = &f12;
 
     VkPhysicalDeviceDescriptorBufferFeaturesEXT db_features{};

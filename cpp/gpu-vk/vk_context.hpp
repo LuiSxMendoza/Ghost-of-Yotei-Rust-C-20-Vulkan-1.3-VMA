@@ -103,6 +103,7 @@ public:
     [[nodiscard]] bool buffer_device_address_enabled() const noexcept { return buffer_device_address_enabled_; }
     [[nodiscard]] bool timeline_semaphore_enabled() const noexcept { return timeline_semaphore_enabled_; }
     [[nodiscard]] bool descriptor_indexing_enabled() const noexcept { return descriptor_indexing_enabled_; }
+    [[nodiscard]] bool texture_compression_bc_enabled() const noexcept { return texture_compression_bc_enabled_; }
 
     // --- Memoria ---
     [[nodiscard]] std::uint64_t vram_total_mb() const noexcept { return vram_total_mb_; }
@@ -158,6 +159,7 @@ private:
     bool buffer_device_address_enabled_ = false;
     bool timeline_semaphore_enabled_ = false;
     bool descriptor_indexing_enabled_ = false;
+    bool texture_compression_bc_enabled_ = false;
 
     std::uint64_t vram_total_mb_ = 0;
     std::uint64_t vram_budget_mb_ = 0;

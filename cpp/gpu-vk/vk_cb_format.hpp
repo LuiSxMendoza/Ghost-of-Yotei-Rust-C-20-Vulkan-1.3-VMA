@@ -53,6 +53,12 @@ inline constexpr VkFormatFeatureFlags kRequiredDepthFeatures =
     VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
     VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
 
+/// Fase 28: flags minimos para texturas comprimidas BCn (`BC6H`/`BC7`) solo muestreo + transferencia.
+inline constexpr VkFormatFeatureFlags kRequiredSampledBcFeatures =
+    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+
 struct CbFormatCaps {
     VkPhysicalDevice physical_device = VK_NULL_HANDLE;
     VkFormat fallback_unorm = VK_FORMAT_R8G8B8A8_UNORM;
@@ -80,6 +86,11 @@ struct CbFormatCaps {
     VkFormat depth_f32 = VK_FORMAT_UNDEFINED;
     VkFormat depth_f32_s8 = VK_FORMAT_UNDEFINED;
     VkFormat depth_u16 = VK_FORMAT_UNDEFINED;
+    /// Fase 28: formatos BC6H/BC7 muestreados nativamente en hardware.
+    bool supports_bc6h_ufloat = false;
+    bool supports_bc6h_sfloat = false;
+    bool supports_bc7_unorm = false;
+    bool supports_bc7_srgb = false;
 
     static bool check_dual(VkPhysicalDevice phys, VkFormat fmt) noexcept {
         if (phys == VK_NULL_HANDLE || fmt == VK_FORMAT_UNDEFINED) {
@@ -97,6 +108,15 @@ struct CbFormatCaps {
         VkFormatProperties props{};
         vkGetPhysicalDeviceFormatProperties(phys, fmt, &props);
         return (props.optimalTilingFeatures & kRequiredDepthFeatures) == kRequiredDepthFeatures;
+    }
+
+    static bool check_sampled_bc(VkPhysicalDevice phys, VkFormat fmt) noexcept {
+        if (phys == VK_NULL_HANDLE || fmt == VK_FORMAT_UNDEFINED) {
+            return false;
+        }
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(phys, fmt, &props);
+        return (props.optimalTilingFeatures & kRequiredSampledBcFeatures) == kRequiredSampledBcFeatures;
     }
 
     static CbFormatCaps query(VkPhysicalDevice phys) noexcept {
@@ -131,6 +151,10 @@ struct CbFormatCaps {
         if (c.depth_u16 == VK_FORMAT_UNDEFINED) {
             c.depth_u16 = c.depth_f32;
         }
+        c.supports_bc6h_ufloat = check_sampled_bc(phys, VK_FORMAT_BC6H_UFLOAT_BLOCK);
+        c.supports_bc6h_sfloat = check_sampled_bc(phys, VK_FORMAT_BC6H_SFLOAT_BLOCK);
+        c.supports_bc7_unorm = check_sampled_bc(phys, VK_FORMAT_BC7_UNORM_BLOCK);
+        c.supports_bc7_srgb = check_sampled_bc(phys, VK_FORMAT_BC7_SRGB_BLOCK);
         return c;
     }
 
@@ -163,6 +187,59 @@ struct CbFormatCaps {
         return supports(candidate) ? candidate : hdr_f16;
     }
 };
+
+/// Fase 28: mapea formatos `T#` PS5 BC6H (`0xB3`/`0xB4`) y BC7 (`0xB5`/`0xB6`) a `VkFormat` nativo.
+inline VkFormat map_tsharp_bcn_to_vk_format(
+    std::uint16_t tsharp_fmt,
+    const CbFormatCaps& caps,
+    bool bc_feature_enabled) noexcept {
+    if (!bc_feature_enabled) {
+        return VK_FORMAT_UNDEFINED;
+    }
+    switch (tsharp_fmt) {
+        case 0xB3u: return caps.supports_bc6h_ufloat ? VK_FORMAT_BC6H_UFLOAT_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xB4u: return caps.supports_bc6h_sfloat ? VK_FORMAT_BC6H_SFLOAT_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xB5u: return caps.supports_bc7_unorm ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+        case 0xB6u: return caps.supports_bc7_srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
+        default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+inline bool vk_format_is_bcn_16b(VkFormat fmt) noexcept {
+    return fmt == VK_FORMAT_BC6H_UFLOAT_BLOCK ||
+           fmt == VK_FORMAT_BC6H_SFLOAT_BLOCK ||
+           fmt == VK_FORMAT_BC7_UNORM_BLOCK ||
+           fmt == VK_FORMAT_BC7_SRGB_BLOCK;
+}
+
+/// Fase 28: convierte `SQ_IMG_RSRC_WORD3[11:0]` (`dst_sel`) a `VkComponentMapping`.
+inline VkComponentMapping decode_tsharp_dst_sel_to_vk_swizzle(std::uint16_t dst_sel) noexcept {
+    if (dst_sel == 0u || dst_sel == 0x0FACu) {
+        return {
+            VK_COMPONENT_SWIZZLE_IDENTITY,
+            VK_COMPONENT_SWIZZLE_IDENTITY,
+            VK_COMPONENT_SWIZZLE_IDENTITY,
+            VK_COMPONENT_SWIZZLE_IDENTITY,
+        };
+    }
+    auto map_sel = [](std::uint32_t sel) noexcept -> VkComponentSwizzle {
+        switch (sel & 0x7u) {
+            case 0u: return VK_COMPONENT_SWIZZLE_ZERO;
+            case 1u: return VK_COMPONENT_SWIZZLE_ONE;
+            case 4u: return VK_COMPONENT_SWIZZLE_R;
+            case 5u: return VK_COMPONENT_SWIZZLE_G;
+            case 6u: return VK_COMPONENT_SWIZZLE_B;
+            case 7u: return VK_COMPONENT_SWIZZLE_A;
+            default: return VK_COMPONENT_SWIZZLE_IDENTITY;
+        }
+    };
+    return {
+        map_sel(dst_sel & 0x7u),
+        map_sel((dst_sel >> 3u) & 0x7u),
+        map_sel((dst_sel >> 6u) & 0x7u),
+        map_sel((dst_sel >> 9u) & 0x7u),
+    };
+}
 
 /// Mapea un `CB_COLORn_INFO` crudo RDNA2 a un `VkFormat` dual CB+UAV seguro.
 /// Nunca devuelve `_SRGB` ni formatos enteros (`UINT`/`SINT`); en esos casos y en `fmt=9`

@@ -491,7 +491,8 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         }
     }
     if (runtime == nullptr || device_ == VK_NULL_HANDLE || layout_ == VK_NULL_HANDLE ||
-        vs_addr < 0x10000ULL || ps_addr < 0x10000ULL) {
+        vs_addr < 0x10000ULL || (ps_addr != 0u && ps_addr < 0x10000ULL) ||
+        (ps_addr == 0u && !has_depth_att)) {
         return VK_NULL_HANDLE;
     }
     // Mapeo PM4 VGT_PRIMITIVE_TYPE (0xC242 / 0xC003) -> topologia Vulkan 1.3.
@@ -622,8 +623,12 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         }
         return it->second.pipeline;
     }
+    const bool null_ps = (ps_addr == 0u);
+    if (null_ps && !has_depth_att) {
+        return VK_NULL_HANDLE;
+    }
     // Acotar cache en memoria para evitar crecimiento indefinido en sesiones largas.
-    if (guest_gfx_cache_.size() >= 256u) {
+    if (guest_gfx_cache_.size() >= 512u) {
         return VK_NULL_HANDLE;
     }
 
@@ -653,8 +658,10 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     YoteiLiftStats vs_st{};
     YoteiLiftStats fs_st{};
     VkShaderModule vs_mod = lift_guest_mod(vs_addr, YoteiShaderStage::Vertex, &vs_st);
-    VkShaderModule fs_mod = (vs_mod != VK_NULL_HANDLE) ? lift_guest_mod(ps_addr, YoteiShaderStage::Fragment, &fs_st) : VK_NULL_HANDLE;
-    if (vs_mod == VK_NULL_HANDLE || fs_mod == VK_NULL_HANDLE) {
+    VkShaderModule fs_mod = (!null_ps && vs_mod != VK_NULL_HANDLE)
+        ? lift_guest_mod(ps_addr, YoteiShaderStage::Fragment, &fs_st)
+        : VK_NULL_HANDLE;
+    if (vs_mod == VK_NULL_HANDLE || (!null_ps && fs_mod == VK_NULL_HANDLE)) {
         if (fs_mod != VK_NULL_HANDLE) {
             vkDestroyShaderModule(device_, fs_mod, nullptr);
         }
@@ -670,10 +677,13 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[0].module = vs_mod;
     stages[0].pName = "main";
-    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = fs_mod;
-    stages[1].pName = "main";
+    const std::uint32_t stage_count = null_ps ? 1u : 2u;
+    if (!null_ps) {
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fs_mod;
+        stages[1].pName = "main";
+    }
 
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -748,15 +758,17 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     const std::uint8_t ps_color_mask =
         (fs_st.color_export_mask != 0u) ? fs_st.color_export_mask : ((!fs_st.exports_depth && fs_st.export_count > 0u) ? 0x01u : 0x00u);
     const std::uint8_t active_ps_color_mask = static_cast<std::uint8_t>(ps_color_mask & effective_bound_mrt_mask);
-    std::uint8_t render_att_count = att_count;
-    for (std::uint8_t i = 0u; i < 8u; ++i) {
-        if ((active_ps_color_mask & (1u << i)) != 0u) {
-            render_att_count = std::max<std::uint8_t>(render_att_count, static_cast<std::uint8_t>(i + 1u));
+    std::uint8_t render_att_count = null_ps ? 0u : att_count;
+    if (!null_ps) {
+        for (std::uint8_t i = 0u; i < 8u; ++i) {
+            if ((active_ps_color_mask & (1u << i)) != 0u) {
+                render_att_count = std::max<std::uint8_t>(render_att_count, static_cast<std::uint8_t>(i + 1u));
+            }
         }
+        render_att_count = has_depth_att
+            ? std::min<std::uint8_t>(render_att_count, 8u)
+            : std::clamp<std::uint8_t>(render_att_count, 1u, 8u);
     }
-    render_att_count = has_depth_att
-        ? std::min<std::uint8_t>(render_att_count, 8u)
-        : std::clamp<std::uint8_t>(render_att_count, 1u, 8u);
     for (std::uint8_t i = 0u; i < render_att_count; ++i) {
         const bool bound_i = (effective_bound_mrt_mask & (1u << i)) != 0u;
         if (!bound_i) {
@@ -879,7 +891,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     VkGraphicsPipelineCreateInfo gp_ci{};
     gp_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     gp_ci.pNext = &rendering_ci;
-    gp_ci.stageCount = static_cast<std::uint32_t>(stages.size());
+    gp_ci.stageCount = stage_count;
     gp_ci.pStages = stages.data();
     gp_ci.pVertexInputState = &vertex_input;
     gp_ci.pInputAssemblyState = &input_assembly;
@@ -893,7 +905,9 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
 
     VkPipeline compiled = VK_NULL_HANDLE;
     const VkResult pr = vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gp_ci, nullptr, &compiled);
-    vkDestroyShaderModule(device_, fs_mod, nullptr);
+    if (fs_mod != VK_NULL_HANDLE) {
+        vkDestroyShaderModule(device_, fs_mod, nullptr);
+    }
     vkDestroyShaderModule(device_, vs_mod, nullptr);
 
     if (pr != VK_SUCCESS) {
@@ -1095,7 +1109,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         }
         return it->second.pipeline;
     }
-    if (guest_cs_cache_.size() >= 256u) {
+    if (guest_cs_cache_.size() >= 512u) {
         return VK_NULL_HANDLE;
     }
 

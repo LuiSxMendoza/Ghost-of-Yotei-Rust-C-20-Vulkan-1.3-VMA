@@ -122,6 +122,10 @@ struct GuestFramePresentData {
         std::uint32_t req_w = 0;
         std::uint32_t req_h = 0;
         std::uint64_t hash = 0;
+        /// Fase 28: formato Vulkan nativo BCn (`BC6H`/`BC7`) y swizzle `dst_sel` (`VK_FORMAT_UNDEFINED` = RGBA8).
+        VkFormat vk_format = VK_FORMAT_UNDEFINED;
+        std::uint16_t dst_sel = 0;
+        std::size_t raw_bytes_len = 0;
     };
     /// Fase 19 (ABI v18): carga util CPU->GPU de una textura 3D (`RGBA16F`) hacia `cb0_surface_cache_`.
     struct Tex3DSlotBind {
@@ -192,6 +196,9 @@ struct GuestFramePresentData {
         bool is_indexed = false;
         /// `0` = `VK_INDEX_TYPE_UINT16`, `1` = `VK_INDEX_TYPE_UINT32`.
         std::uint8_t index_type = 0;
+        /// Fase 28: VA y numero total de indices del index buffer completo (para `0x25` y mallas >16 KiB).
+        std::uint64_t index_base = 0;
+        std::uint32_t index_buffer_size = 0;
         /// Fase 26: soporte real de `DRAW_INDIRECT` (`0x24`) / `DRAW_INDEX_INDIRECT` (`0x25`).
         bool is_indirect = false;
         std::uint64_t indirect_addr = 0;
@@ -289,6 +296,7 @@ struct GuestFramePresentData {
         std::uint8_t kind = 0;
         std::uint32_t src_gds_off = 0;
         std::uint32_t dst_gds_off = 0;
+        std::uint64_t src_mem_va = 0;
         std::uint64_t mem_va = 0;
         std::uint32_t size_bytes = 0;
         std::uint32_t fill_value = 0;
@@ -396,6 +404,14 @@ public:
     [[nodiscard]] std::uint64_t pm4_depth_only_draws() const noexcept { return pm4_depth_only_draw_counter_; }
     [[nodiscard]] std::uint64_t pm4_depth_sample_convs() const noexcept { return pm4_depth_sample_conv_counter_; }
     [[nodiscard]] std::uint64_t pm4_indexed_draws_executed() const noexcept { return pm4_indexed_draw_counter_; }
+    [[nodiscard]] std::uint64_t pm4_draw_indirect_vk() const noexcept { return pm4_draw_indirect_vk_counter_; }
+    [[nodiscard]] std::uint64_t pm4_draw_indirect_ssbo_vk() const noexcept { return pm4_draw_indirect_ssbo_counter_; }
+    [[nodiscard]] std::uint64_t pm4_draw_indirect_cpu_vk() const noexcept { return pm4_draw_indirect_cpu_counter_; }
+    [[nodiscard]] std::uint64_t pm4_draw_indirect_misses() const noexcept { return pm4_draw_indirect_miss_counter_; }
+    [[nodiscard]] std::uint64_t pm4_bcn_native_uploads() const noexcept { return pm4_bcn_native_upload_counter_; }
+    [[nodiscard]] bool texture_compression_bc_enabled() const noexcept {
+        return ctx_ != nullptr && ctx_->texture_compression_bc_enabled();
+    }
     [[nodiscard]] std::uint64_t depth_surfaces_cached() const noexcept { return static_cast<std::uint64_t>(depth_surface_cache_.size()); }
     [[nodiscard]] VkFormat depth_surface_format_or_undefined(std::uint64_t guest_va) const noexcept {
         const auto it = depth_surface_cache_.find(guest_va);
@@ -407,19 +423,23 @@ public:
         auto it = cb0_surface_cache_.find(guest_va);
         return guest_va != 0 && it != cb0_surface_cache_.end() && (it->second.initialized || it->second.gpu_written);
     }
-    // Fase 26 B3: consulta si un atlas T# HD ya reside en GPU con las mismas dimensiones y hash crudo.
+    // Fase 26 B3 / Fase 28: consulta si un atlas T# HD o BCn nativo ya reside en GPU con las mismas dimensiones, formato y hash crudo.
     [[nodiscard]] bool has_hd_tex_surface(
         std::uint64_t guest_va,
         std::uint32_t width,
         std::uint32_t height,
-        std::uint64_t raw_hash) const noexcept {
+        std::uint64_t raw_hash,
+        VkFormat vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+        std::uint16_t dst_sel = 0) const noexcept {
         if (guest_va < 0x10000ULL || width == 0 || height == 0 || raw_hash == 0) {
             return false;
         }
+        const VkFormat eff_fmt = (vk_format == VK_FORMAT_UNDEFINED) ? VK_FORMAT_R8G8B8A8_UNORM : vk_format;
         const auto it = hd_tex_cache_.find(guest_va);
         return it != hd_tex_cache_.end() && it->second.initialized &&
                it->second.view != VK_NULL_HANDLE &&
                it->second.width == width && it->second.height == height &&
+               it->second.format == eff_fmt && it->second.dst_sel == dst_sel &&
                it->second.cpu_hash == raw_hash;
     }
     [[nodiscard]] std::uint64_t cb0_surfaces_cached() const noexcept { return static_cast<std::uint64_t>(cb0_surface_cache_.size()); }
@@ -554,7 +574,7 @@ private:
     static constexpr VkDeviceSize kMaxSsboCacheTotalBytes = 128ULL * 1024ULL * 1024ULL;
     static constexpr VkDeviceSize kMaxSsboSingleBytes = 16ULL * 1024ULL * 1024ULL;
     static constexpr VkDeviceSize kMinSsboSingleBytes = 4096ULL;
-    static constexpr std::uint32_t kMaxIndSanSetsPerFrame = 512;
+    static constexpr std::uint32_t kMaxIndSanSetsPerFrame = 1024;
     GpuSsboBuffer* find_ssbo_containing(std::uint64_t guest_va) noexcept;
     GpuSsboBuffer* ensure_ssbo_buffer(
         VkCommandBuffer cmd,
@@ -572,7 +592,7 @@ private:
     void destroy_indirect_sanitize_pipeline() noexcept;
     VkResult wait_fence_pumped(VkDevice dev, VkFence fence, Win32Window& window, const char* stage_label) noexcept;
     VkResult acquire_next_image_pumped(VkDevice dev, Win32Window& window, std::uint32_t* out_image_index) noexcept;
-    static constexpr std::size_t kMaxCb0Surfaces = 512;
+    static constexpr std::size_t kMaxCb0Surfaces = 768;
     static constexpr VkDeviceSize kMaxCb0CacheTotalBytes = 2560ULL * 1024ULL * 1024ULL;
     static constexpr std::size_t kMaxDepthSurfaces = 64;
     static constexpr VkDeviceSize kMaxDepthCacheTotalBytes = 512ULL * 1024ULL * 1024ULL;
@@ -604,13 +624,16 @@ private:
         std::uint32_t width,
         std::uint32_t height,
         std::uint32_t depth);
-    /// Fase 26 B3: cache GPU persistente para atlas T# HD (p. ej. fuentes SDF 2048x2048 e iconos 1024x1024).
+    /// Fase 26 B3 / Fase 28: cache GPU persistente para atlas T# HD (`RGBA8`) y texturas BCn nativas (`BC6H`/`BC7`).
     struct HdTexSurface {
         VkImage image = VK_NULL_HANDLE;
         VmaAllocation alloc = nullptr;
         VkImageView view = VK_NULL_HANDLE;
         std::uint32_t width = 0;
         std::uint32_t height = 0;
+        VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+        std::uint16_t dst_sel = 0;
+        VkDeviceSize est_bytes = 0;
         std::uint64_t cpu_hash = 0;
         std::uint64_t last_used_frame = 0;
         bool initialized = false;
@@ -619,13 +642,18 @@ private:
         HdTexSurface surface{};
         std::uint64_t retire_after_frame = 0;
     };
-    static constexpr std::size_t kMaxHdTexSurfaces = 16;
+    static constexpr std::size_t kMaxHdTexSurfaces = 64;
     static constexpr std::uint32_t kMaxHdTexDim = 2048;
-    static constexpr VkDeviceSize kMaxHdTexCacheTotalBytes = 128ULL * 1024ULL * 1024ULL;
+    static constexpr VkDeviceSize kMaxHdTexCacheTotalBytes = 256ULL * 1024ULL * 1024ULL;
     static constexpr VkDeviceSize kRdna2HdTexStagingBytes = 16ULL * 1024ULL * 1024ULL;
     bool ensure_hd_tex_staging() noexcept;
     bool evict_one_lru_hd_tex_surface() noexcept;
-    HdTexSurface* ensure_hd_tex_surface(std::uint64_t guest_va, std::uint32_t width, std::uint32_t height);
+    HdTexSurface* ensure_hd_tex_surface(
+        std::uint64_t guest_va,
+        std::uint32_t width,
+        std::uint32_t height,
+        VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
+        std::uint16_t dst_sel = 0);
     void collect_retired_hd_tex_surfaces(bool force_all) noexcept;
     void destroy_hd_tex_surfaces() noexcept;
     bool evict_one_lru_cb0_surface() noexcept;
@@ -662,8 +690,8 @@ private:
     // Fase 12/15/16/17 (ABI v6): recursos Vulkan 1.3 para enlazar descriptores RDNA2 por slot de draw/dispatch
     // (Set 0: binding 0 = V# SSBO RW 64 KiB, binding 1 = `sampler2D[8]` T#/S# multi-textura,
     //  binding 2 = SMEM/SRT SSBO 4 KiB, binding 3 = UAV storageImage RGBA8).
-    // Fase 26: ampliar a 512 slots/frame y 512 slots indirectos para reducir drops e `ind_miss`.
-    static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 512;
+    // Fase 28: ampliar a 1024 slots/frame y 1024 slots indirectos para reducir drops e `ind_miss`.
+    static constexpr std::uint32_t kMaxRdna2SlotsPerFrame = 1024;
     static constexpr std::uint32_t kMaxSampledTexSlots = GuestFramePresentData::kMaxSampledTexSlots;
     static constexpr std::uint32_t kMaxUavImageSlots = GuestFramePresentData::kMaxUavImageSlots;
     static constexpr std::uint32_t kMaxSampledTex3DSlots = GuestFramePresentData::kMaxSampledTex3DSlots;
@@ -677,7 +705,7 @@ private:
     static constexpr VkDeviceSize kRdna2DummySsboBytes = 4096;
     static constexpr VkDeviceSize kRdna2SsboStagingBytes = 16u * 1024u * 1024u;
     static constexpr VkDeviceSize kRdna2GdsBytes = 65536;
-    static constexpr std::uint32_t kRdna2IndirectSlots = 512;
+    static constexpr std::uint32_t kRdna2IndirectSlots = 1024;
     static constexpr VkDeviceSize kRdna2IndirectStride = 16;
     static constexpr VkDeviceSize kRdna2IndirectBytes = kRdna2IndirectSlots * kRdna2IndirectStride;
     VkDescriptorPool rdna2_desc_pool_ = VK_NULL_HANDLE;
@@ -806,6 +834,11 @@ private:
     std::uint64_t pm4_depth_only_draw_counter_ = 0;
     std::uint64_t pm4_depth_sample_conv_counter_ = 0;
     std::uint64_t pm4_indexed_draw_counter_ = 0;
+    std::uint64_t pm4_draw_indirect_vk_counter_ = 0;
+    std::uint64_t pm4_draw_indirect_ssbo_counter_ = 0;
+    std::uint64_t pm4_draw_indirect_cpu_counter_ = 0;
+    std::uint64_t pm4_draw_indirect_miss_counter_ = 0;
+    std::uint64_t pm4_bcn_native_upload_counter_ = 0;
     std::uint64_t pm4_surface_chain_hit_counter_ = 0;
     /// Fase 25: generador monotono compartido entre `Cb0Surface::write_gen` y `DepthSurface::write_gen`
     /// para desempatar VAs aliased (`0x5002870000`, `0x505c830000`).
