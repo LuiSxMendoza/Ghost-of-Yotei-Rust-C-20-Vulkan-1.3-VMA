@@ -1,33 +1,34 @@
-Compactaciones: 0/4 | Ciclo: 135 | Actualizado: 2026-12-29 10:12
+Compactaciones: 0/4 | Ciclo: 139 | Actualizado: 2026-12-30 06:42
 
-# SESION_ACTUAL: Inicio limpio de Fase 30 sobre `pre-v0.30`
+# SESION_ACTUAL: Punto de partida Fase 31 (sobre `pre-v0.31`)
 
 ## 1. Proceso activo
 
-- Fase 29 cerrada y publicada como `pre-v0.30` (`LIFTER_ABI_VERSION=32`, `abi=0x55dcca089c7bea75`). Listo para arrancar Fase 30 desde `SIGUIENTE_PASO.md`.
+- Corte `pre-v0.31` (Fase 30 cerrada) listo para abrir Fase 31 sobre `LIFTER_ABI_VERSION=32` (`abi=0x55dcca089c7bea75`), rumbo a `LIFTER_ABI_VERSION=33` (iluminacion diferida y tonemap 3D visibles).
 
 ## 2. Pendientes
 
-- Fase 30 Eje 1: aislar productores de `draw ind_miss` (`3700`) y `disp ind_miss` (`3829`) para eliminar el destello residual de geometria transitoria inicial.
-- Fase 30 Eje 2: perfilar y reducir `undrained_drops.draw` (`789684`), `build_batch_ms` y `ssbo_cache mem_ops` (`125575`) manteniendo `WASAPI underruns < 10` y `drops=0`.
-- Fase 30 Eje 3: auditar calidad visual 3D viva (G-Buffer, iluminacion y postproceso) en `0x5000860000` -> `VideoOut`.
+- Ejecutar 1 captura focalizada de dispatches lighting/tonemap filtrando por VA destino `{0x5063c20000, 0x505cb30000, 0x5062be0000, 0x5062bf0000, 0x5062cf0000, 0x50426e0000}` o `cs_va` clave.
+- Habilitar Fragment SSBO `binding 7` (`ir.rs:923-970`) con particion disjunta VS/FS (`spirv_emit.rs:653-674`, `vk_lifted_pipeline.cpp:990`) bajo `LIFTER_ABI_VERSION=33` y `spirv-val.exe --target-env vulkan1.3`.
+- Resolver enlace `UAV3D` en Fragment (`DRAW #48`/`#66`), blanco plano `(1,1,1)` de `0x5063c20000`, anulamiento pre-dither de `ps=0x80003b0a00`, `disp ind_miss` (`0x500085d540`) y `WASAPI underruns` bajo `--auto-wizard`.
 
 ## 3. Informacion recabada
 
-- Baseline `pre-v0.30` (`p29_close_rel_160s_pass2.log`, 160 s caliente): `EXIT=0`, `YVKC=38.11 MiB` estable, `flips=8280`, `frames=7807`, `swaps=7277`, `pm4_draws_vk=269185`, `z_only=116878`, `ind_vk=18420`, `ind_miss=3700`, `pm4_dispatches_vk=602966`, `disp ind_miss=3829`, `tsharp_uploads=12839`, `bcn_native=254`, `ssbo_cache=(bufs=459, mem_ops=125575)`, `undrained_drops=(789684, 229527, 0)`, `WASAPI drops=0 underruns=5` (`4` en 240 s), `fallbacks=0`, `snap_miss=(0,0)`, `cap_drops=(0,0)`, `validation_msgs=0`, `CB0 unique_rgb=896`, `max_rgba=(255,255,255,255)`.
-- Suite vigente: `cargo test --workspace` 146/146 (`11+82+16+37`, 0 fallos, 0 warnings); Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`).
+- Baseline `pre-v0.31`: `cargo test --workspace` 147/147 (`11+83+16+37`, 0 warnings), Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`, `undrained_drops=(0,0,0)`).
+- Release 160 s limpio (`p30_close_rel_160s.log`): `EXIT=0`, `WASAPI drops=0 underruns=1`, `draw ind_miss=0`, `disp ind_miss=2592`, `ssbo_cache mem_ops=6121` (-95.1%), `undrained_drops.draw=390` (-99.95%), `cap_hits=(0,0)`, `fallbacks=0`.
+- Release `--auto-wizard` 240 s (`p30_close_rel_autowiz_240s.log`): 8 pulsos `CROSS` desde `flip=2831` (`gfx_pipes=112`), `guest_pipes=293/293+cs=385/385`, `cap_hits=(0,0)`, `ind_multi=1409`, `draw ind_miss=33`, `disp ind_miss=772`, `WASAPI drops=0`, `underruns=15`, `validation_msgs=0`.
+- Dictamen `@arquitecto` (`ses_d392bee92ffe9QyWw8fWsn9W0f`): `ir.rs:923-970` devuelve `None` para `MUBUF` en Fragment; `DRAW #48` pierde `UAV3D` `0x50a67ab000`/`0x50a5eab000`; `DRAW #66` (`ps=0x80003b0a00`) anula a `0.0` pre-dither.
 
 ## 4. Descartado
 
-- Fallback magenta/rosa hardcodeado en shaders o swapchain.
-- Contencion `AudioOut2`/`AJM` sobre `Mutex<HleDispatcher>` (ya eliminada: `SONDA_AUDIO_LOCK=0`).
-- Fallo de `PA_CL_VPORT` 4K, `OpKill` en `ps=0x80003b0a00` y corte `FLIP` (`.find()`).
+- No intentar iluminacion/tonemap sin subir `LIFTER_ABI_VERSION` a 33 (requiere particion VS/FS de `binding 7`).
+- Descartado fallo de lifting en `cs=0x80003c1700`/`0x8000381a00` (escriben `UAV3D` con `unk=0`).
 
 ## 5. Confirmado
 
-- `BLK-097`..`BLK-099` consolidados en `pre-v0.30` (auditorias `@arquitecto` `ses_d4007e8b6ffegvJe92qdvZDSTm`, `ses_d3f3469e6ffeDqaFEIkYG3W7YE`, `ses_d3eb7cb7effe41YMHOmUQzav76`).
-- Emision SPIR-V bit-determinista (`BTreeMap` en `spirv_emit.rs`) elimina crecimiento de `pipelines.vkcache` y el bloqueo "No responde".
+- `MAX_SHADER_LIFT_BYTES=131072` en `rust/ffi/src/lib.rs` levanta los 7 PS 3D >16 KiB completos (`unk=0`, `exp=0x1f/0x3f`) y puebla `0x5052bd0000` (`max=(228,220,200)`) y `MRT1..4`.
+- `BLK-100`..`BLK-103` consolidados en `pre-v0.31`; `RESIDUAL_HITS=0` y `git ls-files` limpio.
 
 ## 6. Cambios aplicados
 
-- Cierre documental `pre-v0.30`: `CHANGELOG.md`, `ESTADO_PROYECTO.md`, `README.md`, `BLOQUEOS_SUPERADOS.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md`, `docs/phase29_shader_lifter_3d_compositor_audio_report.md` y `Reporte fin de Fase.MD`.
+- Publicacion `pre-v0.31`: migrados `CHANGELOG.md`, `ESTADO_PROYECTO.md`, `README.md`, `BLOQUEOS_SUPERADOS.md`, `docs/phase30_auto_wizard_3d_scene_throughput_report.md`, `SIGUIENTE_PASO.md` y `SESION_ACTUAL.md`.

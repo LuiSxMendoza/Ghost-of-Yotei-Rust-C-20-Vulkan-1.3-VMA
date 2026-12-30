@@ -161,6 +161,8 @@ public:
     [[nodiscard]] std::uint64_t guest_gfx_cache_entries() const noexcept { return static_cast<std::uint64_t>(guest_gfx_cache_.size()); }
     [[nodiscard]] std::uint64_t guest_cs_cache_entries() const noexcept { return static_cast<std::uint64_t>(guest_cs_cache_.size()); }
     [[nodiscard]] std::uint64_t guest_pipeline_cache_hits() const noexcept { return guest_cache_hits_; }
+    [[nodiscard]] std::uint64_t guest_gfx_cap_hits() const noexcept { return guest_gfx_cap_hits_; }
+    [[nodiscard]] std::uint64_t guest_cs_cap_hits() const noexcept { return guest_cs_cap_hits_; }
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
 private:
@@ -295,6 +297,8 @@ private:
     std::uint64_t guest_gfx_compiled_ = 0;
     std::uint64_t guest_cs_compiled_ = 0;
     std::uint64_t guest_cache_hits_ = 0;
+    std::uint64_t guest_gfx_cap_hits_ = 0;
+    std::uint64_t guest_cs_cap_hits_ = 0;
     YoteiLiftStats vs_stats_{};
     YoteiLiftStats fs_stats_{};
     YoteiLiftStats cs_stats_{};

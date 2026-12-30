@@ -104,6 +104,8 @@ public:
     [[nodiscard]] bool timeline_semaphore_enabled() const noexcept { return timeline_semaphore_enabled_; }
     [[nodiscard]] bool descriptor_indexing_enabled() const noexcept { return descriptor_indexing_enabled_; }
     [[nodiscard]] bool texture_compression_bc_enabled() const noexcept { return texture_compression_bc_enabled_; }
+    [[nodiscard]] bool multi_draw_indirect_enabled() const noexcept { return multi_draw_indirect_enabled_; }
+    [[nodiscard]] bool draw_indirect_count_enabled() const noexcept { return draw_indirect_count_enabled_; }
 
     // --- Memoria ---
     [[nodiscard]] std::uint64_t vram_total_mb() const noexcept { return vram_total_mb_; }
@@ -160,6 +162,8 @@ private:
     bool timeline_semaphore_enabled_ = false;
     bool descriptor_indexing_enabled_ = false;
     bool texture_compression_bc_enabled_ = false;
+    bool multi_draw_indirect_enabled_ = false;
+    bool draw_indirect_count_enabled_ = false;
 
     std::uint64_t vram_total_mb_ = 0;
     std::uint64_t vram_budget_mb_ = 0;

@@ -199,10 +199,16 @@ struct GuestFramePresentData {
         /// Fase 28: VA y numero total de indices del index buffer completo (para `0x25` y mallas >16 KiB).
         std::uint64_t index_base = 0;
         std::uint32_t index_buffer_size = 0;
-        /// Fase 26: soporte real de `DRAW_INDIRECT` (`0x24`) / `DRAW_INDEX_INDIRECT` (`0x25`).
+        /// Fase 26/30: soporte real de `DRAW_INDIRECT` (`0x24`), `DRAW_INDEX_INDIRECT` (`0x25`)
+        /// y `DRAW_INDEX_INDIRECT_MULTI` (`0x38`).
         bool is_indirect = false;
+        bool is_multi_indirect = false;
         std::uint64_t indirect_addr = 0;
         std::array<std::uint32_t, 5> indirect_args{};
+        std::uint32_t indirect_draw_count = 0;
+        std::uint32_t indirect_stride = 0;
+        bool indirect_count_indirect = false;
+        std::uint64_t indirect_count_addr = 0;
         const std::uint8_t* index_bytes = nullptr;
         std::size_t index_bytes_len = 0;
         /// Fase 18: topologia PM4 `VGT_PRIMITIVE_TYPE` (`0x11` = `DI_PT_RECTLIST`).
@@ -405,6 +411,7 @@ public:
     [[nodiscard]] std::uint64_t pm4_depth_sample_convs() const noexcept { return pm4_depth_sample_conv_counter_; }
     [[nodiscard]] std::uint64_t pm4_indexed_draws_executed() const noexcept { return pm4_indexed_draw_counter_; }
     [[nodiscard]] std::uint64_t pm4_draw_indirect_vk() const noexcept { return pm4_draw_indirect_vk_counter_; }
+    [[nodiscard]] std::uint64_t pm4_draw_indirect_multi_vk() const noexcept { return pm4_draw_indirect_multi_vk_counter_; }
     [[nodiscard]] std::uint64_t pm4_draw_indirect_ssbo_vk() const noexcept { return pm4_draw_indirect_ssbo_counter_; }
     [[nodiscard]] std::uint64_t pm4_draw_indirect_cpu_vk() const noexcept { return pm4_draw_indirect_cpu_counter_; }
     [[nodiscard]] std::uint64_t pm4_draw_indirect_misses() const noexcept { return pm4_draw_indirect_miss_counter_; }
@@ -441,6 +448,14 @@ public:
                it->second.width == width && it->second.height == height &&
                it->second.format == eff_fmt && it->second.dst_sel == dst_sel &&
                it->second.cpu_hash == raw_hash;
+    }
+    [[nodiscard]] bool has_hd_tex_va(std::uint64_t guest_va) const noexcept {
+        if (guest_va < 0x10000ULL || depth_surface_cache_.find(guest_va) != depth_surface_cache_.end()) {
+            return false;
+        }
+        const auto it = hd_tex_cache_.find(guest_va);
+        return it != hd_tex_cache_.end() && it->second.initialized &&
+               it->second.view != VK_NULL_HANDLE;
     }
     [[nodiscard]] std::uint64_t cb0_surfaces_cached() const noexcept { return static_cast<std::uint64_t>(cb0_surface_cache_.size()); }
     [[nodiscard]] const CbFormatCaps& cb_format_caps() const noexcept { return cb_format_caps_; }
@@ -494,6 +509,9 @@ private:
         /// Fase 22 (Bloque 2): sub-rectangulo activo escrito por el ultimo draw con VA explicita.
         std::uint32_t active_w = 0;
         std::uint32_t active_h = 0;
+        /// Fase 30: resolucion logica reportada por el guest (sin clamp 1080p) para evitar `res_changed` espurio.
+        std::uint32_t guest_active_w = 0;
+        std::uint32_t guest_active_h = 0;
         std::uint32_t depth = 1;
         VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         /// Fase 15: `false` solo antes del primer clear inicial; luego preserva contenido con LOAD_OP_LOAD.
@@ -504,8 +522,12 @@ private:
         bool is_3d = false;
         /// Fase 16: `true` una vez que un Compute Shader (`OpImageWrite`) o Draw escribio en GPU.
         bool gpu_written = false;
+        /// Fase 30: `true` cuando la superficie recibio al menos un draw grafico como Color Attachment (`CB0/MRT`).
+        bool cb_written = false;
         /// Fase 17: generacion monotona de escritura GPU para omitir blits GPU->T# redundantes.
         std::uint64_t write_gen = 0;
+        /// Fase 30: generacion de la ultima escritura grafica real (`CB0/MRT`, excluyendo `UAV2D`).
+        std::uint64_t cb_write_gen = 0;
         /// Fase 19: hash FNV-64 de la ultima subida CPU->GPU (usado en texturas 3D `RGBA16F`).
         std::uint64_t cpu_hash = 0;
         /// Fase 17: conteo acumulado de draws graficos para elegir el CB0 principal estable.
@@ -570,11 +592,14 @@ private:
         VmaAllocation alloc = nullptr;
         std::uint64_t retire_after_frame = 0;
     };
-    static constexpr std::size_t kMaxSsboCacheBuffers = 512;
-    static constexpr VkDeviceSize kMaxSsboCacheTotalBytes = 384ULL * 1024ULL * 1024ULL;
+    static constexpr std::size_t kMaxSsboCacheBuffers = 2048;
+    static constexpr VkDeviceSize kMaxSsboCacheTotalBytes = 512ULL * 1024ULL * 1024ULL;
     static constexpr VkDeviceSize kMaxSsboSingleBytes = 16ULL * 1024ULL * 1024ULL;
     static constexpr VkDeviceSize kMinSsboSingleBytes = 4096ULL;
-    static constexpr std::uint32_t kMaxIndSanSetsPerFrame = 1024;
+    static constexpr std::uint32_t kMaxIndSanSetsPerFrame = 1536;
+    static constexpr std::uint32_t kMaxMultiIndDrawsPerCmd = 256;
+    static constexpr std::uint32_t kMaxMultiIndCmdsPerFrame = 256;
+    static constexpr std::size_t kMaxKnownIndirectPages = 2048;
     GpuSsboBuffer* find_ssbo_containing(std::uint64_t guest_va) noexcept;
     GpuSsboBuffer* ensure_ssbo_buffer(
         VkCommandBuffer cmd,
@@ -825,16 +850,22 @@ private:
     std::array<std::array<VkDescriptorSet, kMaxDepthConvSetsPerFrame>, kMaxFramesInFlight> ds_conv_desc_sets_{};
     std::uint32_t ds_conv_next_slot_ = 0;
     bool ds_conv_init_attempted_ = false;
-    /// Fase 26 Bloque 2: micro-compute sanitizador anti-TDR para `vkCmdDispatchIndirect`.
+    /// Fase 26/30: micro-compute sanitizadores anti-TDR para indirect dispatch, draw y multi-draw (`0x38`).
     VkDescriptorSetLayout ind_san_desc_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout ind_san_layout_ = VK_NULL_HANDLE;
     VkPipeline ind_san_pipe_ = VK_NULL_HANDLE;
     VkPipeline ind_draw_san_pipe_ = VK_NULL_HANDLE;
+    VkPipeline ind_multi_draw_san_pipe_ = VK_NULL_HANDLE;
+    VkPipeline ind_count_san_pipe_ = VK_NULL_HANDLE;
     VkDescriptorPool ind_san_desc_pool_ = VK_NULL_HANDLE;
     VkBuffer ind_san_dst_buffer_ = VK_NULL_HANDLE;
     VmaAllocation ind_san_dst_alloc_ = nullptr;
     VkBuffer ind_draw_san_dst_buffer_ = VK_NULL_HANDLE;
     VmaAllocation ind_draw_san_dst_alloc_ = nullptr;
+    VkBuffer ind_multi_draw_san_dst_buffer_ = VK_NULL_HANDLE;
+    VmaAllocation ind_multi_draw_san_dst_alloc_ = nullptr;
+    VkBuffer ind_count_san_dst_buffer_ = VK_NULL_HANDLE;
+    VmaAllocation ind_count_san_dst_alloc_ = nullptr;
     std::array<std::array<VkDescriptorSet, kMaxIndSanSetsPerFrame>, kMaxFramesInFlight> ind_san_desc_sets_{};
     std::array<std::uint32_t, kMaxFramesInFlight> ind_san_used_count_{};
     /// Fase 29 (Bloque C): cache de estado enlazado por slot sanitizador para deduplicar `vkUpdateDescriptorSets`.
@@ -846,7 +877,10 @@ private:
     std::array<std::array<IndSanBoundState, kMaxIndSanSetsPerFrame>, kMaxFramesInFlight> ind_san_bound_state_{};
     std::array<bool, kMaxFramesInFlight> ind_san_dirty_{};
     std::uint32_t ind_san_next_slot_ = 0;
+    std::uint32_t ind_multi_draw_next_cmd_ = 0;
     bool ind_san_init_attempted_ = false;
+    /// Fase 30: paginas de 4 KiB (`va >> 12`) vistas como destino/origen de comandos indirectos.
+    std::unordered_set<std::uint64_t> known_indirect_pages_;
 
     std::uint32_t current_frame_ = 0;
     std::uint64_t frame_counter_ = 0;
@@ -875,6 +909,7 @@ private:
     std::uint64_t pm4_depth_sample_conv_counter_ = 0;
     std::uint64_t pm4_indexed_draw_counter_ = 0;
     std::uint64_t pm4_draw_indirect_vk_counter_ = 0;
+    std::uint64_t pm4_draw_indirect_multi_vk_counter_ = 0;
     std::uint64_t pm4_draw_indirect_ssbo_counter_ = 0;
     std::uint64_t pm4_draw_indirect_cpu_counter_ = 0;
     std::uint64_t pm4_draw_indirect_miss_counter_ = 0;

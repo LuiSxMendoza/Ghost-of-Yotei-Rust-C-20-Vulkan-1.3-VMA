@@ -663,10 +663,16 @@ pub struct YoteiPm4DrawEvent {
     pub index_base: u64,
     /// Fase 28: numero de indices totales del index buffer.
     pub index_buffer_size: u32,
-    /// Fase 26: soporte real de `DRAW_INDIRECT` (`0x24`) / `DRAW_INDEX_INDIRECT` (`0x25`).
+    /// Fase 26/30: soporte real de `DRAW_INDIRECT` (`0x24`), `DRAW_INDEX_INDIRECT` (`0x25`)
+    /// y `DRAW_INDEX_INDIRECT_MULTI` (`0x38`).
     pub is_indirect: bool,
+    pub is_multi_indirect: bool,
     pub indirect_addr: u64,
     pub indirect_args: [u32; 5],
+    pub indirect_draw_count: u32,
+    pub indirect_stride: u32,
+    pub indirect_count_indirect: bool,
+    pub indirect_count_addr: u64,
     pub cb0_base: u64,
     pub cb0_width: u32,
     pub cb0_height: u32,
@@ -2293,8 +2299,13 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         index_base: ev.index_base,
         index_buffer_size: ev.index_buffer_size,
         is_indirect: ev.is_indirect,
+        is_multi_indirect: ev.is_multi_indirect,
         indirect_addr: ev.indirect_addr,
         indirect_args: ev.indirect_args,
+        indirect_draw_count: ev.indirect_draw_count,
+        indirect_stride: ev.indirect_stride,
+        indirect_count_indirect: ev.indirect_count_indirect,
+        indirect_count_addr: ev.indirect_count_addr,
         cb0_base: ev.cb0_base,
         cb0_width: ev.cb0_width,
         cb0_height: ev.cb0_height,
@@ -5801,12 +5812,13 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_shader_with_mrt(
             })
             .unwrap_or(4096)
     };
-    // Fase 27: extender lectura mas alla de `catalog_size` (hasta +4096 B, tope 16384 B) para
-    // incluir tablas PC-relativas posteriores a `s_endpgm` (ej. `vs=0x80003f9700` tabla `[0,1,2,0,2,3]`
-    // en `+0x230..+0x248` tras `code_size=0x22c`), degradando a `+512` / `catalog_size` ante borde de pagina.
-    let base_len = catalog_size.clamp(64, 16384) & !3;
-    let ext_len = catalog_size.saturating_add(4096).clamp(base_len, 16384) & !3;
-    let mid_len = catalog_size.saturating_add(512).clamp(base_len, 16384) & !3;
+    // Fase 27/30: extender lectura mas alla de `catalog_size` (+4096 B para tablas PC-relativas
+    // post-`s_endpgm`) con tope 128 KiB (`131072` B) para no truncar shaders 3D G-Buffer/PBR > 16 KiB
+    // antes de sus `EXP MRT` (`ps=0x8030cc3200`), preservando longitudes identicas si <= 12 KiB.
+    const MAX_SHADER_LIFT_BYTES: usize = 131072;
+    let base_len = catalog_size.clamp(64, MAX_SHADER_LIFT_BYTES) & !3;
+    let ext_len = catalog_size.saturating_add(4096).clamp(base_len, MAX_SHADER_LIFT_BYTES) & !3;
+    let mid_len = catalog_size.saturating_add(512).clamp(base_len, MAX_SHADER_LIFT_BYTES) & !3;
     let mut readable_len = if ensure_guest_range_readable(guest_addr, ext_len) {
         ext_len
     } else if ensure_guest_range_readable(guest_addr, mid_len) {
@@ -5895,10 +5907,11 @@ pub unsafe extern "C" fn yotei_runtime_lift_guest_compute_shader(
             })
             .unwrap_or(4096)
     };
-    // Fase 27: extender lectura mas alla de `catalog_size` para tablas PC-relativas post-`s_endpgm`.
-    let base_len = catalog_size.clamp(64, 16384) & !3;
-    let ext_len = catalog_size.saturating_add(4096).clamp(base_len, 16384) & !3;
-    let mid_len = catalog_size.saturating_add(512).clamp(base_len, 16384) & !3;
+    // Fase 27/30: extender lectura mas alla de `catalog_size` con tope 128 KiB (`131072` B).
+    const MAX_SHADER_LIFT_BYTES: usize = 131072;
+    let base_len = catalog_size.clamp(64, MAX_SHADER_LIFT_BYTES) & !3;
+    let ext_len = catalog_size.saturating_add(4096).clamp(base_len, MAX_SHADER_LIFT_BYTES) & !3;
+    let mid_len = catalog_size.saturating_add(512).clamp(base_len, MAX_SHADER_LIFT_BYTES) & !3;
     let mut readable_len = if ensure_guest_range_readable(guest_addr, ext_len) {
         ext_len
     } else if ensure_guest_range_readable(guest_addr, mid_len) {

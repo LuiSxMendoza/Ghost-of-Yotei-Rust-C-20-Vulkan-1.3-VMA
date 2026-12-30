@@ -148,6 +148,7 @@ int main(int argc, char** argv) {
     bool boot_window_mode = false;
     bool boot_window_smoke_mode = false;
     bool auto_close_mode = false;
+    bool auto_wizard_mode = false;
     bool lle_libc_mode = false;
     bool enable_threads = true;
     bool mute_audio = false;
@@ -173,6 +174,8 @@ int main(int argc, char** argv) {
             auto_close_mode = true;
         } else if (arg == "--auto-close") {
             auto_close_mode = true;
+        } else if (arg == "--auto-wizard") {
+            auto_wizard_mode = true;
         } else if (arg == "--mute") {
             mute_audio = true;
         } else if (arg == "--lle-libc") {
@@ -572,6 +575,31 @@ int main(int argc, char** argv) {
             yotei::gpu::VkLiftedPipeline* overlay = nullptr;
             const yotei::input::PadInputPoller* pad_poller = nullptr;
             bool interactive_pad = false;
+            // Fase 30: maquina de estados opt-in `--auto-wizard` (solo pulsos CROSS, deja QUALITY por defecto).
+            enum class AutoWizardStage : std::uint8_t {
+                Idle = 0,
+                WaitingPostSplash,
+                Warmup,
+                HoldCross,
+                ReleaseCooldown,
+                Done,
+            };
+            bool auto_wizard_enabled = false;
+            AutoWizardStage auto_wizard_stage = AutoWizardStage::Idle;
+            std::uint64_t auto_wizard_stage_start_flip = 0;
+            std::uint64_t auto_wizard_stage_start_ms = 0;
+            std::uint32_t auto_wizard_pulses_sent = 0;
+            enum : std::uint64_t {
+                kAutoWizardMaxPulses = 20ULL,
+                kAutoWizardWarmupFlips = 180ULL,
+                kAutoWizardHoldFlips = 8ULL,
+                kAutoWizardHoldMs = 150ULL,
+                kAutoWizardCooldownFlips = 120ULL,
+                kAutoWizardCooldownMs = 3000ULL,
+                kAutoWizardMinGfxPipes = 96ULL,
+                kAutoWizardMinDraws = 50000ULL,
+                kScePadCrossMask = 0x00004000ULL,
+            };
             std::uint32_t upload_w = 1280;
             std::uint32_t upload_h = 720;
             std::vector<std::uint8_t> rgba_buf;
@@ -589,9 +617,9 @@ int main(int argc, char** argv) {
             enum : std::uint32_t {
                 kTSharpW = 256,
                 kTSharpH = 256,
-                kMaxBatchDispatches = 384,
+                kMaxBatchDispatches = 512,
                 kMaxBatchGdsOps = 1024,
-                kMaxBatchDraws = 192,
+                kMaxBatchDraws = 512,
                 kMaxBatchTex = 24,
                 kMaxBatchBcn = 4,
                 kMaxBatchTex3D = 8,
@@ -633,7 +661,6 @@ int main(int argc, char** argv) {
             bool pm4_batch_has_more = false;
             bool seen_pm4_flip_marker = false;
             std::uint64_t last_present_tick_ms = 0;
-            std::uint32_t pm4_has_more_streak = 0;
             std::uint64_t disp_snap_misses = 0;
             std::uint64_t draw_snap_misses = 0;
             std::array<std::vector<std::uint8_t>, kMaxBatchTex> batch_draw_tsharp;
@@ -657,19 +684,41 @@ int main(int argc, char** argv) {
             std::uint64_t last_pm4_draw_seq = 0;
             std::uint64_t last_pm4_dispatch_seq = 0;
             std::uint64_t max_flips_limit = 0;
-            // Fase 19: cache persistente de intentos T# fallidos o todo-cero (TTL 500 ms) para evitar
-            // re-decodificar las mismas direcciones `0x50...` en cada frame.
-            struct NegTexCacheEntry {
+            // Fase 19/30: cache O(1) persistente de intentos T# fallidos o todo-cero (TTL 500 ms)
+            // y cache TTL de hashes HD/BCn ya residentes en GPU (`hd_tex_cache_`).
+            struct TickDecodedTex {
                 std::uint64_t addr = 0;
+                const std::uint8_t* rgba = nullptr;
+                std::uint32_t w = 0;
+                std::uint32_t h = 0;
+                std::uint64_t hash = 0;
+                VkFormat vk_format = VK_FORMAT_UNDEFINED;
+                std::uint16_t dst_sel = 0;
+                std::size_t raw_bytes_len = 0;
+                bool attempted_exact = false;
+                bool gpu_hd_hit = false;
+            };
+            struct NegTexCacheEntry {
                 std::uint64_t expire_ms = 0;
                 bool attempted_exact = false;
             };
-            enum : std::uint32_t {
-                kMaxNegTexCache = 256u,
-                kNegTexCacheTtlMs = 500u
+            struct HdTexHashCacheEntry {
+                std::uint64_t hash = 0;
+                std::uint32_t w = 0;
+                std::uint32_t h = 0;
+                VkFormat vk_format = VK_FORMAT_UNDEFINED;
+                std::uint16_t dst_sel = 0;
+                std::uint64_t expire_ms = 0;
             };
-            std::array<NegTexCacheEntry, kMaxNegTexCache> neg_tex_cache{};
-            std::uint32_t neg_tex_cursor = 0;
+            enum : std::uint32_t {
+                kMaxNegTexCache = 512u,
+                kNegTexCacheTtlMs = 500u,
+                kMaxHdHashCache = 512u,
+                kHdHashCacheTtlMs = 350u
+            };
+            std::unordered_map<std::uint64_t, TickDecodedTex> tick_tex_map;
+            std::unordered_map<std::uint64_t, NegTexCacheEntry> neg_tex_cache;
+            std::unordered_map<std::uint64_t, HdTexHashCacheEntry> hd_tex_hash_cache;
             // Fase 19 (ABI v18): cache negativa para texturas 3D con sw_mode/formato no decodificable en CPU.
             struct NegTex3DCacheEntry {
                 std::uint64_t addr = 0;
@@ -694,6 +743,15 @@ int main(int argc, char** argv) {
         live.overlay = &lifted_pipeline;
         live.pad_poller = &pad_poller;
         live.interactive_pad = !boot_window_smoke_mode;
+        live.auto_wizard_enabled = (auto_wizard_mode && !boot_window_smoke_mode);
+        if (live.auto_wizard_enabled) {
+            live.auto_wizard_stage = LiveBridgeState::AutoWizardStage::WaitingPostSplash;
+            std::cout << "[AutoWizard] Habilitado (opt-in): esperara fin de splash y emitira pulsos CROSS "
+                      << "(max=" << LiveBridgeState::kAutoWizardMaxPulses << ", QUALITY por defecto)\n";
+        }
+        live.tick_tex_map.reserve(256);
+        live.neg_tex_cache.reserve(LiveBridgeState::kMaxNegTexCache);
+        live.hd_tex_hash_cache.reserve(LiveBridgeState::kMaxHdHashCache);
         live.rgba_buf.resize(static_cast<std::size_t>(live.upload_w) * live.upload_h * 4u, 0u);
         live.tsharp_rgba_buf.resize(static_cast<std::size_t>(LiveBridgeState::kTSharpW) * LiveBridgeState::kTSharpH * 4u, 0u);
         live.vsharp_payload_buf.resize(LiveBridgeState::kMaxVSharpPayload, 0u);
@@ -779,22 +837,6 @@ int main(int argc, char** argv) {
                 return false;
             }
 
-            // Fase 13: sondear XInput/Steam Input + teclado Win32 y publicar estado atomico a libScePad.
-            if (st->interactive_pad && st->pad_poller != nullptr) {
-                const auto pad = st->pad_poller->poll(st->window->hwnd());
-                yotei_runtime_set_pad_state(
-                    rt,
-                    pad.buttons,
-                    pad.left_x,
-                    pad.left_y,
-                    pad.right_x,
-                    pad.right_y,
-                    pad.l2_analog,
-                    pad.r2_analog,
-                    pad.connected,
-                    pad.xinput_connected);
-            }
-
             YoteiVideoOutSnapshot vo{};
             YoteiPm4Report pm4{};
             YoteiVideodec2Report vd2{};
@@ -859,6 +901,113 @@ int main(int argc, char** argv) {
             }
 
             const std::uint64_t flips = have_vo ? vo.flip_seq : 0ULL;
+            // Fase 13/30: sondear XInput/Steam Input + teclado Win32 y publicar estado atomico a libScePad.
+            // Si `--auto-wizard` esta activo, inyecta pulsos deterministas de CROSS sin tocar D-Pad/sticks
+            // y cede inmediatamente ante cualquier entrada manual del usuario.
+            if (st->interactive_pad && st->pad_poller != nullptr) {
+                auto pad = st->pad_poller->poll(st->window->hwnd());
+                if (st->auto_wizard_enabled && st->auto_wizard_stage != LiveBridgeState::AutoWizardStage::Done) {
+                    const std::uint64_t aw_now_ms = GetTickCount64();
+                    if (pad.buttons != 0u) {
+                        st->auto_wizard_stage = LiveBridgeState::AutoWizardStage::Done;
+                        std::cout << "[AutoWizard] Entrada manual detectada (buttons=0x"
+                                  << std::hex << pad.buttons << std::dec << ") en flip=" << flips
+                                  << ": deteniendo secuencia automatica\n";
+                    } else {
+                        switch (st->auto_wizard_stage) {
+                            case LiveBridgeState::AutoWizardStage::WaitingPostSplash: {
+                                const std::uint64_t gfx_p = (st->overlay != nullptr)
+                                    ? st->overlay->guest_gfx_pipelines_compiled() : 0ULL;
+                                const std::uint64_t dr_exec = st->swapchain->pm4_guest_draws_executed();
+                                if (have_vd2 && vd2.flush_calls > 0u && !st->has_valid_video_rgba &&
+                                    st->seen_pm4_flip_marker && st->swapchain->cb0_surfaces_cached() > 0u &&
+                                    gfx_p >= LiveBridgeState::kAutoWizardMinGfxPipes &&
+                                    dr_exec >= LiveBridgeState::kAutoWizardMinDraws) {
+                                    st->auto_wizard_stage = LiveBridgeState::AutoWizardStage::Warmup;
+                                    st->auto_wizard_stage_start_flip = flips;
+                                    st->auto_wizard_stage_start_ms = aw_now_ms;
+                                    std::cout << "[AutoWizard] Escena UI wizard lista en flip=" << flips
+                                              << " (cb0=" << st->swapchain->cb0_surfaces_cached()
+                                              << ", gfx_pipes=" << gfx_p
+                                              << ", draws=" << dr_exec
+                                              << "): iniciando warmup de "
+                                              << LiveBridgeState::kAutoWizardWarmupFlips << " flips\n";
+                                }
+                                break;
+                            }
+                            case LiveBridgeState::AutoWizardStage::Warmup: {
+                                if (flips >= st->auto_wizard_stage_start_flip + LiveBridgeState::kAutoWizardWarmupFlips) {
+                                    st->auto_wizard_stage = LiveBridgeState::AutoWizardStage::HoldCross;
+                                    st->auto_wizard_stage_start_flip = flips;
+                                    st->auto_wizard_stage_start_ms = aw_now_ms;
+                                    ++st->auto_wizard_pulses_sent;
+                                    pad.buttons |= LiveBridgeState::kScePadCrossMask;
+                                    std::cout << "[AutoWizard] Pulso CROSS #" << st->auto_wizard_pulses_sent
+                                              << "/" << LiveBridgeState::kAutoWizardMaxPulses
+                                              << " PRESS en flip=" << flips
+                                              << " (gfx=" << (st->overlay ? st->overlay->guest_gfx_pipelines_compiled() : 0ULL)
+                                              << ", cs=" << (st->overlay ? st->overlay->guest_cs_pipelines_compiled() : 0ULL)
+                                              << ", draws=" << st->swapchain->pm4_guest_draws_executed()
+                                              << ", d_ind_miss=" << st->swapchain->pm4_draw_indirect_misses()
+                                              << ", c_ind_miss=" << st->swapchain->pm4_dispatch_indirect_misses() << ")\n";
+                                }
+                                break;
+                            }
+                            case LiveBridgeState::AutoWizardStage::HoldCross: {
+                                if (flips >= st->auto_wizard_stage_start_flip + LiveBridgeState::kAutoWizardHoldFlips &&
+                                    (aw_now_ms - st->auto_wizard_stage_start_ms) >= LiveBridgeState::kAutoWizardHoldMs) {
+                                    if (st->auto_wizard_pulses_sent >= LiveBridgeState::kAutoWizardMaxPulses) {
+                                        st->auto_wizard_stage = LiveBridgeState::AutoWizardStage::Done;
+                                        std::cout << "[AutoWizard] Secuencia completada ("
+                                                  << st->auto_wizard_pulses_sent << " pulsos CROSS) en flip="
+                                                  << flips << "\n";
+                                    } else {
+                                        st->auto_wizard_stage = LiveBridgeState::AutoWizardStage::ReleaseCooldown;
+                                        st->auto_wizard_stage_start_flip = flips;
+                                        st->auto_wizard_stage_start_ms = aw_now_ms;
+                                    }
+                                } else {
+                                    pad.buttons |= LiveBridgeState::kScePadCrossMask;
+                                }
+                                break;
+                            }
+                            case LiveBridgeState::AutoWizardStage::ReleaseCooldown: {
+                                if (flips >= st->auto_wizard_stage_start_flip + LiveBridgeState::kAutoWizardCooldownFlips &&
+                                    (aw_now_ms - st->auto_wizard_stage_start_ms) >= LiveBridgeState::kAutoWizardCooldownMs) {
+                                    st->auto_wizard_stage = LiveBridgeState::AutoWizardStage::HoldCross;
+                                    st->auto_wizard_stage_start_flip = flips;
+                                    st->auto_wizard_stage_start_ms = aw_now_ms;
+                                    ++st->auto_wizard_pulses_sent;
+                                    pad.buttons |= LiveBridgeState::kScePadCrossMask;
+                                    std::cout << "[AutoWizard] Pulso CROSS #" << st->auto_wizard_pulses_sent
+                                              << "/" << LiveBridgeState::kAutoWizardMaxPulses
+                                              << " PRESS en flip=" << flips
+                                              << " (gfx=" << (st->overlay ? st->overlay->guest_gfx_pipelines_compiled() : 0ULL)
+                                              << ", cs=" << (st->overlay ? st->overlay->guest_cs_pipelines_compiled() : 0ULL)
+                                              << ", draws=" << st->swapchain->pm4_guest_draws_executed()
+                                              << ", d_ind_miss=" << st->swapchain->pm4_draw_indirect_misses()
+                                              << ", c_ind_miss=" << st->swapchain->pm4_dispatch_indirect_misses() << ")\n";
+                                }
+                                break;
+                            }
+                            case LiveBridgeState::AutoWizardStage::Idle:
+                            case LiveBridgeState::AutoWizardStage::Done:
+                                break;
+                        }
+                    }
+                }
+                yotei_runtime_set_pad_state(
+                    rt,
+                    pad.buttons,
+                    pad.left_x,
+                    pad.left_y,
+                    pad.right_x,
+                    pad.right_y,
+                    pad.l2_analog,
+                    pad.r2_analog,
+                    pad.connected,
+                    pad.xinput_connected);
+            }
             yotei::gpu::GuestFramePresentData frame{};
             if (have_vo && vo.buffer_addr >= 0x10000ULL) {
                 frame.preferred_cb0_va = vo.buffer_addr;
@@ -908,28 +1057,52 @@ int main(int argc, char** argv) {
             st->batch_gds_ops.clear();
             st->batch_draw_cmds.clear();
             st->batch_tex3d_uploads.clear();
-            // Fase 17/19: cache por tick de intentos T# (hasta 128 direcciones) separado del
-            // cupo de texturas validas decodificadas en CPU (`kMaxBatchTex = 8`), evitando que
-            // intentos fallidos (`0x50...` sin datos en RAM) saturen el lote y bloqueen `0x9000020000`.
-            struct TickDecodedTex {
-                std::uint64_t addr = 0;
-                const std::uint8_t* rgba = nullptr;
-                std::uint32_t w = 0;
-                std::uint32_t h = 0;
-                std::uint64_t hash = 0;
-                VkFormat vk_format = VK_FORMAT_UNDEFINED;
-                std::uint16_t dst_sel = 0;
-                std::size_t raw_bytes_len = 0;
-                bool attempted_exact = false;
-                bool gpu_hd_hit = false;
-            };
-            constexpr std::uint32_t kMaxTickTexCache = 128u;
-            std::array<TickDecodedTex, kMaxTickTexCache> tick_tex_cache{};
-            std::uint32_t tick_tex_entries = 0;
+            // Fase 17/19/30: cache O(1) por tick de intentos T# (`st->tick_tex_map`) separado del
+            // cupo de texturas validas decodificadas en CPU (`kMaxBatchTex = 24`).
+            st->tick_tex_map.clear();
             std::uint32_t tex_used = 0;
             std::uint32_t hd_decoded_this_tick = 0;
             std::uint32_t bcn_decoded_this_tick = 0;
             const std::uint64_t tick_tex_now_ms = GetTickCount64();
+            auto is_neg_tex_cached = [&](std::uint64_t addr, bool require_exact) -> bool {
+                const auto it = st->neg_tex_cache.find(addr);
+                if (it == st->neg_tex_cache.end()) {
+                    return false;
+                }
+                return tick_tex_now_ms < it->second.expire_ms &&
+                       (it->second.attempted_exact || !require_exact);
+            };
+            auto mark_neg_tex_cached = [&](std::uint64_t addr, bool exact) {
+                if (st->neg_tex_cache.size() >= LiveBridgeState::kMaxNegTexCache &&
+                    st->neg_tex_cache.find(addr) == st->neg_tex_cache.end()) {
+                    for (auto it = st->neg_tex_cache.begin(); it != st->neg_tex_cache.end();) {
+                        if (tick_tex_now_ms >= it->second.expire_ms) {
+                            it = st->neg_tex_cache.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    if (st->neg_tex_cache.size() >= LiveBridgeState::kMaxNegTexCache) {
+                        st->neg_tex_cache.clear();
+                    }
+                }
+                auto& ne = st->neg_tex_cache[addr];
+                ne.expire_ms = tick_tex_now_ms + LiveBridgeState::kNegTexCacheTtlMs;
+                ne.attempted_exact = ne.attempted_exact || exact;
+            };
+            auto cache_hd_hash_hit = [&](std::uint64_t addr,
+                                         std::uint32_t w,
+                                         std::uint32_t h,
+                                         std::uint64_t hash,
+                                         VkFormat vk_fmt,
+                                         std::uint16_t dst_sel) {
+                if (st->hd_tex_hash_cache.size() >= LiveBridgeState::kMaxHdHashCache &&
+                    st->hd_tex_hash_cache.find(addr) == st->hd_tex_hash_cache.end()) {
+                    st->hd_tex_hash_cache.clear();
+                }
+                st->hd_tex_hash_cache[addr] = LiveBridgeState::HdTexHashCacheEntry{
+                    hash, w, h, vk_fmt, dst_sel, tick_tex_now_ms + LiveBridgeState::kHdHashCacheTtlMs};
+            };
             // Fase 19 (ABI v18): encola una textura 3D lineal en RAM (`SQ_RSRC_IMG_3D`, `RGBA16F`)
             // para subirse una sola vez por lote hacia `cb0_surface_cache_`.
             auto queue_tex3d_upload = [&](const std::uint8_t* srt_bytes,
@@ -1053,31 +1226,48 @@ int main(int argc, char** argv) {
                 if (st->swapchain != nullptr && st->swapchain->has_cb0_surface(taddr)) {
                     return;
                 }
-                TickDecodedTex* existing_slot = nullptr;
-                for (std::uint32_t c = 0; c < tick_tex_entries; ++c) {
-                    if (tick_tex_cache[c].addr == taddr) {
-                        if (tick_tex_cache[c].gpu_hd_hit) {
-                            out_bind.hash = tick_tex_cache[c].hash;
-                            out_bind.vk_format = tick_tex_cache[c].vk_format;
-                            out_bind.dst_sel = tick_tex_cache[c].dst_sel;
+                if (const auto tit = st->tick_tex_map.find(taddr); tit != st->tick_tex_map.end()) {
+                    const auto& cs = tit->second;
+                    if (cs.gpu_hd_hit) {
+                        out_bind.hash = cs.hash;
+                        out_bind.vk_format = cs.vk_format;
+                        out_bind.dst_sel = cs.dst_sel;
+                        return;
+                    }
+                    if (cs.rgba != nullptr) {
+                        if (!use_exact_srt || cs.attempted_exact || cs.vk_format != VK_FORMAT_UNDEFINED) {
+                            out_bind.rgba = cs.rgba;
+                            out_bind.rgba_w = cs.w;
+                            out_bind.rgba_h = cs.h;
+                            out_bind.hash = cs.hash;
+                            out_bind.vk_format = cs.vk_format;
+                            out_bind.dst_sel = cs.dst_sel;
+                            out_bind.raw_bytes_len = cs.raw_bytes_len;
                             return;
                         }
-                        if (tick_tex_cache[c].rgba != nullptr) {
-                            out_bind.rgba = tick_tex_cache[c].rgba;
-                            out_bind.rgba_w = tick_tex_cache[c].w;
-                            out_bind.rgba_h = tick_tex_cache[c].h;
-                            out_bind.hash = tick_tex_cache[c].hash;
-                            out_bind.vk_format = tick_tex_cache[c].vk_format;
-                            out_bind.dst_sel = tick_tex_cache[c].dst_sel;
-                            out_bind.raw_bytes_len = tick_tex_cache[c].raw_bytes_len;
+                    } else if (cs.attempted_exact || !use_exact_srt) {
+                        return;
+                    }
+                }
+                // Fase 30: fast-path TTL (350 ms) para texturas estaticas BCn/HD ya confirmadas en GPU
+                // (`hd_tex_cache_`, nunca superficies `cb0_surface_cache_`), evitando re-hashear RAM por FFI.
+                if (use_exact_srt && st->swapchain != nullptr) {
+                    if (const auto hit = st->hd_tex_hash_cache.find(taddr); hit != st->hd_tex_hash_cache.end()) {
+                        const auto& he = hit->second;
+                        if (tick_tex_now_ms < he.expire_ms && he.w == tw && he.h == th &&
+                            st->swapchain->has_hd_tex_surface(taddr, tw, th, he.hash, he.vk_format, he.dst_sel)) {
+                            auto& cs = st->tick_tex_map[taddr];
+                            cs.addr = taddr;
+                            cs.hash = he.hash;
+                            cs.vk_format = he.vk_format;
+                            cs.dst_sel = he.dst_sel;
+                            cs.attempted_exact = true;
+                            cs.gpu_hd_hit = true;
+                            out_bind.hash = he.hash;
+                            out_bind.vk_format = he.vk_format;
+                            out_bind.dst_sel = he.dst_sel;
                             return;
                         }
-                        // Si ya se intento en modo exacto (o este intento tampoco es exacto), no repetir.
-                        if (tick_tex_cache[c].attempted_exact || !use_exact_srt) {
-                            return;
-                        }
-                        existing_slot = &tick_tex_cache[c];
-                        break;
                     }
                 }
                 // Fase 28: ruta nativa Vulkan BCn (`BC6H` 0xB3/0xB4 y `BC7` 0xB5/0xB6) con detiling
@@ -1097,35 +1287,21 @@ int main(int argc, char** argv) {
                                 raw_hash != 0) {
                                 if (st->swapchain->has_hd_tex_surface(
                                         taddr, tw, th, raw_hash, bcn_vk_fmt, tsharp_dst_sel)) {
-                                    if (existing_slot != nullptr || tick_tex_entries < kMaxTickTexCache) {
-                                        TickDecodedTex& cs = (existing_slot != nullptr)
-                                            ? *existing_slot
-                                            : tick_tex_cache[tick_tex_entries++];
-                                        cs.addr = taddr;
-                                        cs.hash = raw_hash;
-                                        cs.vk_format = bcn_vk_fmt;
-                                        cs.dst_sel = tsharp_dst_sel;
-                                        cs.attempted_exact = true;
-                                        cs.gpu_hd_hit = true;
-                                    }
+                                    auto& cs = st->tick_tex_map[taddr];
+                                    cs.addr = taddr;
+                                    cs.hash = raw_hash;
+                                    cs.vk_format = bcn_vk_fmt;
+                                    cs.dst_sel = tsharp_dst_sel;
+                                    cs.attempted_exact = true;
+                                    cs.gpu_hd_hit = true;
+                                    cache_hd_hash_hit(taddr, tw, th, raw_hash, bcn_vk_fmt, tsharp_dst_sel);
                                     out_bind.hash = raw_hash;
                                     out_bind.vk_format = bcn_vk_fmt;
                                     out_bind.dst_sel = tsharp_dst_sel;
                                     return;
                                 }
                                 if (bcn_decoded_this_tick < LiveBridgeState::kMaxBatchBcn) {
-                                    LiveBridgeState::NegTexCacheEntry* neg_hit_bcn = nullptr;
-                                    bool skip_neg_bcn = false;
-                                    for (auto& ne : st->neg_tex_cache) {
-                                        if (ne.addr == taddr) {
-                                            if (tick_tex_now_ms < ne.expire_ms && ne.attempted_exact) {
-                                                skip_neg_bcn = true;
-                                            }
-                                            neg_hit_bcn = &ne;
-                                            break;
-                                        }
-                                    }
-                                    if (skip_neg_bcn) {
+                                    if (is_neg_tex_cached(taddr, true)) {
                                         return;
                                     }
                                     const std::uint32_t bcn_blk_bytes = yotei::gpu::vk_format_bcn_block_bytes(bcn_vk_fmt);
@@ -1146,26 +1322,18 @@ int main(int argc, char** argv) {
                                         &binfo);
                                     if (b_st == YoteiStatus::Ok) {
                                         if (binfo.has_nonzero_blocks) {
-                                            if (neg_hit_bcn != nullptr) {
-                                                neg_hit_bcn->addr = 0;
-                                                neg_hit_bcn->expire_ms = 0;
-                                                neg_hit_bcn->attempted_exact = false;
-                                            }
-                                            if (existing_slot != nullptr || tick_tex_entries < kMaxTickTexCache) {
-                                                TickDecodedTex& cs = (existing_slot != nullptr)
-                                                    ? *existing_slot
-                                                    : tick_tex_cache[tick_tex_entries++];
-                                                cs.addr = binfo.base_addr;
-                                                cs.rgba = bcn_buf.data();
-                                                cs.w = binfo.width;
-                                                cs.h = binfo.height;
-                                                cs.hash = raw_hash;
-                                                cs.vk_format = bcn_vk_fmt;
-                                                cs.dst_sel = binfo.dst_sel;
-                                                cs.raw_bytes_len = bcn_bytes;
-                                                cs.attempted_exact = true;
-                                                cs.gpu_hd_hit = false;
-                                            }
+                                            st->neg_tex_cache.erase(taddr);
+                                            auto& cs = st->tick_tex_map[taddr];
+                                            cs.addr = binfo.base_addr;
+                                            cs.rgba = bcn_buf.data();
+                                            cs.w = binfo.width;
+                                            cs.h = binfo.height;
+                                            cs.hash = raw_hash;
+                                            cs.vk_format = bcn_vk_fmt;
+                                            cs.dst_sel = binfo.dst_sel;
+                                            cs.raw_bytes_len = bcn_bytes;
+                                            cs.attempted_exact = true;
+                                            cs.gpu_hd_hit = false;
                                             out_bind.rgba = bcn_buf.data();
                                             out_bind.rgba_w = binfo.width;
                                             out_bind.rgba_h = binfo.height;
@@ -1177,14 +1345,11 @@ int main(int argc, char** argv) {
                                             ++bcn_decoded_this_tick;
                                             return;
                                         }
-                                        LiveBridgeState::NegTexCacheEntry& ne = (neg_hit_bcn != nullptr)
-                                            ? *neg_hit_bcn
-                                            : st->neg_tex_cache[st->neg_tex_cursor++ % LiveBridgeState::kMaxNegTexCache];
-                                        ne.addr = taddr;
-                                        ne.expire_ms = tick_tex_now_ms + LiveBridgeState::kNegTexCacheTtlMs;
-                                        ne.attempted_exact = true;
+                                        mark_neg_tex_cached(taddr, true);
                                         return;
                                     }
+                                } else {
+                                    return;
                                 }
                             }
                         }
@@ -1204,15 +1369,14 @@ int main(int argc, char** argv) {
                     if (yotei_runtime_hash_srt_bytes_tsharp(srt_bytes, srt_len, srt_dword_offset, &raw_hash) == YoteiStatus::Ok &&
                         raw_hash != 0) {
                         if (st->swapchain->has_hd_tex_surface(taddr, tw, th, raw_hash, VK_FORMAT_R8G8B8A8_UNORM, 0u)) {
-                            if (existing_slot != nullptr || tick_tex_entries < kMaxTickTexCache) {
-                                TickDecodedTex& cs = (existing_slot != nullptr)
-                                    ? *existing_slot
-                                    : tick_tex_cache[tick_tex_entries++];
-                                cs.addr = taddr;
-                                cs.hash = raw_hash;
-                                cs.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
-                                cs.attempted_exact = true;
-                                cs.gpu_hd_hit = true;
+                            auto& cs = st->tick_tex_map[taddr];
+                            cs.addr = taddr;
+                            cs.hash = raw_hash;
+                            cs.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+                            cs.attempted_exact = true;
+                            cs.gpu_hd_hit = true;
+                            if (is_large_hd) {
+                                cache_hd_hash_hit(taddr, tw, th, raw_hash, VK_FORMAT_R8G8B8A8_UNORM, 0u);
                             }
                             out_bind.hash = raw_hash;
                             out_bind.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1225,18 +1389,7 @@ int main(int argc, char** argv) {
                             ? (hd_decoded_this_tick == 0u)
                             : (tex_used < small_tex_cap);
                         if (can_decode_hd) {
-                            LiveBridgeState::NegTexCacheEntry* neg_hit_hd = nullptr;
-                            bool skip_neg_hd = false;
-                            for (auto& ne : st->neg_tex_cache) {
-                                if (ne.addr == taddr) {
-                                    if (tick_tex_now_ms < ne.expire_ms && ne.attempted_exact) {
-                                        skip_neg_hd = true;
-                                    }
-                                    neg_hit_hd = &ne;
-                                    break;
-                                }
-                            }
-                            if (skip_neg_hd) {
+                            if (is_neg_tex_cached(taddr, true)) {
                                 return;
                             }
                             const std::size_t hd_bytes = static_cast<std::size_t>(tw) * th * 4u;
@@ -1259,24 +1412,16 @@ int main(int argc, char** argv) {
                                 th,
                                 &hd_info);
                             if (hd_st == YoteiStatus::Ok && hd_info.has_nonzero_pixels) {
-                                if (neg_hit_hd != nullptr) {
-                                    neg_hit_hd->addr = 0;
-                                    neg_hit_hd->expire_ms = 0;
-                                    neg_hit_hd->attempted_exact = false;
-                                }
-                                if (existing_slot != nullptr || tick_tex_entries < kMaxTickTexCache) {
-                                    TickDecodedTex& cs = (existing_slot != nullptr)
-                                        ? *existing_slot
-                                        : tick_tex_cache[tick_tex_entries++];
-                                    cs.addr = hd_info.base_addr;
-                                    cs.rgba = dst_rgba_ptr;
-                                    cs.w = tw;
-                                    cs.h = th;
-                                    cs.hash = raw_hash;
-                                    cs.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
-                                    cs.attempted_exact = true;
-                                    cs.gpu_hd_hit = false;
-                                }
+                                st->neg_tex_cache.erase(taddr);
+                                auto& cs = st->tick_tex_map[taddr];
+                                cs.addr = hd_info.base_addr;
+                                cs.rgba = dst_rgba_ptr;
+                                cs.w = tw;
+                                cs.h = th;
+                                cs.hash = raw_hash;
+                                cs.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+                                cs.attempted_exact = true;
+                                cs.gpu_hd_hit = false;
                                 out_bind.rgba = dst_rgba_ptr;
                                 out_bind.rgba_w = tw;
                                 out_bind.rgba_h = th;
@@ -1292,15 +1437,22 @@ int main(int argc, char** argv) {
                                 }
                                 return;
                             }
-                            LiveBridgeState::NegTexCacheEntry& ne = (neg_hit_hd != nullptr)
-                                ? *neg_hit_hd
-                                : st->neg_tex_cache[st->neg_tex_cursor++ % LiveBridgeState::kMaxNegTexCache];
-                            ne.addr = taddr;
-                            ne.expire_ms = tick_tex_now_ms + LiveBridgeState::kNegTexCacheTtlMs;
-                            ne.attempted_exact = true;
+                            mark_neg_tex_cached(taddr, true);
+                            return;
+                        } else {
                             return;
                         }
                     }
+                }
+                if (!use_exact_srt && st->swapchain != nullptr && st->swapchain->has_hd_tex_va(taddr)) {
+                    auto& cs = st->tick_tex_map[taddr];
+                    cs.addr = taddr;
+                    cs.rgba = nullptr;
+                    cs.hash = 0;
+                    cs.vk_format = VK_FORMAT_UNDEFINED;
+                    cs.dst_sel = 0;
+                    cs.gpu_hd_hit = true;
+                    return;
                 }
                 // Fase 26 B3: reservar 8 slots de `kMaxBatchTex = 24` para draws, evitando que
                 // dispatches posteriores del mismo lote dejen `STALE_UNBOUND` a texturas UI (`0x90228a0000`).
@@ -1310,24 +1462,12 @@ int main(int argc, char** argv) {
                 if (tex_used >= tex_cap) {
                     return;
                 }
-                // Fase 19: consultar cache negativo persistente entre ticks antes de decodificar.
-                LiveBridgeState::NegTexCacheEntry* neg_hit = nullptr;
-                for (auto& ne : st->neg_tex_cache) {
-                    if (ne.addr == taddr) {
-                        if (tick_tex_now_ms < ne.expire_ms && (ne.attempted_exact || !use_exact_srt)) {
-                            return;
-                        }
-                        neg_hit = &ne;
-                        break;
-                    }
-                }
-                if (existing_slot == nullptr && tick_tex_entries >= kMaxTickTexCache) {
+                // Fase 19/30: consultar cache negativo O(1) persistente entre ticks antes de decodificar.
+                if (is_neg_tex_cached(taddr, use_exact_srt)) {
                     return;
                 }
                 YoteiTSharpDecodedInfo dinfo{};
-                TickDecodedTex& cache_slot = (existing_slot != nullptr)
-                    ? *existing_slot
-                    : tick_tex_cache[tick_tex_entries++];
+                auto& cache_slot = st->tick_tex_map[taddr];
                 cache_slot.addr = taddr;
                 cache_slot.attempted_exact = cache_slot.attempted_exact || use_exact_srt;
                 const YoteiStatus copy_st = use_exact_srt
@@ -1349,11 +1489,7 @@ int main(int argc, char** argv) {
                           LiveBridgeState::kTSharpH,
                           &dinfo);
                 if (copy_st == YoteiStatus::Ok && dinfo.has_nonzero_pixels) {
-                    if (neg_hit != nullptr) {
-                        neg_hit->addr = 0;
-                        neg_hit->expire_ms = 0;
-                        neg_hit->attempted_exact = false;
-                    }
+                    st->neg_tex_cache.erase(taddr);
                     cache_slot.rgba = st->batch_draw_tsharp[tex_used].data();
                     cache_slot.w = LiveBridgeState::kTSharpW;
                     cache_slot.h = LiveBridgeState::kTSharpH;
@@ -1367,12 +1503,7 @@ int main(int argc, char** argv) {
                     st->has_valid_tsharp = true;
                     ++tex_used;
                 } else {
-                    LiveBridgeState::NegTexCacheEntry& ne = (neg_hit != nullptr)
-                        ? *neg_hit
-                        : st->neg_tex_cache[st->neg_tex_cursor++ % LiveBridgeState::kMaxNegTexCache];
-                    ne.addr = taddr;
-                    ne.expire_ms = tick_tex_now_ms + LiveBridgeState::kNegTexCacheTtlMs;
-                    ne.attempted_exact = (neg_hit != nullptr ? neg_hit->attempted_exact : false) || use_exact_srt;
+                    mark_neg_tex_cached(taddr, use_exact_srt);
                 }
             };
 
@@ -1664,12 +1795,12 @@ int main(int argc, char** argv) {
                                             disp_srt_bytes, slen, cs_uav_srt_dwords[u],
                                             &exact_addr, &exact_w, &exact_h, &exact_d, &exact_type) == YoteiStatus::Ok &&
                                         exact_addr >= 0x10000ULL && exact_w >= 1u && exact_h >= 1u) {
-                                        const bool is_small = (exact_w < 16u || exact_h < 16u);
-                                        if (!is_small || is_small_uav_ram_zero(exact_addr, exact_w, exact_h)) {
-                                            uaddr = exact_addr;
-                                            uw = exact_w;
-                                            uh = exact_h;
-                                        }
+                                        // Fase 30: los UAVs pequenos (<16x16) con offset SRT exacto (p. ej. auto-exposure
+                                        // `0x50091c0400`/`0x50091c0800`) se enlazan directamente; la guarda `BLK-040`
+                                        // (`is_small_uav_ram_zero`) se mantiene unicamente para el fallback `primary_tsharp`.
+                                        uaddr = exact_addr;
+                                        uw = exact_w;
+                                        uh = exact_h;
                                     }
                                 }
                                 if (uaddr >= 0x10000ULL) {
@@ -1952,8 +2083,13 @@ int main(int argc, char** argv) {
                         cmd_item.index_base = ev.index_base;
                         cmd_item.index_buffer_size = ev.index_buffer_size;
                         cmd_item.is_indirect = ev.is_indirect;
+                        cmd_item.is_multi_indirect = ev.is_multi_indirect;
                         cmd_item.indirect_addr = ev.indirect_addr;
                         std::memcpy(cmd_item.indirect_args.data(), ev.indirect_args, sizeof(cmd_item.indirect_args));
+                        cmd_item.indirect_draw_count = ev.indirect_draw_count;
+                        cmd_item.indirect_stride = ev.indirect_stride;
+                        cmd_item.indirect_count_indirect = ev.indirect_count_indirect;
+                        cmd_item.indirect_count_addr = ev.indirect_count_addr;
                         cmd_item.primitive_type = ev.primitive_type;
                         const bool dims_match_last_cb0 =
                             (ev.cb0_width < 16u || ev.cb0_height < 16u) ||
@@ -2501,13 +2637,11 @@ int main(int argc, char** argv) {
             if (st->max_flips_limit > 0 && flips >= st->max_flips_limit) {
                 return false;
             }
-            // Fase 26/27/29: bajo backlog PM4 (`pm4_batch_has_more`), ceder 1 ms real (`Sleep(1)`)
-            // constante para devolver presupuesto de planificacion a `ScreamWorker1/2` (WASAPI).
+            // Fase 26/27/29/30: bajo backlog PM4 (`pm4_batch_has_more`), ceder 1 ms real (`Sleep(1)`)
+            // para evitar starvation sobre `ScreamWorker1/2` (WASAPI audio) y el scheduler.
             if (st->pm4_batch_has_more) {
-                ++st->pm4_has_more_streak;
                 Sleep(1);
             } else {
-                st->pm4_has_more_streak = 0u;
                 Sleep(4);
             }
             return true;
@@ -2603,6 +2737,7 @@ int main(int argc, char** argv) {
                   << ", ds_conv=" << swapchain.pm4_depth_sample_convs()
                   << ", idx=" << swapchain.pm4_indexed_draws_executed()
                   << ", ind_vk=" << swapchain.pm4_draw_indirect_vk()
+                  << ", ind_multi=" << swapchain.pm4_draw_indirect_multi_vk()
                   << ", ind_ssbo=" << swapchain.pm4_draw_indirect_ssbo_vk()
                   << ", ind_cpu=" << swapchain.pm4_draw_indirect_cpu_vk()
                   << ", ind_miss=" << swapchain.pm4_draw_indirect_misses() << "]"
@@ -2630,6 +2765,8 @@ int main(int argc, char** argv) {
                   << "+cs=" << lifted_pipeline.guest_cs_pipelines_compiled()
                   << "/" << lifted_pipeline.guest_cs_cache_entries()
                   << " hits=" << lifted_pipeline.guest_pipeline_cache_hits()
+                  << " cap_hits=(" << lifted_pipeline.guest_gfx_cap_hits()
+                  << "," << lifted_pipeline.guest_cs_cap_hits() << ")"
                   << ", pm4_desc_binds=" << swapchain.pm4_descriptor_binds()
                   << ", uav_writes=" << swapchain.pm4_uav_writes()
                   << ", chain_hits=" << swapchain.pm4_surface_chain_hits()

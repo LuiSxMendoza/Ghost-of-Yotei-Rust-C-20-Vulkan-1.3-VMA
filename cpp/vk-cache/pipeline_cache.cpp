@@ -5,6 +5,13 @@
 #include <fstream>
 #include <iterator>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace yotei::vk_cache {
 
 namespace {
@@ -166,6 +173,11 @@ void PipelineCacheManager::stop_workers() noexcept {
 }
 
 void PipelineCacheManager::worker_loop() {
+#ifdef _WIN32
+    // Fase 30: prioridad por debajo de normal en compilacion de shaders para evitar
+    // contencion de CPU con `ScreamWorker1/2` (WASAPI audio) durante picos post-wizard.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     for (;;) {
         QueuedJob job;
         {

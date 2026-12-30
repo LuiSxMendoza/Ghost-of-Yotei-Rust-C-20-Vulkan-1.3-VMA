@@ -3373,10 +3373,16 @@ pub struct Pm4DrawEvent {
     pub index_base: u64,
     /// Fase 28: numero de indices totales del index buffer (`INDEX_BUFFER_SIZE` / `DRAW_INDEX_*`).
     pub index_buffer_size: u32,
-    /// Fase 26: soporte real de `DRAW_INDIRECT` (`0x24`) / `DRAW_INDEX_INDIRECT` (`0x25`).
+    /// Fase 26/30: soporte real de `DRAW_INDIRECT` (`0x24`), `DRAW_INDEX_INDIRECT` (`0x25`)
+    /// y `DRAW_INDEX_INDIRECT_MULTI` (`0x38`).
     pub is_indirect: bool,
+    pub is_multi_indirect: bool,
     pub indirect_addr: u64,
     pub indirect_args: [u32; 5],
+    pub indirect_draw_count: u32,
+    pub indirect_stride: u32,
+    pub indirect_count_indirect: bool,
+    pub indirect_count_addr: u64,
     pub cb0_base: u64,
     pub cb0_width: u32,
     pub cb0_height: u32,
@@ -5431,8 +5437,11 @@ impl Pm4Tracker {
                 self.record_draw(opcode, payload, is_async_compute, summary, has_shader_fn);
             }
             IT_DRAW_INDEX_INDIRECT_MULTI => {
-                // Fase 26 B3: `0x38` usa `data_offset` en payload[0], no `vertex_count`;
-                // no interpretarlo como draw directo hasta implementar decodificacion multi-indirect.
+                // Fase 30: decodificar paquete completo de 9-10 dwords (`libSceAgc` 0x05800);
+                // ignorar paquetes cortos malformados para no emitir draws falsos.
+                if payload.len() >= 8 {
+                    self.record_draw(opcode, payload, is_async_compute, summary, has_shader_fn);
+                }
             }
             IT_SET_BASE => {
                 if payload.len() >= 3 {
@@ -5490,7 +5499,7 @@ impl Pm4Tracker {
             }
             IT_COPY_DATA => {
                 self.copy_data_pkts = self.copy_data_pkts.saturating_add(1);
-                Self::apply_copy_data(payload);
+                self.apply_copy_data(payload);
             }
             IT_DMA_DATA => {
                 self.apply_dma_data(payload);
@@ -5648,12 +5657,29 @@ impl Pm4Tracker {
     ) where
         F: Fn(u64) -> bool,
     {
-        let is_indirect = matches!(opcode, IT_DRAW_INDIRECT | IT_DRAW_INDEX_INDIRECT);
+        let is_multi_indirect = opcode == IT_DRAW_INDEX_INDIRECT_MULTI;
+        let is_indirect = matches!(
+            opcode,
+            IT_DRAW_INDIRECT | IT_DRAW_INDEX_INDIRECT | IT_DRAW_INDEX_INDIRECT_MULTI
+        );
         let q = if is_async_compute {
             &self.acb_state
         } else {
             &self.dcb_state
         };
+        let (indirect_draw_count, indirect_stride, indirect_count_indirect, indirect_count_addr) =
+            if is_multi_indirect {
+                let dw4 = payload.get(3).copied().unwrap_or(0);
+                let cnt_en = (dw4 & (1u32 << 30)) != 0;
+                let draw_cnt = payload.get(4).copied().unwrap_or(0);
+                let cnt_lo = u64::from(payload.get(5).copied().unwrap_or(0) & !3u32);
+                let cnt_hi = u64::from(payload.get(6).copied().unwrap_or(0));
+                let stride = payload.get(7).copied().unwrap_or(20);
+                let cnt_addr = if cnt_en { (cnt_hi << 32) | cnt_lo } else { 0 };
+                (draw_cnt, stride, cnt_en, cnt_addr)
+            } else {
+                (0u32, 0u32, false, 0u64)
+            };
         let (indirect_addr, indirect_args) = if is_indirect {
             let base = q.draw_indirect_base;
             let data_off = payload.first().copied().unwrap_or(0);
@@ -5663,7 +5689,7 @@ impl Pm4Tracker {
                 0
             };
             let mut args_snap = [0u32; 5];
-            let need_dwords: usize = if opcode == IT_DRAW_INDEX_INDIRECT { 5 } else { 4 };
+            let need_dwords: usize = if opcode == IT_DRAW_INDIRECT { 4 } else { 5 };
             let need_bytes = need_dwords * 4;
             let readable = addr >= 0x10000
                 && (addr & 3) == 0
@@ -5687,7 +5713,9 @@ impl Pm4Tracker {
             IT_DRAW_INDEX_2 => payload.get(3).copied().unwrap_or(0),
             IT_DRAW_INDEX_OFFSET_2 => payload.get(2).copied().unwrap_or(0),
             IT_DRAW_INDEX_IMMD => payload.first().copied().unwrap_or(0),
-            IT_DRAW_INDIRECT | IT_DRAW_INDEX_INDIRECT => indirect_args[0],
+            IT_DRAW_INDIRECT | IT_DRAW_INDEX_INDIRECT | IT_DRAW_INDEX_INDIRECT_MULTI => {
+                indirect_args[0]
+            }
             _ => payload.first().copied().unwrap_or(0),
         };
         // Fase 15/19/22: preservar `cb0_base` y dimensiones activas solo cuando un draw consecutivo
@@ -5741,7 +5769,7 @@ impl Pm4Tracker {
                 let want = (eff_cnt as usize).saturating_mul(elem_bytes);
                 (q.index_base >= 0x10000 && eff_cnt > 0, ib, eff_cnt, want)
             }
-            IT_DRAW_INDEX_INDIRECT => {
+            IT_DRAW_INDEX_INDIRECT | IT_DRAW_INDEX_INDIRECT_MULTI => {
                 let elem_bytes: usize = if index_type_raw == 1 { 4 } else { 2 };
                 let total_idx = if q.index_buffer_size > 0 {
                     q.index_buffer_size
@@ -5963,7 +5991,17 @@ impl Pm4Tracker {
             self.last_ssharp = Some(s);
         }
         if is_indirect && indirect_addr >= 0x10000 {
-            self.register_gpu_ssbo_hint_range(indirect_addr, 64);
+            let span = if is_multi_indirect {
+                let dc = u64::from(indirect_draw_count.clamp(1, 4096));
+                let st = u64::from(indirect_stride.max(20));
+                dc.saturating_mul(st).max(64)
+            } else {
+                64
+            };
+            self.register_gpu_ssbo_hint_range(indirect_addr, span);
+        }
+        if is_multi_indirect && indirect_count_indirect && indirect_count_addr >= 0x10000 {
+            self.register_gpu_ssbo_hint_range(indirect_count_addr, 64);
         }
         if raw_cb0_base != 0 {
             self.last_cb0_base = raw_cb0_base;
@@ -6076,8 +6114,13 @@ impl Pm4Tracker {
             index_base,
             index_buffer_size,
             is_indirect,
+            is_multi_indirect,
             indirect_addr,
             indirect_args,
+            indirect_draw_count,
+            indirect_stride,
+            indirect_count_indirect,
+            indirect_count_addr,
             cb0_base,
             cb0_width: cb0_w,
             cb0_height: cb0_h,
@@ -6294,6 +6337,20 @@ impl Pm4Tracker {
                 self.gpu_written_surfaces.insert(t.base_addr);
             }
         }
+        // Fase 30: si un compute escribe/usa como UAV 2D la VA exacta pendiente de clear CB0,
+        // invalidar `pending_cb0_clear_addr` para que un draw posterior con blending no borre la salida CS.
+        if self.pending_cb0_clear_addr != 0 {
+            let target_cb0 = self.pending_cb0_clear_addr;
+            let touched_by_uav = cs_res.images.iter().any(|img| {
+                img.base_addr == target_cb0
+                    && img.width >= 16
+                    && img.height >= 16
+                    && !cs_ram_nonzero(img.base_addr)
+            });
+            if touched_by_uav {
+                self.pending_cb0_clear_addr = 0;
+            }
+        }
         if let Some(v) = primary_vsharp {
             self.last_vsharp = Some(v);
         }
@@ -6503,7 +6560,7 @@ impl Pm4Tracker {
     }
 
     /// Completa `COPY_DATA` (`0x40`) para copias inmediatas o memoria->memoria de 32/64 bits.
-    fn apply_copy_data(payload: &[u32]) {
+    fn apply_copy_data(&mut self, payload: &[u32]) {
         if payload.len() < 5 {
             return;
         }
@@ -6540,16 +6597,36 @@ impl Pm4Tracker {
             _ => None,
         };
         if let Some(val) = src_val {
+            let mut wrote_bytes: u32 = 0;
             if is_64 {
                 if ensure_guest_range_writable(dst_addr, 8) {
                     unsafe {
                         std::ptr::write_unaligned(dst_addr as usize as *mut u64, val);
                     }
+                    wrote_bytes = 8;
                 }
             } else if ensure_guest_range_writable(dst_addr, 4) {
                 unsafe {
                     std::ptr::write_unaligned(dst_addr as usize as *mut u32, val as u32);
                 }
+                wrote_bytes = 4;
+            }
+            // Fase 30: propagar `COPY_DATA` a GPU si el destino toca una pagina SSBO/indirect conocida.
+            if wrote_bytes > 0 && dst_addr >= 0x10000 && self.is_gpu_ssbo_hint(dst_addr) {
+                let mut inline_data = [0u8; 64];
+                if wrote_bytes == 8 {
+                    inline_data[0..8].copy_from_slice(&val.to_le_bytes());
+                } else {
+                    inline_data[0..4].copy_from_slice(&(val as u32).to_le_bytes());
+                }
+                self.push_gds_op(Pm4GdsOp {
+                    kind: PM4_GDS_OP_MEM_WRITE,
+                    mem_va: dst_addr,
+                    size_bytes: wrote_bytes,
+                    inline_len: wrote_bytes,
+                    inline_data,
+                    ..Pm4GdsOp::default()
+                });
             }
         }
     }
@@ -6564,13 +6641,15 @@ impl Pm4Tracker {
 
     #[inline]
     fn register_gpu_ssbo_hint_range(&mut self, addr: u64, byte_size: u64) {
-        const MAX_HINT_PAGES: usize = 8192;
+        const MAX_HINT_PAGES: usize = 32768;
         if addr < 0x10000 || self.gpu_ssbo_page_hints.len() >= MAX_HINT_PAGES {
             return;
         }
-        let start_page = addr >> 16;
-        let span = byte_size.clamp(1, 1024 * 1024); // hasta 16 paginas (1 MiB) por V#
-        let end_page = addr.saturating_add(span.saturating_sub(1)) >> 16;
+        // Fase 30: granularidad de 4 KiB (`addr >> 12`) para reducir falsos positivos
+        // de WRITE_DATA/DMA_DATA vecinos sobre `ssbo_buffer_cache_`.
+        let start_page = addr >> 12;
+        let span = byte_size.clamp(1, 1024 * 1024); // hasta 256 paginas (1 MiB) por V#
+        let end_page = addr.saturating_add(span.saturating_sub(1)) >> 12;
         let mut p = start_page;
         while p <= end_page && self.gpu_ssbo_page_hints.len() < MAX_HINT_PAGES {
             self.gpu_ssbo_page_hints.insert(p);
@@ -6583,11 +6662,48 @@ impl Pm4Tracker {
         if !self.gpu_ssbo_hints_active {
             return true;
         }
-        addr >= 0x10000 && self.gpu_ssbo_page_hints.contains(&(addr >> 16))
+        addr >= 0x10000 && self.gpu_ssbo_page_hints.contains(&(addr >> 12))
     }
 
     fn push_gds_op(&mut self, mut op: Pm4GdsOp) {
         const MAX_GDS_OPS: usize = 16384;
+        // Fase 30: coalescing conservador solo cuando el ultimo op en cola es inmediatamente
+        // adyacente en `op_seq` (sin draw/dispatch intermedio) y aun no fue drenado.
+        if let Some(prev) = self.recent_gds_ops.back_mut() {
+            if prev.op_seq == self.op_seq && prev.op_seq > self.last_drained_gds_op_seq {
+                if prev.kind == PM4_GDS_OP_MEM_WRITE && op.kind == PM4_GDS_OP_MEM_WRITE {
+                    let prev_len = prev.inline_len as usize;
+                    let cur_len = op.inline_len as usize;
+                    if prev.mem_va == op.mem_va && prev_len == cur_len && cur_len <= 64 {
+                        prev.inline_data[..cur_len].copy_from_slice(&op.inline_data[..cur_len]);
+                        return;
+                    }
+                    if prev.mem_va.saturating_add(prev.inline_len as u64) == op.mem_va
+                        && prev_len + cur_len <= 64
+                    {
+                        prev.inline_data[prev_len..prev_len + cur_len]
+                            .copy_from_slice(&op.inline_data[..cur_len]);
+                        prev.inline_len = (prev_len + cur_len) as u32;
+                        prev.size_bytes = prev.inline_len;
+                        return;
+                    }
+                } else if prev.kind == PM4_GDS_OP_MEM_FILL
+                    && op.kind == PM4_GDS_OP_MEM_FILL
+                    && prev.fill_value == op.fill_value
+                {
+                    if prev.mem_va == op.mem_va && prev.size_bytes == op.size_bytes {
+                        return;
+                    }
+                    let merged = prev.size_bytes.saturating_add(op.size_bytes);
+                    if prev.mem_va.saturating_add(prev.size_bytes as u64) == op.mem_va
+                        && merged <= 65536
+                    {
+                        prev.size_bytes = merged;
+                        return;
+                    }
+                }
+            }
+        }
         op.op_seq = self.next_op_seq();
         self.gds_ops_count = self.gds_ops_count.saturating_add(1);
         if self.recent_gds_ops.len() >= MAX_GDS_OPS {
@@ -6783,12 +6899,12 @@ impl Pm4Tracker {
                     );
                 }
                 applied = true;
-                // Fase 28/29: propagar copias DMA Mem->Mem <= 65536 B solo si el origen toca
-                // una pagina SSBO Compute conocida (evita saturar `recent_gds_ops` con copias CPU).
+                // Fase 28/29/30: propagar copias DMA Mem->Mem <= 65536 B si origen o destino toca
+                // una pagina SSBO Compute/indirect conocida (evita saturar `recent_gds_ops` con copias CPU).
                 if src_or_pattern >= 0x10000
                     && dst_addr >= 0x10000
                     && count_usize <= 65536
-                    && self.is_gpu_ssbo_hint(src_or_pattern)
+                    && (self.is_gpu_ssbo_hint(src_or_pattern) || self.is_gpu_ssbo_hint(dst_addr))
                 {
                     if self.gpu_ssbo_hints_active {
                         self.register_gpu_ssbo_hint_range(dst_addr, byte_count as u64);
@@ -8977,6 +9093,60 @@ mod tests {
             &|_| false,
         );
         assert_eq!(summary.draws_in_submit, 0);
+
+        // Caso 5 (Fase 30): opcode 0x38 completo de 10 dwords decodifica multi-indirect real.
+        #[repr(C, align(8))]
+        struct AlignedArgs([u32; 5]);
+        let mut tracker_m = Pm4Tracker::default();
+        let mut ind_args = AlignedArgs([36, 1, 0, 0, 0]);
+        let ind_base = ind_args.0.as_mut_ptr() as u64;
+        let _g_ind = ScopedGuestReadable::new(ind_base, 20);
+        let mut ib_dummy: [u16; 36] = [0; 36];
+        let ib_va = ib_dummy.as_mut_ptr() as u64;
+        let _g_ib = ScopedGuestReadable::new(ib_va, 72);
+        let cnt_va: u64 = 0x50_0085_D540;
+        let set_base_hdr = (3u32 << 30) | (2u32 << 16) | (u32::from(IT_SET_BASE) << 8);
+        let idx_base_hdr = (3u32 << 30) | (1u32 << 16) | (u32::from(IT_INDEX_BASE) << 8);
+        let idx_sz_hdr = (3u32 << 30) | (u32::from(IT_INDEX_BUFFER_SIZE) << 8);
+        let multi_hdr = (3u32 << 30) | (8u32 << 16) | (u32::from(IT_DRAW_INDEX_INDIRECT_MULTI) << 8);
+        let cb_m: [u32; 19] = [
+            set_base_hdr, 1, ind_base as u32, (ind_base >> 32) as u32,
+            idx_base_hdr, ib_va as u32, (ib_va >> 32) as u32,
+            idx_sz_hdr, 36,
+            multi_hdr,
+            0,                      // data_offset
+            0,                      // dw2
+            0,                      // dw3
+            1u32 << 30,             // dw4 (count_indirect_en=1)
+            16,                     // draw_count
+            (cnt_va as u32) & !3u32,
+            (cnt_va >> 32) as u32,
+            20,                     // stride
+            0,                      // initiator
+        ];
+        let _g_cbm = ScopedGuestReadable::new(cb_m.as_ptr() as u64, cb_m.len() * 4);
+        let mut summary_m = Pm4SubmitSummary::default();
+        let mut visited_m = std::collections::HashSet::new();
+        tracker_m.process_guest_cb_depth(
+            cb_m.as_ptr() as u64,
+            (cb_m.len() * 4) as u32,
+            false,
+            0,
+            0,
+            &mut visited_m,
+            &mut summary_m,
+            &|_| false,
+        );
+        assert_eq!(summary_m.draws_in_submit, 1);
+        let ev_m = tracker_m.recent_draws.back().expect("multi draw event");
+        assert!(ev_m.is_indirect);
+        assert!(ev_m.is_multi_indirect);
+        assert!(ev_m.is_indexed);
+        assert_eq!(ev_m.indirect_addr, ind_base);
+        assert_eq!(ev_m.indirect_draw_count, 16);
+        assert_eq!(ev_m.indirect_stride, 20);
+        assert!(ev_m.indirect_count_indirect);
+        assert_eq!(ev_m.indirect_count_addr, cnt_va);
     }
 
     #[test]
@@ -9372,10 +9542,65 @@ mod tests {
         assert_eq!(u32::from_le_bytes(smem[2048..2052].try_into().unwrap()), 0x4120_0000);
         assert_eq!(u32::from_le_bytes(smem[3072..3076].try_into().unwrap()), 0x4248_0000);
 
-        // 2) Filtrado `gpu_ssbo_page_hints`: ignora VAs ajenos y deja pasar paginas Compute.
+        // 2) Filtrado `gpu_ssbo_page_hints` (4 KiB): ignora vecinos fuera de 4 KiB y deja pasar paginas Compute.
         tr.gpu_ssbo_hints_active = true;
         tr.register_gpu_ssbo_hint_range(0x50_0100_0000, 4096);
         assert!(tr.is_gpu_ssbo_hint(0x50_0100_0100));
+        assert!(!tr.is_gpu_ssbo_hint(0x50_0100_2000));
         assert!(!tr.is_gpu_ssbo_hint(0x50_0900_0000));
+
+        // 3) Coalescing de MEM_WRITE adyacentes y MEM_FILL consecutivos sin draw/dispatch intermedio.
+        let mut w1 = Pm4GdsOp {
+            kind: PM4_GDS_OP_MEM_WRITE,
+            mem_va: 0x50_0100_0000,
+            size_bytes: 4,
+            inline_len: 4,
+            ..Pm4GdsOp::default()
+        };
+        w1.inline_data[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        let mut w2 = Pm4GdsOp {
+            kind: PM4_GDS_OP_MEM_WRITE,
+            mem_va: 0x50_0100_0004,
+            size_bytes: 4,
+            inline_len: 4,
+            ..Pm4GdsOp::default()
+        };
+        w2.inline_data[0..4].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        tr.push_gds_op(w1);
+        tr.push_gds_op(w2);
+        assert_eq!(tr.recent_gds_ops.len(), 1);
+        assert_eq!(tr.recent_gds_ops[0].inline_len, 8);
+        assert_eq!(&tr.recent_gds_ops[0].inline_data[4..8], &0x5566_7788u32.to_le_bytes());
+
+        tr.push_gds_op(Pm4GdsOp {
+            kind: PM4_GDS_OP_MEM_FILL,
+            mem_va: 0x50_0100_0100,
+            size_bytes: 16,
+            fill_value: 0,
+            ..Pm4GdsOp::default()
+        });
+        tr.push_gds_op(Pm4GdsOp {
+            kind: PM4_GDS_OP_MEM_FILL,
+            mem_va: 0x50_0100_0110,
+            size_bytes: 16,
+            fill_value: 0,
+            ..Pm4GdsOp::default()
+        });
+        assert_eq!(tr.recent_gds_ops.len(), 2);
+        assert_eq!(tr.recent_gds_ops[1].size_bytes, 32);
+
+        // 4) Fase 30: `COPY_DATA` hacia una pagina con hint emite `PM4_GDS_OP_MEM_WRITE`.
+        let mut dst_mem: [u32; 4] = [0; 4];
+        let dst_va = dst_mem.as_mut_ptr() as u64;
+        let _g_dst = ScopedGuestReadable::new(dst_va, 16);
+        tr.register_gpu_ssbo_hint_range(dst_va, 16);
+        let gds_before = tr.recent_gds_ops.len();
+        let copy_flags = (2u32 << 8) | 4u32; // dst_sel=2 (mem), src_sel=4 (imm 32-bit)
+        let copy_payload = [copy_flags, 0x1234_5678, 0, dst_va as u32, (dst_va >> 32) as u32];
+        tr.apply_copy_data(&copy_payload);
+        assert_eq!(dst_mem[0], 0x1234_5678);
+        assert_eq!(tr.recent_gds_ops.len(), gds_before + 1);
+        assert_eq!(tr.recent_gds_ops.back().unwrap().kind, PM4_GDS_OP_MEM_WRITE);
+        assert_eq!(tr.recent_gds_ops.back().unwrap().mem_va, dst_va);
     }
 }

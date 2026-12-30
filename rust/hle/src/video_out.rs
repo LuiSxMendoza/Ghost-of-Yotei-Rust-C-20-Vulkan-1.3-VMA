@@ -630,11 +630,37 @@ fn hle_video_out_is_flip_pending(_state: &mut HleRuntimeState, _args: &[u64]) ->
     0
 }
 
-/// Fase 26: aplica un limitador cooperativo VSync (`16_000 us` = 62,5 Hz) fuera de
+/// Fase 26/30: aplica un limitador cooperativo VSync (`16_000 us` base = 62,5 Hz) fuera de
 /// `dispatcher.lock()` via `PendingBlockingOp::Sleep` solo cuando `--boot-window` interactivo
-/// esta activo y `Videodec2` no esta reproduciendo video.
-pub(crate) fn maybe_schedule_vsync_pacing(state: &mut HleRuntimeState, elapsed_us: u64) {
+/// esta activo y `Videodec2` no esta reproduciendo video. En Fase 30 escala gradualmente hasta
+/// `48_000 us` cuando el backlog PM4 no drenado supera el 40% del pool para reducir
+/// `undrained_drops` sin bloquear ni afectar el reloj de audio.
+pub(crate) fn compute_vsync_pacing_interval_us(
+    pending_draws: u64,
+    draw_pool_len: usize,
+    _pending_disps: u64,
+    _disp_pool_len: usize,
+    consumer_active: bool,
+) -> u64 {
     const MIN_FLIP_INTERVAL_US: u64 = 16_000;
+    if !consumer_active || draw_pool_len == 0 {
+        return MIN_FLIP_INTERVAL_US;
+    }
+    // Fase 30: escalar pacing cooperativo solo por saturacion del pool de draws (escena 3D),
+    // manteniendo 16 ms durante la carga inicial para no frenar el avance VFS/APR.
+    let draw_pct = pending_draws.saturating_mul(100) / (draw_pool_len as u64);
+    if draw_pct >= 90 {
+        48_000
+    } else if draw_pct >= 75 {
+        36_000
+    } else if draw_pct >= 50 {
+        24_000
+    } else {
+        MIN_FLIP_INTERVAL_US
+    }
+}
+
+pub(crate) fn maybe_schedule_vsync_pacing(state: &mut HleRuntimeState, elapsed_us: u64) {
     if !state.interactive_vsync_pacing {
         return;
     }
@@ -642,11 +668,22 @@ pub(crate) fn maybe_schedule_vsync_pacing(state: &mut HleRuntimeState, elapsed_u
         state.video_out.last_paced_flip_us = elapsed_us;
         return;
     }
+    let pm4 = &state.agc.pm4;
+    let consumer_active = pm4.last_drained_draw_seq > 0 || pm4.last_drained_dispatch_seq > 0;
+    let pending_draws = pm4.draw_count.saturating_sub(pm4.last_drained_draw_seq);
+    let pending_disps = pm4.dispatch_count.saturating_sub(pm4.last_drained_dispatch_seq);
+    let min_interval_us = compute_vsync_pacing_interval_us(
+        pending_draws,
+        crate::pm4::PM4_SNAPSHOT_POOL_LEN,
+        pending_disps,
+        crate::pm4::PM4_DISPATCH_SNAPSHOT_POOL_LEN,
+        consumer_active,
+    );
     let prev = state.video_out.last_paced_flip_us;
     if prev > 0 {
         let delta = elapsed_us.saturating_sub(prev);
-        if delta < MIN_FLIP_INTERVAL_US {
-            let rem_us = MIN_FLIP_INTERVAL_US - delta;
+        if delta < min_interval_us {
+            let rem_us = min_interval_us - delta;
             state.video_out.last_paced_flip_us = elapsed_us.saturating_add(rem_us);
             state.pending_blocking_op = Some(crate::sync::PendingBlockingOp::Sleep {
                 engine: std::sync::Arc::clone(&state.sync),
@@ -881,5 +918,14 @@ mod tests {
         );
         assert!(!snap.readable);
         assert!(!snap.has_nonzero_pixels);
+    }
+
+    #[test]
+    fn vsync_pacing_scales_cooperatively_with_pm4_backlog() {
+        assert_eq!(compute_vsync_pacing_interval_us(3800, 4096, 0, 16384, false), 16_000);
+        assert_eq!(compute_vsync_pacing_interval_us(1500, 4096, 15000, 16384, true), 16_000);
+        assert_eq!(compute_vsync_pacing_interval_us(2100, 4096, 0, 16384, true), 24_000);
+        assert_eq!(compute_vsync_pacing_interval_us(3100, 4096, 0, 16384, true), 36_000);
+        assert_eq!(compute_vsync_pacing_interval_us(3750, 4096, 0, 16384, true), 48_000);
     }
 }

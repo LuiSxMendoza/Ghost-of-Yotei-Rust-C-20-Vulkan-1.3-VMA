@@ -248,6 +248,8 @@ bool VkContext::pick_physical_device() {
         bool supports_descriptor_buffer = false;
         bool supports_memory_budget = false;
         bool supports_texture_compression_bc = false;
+        bool supports_multi_draw_indirect = false;
+        bool supports_draw_indirect_count = false;
     };
 
     std::vector<Candidate> candidates;
@@ -292,6 +294,8 @@ bool VkContext::pick_physical_device() {
         c.supports_descriptor_buffer = has_device_extension(dev, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
         c.supports_memory_budget = has_device_extension(dev, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         c.supports_texture_compression_bc = (f2.features.textureCompressionBC == VK_TRUE);
+        c.supports_multi_draw_indirect = (f2.features.multiDrawIndirect == VK_TRUE);
+        c.supports_draw_indirect_count = (f12.drawIndirectCount == VK_TRUE);
 
         int score = 0;
         if (c.discrete) score += 1000;
@@ -324,6 +328,8 @@ bool VkContext::pick_physical_device() {
     descriptor_buffer_enabled_ = best->supports_descriptor_buffer;
     memory_budget_enabled_ = best->supports_memory_budget;
     texture_compression_bc_enabled_ = best->supports_texture_compression_bc;
+    multi_draw_indirect_enabled_ = best->supports_multi_draw_indirect;
+    draw_indirect_count_enabled_ = best->supports_draw_indirect_count;
 
     return true;
 }
@@ -434,6 +440,9 @@ bool VkContext::create_device_and_queues() {
     f12.bufferDeviceAddress = VK_TRUE;
     f12.descriptorIndexing = VK_TRUE;
     f12.timelineSemaphore = VK_TRUE;
+    if (draw_indirect_count_enabled_) {
+        f12.drawIndirectCount = VK_TRUE;
+    }
     f12.pNext = &f13;
 
     VkPhysicalDeviceFeatures2 f2{};
@@ -442,6 +451,9 @@ bool VkContext::create_device_and_queues() {
     f2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     if (texture_compression_bc_enabled_) {
         f2.features.textureCompressionBC = VK_TRUE;
+    }
+    if (multi_draw_indirect_enabled_) {
+        f2.features.multiDrawIndirect = VK_TRUE;
     }
     f2.pNext = &f12;
 

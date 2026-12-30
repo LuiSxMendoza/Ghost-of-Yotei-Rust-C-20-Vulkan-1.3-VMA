@@ -1,6 +1,7 @@
 #include "gpu-vk/vk_lifted_pipeline.hpp"
 
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -628,7 +629,8 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         return VK_NULL_HANDLE;
     }
     // Acotar cache en memoria para evitar crecimiento indefinido en sesiones largas.
-    if (guest_gfx_cache_.size() >= 512u) {
+    if (guest_gfx_cache_.size() >= 2048u) {
+        ++guest_gfx_cap_hits_;
         return VK_NULL_HANDLE;
     }
 
@@ -1127,7 +1129,8 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         }
         return it->second.pipeline;
     }
-    if (guest_cs_cache_.size() >= 512u) {
+    if (guest_cs_cache_.size() >= 1024u) {
+        ++guest_cs_cap_hits_;
         return VK_NULL_HANDLE;
     }
 

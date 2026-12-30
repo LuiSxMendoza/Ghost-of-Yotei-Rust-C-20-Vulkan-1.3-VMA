@@ -107,6 +107,10 @@
 | [BLK-097](#blk-097) | 2026-12-29 | `shader-lifter` (`ABI v32`) / PM4 / UDS (`rust/shader-lifter/`, `pm4.rs`, `subsystems.rs`, `cpp/gpu-vk/`) | Mosaico `(0,0)`, corrupcion HDR fucsia en G-Buffer/compositor 3D y 2 fallbacks de `libSceNpUniversalDataSystem::YE4dbtbz6OE` | (Fase 29) |
 | [BLK-098](#blk-098) | 2026-12-29 | `shader-lifter` (`spirv_emit.rs`) / Vulkan 1.3 (`vk_swapchain.{hpp,cpp}`, `main.cpp`) | Ventana "No responde" (`max_poll_gap_ms=3.55 s`) y crecimiento continuo de `pipelines.vkcache` por emision SPIR-V no determinista (`HashMap`) y thrashing `hd_tex_cache_` | (Fase 29) |
 | [BLK-099](#blk-099) | 2026-12-29 | Audio / HLE Concurrencia (`audio_out2.rs`, `ajm.rs`, `agc.rs`, `dispatcher.rs`, `ffi/lib.rs`, `wasapi_audio_out.hpp`, `guest_threads.cpp`) | `WASAPI underruns=36..49` en escena 3D caliente por contencion de `AudioOut2`/`AJM` sobre `Mutex<HleDispatcher>` (`26.98 s`), `kRebufferFrames=1024` y prioridad `NORMAL` | (Fase 29) |
+| [BLK-100](#blk-100) | 2026-12-30 | PM4 / Vulkan 1.3 Multi-Indirect y LRU SSBO (`pm4.rs`, `ffi/lib.rs`, `vk_context.{hpp,cpp}`, `vk_swapchain.{hpp,cpp}`, `main.cpp`, `video_out.rs`) | `draw ind_miss=3700`, `ssbo_cache mem_ops=125575` y `undrained_drops.draw=789684` resueltos con `0x38` `vkCmdDrawIndexedIndirectCount`, LRU P2a/P2b y TTL `hd_tex_hash_cache` | `pre-v0.31` |
+| [BLK-101](#blk-101) | 2026-12-30 | Vulkan 1.3 G-Buffer / Depth / Caches (`vk_swapchain.{hpp,cpp}`, `vk_lifted_pipeline.{hpp,cpp}`) | Clear destructivo `res_changed`, alias de `DepthSurface` `0x5002870000` y saturacion de caches `512` en escena 3D post-`QUALITY` | `pre-v0.31` |
+| [BLK-102](#blk-102) | 2026-12-30 | FFI Shader Lifter (`rust/ffi/src/lib.rs`) | Truncamiento ISA a `16 KiB` de 7 Pixel Shaders 3D G-Buffer/PBR (`MAX_SHADER_LIFT_BYTES` `16384 -> 131072`) | `pre-v0.31` |
+| [BLK-103](#blk-103) | 2026-12-30 | Texturas UI `hd_tex_cache_` y `--auto-wizard` (`cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`) | Envenenamiento de `tick_tex_map` con `UPLOAD_CAP` en fuentes UI (`f=4822`) y bloqueo de `AutoWizard` por `kAutoWizardMinGfxPipes=115` | `pre-v0.31` |
 
 ---
 
@@ -1442,3 +1446,67 @@
 - Archivos afectados: `rust/hle/src/{audio_out2,ajm,agc,dispatcher,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/audio/wasapi_audio_out.hpp`, `cpp/abi-sys/guest_threads.cpp`.
 - Verificacion:
   - Test `fase29_audio_ajm_kernel_agc_fast_path_concurrent_handles_disjoint` en verde (`cargo test --workspace` 146/146, 0 warnings); `SONDA_AUDIO_LOCK` pasa de `1002006` llamadas (`26.98 s`) a `0`; `WASAPI underruns` cae de `49` a `4` en 240 s (`p29_rel_240s_audio3axes.log`) y de `36` a `5` en 160 s caliente limpio (`p29_close_rel_160s_pass2.log`, `1` en pasada 1), manteniendo `drops=0`, `played_frames == pushed_frames`, `snap_miss=(0,0)` y `validation_msgs=0`.
+
+### [BLK-100] `draw ind_miss=3700`, `ssbo_cache mem_ops=125575` y `undrained_drops.draw=789684` por falta de `0x38` y thrashing SSBO/SRT
+
+- ID: `BLK-100`
+- Fecha: 2026-12-30
+- Categoria: PM4 / Vulkan 1.3 Multi-Indirect y LRU SSBO (`rust/hle/src/{pm4,video_out}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/{vk_context.{hpp,cpp},vk_swapchain.{hpp,cpp}}`, `cpp/vk-cache/pipeline_cache.cpp`, `cpp/main.cpp`)
+- Commit: `pre-v0.31` (Fase 30)
+- Sintoma:
+  - En `pre-v0.30` (160 s caliente), `draw ind_miss` llegaba a 3700, `disp ind_miss` a 3829, `ssbo_cache mem_ops` a 125575 y `undrained_drops.draw` a 789684, con caidas de fluidez durante el drenaje PM4.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d3b143819ffe71zBcuWoPZwnAc` y `ses_d399a3c72ffeV131pylov6vZxF`): `IT_DRAW_INDEX_INDIRECT_MULTI` (`0x38`) no estaba conectado a `vkCmdDrawIndexedIndirectCount` con sanitizacion SPIR-V; la politica LRU de `ssbo_buffer_cache_` evictaba buffers activos; `resolve_tsharp_slot` re-hasheaba texturas estaticas en cada tick y bloqueaba UAV `<16x16` (`0x50091c0400`).
+- Solucion:
+  - Implementado `IT_DRAW_INDEX_INDIRECT_MULTI` (`0x38`) con sanitizador SPIR-V de multi-indirect y count (`vkCmdDrawIndexedIndirectCount`), desbloqueo exact-SRT de UAV `<16x16`, invalidacion exacta de `pending_cb0_clear_addr`, LRU SSBO P2a/P2b, fast-path TTL (350 ms) para `hd_tex_hash_cache`, cache negativo persistente, pacing VSync por draws (24/36/48 ms) y `THREAD_PRIORITY_BELOW_NORMAL` en `pipeline_cache.cpp`.
+- Archivos afectados: `rust/hle/src/{pm4,video_out}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/{vk_context.{hpp,cpp},vk_swapchain.{hpp,cpp}}`, `cpp/vk-cache/pipeline_cache.cpp`, `cpp/main.cpp`.
+- Verificacion:
+  - Nuevo test unitario en `yotei-hle` (`cargo test --workspace` 147/147, 0 warnings); en cierre Release 160 s (`p30_close_rel_160s.log`) `draw ind_miss=0`, `ssbo_cache mem_ops=6121` (-95.1%), `undrained_drops.draw=390` (-99.95%), `WASAPI drops=0 underruns=1`; en `--auto-wizard` 240 s (`p30_close_rel_autowiz_240s.log`) `ind_multi=1409`, `draw ind_miss=33` (-99.1%) y `disp ind_miss=772` (-79.8%).
+
+### [BLK-101] Clear destructivo `res_changed`, alias de `DepthSurface` `0x5002870000` y saturacion de caches de pipelines/SSBO
+
+- ID: `BLK-101`
+- Fecha: 2026-12-30
+- Categoria: Vulkan 1.3 G-Buffer / Depth / Caches (`cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`)
+- Commit: `pre-v0.31` (Fase 30)
+- Sintoma:
+  - Al transitar a la escena 3D post-`QUALITY`, los targets 4K/1080p sufrian borrados al cambiar de extension, `DepthSurface` `0x5002870000` quedaba expuesta a falsos alias y los limites `512` de caches de pipelines/SSBO generaban evicciones bajo carga 3D.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d396f2684ffe003Rftv6BQ8a8X`): `res_changed` disparaba un `LOAD_OP_CLEAR` sobre superficies reutilizadas a media resolucion, `pick_ds`/`ds_cb_aliased`/`cs_grid_4k` podian pisar `0x5002870000`, y los techos de `guest_gfx_cache_` / `guest_cs_cache_` / `kMaxSsboCacheBuffers` eran insuficientes para la escena post-wizard.
+- Solucion:
+  - Eliminado el clear destructivo por `res_changed`, blindada `DepthSurface` `0x5002870000` en `pick_ds`/`ds_cb_aliased`/`cs_grid_4k`, elevados los limites a `guest_gfx_cache_=2048`, `guest_cs_cache_=1024`, `kMaxSsboCacheBuffers=2048` con contadores `cap_hits`, y corregido el registro `ind_src` en `exec_disp`.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`.
+- Verificacion:
+  - Corrida Release `--auto-wizard` 240 s (`p30_close_rel_autowiz_240s.log`): `guest_pipes=293/293+cs=385/385`, `cap_hits=(0,0)`, `ssbo_cache bufs=680`, `validation_msgs=0`, `EXIT=0`.
+
+### [BLK-102] Truncamiento ISA a `16 KiB` de 7 Pixel Shaders 3D G-Buffer/PBR en `rust/ffi/src/lib.rs`
+
+- ID: `BLK-102`
+- Fecha: 2026-12-30
+- Categoria: FFI Shader Lifter (`rust/ffi/src/lib.rs`)
+- Commit: `pre-v0.31` (Fase 30)
+- Sintoma:
+  - Todos los draws 3D del G-Buffer (`0x5052bd0000`, `MRT1..4`) salian en cero porque sus Pixel Shaders (`ps=0x8030cc3200` 18784 B, `0x8000223b00` 23552 B, `0x800025f700` 18848 B y 4 hermanos) nunca alcanzaban sus instrucciones `EXP MRT` finales.
+- Causa raiz:
+  - `MAX_SHADER_LIFT_BYTES` estaba fijado en `16384` B en `yotei_runtime_lift_guest_shader_with_mrt` y `yotei_runtime_lift_guest_compute_shader` (`rust/ffi/src/lib.rs:5818,5910`), cortando el flujo RDNA2 antes del bloque de exportacion sin alterar el `ABI` ni disparar error.
+- Solucion:
+  - Elevado `MAX_SHADER_LIFT_BYTES` de `16384` a `131072` B (`128 KiB`) en ambas funciones FFI, preservando `LIFTER_ABI_VERSION=32` y los hashes de todos los shaders `<= 12 KiB`.
+- Archivos afectados: `rust/ffi/src/lib.rs`.
+- Verificacion:
+  - Confirmado en `p30_b4b_trace_3d`: los 7 Pixel Shaders 3D >16 KiB levantan completos con `unk=0` y `exp=0x1/0x1f/0x3f`, poblando con pixeles 3D reales `CB0=0x5052bd0000` (`max=(228,220,200)`, `lin_max=(0.777,0.714,0.580)`, `nz=15128`) y `MRT1..4`.
+
+### [BLK-103] Envenenamiento de `tick_tex_map` con `UPLOAD_CAP` en fuentes UI y bloqueo de `--auto-wizard` en `DIGITAL DELUXE BONUS`
+
+- ID: `BLK-103`
+- Fecha: 2026-12-30
+- Categoria: Texturas UI `hd_tex_cache_` y `--auto-wizard` (`cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`)
+- Commit: `pre-v0.31` (Fase 30)
+- Sintoma:
+  - En `f=4822` (`p30_b4b_trace_3d`), el texto UI desaparecia por `UPLOAD_CAP` sobre `0x8000c81000`, `0x800172d000` y `0x50091c0100`; ademas `--auto-wizard` no disparaba en `DIGITAL DELUXE BONUS` al quedar en `guest_pipes=111 < 115`.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d392bee92ffe9QyWw8fWsn9W0f`): en `DRAW #78` (`use_exact_srt == false`), `resolve_tsharp_slot` (`cpp/main.cpp`) caia al fallback legacy `256x256` (`VK_FORMAT_UNDEFINED`) y envenenaba `st->tick_tex_map[taddr]`, impidiendo a `DRAW #138..#140` (`use_exact_srt == true`) usar `hd_tex_cache_` y agotando `kMaxTexUploadsPerFrame=24`; igual fallo ocurria al agotar cupo HD/BCn. Por otro lado `kAutoWizardMinGfxPipes=115` superaba el conteo real (`111..112`) al estabilizarse `DIGITAL DELUXE BONUS`.
+- Solucion:
+  - Anadido `has_hd_tex_va` en `cpp/gpu-vk/vk_swapchain.hpp` (excluyendo `depth_surface_cache_`), cortocircuitado el fallback legacy cuando se agotan cupos HD/BCn o ya existe entrada HD en GPU, evitado servir entradas legacy a invocadores `use_exact_srt == true` en `cpp/main.cpp`, re-consultada `hd_tex_cache_` siempre que `hd_view == VK_NULL_HANDLE` en `cpp/gpu-vk/vk_swapchain.cpp`, y bajado `kAutoWizardMinGfxPipes` de `115` a `96`.
+- Archivos afectados: `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
+- Verificacion:
+  - En `p30_close_rel_autowiz_240s.log`, `--auto-wizard` detecta la UI en `flip=2831` (`gfx_pipes=112`), dispara 8 pulsos `CROSS` y avanza hasta `guest_pipes=293/293+cs=385/385` con `validation_msgs=0` y `EXIT=0`; las 4 puertas Debug y Release 160 s pasan en verde.
