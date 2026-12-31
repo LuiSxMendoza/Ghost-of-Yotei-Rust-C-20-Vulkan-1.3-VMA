@@ -646,13 +646,13 @@ pub(crate) fn compute_vsync_pacing_interval_us(
     if !consumer_active || draw_pool_len == 0 {
         return MIN_FLIP_INTERVAL_US;
     }
-    // Fase 30/31: escalar pacing cooperativo por saturacion del pool de draws y, una vez activa
-    // la escena 3D (`pending_draws >= 128`), tambien por saturacion de dispatches (`disp_pct >= 80`)
-    // para reducir `undrained_drops` de compute/GDS sin frenar la carga inicial VFS/APR.
+    // Fase 30/31/32: escalar pacing cooperativo por saturacion del pool de draws y, una vez activa
+    // la escena 3D (`pending_draws >= 128`), tambien por saturacion de dispatches (`disp_pct >= 65`)
+    // para reducir `undrained_drops` de compute/GDS sin frenar la carga inicial VFS/APR ni superar 48 ms.
     let draw_pct = pending_draws.saturating_mul(100) / (draw_pool_len as u64);
     let disp_pct = if pending_draws >= 128 && disp_pool_len > 0 {
         let raw = pending_disps.saturating_mul(100) / (disp_pool_len as u64);
-        if raw >= 80 { raw } else { 0 }
+        if raw >= 65 { raw } else { 0 }
     } else {
         0
     };

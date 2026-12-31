@@ -467,6 +467,13 @@ pub struct IrStats {
     /// proviene de una carga SMEM directa o el slot no se usa), permitiendo emparejar cada
     /// `sampler2D[slot]` con el descriptor `T#` exacto en `pm4.rs`.
     pub sampled_tex_srt_dwords: [i32; MAX_SAMPLED_TEXTURES],
+    /// Fase 32 (Bloque B, ABI-neutral): metadatos de sub-SRT para `T#` muestreados.
+    /// `parent_srt_dwords[i] == -1` mantiene la ruta directa sobre SRT raiz.
+    /// `parent_is_ud[i] == 0` -> puntero 64-bit en SRT raiz `srt_bytes[parent_dw*4]`;
+    /// `parent_is_ud[i] == 1` -> puntero 64-bit directo en `user_data[parent_dw..parent_dw+2]`;
+    /// `parent_is_ud[i] == 2` -> `ud = (parent_dw >> 16) & 0xFF`, `off_dw = parent_dw & 0xFFFF`.
+    pub sampled_tex_parent_srt_dwords: [i32; MAX_SAMPLED_TEXTURES],
+    pub sampled_tex_parent_is_ud: [u8; MAX_SAMPLED_TEXTURES],
     /// Fase 19 (ABI v10): número de slots UAV `storageImage` en `Set 0` binding 3 (`0..=8`).
     pub uav_image_slots: u8,
     /// Fase 19 (ABI v10): offset exacto en dwords dentro de la SRT para cada slot UAV `0..7` (`-1` si no aplica).
@@ -521,6 +528,13 @@ pub struct IrModule {
     pub sampled_tex_slots: u8,
     /// Fase 18: offset en dwords SRT asociado a cada slot `0..7` (`-1` si no aplica).
     pub sampled_tex_srt_dwords: [i32; MAX_SAMPLED_TEXTURES],
+    /// Fase 32 (Bloque B, ABI-neutral): metadatos de sub-SRT para `T#` muestreados.
+    /// `parent_srt_dwords[i] == -1` mantiene la ruta directa sobre SRT raiz.
+    /// `parent_is_ud[i] == 0` -> puntero 64-bit en SRT raiz `srt_bytes[parent_dw*4]`;
+    /// `parent_is_ud[i] == 1` -> puntero 64-bit directo en `user_data[parent_dw..parent_dw+2]`;
+    /// `parent_is_ud[i] == 2` -> `ud = (parent_dw >> 16) & 0xFF`, `off_dw = parent_dw & 0xFFFF`.
+    pub sampled_tex_parent_srt_dwords: [i32; MAX_SAMPLED_TEXTURES],
+    pub sampled_tex_parent_is_ud: [u8; MAX_SAMPLED_TEXTURES],
     /// Fase 16: indica si el Compute Shader escribe en una imagen UAV (`Set 0` binding 3).
     pub uses_storage_image: bool,
     /// Fase 19 (ABI v10): cantidad de slots UAV distintos usados por el shader (`0..=8`).
@@ -1783,23 +1797,161 @@ impl LowerCtx {
     }
 }
 
-/// Fase 17: pre-pasada determinista que descubre todos los descriptores `T#` muestreados
-/// en el programa y los ordena por `(sbase, offset_bytes)` para que el slot `0..7` en
-/// `Set 0` binding 1 coincida con el orden de extracción de la SRT en `pm4.rs`.
-fn collect_sampled_tsharp_slots(decoded: &DecodedProgram, only_3d: bool, max_slots: usize) -> Vec<(u8, i32, u8)> {
+/// Fase 17/32: pre-pasada determinista que descubre todos los descriptores `T#` muestreados
+/// en el programa y los ordena por `(sbase, offset_bytes)` manteniendo 100% intacto el orden
+/// de `tsharp_slot_map` (ABI v33 bit-identico), y recolecta metadatos paralelos de sub-SRT
+/// `(parent_srt_dword, parent_is_ud)` para resolver `T#` cargados desde punteros sub-SRT o `user_data`.
+fn collect_sampled_tsharp_slots(
+    stage: ShaderStage,
+    decoded: &DecodedProgram,
+    only_3d: bool,
+    max_slots: usize,
+) -> (Vec<(u8, i32, u8)>, Vec<(i32, u8)>) {
+    let ud_lim = match stage {
+        ShaderStage::Vertex => 40usize,
+        ShaderStage::Compute => 16usize,
+        _ => 32usize,
+    };
+    let mut sgpr_ud: [Option<u8>; 108] = std::array::from_fn(|i| {
+        if i < ud_lim { Some(i as u8) } else { None }
+    });
+    let mut sgpr_sub_srt: [Option<(u8, i32)>; 108] = [None; 108];
     let mut sgpr_origin: [Option<(u8, i32)>; 108] = [None; 108];
+    let mut sgpr_parent: [Option<(i32, u8)>; 108] = [None; 108];
     let mut keys: Vec<(u8, i32, u8)> = Vec::new();
+    let mut key_parents: Vec<(i32, u8)> = Vec::new();
     for inst in &decoded.instructions {
         match &inst.kind {
             DecodedKind::Sopp { op: SoppOp::EndPgm, .. } => break,
-            DecodedKind::Smem { op, sdata, sbase, offset, .. } => {
+            DecodedKind::Sop1 { op, sdst, ssrc0, .. } => match op {
+                Sop1Op::MovB32 => {
+                    let src_s = match *ssrc0 {
+                        SrcOperand::Sgpr(s) => Some(s as usize),
+                        SrcOperand::VccLo => Some(106),
+                        SrcOperand::VccHi => Some(107),
+                        _ => None,
+                    };
+                    let dst = *sdst as usize;
+                    if dst < 108 {
+                        if let Some(si) = src_s.filter(|&s| s < 108) {
+                            sgpr_ud[dst] = sgpr_ud[si];
+                            sgpr_sub_srt[dst] = sgpr_sub_srt[si];
+                            sgpr_parent[dst] = sgpr_parent[si];
+                        } else {
+                            sgpr_ud[dst] = None;
+                            sgpr_sub_srt[dst] = None;
+                            sgpr_parent[dst] = None;
+                        }
+                    }
+                }
+                Sop1Op::MovB64 => {
+                    let src_s = match *ssrc0 {
+                        SrcOperand::Sgpr(s) => Some(s as usize),
+                        SrcOperand::VccLo => Some(106),
+                        SrcOperand::VccHi => Some(107),
+                        _ => None,
+                    };
+                    let dst = *sdst as usize;
+                    if dst < 108 {
+                        if let Some(si) = src_s.filter(|&s| s < 108) {
+                            let (u0, sub0, par0) = (sgpr_ud[si], sgpr_sub_srt[si], sgpr_parent[si]);
+                            let hi = if si + 1 < 108 {
+                                (sgpr_ud[si + 1], sgpr_sub_srt[si + 1], sgpr_parent[si + 1])
+                            } else {
+                                (None, None, None)
+                            };
+                            sgpr_ud[dst] = u0;
+                            sgpr_sub_srt[dst] = sub0;
+                            sgpr_parent[dst] = par0;
+                            if dst + 1 < 108 {
+                                sgpr_ud[dst + 1] = hi.0;
+                                sgpr_sub_srt[dst + 1] = hi.1;
+                                sgpr_parent[dst + 1] = hi.2;
+                            }
+                        } else {
+                            sgpr_ud[dst] = None;
+                            sgpr_sub_srt[dst] = None;
+                            sgpr_parent[dst] = None;
+                            if dst + 1 < 108 {
+                                sgpr_ud[dst + 1] = None;
+                                sgpr_sub_srt[dst + 1] = None;
+                                sgpr_parent[dst + 1] = None;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let dst = *sdst as usize;
+                    if dst < 108 {
+                        sgpr_ud[dst] = None;
+                        sgpr_sub_srt[dst] = None;
+                    }
+                }
+            },
+            DecodedKind::Sop2 { sdst, .. } | DecodedKind::Sopk { sdst, .. } => {
+                let dst = *sdst as usize;
+                if dst < 108 {
+                    sgpr_ud[dst] = None;
+                    sgpr_sub_srt[dst] = None;
+                }
+            }
+            DecodedKind::Smem { op, sdata, sbase, offset, soffset, .. } => {
                 let count = op.dword_count() as usize;
                 let base_idx = *sdata as usize;
+                let is_buffer_load = matches!(
+                    op,
+                    SmemOp::BufferLoadDword
+                        | SmemOp::BufferLoadDwordx2
+                        | SmemOp::BufferLoadDwordx4
+                        | SmemOp::BufferLoadDwordx8
+                        | SmemOp::BufferLoadDwordx16
+                );
+                let sbase_idx = *sbase as usize;
+                let sbase_ud = sgpr_ud.get(sbase_idx).and_then(|x| *x);
+                let sbase_sub = sgpr_sub_srt.get(sbase_idx).and_then(|x| *x);
+                for step in 0..count {
+                    if base_idx + step < 108 {
+                        sgpr_ud[base_idx + step] = None;
+                        sgpr_sub_srt[base_idx + step] = None;
+                        sgpr_parent[base_idx + step] = None;
+                    }
+                }
+                if !is_buffer_load && *soffset == 125 && count == 2 && *offset >= 0 && (*offset & 3) == 0 {
+                    let src_ud = if *sbase == 0 {
+                        Some(0u8)
+                    } else {
+                        sbase_ud.filter(|&u| (u & 1) == 0)
+                    };
+                    if let Some(u) = src_ud {
+                        if base_idx < 108 {
+                            sgpr_sub_srt[base_idx] = Some((u, *offset));
+                        }
+                    }
+                }
                 if count >= 4 && base_idx < sgpr_origin.len() {
+                    let parent_meta = if !is_buffer_load && *soffset == 125 {
+                        if let Some((p_ud, p_off)) = sbase_sub {
+                            if p_ud == 0 {
+                                Some((p_off / 4, 0u8))
+                            } else {
+                                Some((((i32::from(p_ud)) << 16) | ((p_off / 4) & 0xFFFF), 2u8))
+                            }
+                        } else if *sbase != 0 {
+                            match sbase_ud {
+                                Some(u) if u > 0 && (u & 1) == 0 => Some((i32::from(u), 1u8)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     // Registrar el origen SRT para el registro base (y cada bloque de 4 SGPRs).
                     for step in (0..count).step_by(4) {
                         if base_idx + step < sgpr_origin.len() {
                             sgpr_origin[base_idx + step] = Some((*sbase, *offset + (step as i32) * 4));
+                            sgpr_parent[base_idx + step] = parent_meta;
                         }
                     }
                 }
@@ -1824,23 +1976,31 @@ fn collect_sampled_tsharp_slots(decoded: &DecodedProgram, only_3d: bool, max_slo
                             | MimgOp::GetResInfo
                     )
                 {
-                    let key = if let Some((sb, off)) = sgpr_origin.get(*srsrc as usize).and_then(|x| *x) {
-                        (sb, off, 0u8)
+                    let (key, par) = if let Some((sb, off)) = sgpr_origin.get(*srsrc as usize).and_then(|x| *x) {
+                        (
+                            (sb, off, 0u8),
+                            sgpr_parent.get(*srsrc as usize).and_then(|x| *x).unwrap_or((-1, 0)),
+                        )
                     } else {
-                        (0xFFu8, i32::from(*srsrc), *srsrc)
+                        ((0xFFu8, i32::from(*srsrc), *srsrc), (-1, 0))
                     };
                     if !keys.contains(&key) {
                         keys.push(key);
+                        key_parents.push(par);
                     }
                 }
             }
             _ => {}
         }
     }
-    // Ordenar por `(sbase, offset)` para alinear el slot SPIR-V con el orden creciente en la SRT.
-    keys.sort_unstable();
-    keys.truncate(max_slots);
-    keys
+    // Ordenar por `(sbase, offset)` preservando 100% el orden determinista ABI v33.
+    let mut combined: Vec<((u8, i32, u8), (i32, u8))> =
+        keys.into_iter().zip(key_parents).collect();
+    combined.sort_unstable_by_key(|&(k, _)| k);
+    combined.truncate(max_slots);
+    let out_keys = combined.iter().map(|&(k, _)| k).collect();
+    let out_parents = combined.iter().map(|&(_, p)| p).collect();
+    (out_keys, out_parents)
 }
 
 /// Fase 19 (ABI v10/v18): pre-pasada determinista que descubre todos los descriptores UAV `T#`
@@ -1940,8 +2100,10 @@ pub fn lower_decoded_to_ir_with_options(
         return Err("empty decoded RDNA2 program");
     }
 
-    let tsharp_slot_map = collect_sampled_tsharp_slots(decoded, false, MAX_SAMPLED_TEXTURES);
-    let tsharp3d_slot_map = collect_sampled_tsharp_slots(decoded, true, MAX_SAMPLED_TEX3D);
+    let (tsharp_slot_map, tsharp_slot_parents) =
+        collect_sampled_tsharp_slots(stage, decoded, false, MAX_SAMPLED_TEXTURES);
+    let (tsharp3d_slot_map, _) =
+        collect_sampled_tsharp_slots(stage, decoded, true, MAX_SAMPLED_TEX3D);
     let uav_slot_map = if stage == ShaderStage::Compute {
         collect_uav_tsharp_slots(decoded, false, MAX_UAV_IMAGES)
     } else {
@@ -6085,9 +6247,15 @@ pub fn lower_decoded_to_ir_with_options(
     // descubierto en `tsharp_slot_map`, de modo que `pm4.rs` y `cpp/main.cpp` vinculen el
     // `T#` exacto sin depender de un escaneo heurístico ni deduplicación por dirección base.
     let mut sampled_tex_srt_dwords = [-1i32; MAX_SAMPLED_TEXTURES];
+    let mut sampled_tex_parent_srt_dwords = [-1i32; MAX_SAMPLED_TEXTURES];
+    let mut sampled_tex_parent_is_ud = [0u8; MAX_SAMPLED_TEXTURES];
     for (idx, &(sb, off_bytes, _)) in ctx.tsharp_slot_map.iter().take(MAX_SAMPLED_TEXTURES).enumerate() {
         if sb != 0xFF && off_bytes >= 0 && (off_bytes & 3) == 0 {
             sampled_tex_srt_dwords[idx] = off_bytes / 4;
+            if let Some(&(p_dw, p_is_ud)) = tsharp_slot_parents.get(idx) {
+                sampled_tex_parent_srt_dwords[idx] = p_dw;
+                sampled_tex_parent_is_ud[idx] = p_is_ud;
+            }
         }
     }
 
@@ -6195,6 +6363,8 @@ pub fn lower_decoded_to_ir_with_options(
         uses_storage_image: ctx.uses_storage_image,
         sampled_tex_slots: ctx.sampled_tex_slots,
         sampled_tex_srt_dwords,
+        sampled_tex_parent_srt_dwords,
+        sampled_tex_parent_is_ud,
         uav_image_slots: ctx.uav_image_slots,
         uav_srt_dwords,
         sampled_tex3d_slots: ctx.sampled_tex3d_slots,
@@ -6231,6 +6401,8 @@ pub fn lower_decoded_to_ir_with_options(
         uses_sampled_image: ctx.uses_sampled_image,
         sampled_tex_slots: ctx.sampled_tex_slots,
         sampled_tex_srt_dwords,
+        sampled_tex_parent_srt_dwords,
+        sampled_tex_parent_is_ud,
         uses_storage_image: ctx.uses_storage_image,
         uav_image_slots: ctx.uav_image_slots,
         uav_srt_dwords,

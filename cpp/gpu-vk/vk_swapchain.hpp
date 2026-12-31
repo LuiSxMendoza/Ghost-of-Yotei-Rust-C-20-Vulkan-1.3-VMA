@@ -296,12 +296,16 @@ struct GuestFramePresentData {
         std::uint32_t db_width = 0;
         std::uint32_t db_height = 0;
         VkFormat db_vk_format = VK_FORMAT_UNDEFINED;
+        /// Fase 32 (Bloque A): bit 0 = clear Depth, bit 1 = clear Stencil.
+        std::uint8_t db_clear_mask = 0u;
     };
 
-    /// Fase 19: operacion GDS (`DMA_DATA` fill/copy) ordenada con `GuestDispatchCmd` por `op_seq`.
+    /// Fase 19/32: operacion GDS/MEM ordenada con `GuestDispatchCmd` por `op_seq`.
     struct GuestGdsOpCmd {
         std::uint64_t op_seq = 0;
         std::uint8_t kind = 0;
+        /// Fase 32 (Bloque C): bit 0 = `1` si `mem_va` pertenece a `indirect_page_hints`.
+        std::uint8_t flags = 0u;
         std::uint32_t src_gds_off = 0;
         std::uint32_t dst_gds_off = 0;
         std::uint64_t src_mem_va = 0;
@@ -309,7 +313,7 @@ struct GuestFramePresentData {
         std::uint32_t size_bytes = 0;
         std::uint32_t fill_value = 0;
         std::uint32_t inline_len = 0;
-        std::array<std::uint8_t, 64> inline_data{};
+        std::array<std::uint8_t, 256> inline_data{};
     };
 
     const GuestDispatchCmd* pm4_dispatches = nullptr;
@@ -404,6 +408,11 @@ public:
     [[nodiscard]] std::uint64_t pm4_dispatch_indirect_vk() const noexcept { return pm4_dispatch_indirect_vk_counter_; }
     [[nodiscard]] std::uint64_t pm4_dispatch_indirect_ssbo_vk() const noexcept { return pm4_dispatch_indirect_ssbo_counter_; }
     [[nodiscard]] std::uint64_t pm4_dispatch_indirect_misses() const noexcept { return pm4_dispatch_indirect_miss_counter_; }
+    [[nodiscard]] std::uint64_t pm4_dispatch_indirect_misses_buf() const noexcept { return pm4_dispatch_indirect_miss_buf_counter_; }
+    [[nodiscard]] std::uint64_t pm4_dispatch_indirect_misses_zero() const noexcept { return pm4_dispatch_indirect_miss_zero_counter_; }
+    [[nodiscard]] std::uint64_t pm4_depth_clears_vk() const noexcept { return pm4_depth_clears_vk_counter_; }
+    [[nodiscard]] std::uint64_t pm4_depth_clears_init_vk() const noexcept { return pm4_depth_clears_init_vk_counter_; }
+    [[nodiscard]] std::uint64_t pm4_depth_clears_pm4_vk() const noexcept { return pm4_depth_clears_pm4_vk_counter_; }
     [[nodiscard]] std::uint64_t pm4_ssbo_buffers_cached() const noexcept { return static_cast<std::uint64_t>(ssbo_buffer_cache_.size()); }
     [[nodiscard]] std::uint64_t pm4_ssbo_mem_ops() const noexcept { return pm4_ssbo_mem_ops_counter_; }
     // Fase 22 (Bloque 1): eventos recortados por el tope de slots por frame (`128` disp / `256` total).
@@ -417,6 +426,9 @@ public:
     [[nodiscard]] std::uint64_t pm4_draw_indirect_ssbo_vk() const noexcept { return pm4_draw_indirect_ssbo_counter_; }
     [[nodiscard]] std::uint64_t pm4_draw_indirect_cpu_vk() const noexcept { return pm4_draw_indirect_cpu_counter_; }
     [[nodiscard]] std::uint64_t pm4_draw_indirect_misses() const noexcept { return pm4_draw_indirect_miss_counter_; }
+    [[nodiscard]] std::uint64_t pm4_draw_indirect_misses_buf() const noexcept { return pm4_draw_indirect_miss_buf_counter_; }
+    [[nodiscard]] std::uint64_t pm4_draw_indirect_misses_zero() const noexcept { return pm4_draw_indirect_miss_zero_counter_; }
+    [[nodiscard]] std::uint64_t pm4_draw_indirect_misses_idx0() const noexcept { return pm4_draw_indirect_miss_idx0_counter_; }
     [[nodiscard]] std::uint64_t pm4_bcn_native_uploads() const noexcept { return pm4_bcn_native_upload_counter_; }
     [[nodiscard]] bool texture_compression_bc_enabled() const noexcept {
         return ctx_ != nullptr && ctx_->texture_compression_bc_enabled();
@@ -904,6 +916,11 @@ private:
     std::uint64_t pm4_dispatch_indirect_vk_counter_ = 0;
     std::uint64_t pm4_dispatch_indirect_ssbo_counter_ = 0;
     std::uint64_t pm4_dispatch_indirect_miss_counter_ = 0;
+    std::uint64_t pm4_dispatch_indirect_miss_buf_counter_ = 0;
+    std::uint64_t pm4_dispatch_indirect_miss_zero_counter_ = 0;
+    std::uint64_t pm4_depth_clears_vk_counter_ = 0;
+    std::uint64_t pm4_depth_clears_init_vk_counter_ = 0;
+    std::uint64_t pm4_depth_clears_pm4_vk_counter_ = 0;
     std::uint64_t pm4_ssbo_mem_ops_counter_ = 0;
     std::uint64_t pm4_dispatch_cap_drop_counter_ = 0;
     std::uint64_t pm4_draw_cap_drop_counter_ = 0;
@@ -915,6 +932,9 @@ private:
     std::uint64_t pm4_draw_indirect_ssbo_counter_ = 0;
     std::uint64_t pm4_draw_indirect_cpu_counter_ = 0;
     std::uint64_t pm4_draw_indirect_miss_counter_ = 0;
+    std::uint64_t pm4_draw_indirect_miss_buf_counter_ = 0;
+    std::uint64_t pm4_draw_indirect_miss_zero_counter_ = 0;
+    std::uint64_t pm4_draw_indirect_miss_idx0_counter_ = 0;
     std::uint64_t pm4_bcn_native_upload_counter_ = 0;
     std::uint64_t pm4_surface_chain_hit_counter_ = 0;
     /// Fase 25: generador monotono compartido entre `Cb0Surface::write_gen` y `DepthSurface::write_gen`

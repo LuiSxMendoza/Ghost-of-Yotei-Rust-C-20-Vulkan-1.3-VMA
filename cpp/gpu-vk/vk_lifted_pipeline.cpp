@@ -445,9 +445,19 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     VkFormat depth_format,
     std::uint32_t db_depth_control,
     std::uint32_t db_stencil_control,
-    LiftedSsboMeta* out_ssbo_meta) {
+    LiftedSsboMeta* out_ssbo_meta,
+    std::int32_t* out_sampled_tex_parent_srt_dwords,
+    std::uint8_t* out_sampled_tex_parent_is_ud) {
     if (out_ssbo_meta != nullptr) {
         *out_ssbo_meta = LiftedSsboMeta{};
+    }
+    if (out_sampled_tex_parent_srt_dwords != nullptr) {
+        for (int i = 0; i < 16; ++i) {
+            out_sampled_tex_parent_srt_dwords[i] = -1;
+        }
+    }
+    if (out_sampled_tex_parent_is_ud != nullptr) {
+        std::memset(out_sampled_tex_parent_is_ud, 0, 16);
     }
     const bool has_depth_att = (depth_format != VK_FORMAT_UNDEFINED);
     const bool has_stencil_att =
@@ -600,6 +610,12 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         }
         if (out_sampled_tex_srt_dwords != nullptr) {
             std::memcpy(out_sampled_tex_srt_dwords, it->second.sampled_tex_srt_dwords.data(), 16 * sizeof(std::int32_t));
+        }
+        if (out_sampled_tex_parent_srt_dwords != nullptr) {
+            std::memcpy(out_sampled_tex_parent_srt_dwords, it->second.sampled_tex_parent_srt_dwords.data(), 16 * sizeof(std::int32_t));
+        }
+        if (out_sampled_tex_parent_is_ud != nullptr) {
+            std::memcpy(out_sampled_tex_parent_is_ud, it->second.sampled_tex_parent_is_ud.data(), 16);
         }
         if (out_vs_mubuf_srsrc != nullptr) {
             *out_vs_mubuf_srsrc = it->second.vs_mubuf_srsrc;
@@ -928,9 +944,20 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
         const bool fs_primary_2d = (fs_st.sampled_tex_slots >= vs_st.sampled_tex_slots);
         const auto& src_dwords = fs_primary_2d ? fs_st.sampled_tex_srt_dwords : vs_st.sampled_tex_srt_dwords;
         const auto& alt_dwords = fs_primary_2d ? vs_st.sampled_tex_srt_dwords : fs_st.sampled_tex_srt_dwords;
+        const auto& src_parent_dw = fs_primary_2d ? fs_st.sampled_tex_parent_srt_dwords : vs_st.sampled_tex_parent_srt_dwords;
+        const auto& alt_parent_dw = fs_primary_2d ? vs_st.sampled_tex_parent_srt_dwords : fs_st.sampled_tex_parent_srt_dwords;
+        const auto& src_parent_ud = fs_primary_2d ? fs_st.sampled_tex_parent_is_ud : vs_st.sampled_tex_parent_is_ud;
+        const auto& alt_parent_ud = fs_primary_2d ? vs_st.sampled_tex_parent_is_ud : fs_st.sampled_tex_parent_is_ud;
         for (int i = 0; i < 16; ++i) {
+            const bool use_src = (src_dwords[i] >= 0);
+            const bool slot_from_vs = use_src ? !fs_primary_2d : fs_primary_2d;
             entry.sampled_tex_srt_dwords[static_cast<std::size_t>(i)] =
-                (src_dwords[i] >= 0) ? src_dwords[i] : alt_dwords[i];
+                use_src ? src_dwords[i] : alt_dwords[i];
+            entry.sampled_tex_parent_srt_dwords[static_cast<std::size_t>(i)] =
+                use_src ? src_parent_dw[i] : alt_parent_dw[i];
+            const std::uint8_t base_ud = use_src ? src_parent_ud[i] : alt_parent_ud[i];
+            entry.sampled_tex_parent_is_ud[static_cast<std::size_t>(i)] =
+                static_cast<std::uint8_t>((base_ud & 0x7Fu) | (slot_from_vs ? 0x80u : 0x00u));
         }
         entry.vs_mubuf_srsrc = vs_st.vs_mubuf_srsrc;
         entry.vs_smem_sbase = vs_st.vs_smem_sbase;
@@ -976,6 +1003,12 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     }
     if (out_sampled_tex_srt_dwords != nullptr) {
         std::memcpy(out_sampled_tex_srt_dwords, entry.sampled_tex_srt_dwords.data(), 16 * sizeof(std::int32_t));
+    }
+    if (out_sampled_tex_parent_srt_dwords != nullptr) {
+        std::memcpy(out_sampled_tex_parent_srt_dwords, entry.sampled_tex_parent_srt_dwords.data(), 16 * sizeof(std::int32_t));
+    }
+    if (out_sampled_tex_parent_is_ud != nullptr) {
+        std::memcpy(out_sampled_tex_parent_is_ud, entry.sampled_tex_parent_is_ud.data(), 16);
     }
     if (out_vs_mubuf_srsrc != nullptr) {
         *out_vs_mubuf_srsrc = entry.vs_mubuf_srsrc;
@@ -1023,9 +1056,19 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     std::int32_t* out_uav3d_srt_dwords,
     LiftedSsboMeta* out_ssbo_meta,
     std::int32_t* out_ind_smem_srt_dwords,
-    std::int32_t* out_ind_smem_byte_offsets) {
+    std::int32_t* out_ind_smem_byte_offsets,
+    std::int32_t* out_sampled_tex_parent_srt_dwords,
+    std::uint8_t* out_sampled_tex_parent_is_ud) {
     if (out_ssbo_meta != nullptr) {
         *out_ssbo_meta = LiftedSsboMeta{};
+    }
+    if (out_sampled_tex_parent_srt_dwords != nullptr) {
+        for (int i = 0; i < 16; ++i) {
+            out_sampled_tex_parent_srt_dwords[i] = -1;
+        }
+    }
+    if (out_sampled_tex_parent_is_ud != nullptr) {
+        std::memset(out_sampled_tex_parent_is_ud, 0, 16);
     }
     if (out_ind_smem_srt_dwords != nullptr) {
         for (int i = 0; i < 16; ++i) {
@@ -1104,6 +1147,12 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         }
         if (out_sampled_tex_srt_dwords != nullptr) {
             std::memcpy(out_sampled_tex_srt_dwords, it->second.sampled_tex_srt_dwords.data(), 16 * sizeof(std::int32_t));
+        }
+        if (out_sampled_tex_parent_srt_dwords != nullptr) {
+            std::memcpy(out_sampled_tex_parent_srt_dwords, it->second.sampled_tex_parent_srt_dwords.data(), 16 * sizeof(std::int32_t));
+        }
+        if (out_sampled_tex_parent_is_ud != nullptr) {
+            std::memcpy(out_sampled_tex_parent_is_ud, it->second.sampled_tex_parent_is_ud.data(), 16);
         }
         if (out_uav_image_slots != nullptr) {
             *out_uav_image_slots = it->second.uav_image_slots;
@@ -1191,6 +1240,8 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     if (compiled != VK_NULL_HANDLE) {
         for (int i = 0; i < 16; ++i) {
             entry.sampled_tex_srt_dwords[static_cast<std::size_t>(i)] = st_info.sampled_tex_srt_dwords[i];
+            entry.sampled_tex_parent_srt_dwords[static_cast<std::size_t>(i)] = st_info.sampled_tex_parent_srt_dwords[i];
+            entry.sampled_tex_parent_is_ud[static_cast<std::size_t>(i)] = st_info.sampled_tex_parent_is_ud[i];
         }
         for (int i = 0; i < 8; ++i) {
             entry.uav_srt_dwords[static_cast<std::size_t>(i)] = st_info.uav_srt_dwords[i];
@@ -1225,6 +1276,12 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
     }
     if (out_sampled_tex_srt_dwords != nullptr) {
         std::memcpy(out_sampled_tex_srt_dwords, entry.sampled_tex_srt_dwords.data(), 16 * sizeof(std::int32_t));
+    }
+    if (out_sampled_tex_parent_srt_dwords != nullptr) {
+        std::memcpy(out_sampled_tex_parent_srt_dwords, entry.sampled_tex_parent_srt_dwords.data(), 16 * sizeof(std::int32_t));
+    }
+    if (out_sampled_tex_parent_is_ud != nullptr) {
+        std::memcpy(out_sampled_tex_parent_is_ud, entry.sampled_tex_parent_is_ud.data(), 16);
     }
     if (out_uav_image_slots != nullptr) {
         *out_uav_image_slots = uav_slots;

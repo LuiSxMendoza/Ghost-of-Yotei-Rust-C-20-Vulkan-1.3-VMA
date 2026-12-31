@@ -114,6 +114,9 @@
 | [BLK-104](#blk-104) | 2026-12-30 | `shader-lifter` (`ABI v33`) / Vulkan 1.3 (`rust/shader-lifter/`, `cpp/gpu-vk/vk_lifted_pipeline.cpp`) | Fragment SSBO deshabilitado (`binding 7`), ausencia de `NonWritable` y resolucion sub-SRT CS en `shader-lifter` | `pre-v0.32` |
 | [BLK-105](#blk-105) | 2026-12-30 | PM4 3D / Vulkan 1.3 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`) | Enlace `UAV3D`/3D bloqueado en Fragment, decodificacion Thick 3D (`sw_mode=5/9/21/25`) y contaminacion de fallback 2D por `img_type=10` | `pre-v0.32` |
 | [BLK-106](#blk-106) | 2026-12-30 | PM4 Indirecto / Pacing / WASAPI (`rust/hle/src/{pm4,video_out}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `cpp/audio/wasapi_audio_out.{hpp,cpp}`) | `disp ind_miss` por hints indirectos ausentes, `IT_WRITE_DATA` sin trocear y drops de cola PM4 (`undrained_drops`) bajo carga 3D | `pre-v0.32` |
+| [BLK-107](#blk-107) | 2026-12-31 | PM4 Depth / `shader-lifter` ABI v33 neutral (`pm4.rs`, `ir.rs`, `vk_lifted_pipeline.{hpp,cpp}`, `vk_swapchain.{hpp,cpp}`, `main.cpp`) | Clear por frame de `DepthSurface`/HTILE ausente y resolucion sub-SRT PBR en G-Buffer con `slot_from_vs` | `pre-v0.33` |
+| [BLK-108](#blk-108) | 2026-12-31 | PM4 Indirecto / Pacing / WASAPI (`pm4.rs`, `video_out.rs`, `ffi/lib.rs`, `vk_swapchain.{hpp,cpp}`, `wasapi_audio_out.{hpp,cpp}`) | `ind_miss` sin fallback CPU->SSBO acotado, `IT_SET_BASE` corto (16 KiB) y picos de `WASAPI underruns=23` en `--auto-wizard` | `pre-v0.33` |
+| [BLK-109](#blk-109) | 2026-12-31 | Vulkan 1.3 `VkSwapchain` (`cpp/gpu-vk/vk_swapchain.cpp`) | Timeout forense `5000 ms` en `wait_fence_pumped` durante picos GPU legitimos de la transicion 3D post-`CROSS #8` sin `DEVICE_LOST` | `pre-v0.33` |
 
 ---
 
@@ -1562,3 +1565,54 @@
 - Verificacion:
   - En Release 160 s (`p31_close_rel_160s.log`): `undrained_drops` cae de `(390, 694460, 0)` a `(0, 37010, 0)` (-94.7% disp), `WASAPI drops=0 underruns=1`, `validation_msgs=0`.
   - En Release `--auto-wizard` 240 s (`p31_close_rel_autowiz_240s.log`): avanza a 10 pulsos `CROSS` (`724+408` pipelines, `1.03M` dispatches), baja `disp ind_miss` de `772` a `574` (-25.6%) y `undrained_drops` a `(166018, 285558, 0)` (-56.2% / -78.1% / -100%), con `WASAPI drops=0` (`underruns=3` en 240 s idle pre-CROSS, `23` bajo pico de 10 `CROSS`).
+
+### [BLK-107] Clear por frame de `DepthSurface`/HTILE y resolucion sub-SRT PBR con `slot_from_vs` (ABI v33 neutral)
+
+- ID: `BLK-107`
+- Fecha: 2026-12-31
+- Categoria: PM4 Depth / `shader-lifter` ABI v33 neutral (`rust/hle/src/pm4.rs`, `rust/shader-lifter/src/{ir,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`)
+- Commit: `pre-v0.33`
+- Sintoma:
+  - `DepthSurface` `0x5002870000` solo se limpiaba en `!initialized || ds_res_changed || ds_cb_aliased` (`ds_clr=0` por frame), y los Pixel/Vertex Shaders del G-Buffer con descriptores `T#` detras de sub-SRT o `user_data` caian en `ZERO_ADDR` o leian el snapshot equivocado cuando un slot provenia de VS.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d36743099ffe4NiktWzegABeei`, `ses_d3607917cffefsb65wHp2Pl9wy`): `rust/hle/src/pm4.rs` no rastreaba `DB_RENDER_CONTROL` (`0xA000`) ni clears DMA/CS sobre `HTILE -> DepthVA`; ademas `collect_sampled_tsharp_slots` no exponia metadatos paralelos `(parent_srt_dword, parent_is_ud)` ni distinguia slots originados en VS (`PM4_VS_SRT_SNAP_KEY`).
+- Solucion:
+  - Implementado seguimiento acotado `known_htile_to_depth` / `known_depth_vas` / `pending_db_clear_flags` y propagacion `db_clear_mask` hacia `vkCmdClearDepthStencilImage` selectivo en `cpp/gpu-vk/vk_swapchain.cpp`.
+  - Anadidos `sampled_tex_parent_srt_dwords` y `sampled_tex_parent_is_ud` (con bit 7 `slot_from_vs`) preservando bit-a-bit `LIFTER_ABI_VERSION=33` (`abi=0xd1b943c27b0b4bb2`), mas lectura de `PM4_VS_SRT_SNAP_KEY` (`-100`) y fallback limpio al submit-time PM4 en `resolve_tsharp_slot` (`cpp/main.cpp`).
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/shader-lifter/src/{ir,lib}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificacion:
+  - Tests `fase32_db_clear_tracking_reg_dma_cs_htile_and_indirect_64k` y `fase32_sub_srt_tsharp_metadata_is_abi_v33_neutral` en verde (`cargo test --workspace` 151/151, 0 warnings, `spirv-val` ok); clears PM4 activos (`ds_clr pm4=945..2181`, `hits=[0,0,6804..17153]`) y UI 4K intacta (`p32_close_rel160_preview.png`).
+
+### [BLK-108] Endurecimiento indirecto Bloque C, pacing `disp_pct >= 65` y colchon WASAPI `1000 ms`
+
+- ID: `BLK-108`
+- Fecha: 2026-12-31
+- Categoria: PM4 Indirecto / Pacing / WASAPI (`rust/hle/src/{pm4,video_out}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `cpp/audio/wasapi_audio_out.{hpp,cpp}`)
+- Commit: `pre-v0.33`
+- Sintoma:
+  - Persistencia de `disp ind_miss=3140` en 160 s, offsets indirectos > 16 KiB fuera de `indirect_page_hints`, `IT_WRITE_DATA` hasta 256 B troceado en multiples ops y `WASAPI underruns=23` en `--auto-wizard` 240 s.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d36743099ffe4NiktWzegABeei`, `ses_d33fee9bdffek4PqYzHkfrvjNd`): `IT_SET_BASE` cubria 16 KiB, `inline_data` estaba limitado a 64 B, faltaba fallback CPU->SSBO acotado y desglose forense `buf`/`zero`/`idx0` en `vk_swapchain.cpp`, el pacing de dispatches arrancaba en `disp_pct >= 80` y el anillo WASAPI (`600 ms`, `128/85 ms`) quedaba justo ante picos de compilacion/drenaje 3D.
+- Solucion:
+  - Ampliados `IT_SET_BASE` a 32 KiB, `inline_data` a 256 B con `PM4_GDS_OP_FLAG_INDIRECT_HINT` y `register_gpu_ssbo_hint_range` acotado a 256 KiB; anadido fallback CPU->SSBO acotado con clamps `std::min(idx_cnt, 262144u)` y telemetria `ind_miss(buf,zero,idx0)` en `cpp/gpu-vk/vk_swapchain.cpp`.
+  - Ajustado `disp_pct >= 65` en `rust/hle/src/video_out.rs` y ampliado `WasapiAudioOut` a `48000` frames (`1000 ms`, pre-buffer `200 ms`, re-buffer `150 ms`) en `cpp/audio/wasapi_audio_out.{hpp,cpp}`.
+- Archivos afectados: `rust/hle/src/{pm4,video_out}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `cpp/audio/wasapi_audio_out.{hpp,cpp}`.
+- Verificacion:
+  - En Release 160 s (`p32_close_rel_160s.log`): `disp ind_miss` baja de `3140` a `1593` (-49.3%, `buf=0`), `WASAPI drops=0 underruns=1`, `validation_msgs=0`.
+  - En Release `--auto-wizard` (`p32_close2_wizard_240s.log` y `p32_close2_wizard_280s.log`): `WASAPI drops=0`, `underruns=5..6` (frente a `23` en `pre-v0.32`), `draw/disp ind_miss buf=0`, `validation_msgs=0`, `EXIT=0`.
+
+### [BLK-109] Timeout forense `5000 ms` en `wait_fence_pumped` durante transicion 3D post-`CROSS #8`
+
+- ID: `BLK-109`
+- Fecha: 2026-12-31
+- Categoria: Vulkan 1.3 `VkSwapchain` (`cpp/gpu-vk/vk_swapchain.cpp`)
+- Commit: `pre-v0.33`
+- Sintoma:
+  - Corridas Release `--auto-wizard` (`p32_r3_scene3d_320s.log`, `p32_r3_scene3d_trace.log`, `p32_close_wizard_240s.log`) abortaban con `Timeout esperando vkWaitForFences` (`elapsed_ms=5026..5029`, `frame=5989..7084`) al cruzar la transicion 3D (`guest_pipes=299..316`), sin `VK_ERROR_DEVICE_LOST` y con `capture_last_cb0_to_png` + `vkDeviceWaitIdle` completando limpiamente justo despues.
+- Causa raiz:
+  - Un submit pesado puntual en la transicion 3D post-`CROSS #8` superaba el techo forense fijo `kMaxWait = 5000 ms` de `wait_fence_pumped` (`cpp/gpu-vk/vk_swapchain.cpp:9364`) pese a seguir progresando sin cuelgue GPU ni TDR.
+- Solucion:
+  - Elevado `kMaxWait` de `5000 ms` a `15000 ms` en `VkSwapchain::wait_fence_pumped` (`cpp/gpu-vk/vk_swapchain.cpp:9364`), manteniendo el bombeo de eventos Win32 cada `100 ms` y el retorno inmediato ante `VK_ERROR_DEVICE_LOST` o cierre de ventana.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.cpp`.
+- Verificacion:
+  - Debug Gates 1..4 (`p32_close2_gate1..4_debug.log`, `Validation: ON`, `validation_msgs=0`), Release `--auto-wizard` 240 s (`p32_close2_wizard_240s.log`) y Release `--auto-wizard` 280 s (`p32_close2_wizard_280s.log`, `CROSS #9`, `guest_pipes=315+399`, `WASAPI drops=0`, `underruns=6`) completan con `0` timeouts y `EXIT=0`.

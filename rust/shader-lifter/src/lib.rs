@@ -2399,4 +2399,38 @@ mod tests {
         assert_eq!(cs_lifted.stats.ssbo_slot_arg0[1], 4);
         validate_with_spirv_val("p31_v33_cs_kind2_kind4", &cs_lifted.spirv_words);
     }
+
+    #[test]
+    fn fase32_sub_srt_tsharp_metadata_is_abi_v33_neutral() {
+        assert_eq!(LIFTER_ABI_VERSION, 33);
+        // Fragment shader con T# directo desde s[0:1]+0x20 y T# desde sub-SRT *(s[0:1]+0x40)+0x60
+        // mas un T# desde user_data s[4:5]+0x80.
+        let ps_words: [u32; 16] = [
+            0xF40C_0200, 0xFA00_0020, // s_load_dwordx8 s[8:15], s[0:1], 0x20 (SRT raiz)
+            0xF404_0400, 0xFA00_0040, // s_load_dwordx2 s[16:17], s[0:1], 0x40 (sub-SRT ptr)
+            0xF40C_0608, 0xFA00_0060, // s_load_dwordx8 s[24:31], s[16:17], 0x60 (T# en sub-SRT, sbase=16>>1=8)
+            0xF40C_0802, 0xFA00_0080, // s_load_dwordx8 s[32:39], s[4:5], 0x80 (T# desde UD s4, sbase=4>>1=2)
+            0xF080_0F08, 0x0002_0000, // image_sample v[0:3], v[0:1], s[8:15], s[0:3]
+            0xF080_0F08, 0x0006_0400, // image_sample v[4:7], v[0:1], s[24:31], s[0:3]
+            0xF080_0F08, 0x0008_0800, // image_sample v[8:11], v[0:1], s[32:39], s[0:3]
+            0xF800_080F, 0x0302_0100, // exp mrt0 v0, v1, v2, v3 done
+        ];
+        let mut ps_bytes: Vec<u8> = ps_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        ps_bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+        let lifted = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift sub-srt t#");
+        // Orden por (sbase, off): (0, 0x20), (4, 0x80), (16, 0x60).
+        assert_eq!(lifted.stats.sampled_tex_srt_dwords[0], 8);
+        assert_eq!(lifted.stats.sampled_tex_parent_srt_dwords[0], -1);
+        assert_eq!(lifted.stats.sampled_tex_parent_is_ud[0], 0);
+        assert_eq!(lifted.stats.sampled_tex_srt_dwords[1], 32);
+        assert_eq!(lifted.stats.sampled_tex_parent_srt_dwords[1], 4);
+        assert_eq!(lifted.stats.sampled_tex_parent_is_ud[1], 1);
+        assert_eq!(lifted.stats.sampled_tex_srt_dwords[2], 24);
+        assert_eq!(lifted.stats.sampled_tex_parent_srt_dwords[2], 16);
+        assert_eq!(lifted.stats.sampled_tex_parent_is_ud[2], 0);
+        // Igualdad bit-a-bit en repeticion + validacion spirv-val.
+        let lifted2 = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift sub-srt t# 2");
+        assert_eq!(lifted.spirv_words, lifted2.spirv_words);
+        validate_with_spirv_val("p32_sub_srt_tsharp", &lifted.spirv_words);
+    }
 }

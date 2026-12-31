@@ -103,6 +103,9 @@ pub struct YoteiLiftStats {
     pub sampled_tex_slots: u8,
     /// Fase 19 (ABI v17): offset exacto de dword SRT por cada slot `sampler2D[0..15]` (`-1` si no aplica).
     pub sampled_tex_srt_dwords: [i32; 16],
+    /// Fase 32 (Bloque B, ABI-neutral): metadatos de sub-SRT para `T#` muestreados (`-1` = SRT raiz).
+    pub sampled_tex_parent_srt_dwords: [i32; 16],
+    pub sampled_tex_parent_is_ud: [u8; 16],
     /// Fase 19 (ABI v10): numero de slots UAV `storageImage` en `Set 0` binding 3 (`0..=8`).
     pub uav_image_slots: u8,
     /// Fase 19 (ABI v10): offset exacto de dword SRT por cada slot UAV `image2D[0..7]` (`-1` si no aplica).
@@ -604,6 +607,8 @@ pub struct YoteiPm4Report {
     pub last_tsharp_format: u16,
     pub last_ssharp_mag_filter: u8,
     pub last_ssharp_min_filter: u8,
+    /// Fase 32 (Bloque A): conteo de detecciones de clear Depth/Stencil `[DB_RENDER_CONTROL, DMA_FILL, CS_HTILE]`.
+    pub db_clear_hits: [u64; 3],
 }
 
 /// Fase 9: entrada del histograma de opcodes PM4 Type-3.
@@ -731,6 +736,8 @@ pub struct YoteiPm4DrawEvent {
     pub db_shader_control: u32,
     pub db_width: u32,
     pub db_height: u32,
+    /// Fase 32 (Bloque A): mascara de clear pendiente de Depth/Stencil (bit 0 = depth, bit 1 = stencil).
+    pub db_clear_mask: u8,
 }
 
 /// Fase 11/12/15: evento `DISPATCH_*` PM4 RDNA2/Oberon decodificado de DCB/ACB.
@@ -2193,6 +2200,7 @@ pub unsafe extern "C" fn yotei_runtime_pm4_report(
         last_tsharp_format: pm4.last_tsharp.map(|t| t.format).unwrap_or(0),
         last_ssharp_mag_filter: pm4.last_ssharp.map(|s| s.mag_filter).unwrap_or(0),
         last_ssharp_min_filter: pm4.last_ssharp.map(|s| s.min_filter).unwrap_or(0),
+        db_clear_hits: pm4.db_clear_hits,
     };
     YoteiStatus::Ok
 }
@@ -2359,6 +2367,7 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         db_shader_control: ev.db_shader_control,
         db_width: ev.db_width,
         db_height: ev.db_height,
+        db_clear_mask: ev.db_clear_mask,
     }
 }
 
@@ -2408,6 +2417,8 @@ fn map_pm4_dispatch_event(ev: &yotei_hle::pm4::Pm4DispatchEvent) -> YoteiPm4Disp
 pub struct YoteiPm4GdsOp {
     pub op_seq: u64,
     pub kind: u8,
+    /// Fase 32 (Bloque C): bit 0 = `1` si `mem_va` pertenece a `indirect_page_hints`.
+    pub flags: u8,
     pub src_gds_off: u32,
     pub dst_gds_off: u32,
     pub src_mem_va: u64,
@@ -2415,7 +2426,7 @@ pub struct YoteiPm4GdsOp {
     pub size_bytes: u32,
     pub fill_value: u32,
     pub inline_len: u32,
-    pub inline_data: [u8; 64],
+    pub inline_data: [u8; 256],
 }
 
 impl Default for YoteiPm4GdsOp {
@@ -2423,6 +2434,7 @@ impl Default for YoteiPm4GdsOp {
         Self {
             op_seq: 0,
             kind: 0,
+            flags: 0,
             src_gds_off: 0,
             dst_gds_off: 0,
             src_mem_va: 0,
@@ -2430,7 +2442,7 @@ impl Default for YoteiPm4GdsOp {
             size_bytes: 0,
             fill_value: 0,
             inline_len: 0,
-            inline_data: [0u8; 64],
+            inline_data: [0u8; 256],
         }
     }
 }
@@ -2718,6 +2730,7 @@ fn map_pm4_gds_op(op: &yotei_hle::pm4::Pm4GdsOp) -> YoteiPm4GdsOp {
     YoteiPm4GdsOp {
         op_seq: op.op_seq,
         kind: op.kind,
+        flags: op.flags,
         src_gds_off: op.src_gds_off,
         dst_gds_off: op.dst_gds_off,
         src_mem_va: op.src_mem_va,
@@ -5800,6 +5813,8 @@ fn map_lift_stats(stats: &yotei_shader_lifter::IrStats, shader_key: u64) -> Yote
         uses_storage_image: stats.uses_storage_image,
         sampled_tex_slots: stats.sampled_tex_slots,
         sampled_tex_srt_dwords: stats.sampled_tex_srt_dwords,
+        sampled_tex_parent_srt_dwords: stats.sampled_tex_parent_srt_dwords,
+        sampled_tex_parent_is_ud: stats.sampled_tex_parent_is_ud,
         uav_image_slots: stats.uav_image_slots,
         uav_srt_dwords: stats.uav_srt_dwords,
         sampled_tex3d_slots: stats.sampled_tex3d_slots,

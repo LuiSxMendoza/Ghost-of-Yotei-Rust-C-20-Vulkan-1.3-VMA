@@ -1181,7 +1181,12 @@ int main(int argc, char** argv) {
                                            std::uint32_t slot_idx,
                                            const std::uint8_t* srt_bytes,
                                            std::size_t srt_len,
+                                           std::uint64_t root_srt_ptr,
                                            std::int32_t srt_dword_offset,
+                                           std::int32_t parent_srt_dword,
+                                           std::uint8_t parent_is_ud,
+                                           const std::uint32_t* stage_ud,
+                                           std::size_t stage_ud_len,
                                            std::uint64_t fallback_addr,
                                            std::uint32_t fallback_w,
                                            std::uint32_t fallback_h,
@@ -1192,6 +1197,83 @@ int main(int argc, char** argv) {
                 std::uint32_t tw = fallback_w;
                 std::uint32_t th = fallback_h;
                 bool use_exact_srt = false;
+                std::array<std::uint8_t, 32> sub_tsharp_bytes{};
+                const std::uint8_t parent_mode = parent_is_ud & 0x7Fu;
+                if (parent_srt_dword >= 0 && srt_dword_offset >= 0) {
+                    std::uint64_t sub_srt_va = 0;
+                    bool use_root_snap = false;
+                    if (parent_mode == 0u) {
+                        const std::size_t p_off = static_cast<std::size_t>(parent_srt_dword) * 4u;
+                        if (srt_bytes != nullptr && p_off + 8u <= srt_len) {
+                            std::memcpy(&sub_srt_va, srt_bytes + p_off, sizeof(sub_srt_va));
+                        }
+                    } else if (parent_mode == 1u) {
+                        const std::size_t u_idx = static_cast<std::size_t>(parent_srt_dword);
+                        if (stage_ud != nullptr && u_idx + 1u < stage_ud_len) {
+                            sub_srt_va = static_cast<std::uint64_t>(stage_ud[u_idx]) |
+                                         (static_cast<std::uint64_t>(stage_ud[u_idx + 1u]) << 32u);
+                        }
+                        const std::size_t req_off = static_cast<std::size_t>(srt_dword_offset) * 4u;
+                        if (sub_srt_va != 0ULL && sub_srt_va == root_srt_ptr &&
+                            srt_bytes != nullptr && req_off + 32u <= srt_len) {
+                            // El puntero UD coincide con el SRT raiz ya capturado en el snapshot inmutable.
+                            use_root_snap = true;
+                        }
+                    } else if (parent_mode == 2u) {
+                        const std::size_t u_idx = static_cast<std::size_t>((parent_srt_dword >> 16) & 0xFF);
+                        const std::uint64_t p_off_b = static_cast<std::uint64_t>(parent_srt_dword & 0xFFFF) * 4ULL;
+                        if (stage_ud != nullptr && u_idx + 1u < stage_ud_len) {
+                            const std::uint64_t ud_va = static_cast<std::uint64_t>(stage_ud[u_idx]) |
+                                                        (static_cast<std::uint64_t>(stage_ud[u_idx + 1u]) << 32u);
+                            if (ud_va != 0ULL && ud_va == root_srt_ptr &&
+                                srt_bytes != nullptr && p_off_b + 8ULL <= srt_len) {
+                                std::memcpy(&sub_srt_va, srt_bytes + p_off_b, sizeof(sub_srt_va));
+                            } else if (ud_va >= 0x10000ULL && (ud_va & 3ULL) == 0ULL && ud_va < 0x0001000000000000ULL) {
+                                std::size_t cp = 0;
+                                if (yotei_runtime_copy_guest_buffer_bytes(
+                                        ud_va + p_off_b, 8ULL, reinterpret_cast<std::uint8_t*>(&sub_srt_va), 8u, &cp) !=
+                                        YoteiStatus::Ok ||
+                                    cp < 8u) {
+                                    sub_srt_va = 0;
+                                }
+                            }
+                        }
+                    }
+                    if (!use_root_snap) {
+                        bool resolved_sub = false;
+                        if (sub_srt_va >= 0x10000ULL && (sub_srt_va & 3ULL) == 0ULL && sub_srt_va < 0x0001000000000000ULL) {
+                            const std::uint64_t desc_va = sub_srt_va + static_cast<std::uint64_t>(srt_dword_offset) * 4ULL;
+                            std::size_t cp = 0;
+                            if (yotei_runtime_copy_guest_buffer_bytes(
+                                    desc_va, 32ULL, sub_tsharp_bytes.data(), 32u, &cp) == YoteiStatus::Ok &&
+                                cp >= 32u) {
+                                std::uint64_t chk_addr = 0;
+                                std::uint32_t chk_w = 0, chk_h = 0, chk_d = 0;
+                                std::uint8_t chk_type = 0;
+                                const YoteiStatus cst = yotei_runtime_peek_srt_bytes_tsharp_ext(
+                                    sub_tsharp_bytes.data(), 32u, 0,
+                                    &chk_addr, &chk_w, &chk_h, &chk_d, &chk_type);
+                                if (cst == YoteiStatus::Ok && chk_type == 10u) {
+                                    out_bind.addr = 0;
+                                    return;
+                                }
+                                if (cst == YoteiStatus::Ok &&
+                                    chk_addr >= 0x10000ULL && chk_w >= 1u && chk_h >= 1u) {
+                                    srt_bytes = sub_tsharp_bytes.data();
+                                    srt_len = 32u;
+                                    srt_dword_offset = 0;
+                                    resolved_sub = true;
+                                }
+                            }
+                        }
+                        if (!resolved_sub) {
+                            // Si el puntero sub-SRT (en SRT o UD) fue reciclado en el anillo dinamico,
+                            // caer siempre al fallback PM4 submit-time (`ev.tsharp_addrs[t]`).
+                            srt_bytes = nullptr;
+                            srt_len = 0;
+                        }
+                    }
+                }
                 if (srt_bytes != nullptr && srt_len >= 32 && srt_dword_offset >= 0) {
                     const std::size_t off_bytes = static_cast<std::size_t>(srt_dword_offset) * 4u;
                     if (off_bytes + 32u <= srt_len) {
@@ -1635,6 +1717,7 @@ int main(int argc, char** argv) {
                             yotei::gpu::GuestFramePresentData::GuestGdsOpCmd gcmd{};
                             gcmd.op_seq = op.op_seq;
                             gcmd.kind = op.kind;
+                            gcmd.flags = op.flags;
                             gcmd.src_gds_off = op.src_gds_off;
                             gcmd.dst_gds_off = op.dst_gds_off;
                             gcmd.src_mem_va = op.src_mem_va;
@@ -1679,6 +1762,9 @@ int main(int argc, char** argv) {
                         std::uint8_t cs_sampled_slots = 0;
                         std::array<std::int32_t, 16> cs_srt_dwords{
                             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+                        std::array<std::int32_t, 16> cs_srt_parent_dwords{
+                            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+                        std::array<std::uint8_t, 16> cs_srt_parent_is_ud{};
                         std::uint8_t cs_uav_slots = 0;
                         std::array<std::int32_t, 8> cs_uav_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
                         std::uint8_t cs_sampled3d_slots = 0;
@@ -1711,7 +1797,9 @@ int main(int argc, char** argv) {
                                 cs_uav3d_srt_dwords.data(),
                                 &cs_ssbo_meta,
                                 cs_ind_smem_srt_dwords.data(),
-                                cs_ind_smem_byte_offsets.data());
+                                cs_ind_smem_byte_offsets.data(),
+                                cs_srt_parent_dwords.data(),
+                                cs_srt_parent_is_ud.data());
                             if (st->overlay->guest_cs_pipelines_compiled() != prev_cs) {
                                 if (st->window != nullptr) {
                                     st->window->poll_events();
@@ -1885,7 +1973,12 @@ int main(int argc, char** argv) {
                                 t,
                                 disp_srt_bytes,
                                 slen,
+                                ev.cs_srt_ptr,
                                 cs_srt_dwords[t],
+                                cs_srt_parent_dwords[t],
+                                cs_srt_parent_is_ud[t],
+                                ev.cs_ud,
+                                16u,
                                 has_fb ? ev.tsharp_addrs[t] : 0ULL,
                                 has_fb ? ev.tsharp_widths[t] : 0u,
                                 has_fb ? ev.tsharp_heights[t] : 0u,
@@ -2208,10 +2301,14 @@ int main(int argc, char** argv) {
                         }
                         cmd_item.color_attachment_count = att_count;
                         cmd_item.db_vk_format = pipe_depth_fmt;
+                        cmd_item.db_clear_mask = ev.db_clear_mask;
                         cmd_item.clear_before = ev.cb0_cleared_before;
                         std::uint8_t gfx_sampled_slots = 0;
                         std::array<std::int32_t, 16> gfx_srt_dwords{
                             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+                        std::array<std::int32_t, 16> gfx_srt_parent_dwords{
+                            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+                        std::array<std::uint8_t, 16> gfx_srt_parent_is_ud{};
                         std::array<std::int32_t, 16> gfx_ind_smem_srt_dwords{
                             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
                         std::array<std::int32_t, 16> gfx_ind_smem_byte_offsets{
@@ -2252,7 +2349,9 @@ int main(int argc, char** argv) {
                                 pipe_depth_fmt,
                                 ev.db_depth_control,
                                 ev.db_stencil_control,
-                                &gfx_ssbo_meta);
+                                &gfx_ssbo_meta,
+                                gfx_srt_parent_dwords.data(),
+                                gfx_srt_parent_is_ud.data());
                             if (st->overlay->guest_gfx_pipelines_compiled() != prev_gfx) {
                                 if (st->window != nullptr) {
                                     st->window->poll_events();
@@ -2352,18 +2451,54 @@ int main(int argc, char** argv) {
                         const std::uint32_t gfx_slot_cap = std::min<std::uint32_t>(
                             static_cast<std::uint32_t>(gfx_sampled_slots),
                             yotei::gpu::GuestFramePresentData::kMaxSampledTexSlots);
-                        cmd_item.tex_slot_count = (draw_srt_bytes != nullptr)
+                        const std::uint8_t* vs_srt_snap_bytes = nullptr;
+                        std::size_t vs_srt_snap_len = 0u;
+                        if (draw_extra_buf != nullptr && elen >= 8u) {
+                            std::size_t off = 0u;
+                            while (off + 8u <= elen) {
+                                std::int32_t ekey = 0;
+                                std::uint16_t elen16 = 0;
+                                std::memcpy(&ekey, draw_extra_buf + off, sizeof(ekey));
+                                std::memcpy(&elen16, draw_extra_buf + off + 4u, sizeof(elen16));
+                                if (elen16 == 0u && ekey == 0) {
+                                    break;
+                                }
+                                const std::size_t payload_off = off + 8u;
+                                const std::size_t payload_end = payload_off + static_cast<std::size_t>(elen16);
+                                if (payload_end > elen) {
+                                    break;
+                                }
+                                if (ekey == -100) {
+                                    vs_srt_snap_bytes = draw_extra_buf + payload_off;
+                                    vs_srt_snap_len = static_cast<std::size_t>(elen16);
+                                    break;
+                                }
+                                const std::size_t aligned = (static_cast<std::size_t>(elen16) + 3u) & ~static_cast<std::size_t>(3u);
+                                off = payload_off + aligned;
+                            }
+                        }
+                        cmd_item.tex_slot_count = (draw_srt_bytes != nullptr || vs_srt_snap_bytes != nullptr)
                             ? gfx_slot_cap
                             : std::min(ev.tsharp_slot_count, gfx_slot_cap);
                         for (std::uint32_t t = 0; t < cmd_item.tex_slot_count; ++t) {
                             const bool has_fb = (t < ev.tsharp_slot_count);
+                            const bool slot_from_vs = (gfx_srt_parent_is_ud[t] & 0x80u) != 0u;
+                            const std::uint8_t* stage_srt_bytes =
+                                (slot_from_vs && vs_srt_snap_bytes != nullptr) ? vs_srt_snap_bytes : draw_srt_bytes;
+                            const std::size_t stage_srt_len =
+                                (slot_from_vs && vs_srt_snap_bytes != nullptr) ? vs_srt_snap_len : slen;
                             resolve_tsharp_slot(
                                 ev.draw_seq,
                                 false,
                                 t,
-                                draw_srt_bytes,
-                                slen,
+                                stage_srt_bytes,
+                                stage_srt_len,
+                                slot_from_vs ? ev.vs_srt_ptr : ((ev.ps_srt_ptr != 0) ? ev.ps_srt_ptr : ev.vs_srt_ptr),
                                 gfx_srt_dwords[t],
+                                gfx_srt_parent_dwords[t],
+                                gfx_srt_parent_is_ud[t],
+                                slot_from_vs ? ev.vs_ud : ((ev.ps_pgm != 0) ? ev.ps_ud : ev.vs_ud),
+                                32u,
                                 has_fb ? ev.tsharp_addrs[t] : 0ULL,
                                 has_fb ? ev.tsharp_widths[t] : 0u,
                                 has_fb ? ev.tsharp_heights[t] : 0u,
@@ -2711,7 +2846,7 @@ int main(int argc, char** argv) {
                 const auto init_stats = wasapi_audio.stats();
                 std::cout << "[BootWindow] WASAPI audio activo ("
                           << init_stats.mix_sample_rate << " Hz, "
-                          << init_stats.mix_channels << " ch, ring=600 ms)\n";
+                          << init_stats.mix_channels << " ch, ring=1000 ms)\n";
             } else {
                 std::cerr << "[WARN] WASAPI no disponible (continuando silenciado): "
                           << wasapi_audio.last_error() << "\n";
@@ -2769,6 +2904,8 @@ int main(int argc, char** argv) {
         YoteiGuestRangeCacheStats cache_rep{};
         const bool have_pad_rep = (yotei_runtime_pad_report(runtime, &pad_rep) == YoteiStatus::Ok);
         const bool have_cache_rep = (yotei_guest_range_cache_report(&cache_rep) == YoteiStatus::Ok);
+        YoteiPm4Report summary_pm4{};
+        (void)yotei_runtime_pm4_report(runtime, &summary_pm4);
         std::uint64_t pm4_draws_dropped = 0, pm4_disps_dropped = 0, pm4_gds_dropped = 0;
         std::uint64_t pm4_undrained_draws = 0, pm4_undrained_disps = 0, pm4_undrained_gds = 0;
         yotei_runtime_pm4_drop_counts(runtime, &pm4_draws_dropped, &pm4_disps_dropped, &pm4_gds_dropped);
@@ -2789,12 +2926,23 @@ int main(int argc, char** argv) {
                   << ", ind_multi=" << swapchain.pm4_draw_indirect_multi_vk()
                   << ", ind_ssbo=" << swapchain.pm4_draw_indirect_ssbo_vk()
                   << ", ind_cpu=" << swapchain.pm4_draw_indirect_cpu_vk()
-                  << ", ind_miss=" << swapchain.pm4_draw_indirect_misses() << "]"
+                  << ", ds_clr=" << swapchain.pm4_depth_clears_vk()
+                  << "(init=" << swapchain.pm4_depth_clears_init_vk()
+                  << ",pm4=" << swapchain.pm4_depth_clears_pm4_vk()
+                  << ",hits=[" << summary_pm4.db_clear_hits[0]
+                  << "," << summary_pm4.db_clear_hits[1]
+                  << "," << summary_pm4.db_clear_hits[2] << "])"
+                  << ", ind_miss=" << swapchain.pm4_draw_indirect_misses()
+                  << "(buf=" << swapchain.pm4_draw_indirect_misses_buf()
+                  << ",zero=" << swapchain.pm4_draw_indirect_misses_zero()
+                  << ",idx0=" << swapchain.pm4_draw_indirect_misses_idx0() << ")]"
                   << ", pm4_dispatches_vk=" << swapchain.pm4_dispatches_executed()
                   << " [guest=" << swapchain.pm4_guest_dispatches_executed()
                   << ", ind_vk=" << swapchain.pm4_dispatch_indirect_vk()
                   << ", ind_ssbo=" << swapchain.pm4_dispatch_indirect_ssbo_vk()
-                  << ", ind_miss=" << swapchain.pm4_dispatch_indirect_misses() << "]"
+                  << ", ind_miss=" << swapchain.pm4_dispatch_indirect_misses()
+                  << "(buf=" << swapchain.pm4_dispatch_indirect_misses_buf()
+                  << ",zero=" << swapchain.pm4_dispatch_indirect_misses_zero() << ")]"
                   << ", ssbo_cache=(bufs=" << swapchain.pm4_ssbo_buffers_cached()
                   << ", mem_ops=" << swapchain.pm4_ssbo_mem_ops() << ")"
                   << ", pm4_drops=(draw=" << pm4_draws_dropped

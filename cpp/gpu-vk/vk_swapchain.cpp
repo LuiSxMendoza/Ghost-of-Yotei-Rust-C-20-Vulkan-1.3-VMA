@@ -4466,12 +4466,12 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 buf->last_used_frame = frame_counter_;
                 ++pm4_ssbo_mem_ops_counter_;
             } else if (op.kind == 6u) {
-                // Fase 26/30: `PM4_GDS_OP_MEM_WRITE` (`WRITE_DATA` <= 64 B) sobre buffers Compute / `gpu_written`
-                // residentes o paginas de comandos indirectos conocidas.
-                const bool is_ind_page = known_indirect_pages_.count(op.mem_va >> 12u) > 0u;
+                // Fase 26/30/32: `PM4_GDS_OP_MEM_WRITE` (`WRITE_DATA` <= 256 B) sobre buffers Compute / `gpu_written`
+                // residentes o paginas de comandos indirectos reales (evita congelar paginas CPU de 4 KiB con `gpu_written=true`).
+                const bool is_ind_page = (known_indirect_pages_.count(op.mem_va >> 12u) > 0u);
                 GpuSsboBuffer* buf = find_ssbo_containing(op.mem_va);
                 bool fresh_created = false;
-                const std::uint32_t sz = std::min<std::uint32_t>(op.inline_len, 64u);
+                const std::uint32_t sz = std::min<std::uint32_t>(op.inline_len, 256u);
                 if (buf == nullptr && is_ind_page && op.mem_va >= 0x10000ULL && sz > 0u) {
                     const std::uint64_t page_base = op.mem_va & ~4095ULL;
                     const std::uint64_t need_bytes = std::max<std::uint64_t>(4096ULL, (op.mem_va - page_base) + sz);
@@ -4711,6 +4711,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 const char* ind_src_log = d.is_indirect ? "miss" : "direct";
                 bool use_sanitized_indirect = false;
                 bool indirect_from_ssbo = false;
+                bool disp_ind_probe_zero = false;
                 VkDeviceSize san_dst_byte_off = 0;
                 if (d.is_indirect) {
                     const std::uint32_t ind_off = resolve_indirect_slot(d.indirect_addr, false);
@@ -4723,15 +4724,62 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             gds_gen = git->second;
                         }
                     }
-                    GpuSsboBuffer* ssbo_ind = find_ssbo_containing(d.indirect_addr);
+                    auto probe_ssbo_disp_ind = [&](GpuSsboBuffer*& out_buf, VkDeviceSize& out_off) -> bool {
+                        out_buf = find_ssbo_containing(d.indirect_addr);
+                        out_off = 0;
+                        if (out_buf != nullptr && out_buf->buffer != VK_NULL_HANDLE && out_buf->initialized &&
+                            ((out_buf->gpu_written && out_buf->indirect_eligible) ||
+                             known_indirect_pages_.count(d.indirect_addr >> 12u) > 0u)) {
+                            out_off = static_cast<VkDeviceSize>(d.indirect_addr - out_buf->base_va);
+                            if ((out_off & 3u) == 0 && out_off + 12u <= out_buf->size_bytes) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    GpuSsboBuffer* ssbo_ind = nullptr;
                     VkDeviceSize ssbo_ind_off = 0;
-                    bool ssbo_valid = false;
-                    if (ssbo_ind != nullptr && ssbo_ind->buffer != VK_NULL_HANDLE && ssbo_ind->initialized &&
-                        ((ssbo_ind->gpu_written && ssbo_ind->indirect_eligible) ||
-                         known_indirect_pages_.count(d.indirect_addr >> 12u) > 0u)) {
-                        ssbo_ind_off = static_cast<VkDeviceSize>(d.indirect_addr - ssbo_ind->base_va);
-                        if ((ssbo_ind_off & 3u) == 0 && ssbo_ind_off + 12u <= ssbo_ind->size_bytes) {
-                            ssbo_valid = true;
+                    bool ssbo_valid = probe_ssbo_disp_ind(ssbo_ind, ssbo_ind_off);
+                    // Fase 32 (Bloque C): fallback CPU->SSBO para DispatchIndirect no residente
+                    // con cotas estrictas de cordura y sin contaminar `known_indirect_pages_`.
+                    if (!ssbo_valid && !gds_valid && d.indirect_addr >= 0x10000ULL && (d.indirect_addr & 3ULL) == 0ULL) {
+                        std::uint32_t probe_ind[3]{};
+                        std::size_t cp = 0;
+                        if (yotei_runtime_copy_guest_buffer_bytes(
+                                d.indirect_addr, 12ULL, reinterpret_cast<std::uint8_t*>(probe_ind), 12u, &cp) ==
+                                YoteiStatus::Ok &&
+                            cp >= 12u) {
+                            const std::uint64_t prod =
+                                static_cast<std::uint64_t>(probe_ind[0]) *
+                                static_cast<std::uint64_t>(probe_ind[1]) *
+                                static_cast<std::uint64_t>(probe_ind[2]);
+                            if (probe_ind[0] > 0u && probe_ind[0] <= 65535u &&
+                                probe_ind[1] > 0u && probe_ind[1] <= 65535u &&
+                                probe_ind[2] > 0u && probe_ind[2] <= 64u &&
+                                prod > 0ULL && prod <= 262144ULL) {
+                                const std::uint64_t page_base = d.indirect_addr & ~4095ULL;
+                                const std::uint64_t need_bytes = std::max<std::uint64_t>(
+                                    4096ULL, (d.indirect_addr - page_base) + 12ULL);
+                                GpuSsboBuffer* created = ensure_ssbo_buffer(
+                                    cmd,
+                                    page_base,
+                                    need_bytes,
+                                    false,
+                                    ssbo_staging_cursor,
+                                    ssbo_uploaded_any,
+                                    ssbo_checked_this_frame,
+                                    nullptr);
+                                if (created != nullptr && created->buffer != VK_NULL_HANDLE && created->initialized) {
+                                    const VkDeviceSize off = static_cast<VkDeviceSize>(d.indirect_addr - created->base_va);
+                                    if ((off & 3u) == 0 && off + 12u <= created->size_bytes) {
+                                        ssbo_ind = created;
+                                        ssbo_ind_off = off;
+                                        ssbo_valid = true;
+                                    }
+                                }
+                            } else {
+                                disp_ind_probe_zero = true;
+                            }
                         }
                     }
                     VkBuffer src_ind_buf = VK_NULL_HANDLE;
@@ -4844,6 +4892,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         dispatched_any = true;
                     } else {
                         ++pm4_dispatch_indirect_miss_counter_;
+                        if (disp_ind_probe_zero) {
+                            ++pm4_dispatch_indirect_miss_zero_counter_;
+                        } else {
+                            ++pm4_dispatch_indirect_miss_buf_counter_;
+                        }
                     }
                 } else {
                     vkCmdDispatch(cmd, gx, gy, gz);
@@ -5035,7 +5088,10 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                   << ",\"cs_va\":\"0x" << std::hex << d.cs_va << "\""
                                   << ",\"srt_va\":\"0x" << d.srt_va << "\""
                                   << ",\"uav_va\":\"0x" << d.uav_addrs[u] << "\"" << std::dec
-                                  << ",\"grid\":[" << gx << "," << gy << "," << gz << "]"
+                                  << ",\"grid\":[" << (use_sanitized_indirect ? 0u : gx) << ","
+                                  << (use_sanitized_indirect ? 0u : gy) << ","
+                                  << (use_sanitized_indirect ? 0u : gz) << "]"
+                                  << ",\"ind_gpu\":" << (use_sanitized_indirect ? "true" : "false")
                                   << ",\"raw_grid\":[" << d.groups_x << "," << d.groups_y << "," << d.groups_z << "]"
                                   << ",\"is_indirect\":" << (d.is_indirect ? "true" : "false")
                                   << ",\"indirect_addr\":\"0x" << std::hex << d.indirect_addr << "\""
@@ -5584,6 +5640,8 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             // Fase 25: materializar superficie Depth/Stencil en `depth_surface_cache_` (separada de CB0).
             DepthSurface* ds = nullptr;
             bool ds_need_clear = false;
+            bool ds_clear_from_pm4 = false;
+            VkImageAspectFlags ds_clear_aspect_sel_outer = 0;
             bool ds_res_changed = false;
             std::uint32_t ds_tw = 0u;
             std::uint32_t ds_th = 0u;
@@ -5617,7 +5675,21 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             ds_cb_aliased = true;
                         }
                     }
-                    ds_need_clear = (!ds->initialized || ds_res_changed || ds_cb_aliased);
+                    const bool ds_full_init = (!ds->initialized || ds_res_changed || ds_cb_aliased);
+                    VkImageAspectFlags ds_clear_aspect_sel = 0;
+                    if (ds_full_init) {
+                        ds_clear_aspect_sel = ds_aspect;
+                    } else {
+                        if ((dc.db_clear_mask & 1u) != 0u) {
+                            ds_clear_aspect_sel |= VK_IMAGE_ASPECT_DEPTH_BIT;
+                        }
+                        if (ds->has_stencil && (dc.db_clear_mask & 2u) != 0u) {
+                            ds_clear_aspect_sel |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                        }
+                    }
+                    ds_clear_aspect_sel_outer = ds_clear_aspect_sel;
+                    ds_need_clear = (ds_clear_aspect_sel != 0);
+                    ds_clear_from_pm4 = (!ds_full_init && ds_need_clear);
                     if (cb0 == nullptr) {
                         draw_w = ds_tw;
                         draw_h = ds_th;
@@ -5699,7 +5771,9 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 VkClearDepthStencilValue ds_clear_val{};
                 ds_clear_val.depth = std::clamp(dc.db_depth_clear, 0.0f, 1.0f);
                 ds_clear_val.stencil = dc.db_stencil_clear & 0xFFu;
-                const VkImageSubresourceRange ds_rng{ds_aspect, 0, 1, 0, 1};
+                const VkImageAspectFlags eff_clear_aspect =
+                    (ds_clear_aspect_sel_outer != 0) ? ds_clear_aspect_sel_outer : ds_aspect;
+                const VkImageSubresourceRange ds_rng{eff_clear_aspect, 0, 1, 0, 1};
                 vkCmdClearDepthStencilImage(
                     cmd,
                     ds->image,
@@ -5707,6 +5781,12 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     &ds_clear_val,
                     1,
                     &ds_rng);
+                ++pm4_depth_clears_vk_counter_;
+                if (ds_clear_from_pm4) {
+                    ++pm4_depth_clears_pm4_vk_counter_;
+                } else {
+                    ++pm4_depth_clears_init_vk_counter_;
+                }
                 ds->current_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 ds->initialized = true;
             }
@@ -5774,6 +5854,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             // `firstInstance=0` (feature deshabilitada).
             bool use_sanitized_draw_indirect = false;
             bool use_sanitized_multi_draw_indirect = false;
+            bool draw_ind_probe_zero = false;
             bool use_multi_draw_indirect_count = false;
             bool draw_indirect_from_ssbo = false;
             VkDeviceSize san_draw_dst_off = 0;
@@ -5894,25 +5975,40 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         if (yotei_runtime_copy_guest_buffer_bytes(
                                 dc.indirect_addr, 20ULL, reinterpret_cast<std::uint8_t*>(probe_ind), 20u, &cp) ==
                                 YoteiStatus::Ok &&
-                            cp >= 20u && (probe_ind[0] > 0u || dc.indirect_args[0] > 0u)) {
-                            const std::uint64_t page_base = dc.indirect_addr & ~4095ULL;
-                            const std::uint64_t need_bytes = std::min<std::uint64_t>(
-                                static_cast<std::uint64_t>(kMaxSsboSingleBytes),
-                                std::max<std::uint64_t>(
-                                    4096ULL,
-                                    (dc.indirect_addr - page_base) +
-                                        static_cast<std::uint64_t>(eff_max_draws) * stride_bytes));
-                            (void)ensure_ssbo_buffer(
-                                cmd,
-                                page_base,
-                                need_bytes,
-                                false,
-                                ssbo_staging_cursor,
-                                ssbo_uploaded_any,
-                                ssbo_checked_this_frame,
-                                nullptr);
-                            resolve_indirect_src(
-                                dc.indirect_addr, 20u, src_ind_buf, src_ind_size, src_ind_off, ind_from_ssbo);
+                            cp >= 20u) {
+                            const bool sane_multi =
+                                (probe_ind[0] > 0u && probe_ind[0] <= 1048576u &&
+                                 probe_ind[1] > 0u && probe_ind[1] <= 4096u &&
+                                 probe_ind[2] < idx_cnt);
+                            if (sane_multi) {
+                                const std::uint64_t page_base = dc.indirect_addr & ~4095ULL;
+                                const std::uint64_t need_bytes = std::min<std::uint64_t>(
+                                    static_cast<std::uint64_t>(kMaxSsboSingleBytes),
+                                    std::max<std::uint64_t>(
+                                        4096ULL,
+                                        (dc.indirect_addr - page_base) +
+                                            static_cast<std::uint64_t>(eff_max_draws) * stride_bytes));
+                                GpuSsboBuffer* created = ensure_ssbo_buffer(
+                                    cmd,
+                                    page_base,
+                                    need_bytes,
+                                    false,
+                                    ssbo_staging_cursor,
+                                    ssbo_uploaded_any,
+                                    ssbo_checked_this_frame,
+                                    nullptr);
+                                if (created != nullptr && created->buffer != VK_NULL_HANDLE && created->initialized) {
+                                    const VkDeviceSize off = static_cast<VkDeviceSize>(dc.indirect_addr - created->base_va);
+                                    if ((off & 3u) == 0 && off + 20u <= created->size_bytes) {
+                                        src_ind_buf = created->buffer;
+                                        src_ind_size = created->size_bytes;
+                                        src_ind_off = off;
+                                        ind_from_ssbo = true;
+                                    }
+                                }
+                            } else {
+                                draw_ind_probe_zero = true;
+                            }
                         }
                     }
                     if (want_cnt) {
@@ -5997,7 +6093,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             static_cast<std::uint32_t>(src_ind_off / 4ULL),
                             dst_dw,
                             (stride_dw << 16u) | eff_max_draws,
-                            idx_cnt,
+                            std::min(idx_cnt, 262144u),
                             64u,
                         };
                         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ind_multi_draw_san_pipe_);
@@ -6042,6 +6138,49 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 VkDeviceSize src_ind_off = 0;
                 resolve_indirect_src(
                     dc.indirect_addr, need_bytes, src_ind_buf, src_ind_size, src_ind_off, draw_indirect_from_ssbo);
+                // Fase 32 (Bloque C): fallback CPU->SSBO para DrawIndirect / DrawIndexedIndirect (`0x24`/`0x25`)
+                // con cotas estrictas de cordura y sin contaminar `known_indirect_pages_`.
+                if (src_ind_buf == VK_NULL_HANDLE && (dc.indirect_addr & 3ULL) == 0ULL) {
+                    std::uint32_t probe_ind[5]{};
+                    std::size_t cp = 0;
+                    if (yotei_runtime_copy_guest_buffer_bytes(
+                            dc.indirect_addr,
+                            static_cast<std::uint64_t>(need_bytes),
+                            reinterpret_cast<std::uint8_t*>(probe_ind),
+                            need_bytes,
+                            &cp) == YoteiStatus::Ok &&
+                        cp >= need_bytes) {
+                        const bool sane_draw =
+                            (probe_ind[0] > 0u && probe_ind[0] <= 1048576u &&
+                             probe_ind[1] > 0u && probe_ind[1] <= 4096u &&
+                             (!dc.is_indexed || probe_ind[2] < idx_cnt));
+                        if (sane_draw) {
+                            const std::uint64_t page_base = dc.indirect_addr & ~4095ULL;
+                            const std::uint64_t alloc_bytes = std::max<std::uint64_t>(
+                                4096ULL, (dc.indirect_addr - page_base) + static_cast<std::uint64_t>(need_bytes));
+                            GpuSsboBuffer* created = ensure_ssbo_buffer(
+                                cmd,
+                                page_base,
+                                alloc_bytes,
+                                false,
+                                ssbo_staging_cursor,
+                                ssbo_uploaded_any,
+                                ssbo_checked_this_frame,
+                                nullptr);
+                            if (created != nullptr && created->buffer != VK_NULL_HANDLE && created->initialized) {
+                                const VkDeviceSize off = static_cast<VkDeviceSize>(dc.indirect_addr - created->base_va);
+                                if ((off & 3u) == 0 && off + need_bytes <= created->size_bytes) {
+                                    src_ind_buf = created->buffer;
+                                    src_ind_size = created->size_bytes;
+                                    src_ind_off = off;
+                                    draw_indirect_from_ssbo = true;
+                                }
+                            }
+                        } else {
+                            draw_ind_probe_zero = true;
+                        }
+                    }
+                }
                 if (src_ind_buf != VK_NULL_HANDLE && ind_san_next_slot_ < kMaxIndSanSetsPerFrame &&
                     ensure_indirect_sanitize_pipeline() && ind_draw_san_pipe_ != VK_NULL_HANDLE &&
                     ind_draw_san_dst_buffer_ != VK_NULL_HANDLE) {
@@ -6065,7 +6204,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         static_cast<std::uint32_t>(src_ind_off / 4ULL),
                         dst_dw,
                         dc.is_indexed ? 1u : 0u,
-                        dc.is_indexed ? idx_cnt : 65536u,
+                        dc.is_indexed ? std::min(idx_cnt, 262144u) : 65536u,
                         64u,
                     };
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ind_draw_san_pipe_);
@@ -6238,10 +6377,16 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         } else {
                             draw_exec_path = "ind_miss";
                             ++pm4_draw_indirect_miss_counter_;
+                            if (draw_ind_probe_zero) {
+                                ++pm4_draw_indirect_miss_zero_counter_;
+                            } else {
+                                ++pm4_draw_indirect_miss_buf_counter_;
+                            }
                         }
                     } else {
                         draw_exec_path = "ind_miss_idx0";
                         ++pm4_draw_indirect_miss_counter_;
+                        ++pm4_draw_indirect_miss_idx0_counter_;
                     }
                 } else if (use_sanitized_draw_indirect) {
                     vkCmdDrawIndirect(cmd, ind_draw_san_dst_buffer_, san_draw_dst_off, 1u, 16u);
@@ -6260,6 +6405,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 } else {
                     draw_exec_path = "ind_miss";
                     ++pm4_draw_indirect_miss_counter_;
+                    if (draw_ind_probe_zero) {
+                        ++pm4_draw_indirect_miss_zero_counter_;
+                    } else {
+                        ++pm4_draw_indirect_miss_buf_counter_;
+                    }
                 }
             } else if (dc.is_indexed && idx_cnt > 0u && idx_buf != VK_NULL_HANDLE) {
                 const VkIndexType vk_itype = (dc.index_type == 1u) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
@@ -9211,7 +9361,7 @@ VkResult VkSwapchain::wait_fence_pumped(
     Win32Window& window,
     const char* stage_label) noexcept {
     constexpr std::uint64_t kSliceNs = 100'000'000ULL;
-    constexpr auto kMaxWait = std::chrono::milliseconds(5000);
+    constexpr auto kMaxWait = std::chrono::milliseconds(15000);
     const auto t0 = std::chrono::steady_clock::now();
     for (;;) {
         const VkResult rc = vkWaitForFences(dev, 1, &fence, VK_TRUE, kSliceNs);
@@ -9242,10 +9392,7 @@ VkResult VkSwapchain::wait_fence_pumped(
                           (stage_label ? stage_label : "?") +
                           " (elapsed_ms=" + std::to_string(elapsed.count()) +
                           ", frame=" + std::to_string(frame_counter_) +
-                          ", slot=" + std::to_string(current_frame_) +
-                          ", ind_vk=" + std::to_string(pm4_dispatch_indirect_vk_counter_) +
-                          ", ind_ssbo=" + std::to_string(pm4_dispatch_indirect_ssbo_counter_) +
-                          ", ssbo_bufs=" + std::to_string(ssbo_buffer_cache_.size()) + ")";
+                          ", slot=" + std::to_string(current_frame_) + ")";
             return VK_TIMEOUT;
         }
     }

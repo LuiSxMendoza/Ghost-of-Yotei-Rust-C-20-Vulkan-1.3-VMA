@@ -410,7 +410,7 @@ void WasapiAudioOut::playback_thread_proc() {
     mix_sample_rate_.store(mix_fmt->nSamplesPerSec, std::memory_order_release);
     mix_channels_.store(out_channels, std::memory_order_release);
 
-    // Buffer de 40 ms en modo compartido manejado por evento para baja latencia y estabilidad.
+    // Buffer de 40 ms en modo compartido manejado por evento para minimizar `avail` por callback y underruns.
     constexpr REFERENCE_TIME kBufferDuration100ns = 40 * 10000;
     buffer_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     DWORD stream_flags = (buffer_event != nullptr) ? AUDCLNT_STREAMFLAGS_EVENTCALLBACK : 0;

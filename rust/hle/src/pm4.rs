@@ -137,6 +137,8 @@ pub const REG_CB_COLOR0_ATTRIB2: u32 = 0xA3B0;
 pub const REG_CB_COLOR0_ATTRIB2_LEGACY: u32 = 0xA3A1;
 // Fase 22 (Bloque 1): `DB_*` GFX10.3 con offsets reales (`mmDB_* >> 2`). Antes `0xA010`/`0xA012`
 // estaban rotulados como `DB_Z_{READ,WRITE}_BASE`, pero son `DB_Z_INFO`/`DB_Z_READ_BASE`.
+/// Fase 32 (Bloque A): `DB_RENDER_CONTROL` (`mmDB_RENDER_CONTROL >> 2`, bit 0 = `DEPTH_CLEAR_ENABLE`, bit 1 = `STENCIL_CLEAR_ENABLE`).
+pub const REG_DB_RENDER_CONTROL: u32 = 0xA000;
 pub const REG_DB_HTILE_DATA_BASE: u32 = 0xA005;
 pub const REG_DB_HTILE_DATA_BASE_EXT: u32 = 0xA01E;
 /// PS5 Oberon / GFX10.3 `DB_DEPTH_SIZE_XY` (`0x0007` en `AGC_V11_BANK0_REGS`):
@@ -3594,6 +3596,8 @@ pub struct Pm4DrawEvent {
     pub db_shader_control: u32,
     pub db_width: u32,
     pub db_height: u32,
+    /// Fase 32 (Bloque A): mascara de clear pendiente de Depth/Stencil (bit 0 = depth, bit 1 = stencil).
+    pub db_clear_mask: u8,
 }
 
 /// Evento de computo capturado al decodificar `DISPATCH_DIRECT` / `DISPATCH_INDIRECT`.
@@ -3645,6 +3649,8 @@ pub struct Pm4GdsOp {
     /// 1 = Fill GDS, 2 = Copy GDS -> Mem/IndirectArgs, 3 = Copy Mem -> GDS, 4 = Copy GDS -> GDS,
     /// 5 = Fill Mem, 6 = Write Mem, 7 = Copy Mem -> Mem.
     pub kind: u8,
+    /// Fase 32 (Bloque C): bit 0 = `PM4_GDS_OP_FLAG_INDIRECT_HINT` (`mem_va` pertenece a `indirect_page_hints`).
+    pub flags: u8,
     pub src_gds_off: u32,
     pub dst_gds_off: u32,
     pub src_mem_va: u64,
@@ -3652,14 +3658,18 @@ pub struct Pm4GdsOp {
     pub size_bytes: u32,
     pub fill_value: u32,
     pub inline_len: u32,
-    pub inline_data: [u8; 64],
+    pub inline_data: [u8; 256],
 }
+
+/// Fase 32 (Bloque C): indica que `mem_va` pertenece a una pagina de buffers indirectos.
+pub const PM4_GDS_OP_FLAG_INDIRECT_HINT: u8 = 1;
 
 impl Default for Pm4GdsOp {
     fn default() -> Self {
         Self {
             op_seq: 0,
             kind: 0,
+            flags: 0,
             src_gds_off: 0,
             dst_gds_off: 0,
             src_mem_va: 0,
@@ -3667,7 +3677,7 @@ impl Default for Pm4GdsOp {
             size_bytes: 0,
             fill_value: 0,
             inline_len: 0,
-            inline_data: [0u8; 64],
+            inline_data: [0u8; 256],
         }
     }
 }
@@ -3939,6 +3949,14 @@ impl Pm4QueueState {
     /// `3` = `Z_32_FLOAT`, `4` = `Z_16_FLOAT`; `0` = invalido).
     pub fn db_z_info(&self) -> u32 {
         self.context_regs.get(&REG_DB_Z_INFO).copied().unwrap_or(0)
+    }
+
+    /// Fase 32 (Bloque A): `DB_RENDER_CONTROL` (`0xA000`, bit 0 = `DEPTH_CLEAR_ENABLE`, bit 1 = `STENCIL_CLEAR_ENABLE`).
+    pub fn db_render_control(&self) -> u32 {
+        self.context_regs
+            .get(&REG_DB_RENDER_CONTROL)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Fase 22: `DB_DEPTH_CONTROL` crudo (bit 1 = `Z_ENABLE`, bit 2 = `Z_WRITE_ENABLE`).
@@ -4617,6 +4635,12 @@ pub struct Pm4Tracker {
     pub last_ps_srt_ptr: u64,
     pub last_cs_srt_ptr: u64,
     pub pending_cb0_clear_addr: u64,
+    /// Fase 32 (Bloque A): mapas acotados (`<= 64`) de `HTILE -> DepthVA`, DepthVAs conocidos,
+    /// flags de clear D/S pendientes por `DepthVA` (bit 0 = depth, bit 1 = stencil) y contadores `[reg, dma, cs_htile]`.
+    pub known_htile_to_depth: BTreeMap<u64, u64>,
+    pub known_depth_vas: HashSet<u64>,
+    pub pending_db_clear_flags: BTreeMap<u64, u8>,
+    pub db_clear_hits: [u64; 3],
     /// Fase 16: direcciones VRAM de superficies escritas por GPU (CB0 o UAV de Compute)
     /// para priorizar el encadenamiento GPU-to-GPU sobre texturas vacias en RAM.
     pub gpu_written_surfaces: HashSet<u64>,
@@ -5590,10 +5614,10 @@ impl Pm4Tracker {
                             _ => {}
                         }
                     }
-                    // Fase 31: registrar 16 KiB desde la base indirecta en el conjunto dedicado
-                    // (inmune a `MAX_HINT_PAGES`) para no descartar `WRITE_DATA`/`DMA_DATA`.
+                    // Fase 31/32: registrar 32 KiB desde la base indirecta en el conjunto dedicado
+                    // (cubre offsets > 16 KiB como C#0..C#3 en `FRAME=7121`, offset `17152`, sin inflar `mem_ops`).
                     if reg_ind_hint {
-                        self.register_indirect_hint_range(addr, 16384);
+                        self.register_indirect_hint_range(addr, 32768);
                     }
                 }
             }
@@ -5971,6 +5995,7 @@ impl Pm4Tracker {
         let db_stencil_info = q.db_stencil_info();
         let db_depth_clear = q.db_depth_clear();
         let db_stencil_clear = q.db_stencil_clear();
+        let db_render_control = q.db_render_control();
         let db_depth_control = q.db_depth_control();
         let db_stencil_control = q.db_stencil_control();
         let db_stencil_ref_mask = q.db_stencil_ref_mask();
@@ -6175,6 +6200,38 @@ impl Pm4Tracker {
         {
             self.gpu_written_surfaces.insert(db_stencil_write_base);
         }
+        // Fase 32 (Bloque A): asociar DepthVA <-> HTILE (acotado a 64 entradas) y consumir
+        // mascara de clear D/S (bit 0 = depth, bit 1 = stencil) desde DB_RENDER_CONTROL o DMA/CS.
+        let db_va = if db_z_write_base >= 0x10000 {
+            db_z_write_base
+        } else if db_z_read_base >= 0x10000 {
+            db_z_read_base
+        } else {
+            0
+        };
+        let mut db_clear_mask: u8 = 0;
+        if db_va >= 0x10000 && (db_z_info & 0x7) != 0 {
+            if self.known_depth_vas.len() < 64 {
+                self.known_depth_vas.insert(db_va);
+            }
+            if db_htile_base >= 0x10000
+                && (self.known_htile_to_depth.len() < 64
+                    || self.known_htile_to_depth.contains_key(&db_htile_base))
+            {
+                self.known_htile_to_depth.insert(db_htile_base, db_va);
+            }
+            let reg_mask = (db_render_control & 0x3) as u8;
+            if reg_mask != 0 {
+                self.db_clear_hits[0] = self.db_clear_hits[0].saturating_add(1);
+            }
+            let z_write_enabled = (db_depth_control & 0x4) != 0;
+            let pend_mask = if reg_mask != 0 || z_write_enabled {
+                self.pending_db_clear_flags.remove(&db_va).unwrap_or(0)
+            } else {
+                0
+            };
+            db_clear_mask = reg_mask | pend_mask;
+        }
         if cb0_w > 0 && cb0_h > 0 {
             self.last_cb0_width = cb0_w;
             self.last_cb0_height = cb0_h;
@@ -6328,6 +6385,7 @@ impl Pm4Tracker {
             db_shader_control,
             db_width,
             db_height,
+            db_clear_mask,
         });
     }
 
@@ -6502,8 +6560,87 @@ impl Pm4Tracker {
         if let Some(v) = primary_vsharp {
             self.last_vsharp = Some(v);
         }
+        let cs_srt_ptr = if cs_res.primary_srt_ptr != 0 {
+            cs_res.primary_srt_ptr
+        } else {
+            self.last_cs_srt_ptr
+        };
         // Fase 29 (Bloque C): registrar paginas 64 KiB de V# Compute y args indirectos
         // para filtrar `MEM_FILL`/`MEM_WRITE`/`MEM_COPY` que no tocan SSBOs en GPU.
+        // Fase 32 (Bloque A): detectar clears Compute sobre HTILE/Depth exigiendo `tsharp_count == 0`
+        // y sin imagenes UAV (excluye shaders de lectura/resolve como C#5) y coincidencia exacta con HTILE o DepthVA.
+        if tsharp_count == 0
+            && cs_res.images.is_empty()
+            && (!self.known_htile_to_depth.is_empty() || !self.known_depth_vas.is_empty())
+        {
+            let mut matched_clear: Option<(u64, u8)> = None;
+            for buf in &cs_res.buffers {
+                if buf.byte_size() < 16384 {
+                    continue;
+                }
+                if let Some(&depth_va) = self.known_htile_to_depth.get(&buf.base_addr) {
+                    matched_clear = Some((depth_va, 0x3));
+                    break;
+                }
+                if self.known_depth_vas.contains(&buf.base_addr) {
+                    matched_clear = Some((buf.base_addr, 0x1));
+                    break;
+                }
+            }
+            if matched_clear.is_none() {
+                for i in (0..USER_DATA_REG_COUNT).step_by(2) {
+                    let ptr = (u64::from(cs_ud[i + 1]) << 32) | u64::from(cs_ud[i]);
+                    if ptr < 0x10000 || (ptr & 0xFF) != 0 {
+                        continue;
+                    }
+                    if let Some(&depth_va) = self.known_htile_to_depth.get(&ptr) {
+                        matched_clear = Some((depth_va, 0x3));
+                        break;
+                    }
+                    if self.known_depth_vas.contains(&ptr) {
+                        matched_clear = Some((ptr, 0x1));
+                        break;
+                    }
+                }
+            }
+            if matched_clear.is_none()
+                && cs_srt_ptr >= 0x10000
+                && (cs_srt_ptr & 3) == 0
+                && (is_guest_readable_cached(cs_srt_ptr, 256) || ensure_guest_range_readable(cs_srt_ptr, 256))
+            {
+                let mut srt_words = [0u32; 64];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cs_srt_ptr as usize as *const u32,
+                        srt_words.as_mut_ptr(),
+                        64,
+                    );
+                }
+                for i in (0..64).step_by(2) {
+                    let ptr = (u64::from(srt_words[i + 1]) << 32) | u64::from(srt_words[i]);
+                    if ptr < 0x10000 || (ptr & 0xFF) != 0 {
+                        continue;
+                    }
+                    if let Some(&depth_va) = self.known_htile_to_depth.get(&ptr) {
+                        matched_clear = Some((depth_va, 0x3));
+                        break;
+                    }
+                    if self.known_depth_vas.contains(&ptr) {
+                        matched_clear = Some((ptr, 0x1));
+                        break;
+                    }
+                }
+            }
+            if let Some((depth_va, mask)) = matched_clear {
+                if self.pending_db_clear_flags.len() < 64
+                    || self.pending_db_clear_flags.contains_key(&depth_va)
+                {
+                    let entry = self.pending_db_clear_flags.entry(depth_va).or_insert(0);
+                    *entry |= mask;
+                    self.db_clear_hits[2] = self.db_clear_hits[2].saturating_add(1);
+                }
+            }
+        }
         if !cs_res.buffers.is_empty() {
             self.gpu_ssbo_hints_active = true;
             for buf in &cs_res.buffers {
@@ -6516,11 +6653,6 @@ impl Pm4Tracker {
         if let Some(s) = primary_ssharp {
             self.last_ssharp = Some(s);
         }
-        let cs_srt_ptr = if cs_res.primary_srt_ptr != 0 {
-            cs_res.primary_srt_ptr
-        } else {
-            self.last_cs_srt_ptr
-        };
         if cs_srt_ptr != 0 {
             self.last_cs_srt_ptr = cs_srt_ptr;
         }
@@ -6689,42 +6821,25 @@ impl Pm4Tracker {
                     data.len(),
                 );
             }
-            // Fase 26/29/31: encolar escrituras <= 64 B en paginas SSBO Compute y trocear hasta
-            // 256 B en chunks de 64 B estrictamente sobre `indirect_page_hints` (ej. bloques de
-            // 128 B = 4 slots indirectos contiguos en anillos `0x20_xxxx_xxxx`).
-            if dst_addr >= 0x10000 && bytes <= 64 && self.is_gpu_ssbo_hint(dst_addr) {
-                let mut inline_data = [0u8; 64];
+            // Fase 26/29/31/32: encolar escrituras <= 64 B en paginas SSBO Compute y hasta
+            // 256 B en una sola op sobre `indirect_page_hints` con `PM4_GDS_OP_FLAG_INDIRECT_HINT`.
+            let is_ind = dst_addr >= 0x10000 && self.indirect_page_hints.contains(&(dst_addr >> 12));
+            if dst_addr >= 0x10000
+                && ((bytes <= 64 && self.is_gpu_ssbo_hint(dst_addr)) || (bytes <= 256 && is_ind))
+            {
+                let mut inline_data = [0u8; 256];
                 for (i, &w) in data.iter().enumerate() {
                     inline_data[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
                 }
                 self.push_gds_op(Pm4GdsOp {
                     kind: PM4_GDS_OP_MEM_WRITE,
+                    flags: if is_ind { PM4_GDS_OP_FLAG_INDIRECT_HINT } else { 0 },
                     mem_va: dst_addr,
                     size_bytes: bytes as u32,
                     inline_len: bytes as u32,
                     inline_data,
                     ..Pm4GdsOp::default()
                 });
-            } else if dst_addr >= 0x10000
-                && bytes > 64
-                && bytes <= 256
-                && self.indirect_page_hints.contains(&(dst_addr >> 12))
-            {
-                for (ci, chunk) in data.chunks(16).enumerate() {
-                    let chunk_bytes = chunk.len() * 4;
-                    let mut inline_data = [0u8; 64];
-                    for (i, &w) in chunk.iter().enumerate() {
-                        inline_data[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-                    }
-                    self.push_gds_op(Pm4GdsOp {
-                        kind: PM4_GDS_OP_MEM_WRITE,
-                        mem_va: dst_addr.saturating_add((ci * 64) as u64),
-                        size_bytes: chunk_bytes as u32,
-                        inline_len: chunk_bytes as u32,
-                        inline_data,
-                        ..Pm4GdsOp::default()
-                    });
-                }
             }
         }
     }
@@ -6781,9 +6896,10 @@ impl Pm4Tracker {
                 }
                 wrote_bytes = 4;
             }
-            // Fase 30: propagar `COPY_DATA` a GPU si el destino toca una pagina SSBO/indirect conocida.
+            // Fase 30/32: propagar `COPY_DATA` a GPU si el destino toca una pagina SSBO/indirect conocida.
             if wrote_bytes > 0 && dst_addr >= 0x10000 && self.is_gpu_ssbo_hint(dst_addr) {
-                let mut inline_data = [0u8; 64];
+                let is_ind = self.indirect_page_hints.contains(&(dst_addr >> 12));
+                let mut inline_data = [0u8; 256];
                 if wrote_bytes == 8 {
                     inline_data[0..8].copy_from_slice(&val.to_le_bytes());
                 } else {
@@ -6791,6 +6907,7 @@ impl Pm4Tracker {
                 }
                 self.push_gds_op(Pm4GdsOp {
                     kind: PM4_GDS_OP_MEM_WRITE,
+                    flags: if is_ind { PM4_GDS_OP_FLAG_INDIRECT_HINT } else { 0 },
                     mem_va: dst_addr,
                     size_bytes: wrote_bytes,
                     inline_len: wrote_bytes,
@@ -6818,7 +6935,7 @@ impl Pm4Tracker {
         // Fase 30: granularidad de 4 KiB (`addr >> 12`) para reducir falsos positivos
         // de WRITE_DATA/DMA_DATA vecinos sobre `ssbo_buffer_cache_`.
         let start_page = addr >> 12;
-        let span = byte_size.clamp(1, 1024 * 1024); // hasta 256 paginas (1 MiB) por V#
+        let span = byte_size.clamp(1, 256 * 1024); // Fase 32: hasta 64 paginas (256 KiB) por V#
         let end_page = addr.saturating_add(span.saturating_sub(1)) >> 12;
         let mut p = start_page;
         while p <= end_page && self.gpu_ssbo_page_hints.len() < MAX_HINT_PAGES {
@@ -6865,17 +6982,19 @@ impl Pm4Tracker {
                 if prev.kind == PM4_GDS_OP_MEM_WRITE && op.kind == PM4_GDS_OP_MEM_WRITE {
                     let prev_len = prev.inline_len as usize;
                     let cur_len = op.inline_len as usize;
-                    if prev.mem_va == op.mem_va && prev_len == cur_len && cur_len <= 64 {
+                    if prev.mem_va == op.mem_va && prev_len == cur_len && cur_len <= 256 {
                         prev.inline_data[..cur_len].copy_from_slice(&op.inline_data[..cur_len]);
+                        prev.flags |= op.flags;
                         return;
                     }
                     if prev.mem_va.saturating_add(prev.inline_len as u64) == op.mem_va
-                        && prev_len + cur_len <= 64
+                        && prev_len + cur_len <= 256
                     {
                         prev.inline_data[prev_len..prev_len + cur_len]
                             .copy_from_slice(&op.inline_data[..cur_len]);
                         prev.inline_len = (prev_len + cur_len) as u32;
                         prev.size_bytes = prev.inline_len;
+                        prev.flags |= op.flags;
                         return;
                     }
                 } else if prev.kind == PM4_GDS_OP_MEM_FILL
@@ -6883,6 +7002,7 @@ impl Pm4Tracker {
                     && prev.fill_value == op.fill_value
                 {
                     if prev.mem_va == op.mem_va && prev.size_bytes == op.size_bytes {
+                        prev.flags |= op.flags;
                         return;
                     }
                     let merged = prev.size_bytes.saturating_add(op.size_bytes);
@@ -6890,6 +7010,7 @@ impl Pm4Tracker {
                         && merged <= 65536
                     {
                         prev.size_bytes = merged;
+                        prev.flags |= op.flags;
                         return;
                     }
                 }
@@ -6984,10 +7105,31 @@ impl Pm4Tracker {
                         }
                     }
                     applied = true;
-                    // Fase 26/29: encolar rellenos de memoria <= 65536 B solo si tocan paginas SSBO Compute.
+                    // Fase 32 (Bloque A): detectar DMA_FILL >= 16 KiB sobre HTILE o DepthVA conocidos.
+                    if count_usize >= 16384 && dst_addr >= 0x10000 {
+                        let matched_db = if let Some(&depth_va) = self.known_htile_to_depth.get(&dst_addr) {
+                            Some((depth_va, 0x3u8))
+                        } else if self.known_depth_vas.contains(&dst_addr) {
+                            Some((dst_addr, 0x1u8))
+                        } else {
+                            None
+                        };
+                        if let Some((depth_va, mask)) = matched_db {
+                            if self.pending_db_clear_flags.len() < 64
+                                || self.pending_db_clear_flags.contains_key(&depth_va)
+                            {
+                                let entry = self.pending_db_clear_flags.entry(depth_va).or_insert(0);
+                                *entry |= mask;
+                                self.db_clear_hits[1] = self.db_clear_hits[1].saturating_add(1);
+                            }
+                        }
+                    }
+                    // Fase 26/29/32: encolar rellenos de memoria <= 65536 B solo si tocan paginas SSBO/indirect.
                     if dst_addr >= 0x10000 && count_usize <= 65536 && self.is_gpu_ssbo_hint(dst_addr) {
+                        let is_ind = self.indirect_page_hints.contains(&(dst_addr >> 12));
                         self.push_gds_op(Pm4GdsOp {
                             kind: PM4_GDS_OP_MEM_FILL,
+                            flags: if is_ind { PM4_GDS_OP_FLAG_INDIRECT_HINT } else { 0 },
                             mem_va: dst_addr,
                             size_bytes: byte_count,
                             fill_value: pattern,
@@ -7040,8 +7182,8 @@ impl Pm4Tracker {
                         );
                     }
                     self.gds_gen = self.gds_gen.wrapping_add(1);
-                    let mut inline_data = [0u8; 64];
-                    let inline_len = count_usize.min(64);
+                    let mut inline_data = [0u8; 256];
+                    let inline_len = count_usize.min(256);
                     inline_data[..inline_len]
                         .copy_from_slice(&self.gds_mem[base..base + inline_len]);
                     self.push_gds_op(Pm4GdsOp {
@@ -7100,15 +7242,17 @@ impl Pm4Tracker {
                     if self.gpu_ssbo_hints_active {
                         let src_is_ind = self.indirect_page_hints.contains(&(src_or_pattern >> 12));
                         let dst_is_ind = self.indirect_page_hints.contains(&(dst_addr >> 12));
-                        if src_is_ind || dst_is_ind {
+                        if (src_is_ind || dst_is_ind) && count_usize <= 1024 {
                             self.register_indirect_hint_range(dst_addr, byte_count as u64);
                             self.register_indirect_hint_range(src_or_pattern, byte_count as u64);
                         } else {
                             self.register_gpu_ssbo_hint_range(dst_addr, byte_count as u64);
                         }
                     }
+                    let dst_is_ind = self.indirect_page_hints.contains(&(dst_addr >> 12));
                     self.push_gds_op(Pm4GdsOp {
                         kind: PM4_GDS_OP_MEM_COPY,
+                        flags: if dst_is_ind { PM4_GDS_OP_FLAG_INDIRECT_HINT } else { 0 },
                         src_mem_va: src_or_pattern,
                         mem_va: dst_addr,
                         size_bytes: byte_count,
@@ -9888,7 +10032,7 @@ mod tests {
         assert!(tr.is_gpu_ssbo_hint(0x50_0085_f000));
         assert!(!tr.is_gpu_ssbo_hint(0x50_0086_0000));
 
-        // 3) `IT_WRITE_DATA` de 128 B sobre `indirect_page_hints` se trocea en 2 chunks de 64 B.
+        // 3) `IT_WRITE_DATA` de 128 B sobre `indirect_page_hints` se encola en 1 sola op (<= 256 B) con flag indirecto.
         let mut ind_buf = [0u32; 32];
         let dst_va = ind_buf.as_mut_ptr() as u64;
         let _ind_guard = ScopedGuestReadable::new(dst_va, 128);
@@ -9902,14 +10046,87 @@ mod tests {
         }
         let before_ops = tr.recent_gds_ops.len();
         tr.apply_write_data(&wd_payload);
-        assert_eq!(tr.recent_gds_ops.len(), before_ops + 2);
+        assert_eq!(tr.recent_gds_ops.len(), before_ops + 1);
         assert_eq!(tr.recent_gds_ops[before_ops].kind, PM4_GDS_OP_MEM_WRITE);
+        assert_eq!(tr.recent_gds_ops[before_ops].flags, PM4_GDS_OP_FLAG_INDIRECT_HINT);
         assert_eq!(tr.recent_gds_ops[before_ops].mem_va, dst_va);
-        assert_eq!(tr.recent_gds_ops[before_ops].inline_len, 64);
-        assert_eq!(tr.recent_gds_ops[before_ops + 1].kind, PM4_GDS_OP_MEM_WRITE);
-        assert_eq!(tr.recent_gds_ops[before_ops + 1].mem_va, dst_va + 64);
-        assert_eq!(tr.recent_gds_ops[before_ops + 1].inline_len, 64);
+        assert_eq!(tr.recent_gds_ops[before_ops].inline_len, 128);
         assert_eq!(ind_buf[0], 0x1000);
         assert_eq!(ind_buf[31], 0x101F);
+    }
+
+    #[test]
+    fn fase32_db_clear_tracking_reg_dma_cs_htile_and_indirect_64k() {
+        let set_ctx = |reg: u32, val: u32| -> [u32; 3] {
+            [pm4_type3(IT_SET_CONTEXT_REG, 2), reg - PM4_CONTEXT_REG_BASE, val]
+        };
+        let mut tr = Pm4Tracker::default();
+        let depth_va: u64 = 0x50_0287_0000;
+        let htile_va: u64 = 0x50_050c_0000;
+
+        // 1) Primer draw registra DepthVA <-> HTILE y consume DB_RENDER_CONTROL (bits 0..1).
+        let mut dcb = Vec::new();
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_INFO, 0xA000_0183));
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_READ_BASE, (depth_va >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_WRITE_BASE, (depth_va >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(REG_DB_HTILE_DATA_BASE, (htile_va >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(REG_DB_DEPTH_CONTROL, 0x6));
+        dcb.extend_from_slice(&set_ctx(REG_DB_RENDER_CONTROL, 0x3));
+        dcb.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        let _ = tr.process_words(&dcb, false, 0, &|_| false);
+        assert_eq!(tr.recent_draws.back().unwrap().db_clear_mask, 0x3);
+        assert_eq!(tr.db_clear_hits[0], 1);
+        assert_eq!(tr.known_htile_to_depth.get(&htile_va), Some(&depth_va));
+
+        // 2) Limpiar DB_RENDER_CONTROL y verificar que un DMA_DATA fill >= 16 KiB sobre HTILE marca clear D+S.
+        let mut htile_mem = vec![0u32; 4096]; // 16384 B
+        let htile_real = htile_mem.as_mut_ptr() as u64;
+        let _hguard = ScopedGuestReadable::new(htile_real, 16384);
+        tr.known_htile_to_depth.insert(htile_real, depth_va);
+        let mut dcb2 = Vec::new();
+        dcb2.extend_from_slice(&set_ctx(REG_DB_RENDER_CONTROL, 0x0));
+        // DMA_DATA fill (src_sel=2 -> header bit 30, dst_sel=0 -> mem, byte_count=16384)
+        dcb2.extend_from_slice(&[
+            pm4_type3(IT_DMA_DATA, 6),
+            2u32 << 29,
+            0xFFFF_FC0F,
+            0,
+            (htile_real & 0xFFFF_FFFF) as u32,
+            (htile_real >> 32) as u32,
+            16384,
+        ]);
+        dcb2.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        let _ = tr.process_words(&dcb2, false, 0, &|_| false);
+        assert_eq!(tr.recent_draws.back().unwrap().db_clear_mask, 0x3);
+        assert_eq!(tr.db_clear_hits[1], 1);
+        assert!(tr.pending_db_clear_flags.get(&depth_va).is_none());
+
+        // 3) Compute clear sobre HTILE con tsharp_count == 0 (via par alineado en cs_ud) dispara clear,
+        // mientras que un compute con T# (tipo C#5) NO debe dispararlo.
+        let mut cs_dcb = Vec::new();
+        // COMPUTE_USER_DATA_0..1 = htile_va (SH reg 0x2E40 -> offset 0x240)
+        cs_dcb.extend_from_slice(&[
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_COMPUTE_USER_DATA_0 - PM4_SH_REG_BASE,
+            (htile_va & 0xFFFF_FFFF) as u32,
+            (htile_va >> 32) as u32,
+        ]);
+        cs_dcb.extend_from_slice(&[pm4_type3(IT_DISPATCH_DIRECT, 4), 16, 16, 1, 0]);
+        cs_dcb.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        let _ = tr.process_words(&cs_dcb, false, 0, &|_| false);
+        assert_eq!(tr.recent_draws.back().unwrap().db_clear_mask, 0x3);
+        assert_eq!(tr.db_clear_hits[2], 1);
+
+        // 4) IT_SET_BASE (base_index=1) registra 32 KiB (cubre offset 17152 > 16384).
+        let base_va: u64 = 0x20_0a3a_0000;
+        let sb_pkt = [
+            pm4_type3(IT_SET_BASE, 3),
+            1,
+            (base_va & 0xFFFF_FFFF) as u32,
+            (base_va >> 32) as u32,
+        ];
+        let _ = tr.process_words(&sb_pkt, false, 0, &|_| false);
+        assert!(tr.indirect_page_hints.contains(&((base_va + 17152) >> 12)));
+        assert!(tr.indirect_page_hints.contains(&((base_va + 28672) >> 12)));
     }
 }

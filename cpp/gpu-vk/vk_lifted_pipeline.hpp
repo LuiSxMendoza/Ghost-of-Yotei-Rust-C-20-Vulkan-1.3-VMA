@@ -103,7 +103,9 @@ public:
         VkFormat depth_format = VK_FORMAT_UNDEFINED,
         std::uint32_t db_depth_control = 0u,
         std::uint32_t db_stencil_control = 0u,
-        LiftedSsboMeta* out_ssbo_meta = nullptr);
+        LiftedSsboMeta* out_ssbo_meta = nullptr,
+        std::int32_t* out_sampled_tex_parent_srt_dwords = nullptr,
+        std::uint8_t* out_sampled_tex_parent_is_ud = nullptr);
 
     /// Fase 14/16/17/18/26: levanta bajo demanda un Compute Shader real `cs_addr` de `eboot.bin` a
     /// SPIR-V 1.6 via FFI inyectando el `LocalSize` real (`threads_x/y/z`) y `COMPUTE_PGM_RSRC2`.
@@ -127,7 +129,9 @@ public:
         std::int32_t* out_uav3d_srt_dwords = nullptr,
         LiftedSsboMeta* out_ssbo_meta = nullptr,
         std::int32_t* out_ind_smem_srt_dwords = nullptr,
-        std::int32_t* out_ind_smem_byte_offsets = nullptr);
+        std::int32_t* out_ind_smem_byte_offsets = nullptr,
+        std::int32_t* out_sampled_tex_parent_srt_dwords = nullptr,
+        std::uint8_t* out_sampled_tex_parent_is_ud = nullptr);
 
     /// Fase 14: asigna la `VkPipelineCache` persistente principal para la compilacion
     /// bajo demanda de shaders RDNA2 invitados (evita usar handles temporales de workers).
@@ -256,6 +260,10 @@ private:
         /// Fase 19 (ABI v17): offset exacto de dword SRT por cada slot `sampler2D[0..15]` (`-1` si no aplica).
         std::array<std::int32_t, 16> sampled_tex_srt_dwords{
             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        /// Fase 32 (Bloque B, ABI-neutral): metadatos sub-SRT para `T#` muestreados (`-1` = SRT raiz).
+        std::array<std::int32_t, 16> sampled_tex_parent_srt_dwords{
+            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        std::array<std::uint8_t, 16> sampled_tex_parent_is_ud{};
         /// Fase 19 (ABI v14): `srsrc`/`sbase` SGPR reales del Vertex Shader (`-1` si no aplica).
         std::int8_t vs_mubuf_srsrc = -1;
         std::int8_t vs_smem_sbase = -1;
@@ -276,6 +284,10 @@ private:
         /// Fase 19 (ABI v17): offset exacto de dword SRT por cada slot `sampler2D[0..15]` (`-1` si no aplica).
         std::array<std::int32_t, 16> sampled_tex_srt_dwords{
             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        /// Fase 32 (Bloque B, ABI-neutral): metadatos sub-SRT para `T#` muestreados (`-1` = SRT raiz).
+        std::array<std::int32_t, 16> sampled_tex_parent_srt_dwords{
+            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        std::array<std::uint8_t, 16> sampled_tex_parent_is_ud{};
         /// Fase 19 (ABI v10): slots UAV y offsets SRT para `image2D[8]` en binding 3.
         std::uint8_t uav_image_slots = 0;
         std::array<std::int32_t, 8> uav_srt_dwords{-1, -1, -1, -1, -1, -1, -1, -1};
