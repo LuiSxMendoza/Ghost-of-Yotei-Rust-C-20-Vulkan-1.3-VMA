@@ -4887,8 +4887,107 @@ pub unsafe extern "C" fn yotei_runtime_resolve_vs_ssbo_slot(
     YoteiStatus::Ok
 }
 
-/// Fase 28: resuelve un slot SSBO Compute (`kind == 2` inline UD o `kind == 4` sub-SRT)
-/// usando `cs_ud[0..15]` y `cs_srt_ptr`.
+/// Fase 31 (ABI v33): resuelve un slot `Set 0 binding 7[12..23]` para Fragment Shader
+/// (`kind`: 1=SRT_DWORD, 2=INLINE_UD, 4=SUB_SRT) usando `ps_ud[0..31]` directo (sin `-8`),
+/// `ps_srt_ptr` y el snapshot `srt_bytes`.
+///
+/// # Safety
+/// `ps_ud` y `out_info` deben ser punteros validos; `srt_bytes` puede ser nulo.
+#[no_mangle]
+pub unsafe extern "C" fn yotei_runtime_resolve_ps_ssbo_slot(
+    ps_ud: *const u32,
+    ps_srt_ptr: u64,
+    srt_bytes: *const u8,
+    srt_len: usize,
+    kind: u8,
+    arg0: i32,
+    arg1: i32,
+    out_info: *mut YoteiVSharpInfo,
+) -> YoteiStatus {
+    if ps_ud.is_null() || out_info.is_null() {
+        return YoteiStatus::InvalidArg;
+    }
+    *out_info = YoteiVSharpInfo::default();
+    let ps_ud_arr: &[u32; 32] = &*(ps_ud as *const [u32; 32]);
+    let srt_opt = if !srt_bytes.is_null() && srt_len >= 16 {
+        Some(std::slice::from_raw_parts(srt_bytes, srt_len))
+    } else {
+        None
+    };
+    let resolved = match kind {
+        1 => {
+            let ud_sgpr = ((arg0 >> 16) & 0xFF) as u8;
+            let dw_off = arg0 & 0xFFFF;
+            let base_ptr = if ud_sgpr != 0 {
+                if (ud_sgpr as usize) + 2 <= 32 {
+                    yotei_hle::pm4::read_ud_ptr64(ps_ud_arr, ud_sgpr as usize)
+                } else {
+                    None
+                }
+            } else if ps_srt_ptr >= 0x10000 {
+                Some(ps_srt_ptr)
+            } else {
+                None
+            };
+            let desc_opt = if let Some(base) = base_ptr {
+                let from_snap = if base == ps_srt_ptr {
+                    srt_opt.and_then(|srt| yotei_hle::pm4::read_vsharp_from_srt_bytes(srt, dw_off))
+                } else {
+                    None
+                };
+                from_snap.or_else(|| {
+                    (dw_off >= 0)
+                        .then_some(base)
+                        .and_then(|b| b.checked_add((dw_off as u64).saturating_mul(4)))
+                        .and_then(yotei_hle::pm4::read_guest_vsharp_at)
+                })
+            } else if ud_sgpr == 0 {
+                srt_opt.and_then(|srt| yotei_hle::pm4::read_vsharp_from_srt_bytes(srt, dw_off))
+            } else {
+                None
+            };
+            desc_opt.map(|desc| yotei_hle::pm4::ResolvedVsSsboSlot {
+                desc,
+                format_code: yotei_hle::pm4::vsharp_format_code(desc.format),
+                attr_byte_off: 0,
+                instanced: false,
+            })
+        }
+        2 => {
+            if arg0 >= 0 && (arg0 as usize) + 4 <= 32 {
+                yotei_hle::pm4::read_inline_vsharp_from_ud(ps_ud_arr, arg0 as usize).map(|desc| {
+                    yotei_hle::pm4::ResolvedVsSsboSlot {
+                        desc,
+                        format_code: yotei_hle::pm4::vsharp_format_code(desc.format),
+                        attr_byte_off: 0,
+                        instanced: false,
+                    }
+                })
+            } else {
+                None
+            }
+        }
+        4 => yotei_hle::pm4::resolve_ps_sub_srt_slot(ps_ud_arr, ps_srt_ptr, srt_opt, arg0, arg1),
+        _ => None,
+    };
+    let Some(r) = resolved else {
+        return YoteiStatus::NotFound;
+    };
+    *out_info = YoteiVSharpInfo {
+        base_addr: r.desc.base_addr,
+        byte_size: r.desc.byte_size(),
+        stride: r.desc.stride,
+        num_records: r.desc.num_records,
+        format: r.desc.format,
+        format_code: r.format_code,
+        attr_byte_off: r.attr_byte_off,
+        instanced: r.instanced,
+    };
+    YoteiStatus::Ok
+}
+
+/// Fase 28/31: resuelve un slot SSBO Compute (`kind == 1` SRT/UD ptr, `kind == 2` inline UD
+/// o `kind == 4` sub-SRT) usando `cs_ud[0..15]` y `cs_srt_ptr`.
 ///
 /// # Safety
 /// `cs_ud` y `out_info` deben ser punteros validos.
@@ -4907,6 +5006,31 @@ pub unsafe extern "C" fn yotei_runtime_resolve_cs_ssbo_slot(
     *out_info = YoteiVSharpInfo::default();
     let cs_ud_arr: &[u32; 16] = &*(cs_ud as *const [u32; 16]);
     let resolved = match kind {
+        1 => {
+            let ud_sgpr = ((arg0 >> 16) & 0xFF) as u8;
+            let dw_off = arg0 & 0xFFFF;
+            let base_ptr = if ud_sgpr != 0 {
+                if (ud_sgpr as usize) + 2 <= 16 {
+                    yotei_hle::pm4::read_ud_ptr64(cs_ud_arr, ud_sgpr as usize)
+                } else {
+                    None
+                }
+            } else if cs_srt_ptr >= 0x10000 {
+                Some(cs_srt_ptr)
+            } else {
+                None
+            };
+            base_ptr
+                .filter(|_| dw_off >= 0)
+                .and_then(|b| b.checked_add((dw_off as u64).saturating_mul(4)))
+                .and_then(yotei_hle::pm4::read_guest_vsharp_at)
+                .map(|desc| yotei_hle::pm4::ResolvedVsSsboSlot {
+                    desc,
+                    format_code: yotei_hle::pm4::vsharp_format_code(desc.format),
+                    attr_byte_off: 0,
+                    instanced: false,
+                })
+        }
         2 => {
             if arg0 >= 0 && (arg0 as usize) + 4 <= 16 {
                 yotei_hle::pm4::read_inline_vsharp_from_ud(cs_ud_arr, arg0 as usize).map(|desc| {

@@ -61,8 +61,12 @@ pub const MAX_INDIRECT_SMEM_SLOTS: usize = 16;
 pub const INDIRECT_SMEM_BASE_DWORD: u32 = 256;
 pub const INDIRECT_SMEM_SLOT_DWORDS: u32 = 16;
 
-/// Fase 29 (ABI v32): hasta 24 slots SSBO `V#` RAW independientes en `Set 0 binding 7[0..23]`.
+/// Fase 29/31 (ABI v33): hasta 24 slots SSBO `V#` RAW independientes en `Set 0 binding 7[0..23]`
+/// (particion disjunta en Graphics: VS `0..11`, FS `12..23`; Compute: `0..23`).
 pub const MAX_SSBO_SLOTS: usize = 24;
+pub const MAX_VS_SSBO_SLOTS: usize = 12;
+pub const FS_SSBO_SLOT_BASE: usize = 12;
+pub const MAX_FS_SSBO_SLOTS: usize = 12;
 /// Tamaño total del SSBO de constantes SMEM/SRT en `Set 0 binding 2` (8 KiB = 2048 dwords).
 pub const SMEM_SSBO_MAX_DWORDS: u32 = 2048;
 /// Hasta 4 CBVs independientes de Vertex en `binding 2[512..1535]` (256 dwords = 1 KiB cada uno).
@@ -884,14 +888,19 @@ impl LowerCtx {
         idx
     }
 
-    fn ensure_ssbo_slot(&mut self, kind: u8, arg0: i32, arg1: i32) -> Option<u8> {
+    fn ensure_ssbo_slot(&mut self, stage: ShaderStage, kind: u8, arg0: i32, arg1: i32) -> Option<u8> {
+        let (base, cap) = match stage {
+            ShaderStage::Vertex => (0usize, MAX_VS_SSBO_SLOTS),
+            ShaderStage::Fragment => (FS_SSBO_SLOT_BASE, MAX_FS_SSBO_SLOTS),
+            ShaderStage::Compute => (0usize, MAX_SSBO_SLOTS),
+        };
         if let Some(pos) = self.ssbo_slots.iter().position(|&e| e == (kind, arg0, arg1)) {
-            return Some(pos as u8);
+            return Some((base + pos) as u8);
         }
-        if self.ssbo_slots.len() < MAX_SSBO_SLOTS {
-            let pos = self.ssbo_slots.len() as u8;
+        if self.ssbo_slots.len() < cap {
+            let pos = self.ssbo_slots.len();
             self.ssbo_slots.push((kind, arg0, arg1));
-            return Some(pos);
+            return Some((base + pos) as u8);
         }
         None
     }
@@ -929,19 +938,11 @@ impl LowerCtx {
         }
         match stage {
             ShaderStage::Compute => {
-                if let Some((0, off_bytes)) = self.sgpr_tsharp_origin.get(idx).and_then(|x| *x) {
-                    if off_bytes >= 0 && (off_bytes & 3) == 0 {
-                        return self.ensure_ssbo_slot(SSBO_SLOT_KIND_SRT_DWORD, off_bytes / 4, 0);
-                    }
-                }
-                None
-            }
-            ShaderStage::Vertex => {
                 if let Some((parent_ud, parent_off, sub_off)) =
                     self.sgpr_sub_srt_word.get(idx).and_then(|x| *x)
                 {
                     let arg0 = (i32::from(parent_ud) << 16) | (parent_off & 0xFFFF);
-                    return self.ensure_ssbo_slot(SSBO_SLOT_KIND_VS_SUB_SRT, arg0, sub_off);
+                    return self.ensure_ssbo_slot(stage, SSBO_SLOT_KIND_VS_SUB_SRT, arg0, sub_off);
                 }
                 if let Some((orig_ud, off_bytes)) = self.sgpr_tsharp_origin.get(idx).and_then(|x| *x)
                 {
@@ -952,12 +953,13 @@ impl LowerCtx {
                         } else {
                             (i32::from(orig_ud) << 16) | (dw_off & 0xFFFF)
                         };
-                        return self.ensure_ssbo_slot(SSBO_SLOT_KIND_SRT_DWORD, arg0, 0);
+                        return self.ensure_ssbo_slot(stage, SSBO_SLOT_KIND_SRT_DWORD, arg0, 0);
                     }
                 }
                 if let Some(ud_sgpr) = self.sgpr_ud_origin.get(idx).and_then(|x| *x) {
-                    if (0..=36).contains(&ud_sgpr) && (ud_sgpr & 1) == 0 {
+                    if (2..=12).contains(&ud_sgpr) && (ud_sgpr & 1) == 0 {
                         return self.ensure_ssbo_slot(
+                            stage,
                             SSBO_SLOT_KIND_INLINE_UD,
                             i32::from(ud_sgpr),
                             0,
@@ -966,7 +968,68 @@ impl LowerCtx {
                 }
                 None
             }
-            ShaderStage::Fragment => None,
+            ShaderStage::Vertex => {
+                if let Some((parent_ud, parent_off, sub_off)) =
+                    self.sgpr_sub_srt_word.get(idx).and_then(|x| *x)
+                {
+                    let arg0 = (i32::from(parent_ud) << 16) | (parent_off & 0xFFFF);
+                    return self.ensure_ssbo_slot(stage, SSBO_SLOT_KIND_VS_SUB_SRT, arg0, sub_off);
+                }
+                if let Some((orig_ud, off_bytes)) = self.sgpr_tsharp_origin.get(idx).and_then(|x| *x)
+                {
+                    if off_bytes >= 0 && (off_bytes & 3) == 0 {
+                        let dw_off = off_bytes / 4;
+                        let arg0 = if orig_ud == 0 {
+                            dw_off
+                        } else {
+                            (i32::from(orig_ud) << 16) | (dw_off & 0xFFFF)
+                        };
+                        return self.ensure_ssbo_slot(stage, SSBO_SLOT_KIND_SRT_DWORD, arg0, 0);
+                    }
+                }
+                if let Some(ud_sgpr) = self.sgpr_ud_origin.get(idx).and_then(|x| *x) {
+                    if (0..=36).contains(&ud_sgpr) && (ud_sgpr & 1) == 0 {
+                        return self.ensure_ssbo_slot(
+                            stage,
+                            SSBO_SLOT_KIND_INLINE_UD,
+                            i32::from(ud_sgpr),
+                            0,
+                        );
+                    }
+                }
+                None
+            }
+            ShaderStage::Fragment => {
+                if let Some((parent_ud, parent_off, sub_off)) =
+                    self.sgpr_sub_srt_word.get(idx).and_then(|x| *x)
+                {
+                    let arg0 = (i32::from(parent_ud) << 16) | (parent_off & 0xFFFF);
+                    return self.ensure_ssbo_slot(stage, SSBO_SLOT_KIND_VS_SUB_SRT, arg0, sub_off);
+                }
+                if let Some((orig_ud, off_bytes)) = self.sgpr_tsharp_origin.get(idx).and_then(|x| *x)
+                {
+                    if off_bytes >= 0 && (off_bytes & 3) == 0 {
+                        let dw_off = off_bytes / 4;
+                        let arg0 = if orig_ud == 0 {
+                            dw_off
+                        } else {
+                            (i32::from(orig_ud) << 16) | (dw_off & 0xFFFF)
+                        };
+                        return self.ensure_ssbo_slot(stage, SSBO_SLOT_KIND_SRT_DWORD, arg0, 0);
+                    }
+                }
+                if let Some(ud_sgpr) = self.sgpr_ud_origin.get(idx).and_then(|x| *x) {
+                    if (2..=28).contains(&ud_sgpr) && (ud_sgpr & 1) == 0 {
+                        return self.ensure_ssbo_slot(
+                            stage,
+                            SSBO_SLOT_KIND_INLINE_UD,
+                            i32::from(ud_sgpr),
+                            0,
+                        );
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -2916,6 +2979,7 @@ pub fn lower_decoded_to_ir_with_options(
                             let arg0 = (i32::from(vtable_ud) << 16) | i32::from(fetch_ud);
                             let arg1 = fetch_off_bytes / 4;
                             if let Some(slot) = ctx.ensure_ssbo_slot(
+                                stage,
                                 SSBO_SLOT_KIND_VS_FETCH_TABLE,
                                 arg0,
                                 arg1,
@@ -2937,8 +3001,8 @@ pub fn lower_decoded_to_ir_with_options(
                     }
                 }
 
-                // Caso VS Sub-SRT: `s_load_dwordx4/x8 sdst, sub_srt_ptr, off` (p. ej. skinning en `0x8021f58d00`).
-                if stage == ShaderStage::Vertex
+                // Caso VS/FS Sub-SRT: `s_load_dwordx4/x8 sdst, sub_srt_ptr, off` (p. ej. skinning en `0x8021f58d00` o Fragment SSBO en `ps=0x80003b0a00`).
+                if matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment)
                     && !is_buffer_load
                     && *soffset == 125
                 {
@@ -3044,6 +3108,24 @@ pub fn lower_decoded_to_ir_with_options(
                                 let idx = sdata.saturating_add(i) as usize;
                                 if idx < ctx.sgpr_tsharp_origin.len() {
                                     ctx.sgpr_tsharp_origin[idx] = None;
+                                }
+                            }
+                            // Fase 31 (ABI v33): preservar tambien origen sub-SRT de `V#` (4/8 dwords) en Compute
+                            // para que `MUBUF` pueda resolverlo como `SSBO_SLOT_KIND_VS_SUB_SRT` (kind=4).
+                            if stage == ShaderStage::Compute
+                                && !is_buffer_load
+                                && count >= 4
+                                && *offset >= 0
+                                && (*offset & 3) == 0
+                            {
+                                if let Some((parent_ud, parent_off)) = parent_sub_srt {
+                                    let base_idx = *sdata as usize;
+                                    for step in (0..(count as usize)).step_by(4) {
+                                        if base_idx + step < ctx.sgpr_sub_srt_word.len() {
+                                            ctx.sgpr_sub_srt_word[base_idx + step] =
+                                                Some((parent_ud, parent_off, *offset + (step as i32) * 4));
+                                        }
+                                    }
                                 }
                             }
                             continue;
@@ -3231,7 +3313,7 @@ pub fn lower_decoded_to_ir_with_options(
                     if count >= 4 {
                         let tsharp_ud = if *sbase == 0 {
                             Some(0u8)
-                        } else if matches!(stage, ShaderStage::Fragment | ShaderStage::Vertex) {
+                        } else if matches!(stage, ShaderStage::Fragment | ShaderStage::Vertex | ShaderStage::Compute) {
                             ud_base.filter(|&u| (u & 1) == 0)
                         } else {
                             None
@@ -3259,7 +3341,11 @@ pub fn lower_decoded_to_ir_with_options(
                                 }
                             }
                         }
-                    } else if stage == ShaderStage::Compute && count == 2 && *offset >= 0 && (*offset & 3) == 0 {
+                    } else if matches!(stage, ShaderStage::Compute | ShaderStage::Fragment)
+                        && count == 2
+                        && *offset >= 0
+                        && (*offset & 3) == 0
+                    {
                         let src_ud_opt = if *sbase == 0 {
                             Some(0u8)
                         } else {
@@ -4825,6 +4911,9 @@ pub fn lower_decoded_to_ir_with_options(
                 } else {
                     None
                 };
+                if load_dwords == 0 && !sub_load && store_dwords == 0 && atomic_op_opt.is_none() {
+                    continue;
+                }
                 // Fase 26 (ABI v31): resolver tabla constante PC-relativa embebida en el shader (`s_getpc_b64` + `s_add_u32`)
                 // antes de asignar slots SSBO (p. ej. tabla de triangulacion de quads `[0,1,2,0,2,3]` en `vs=0x80003f9700`).
                 let pc_table_base = if (*srsrc as usize) < 108 {
@@ -4917,10 +5006,11 @@ pub fn lower_decoded_to_ir_with_options(
                     }
                 }
                 let ssbo_slot = ctx.resolve_mubuf_ssbo_slot(stage, *srsrc);
-                let slot_is_vs_fetch = ssbo_slot
-                    .and_then(|s| ctx.ssbo_slots.get(s as usize))
-                    .map(|e| e.0 == SSBO_SLOT_KIND_VS_FETCH_TABLE)
-                    .unwrap_or(false);
+                let slot_is_vs_fetch = stage == ShaderStage::Vertex
+                    && ssbo_slot
+                        .and_then(|s| ctx.ssbo_slots.get(s as usize))
+                        .map(|e| e.0 == SSBO_SLOT_KIND_VS_FETCH_TABLE)
+                        .unwrap_or(false);
 
                 // Resuelve direccion en bytes y dword para un slot de `Set 0 binding 7[0..7]`
                 // (sin cabecera 64 B, aplicando `base_dword_bias`, `stride_bytes` y `attr_byte_off`).
@@ -5278,6 +5368,11 @@ pub fn lower_decoded_to_ir_with_options(
                     };
                     ctx.write_vgpr(*vdata, extracted);
                 } else if store_dwords > 0 {
+                    if stage != ShaderStage::Compute {
+                        // Fase 31 (ABI v33): mantener binding 7 y binding 0 estrictamente NonWritable
+                        // en Vertex/Fragment (sin requerir vertexPipelineStoresAndAtomics/fragmentStoresAndAtomics).
+                        continue;
+                    }
                     if let Some(slot) = ssbo_slot {
                         ctx.ssbo_write_mask |= 1u32 << slot;
                         let (base_idx, _) = resolve_slot_addr(&mut ctx, slot);
@@ -5325,6 +5420,13 @@ pub fn lower_decoded_to_ir_with_options(
                         }
                     }
                 } else if let Some(aop) = atomic_op_opt {
+                    if stage != ShaderStage::Compute {
+                        if *glc {
+                            let z = ctx.emit_zero(ValueType::U32);
+                            ctx.write_vgpr(*vdata, z);
+                        }
+                        continue;
+                    }
                     if let Some(slot) = ssbo_slot {
                         ctx.ssbo_write_mask |= 1u32 << slot;
                         let (idx, _) = resolve_slot_addr(&mut ctx, slot);
@@ -6051,14 +6153,25 @@ pub fn lower_decoded_to_ir_with_options(
         }
     }
 
-    let ssbo_slot_count = ctx.ssbo_slots.len().min(MAX_SSBO_SLOTS) as u8;
+    let (ssbo_base, ssbo_cap) = match stage {
+        ShaderStage::Vertex => (0usize, MAX_VS_SSBO_SLOTS),
+        ShaderStage::Fragment => (FS_SSBO_SLOT_BASE, MAX_FS_SSBO_SLOTS),
+        ShaderStage::Compute => (0usize, MAX_SSBO_SLOTS),
+    };
+    let used_ssbo = ctx.ssbo_slots.len().min(ssbo_cap);
+    let ssbo_slot_count = if used_ssbo == 0 {
+        0u8
+    } else {
+        (ssbo_base + used_ssbo).min(MAX_SSBO_SLOTS) as u8
+    };
     let mut ssbo_slot_kind = [SSBO_SLOT_KIND_NONE; MAX_SSBO_SLOTS];
     let mut ssbo_slot_arg0 = [0i32; MAX_SSBO_SLOTS];
     let mut ssbo_slot_arg1 = [0i32; MAX_SSBO_SLOTS];
-    for (idx, &(kind, arg0, arg1)) in ctx.ssbo_slots.iter().take(MAX_SSBO_SLOTS).enumerate() {
-        ssbo_slot_kind[idx] = kind;
-        ssbo_slot_arg0[idx] = arg0;
-        ssbo_slot_arg1[idx] = arg1;
+    for (idx, &(kind, arg0, arg1)) in ctx.ssbo_slots.iter().take(ssbo_cap).enumerate() {
+        let phys = ssbo_base + idx;
+        ssbo_slot_kind[phys] = kind;
+        ssbo_slot_arg0[phys] = arg0;
+        ssbo_slot_arg1[phys] = arg1;
     }
     let mut vs_cbv_sbases = [-1i8; MAX_VS_CBV_SLOTS];
     for (idx, &sb) in ctx.vs_cbv_sbases.iter().take(MAX_VS_CBV_SLOTS).enumerate() {

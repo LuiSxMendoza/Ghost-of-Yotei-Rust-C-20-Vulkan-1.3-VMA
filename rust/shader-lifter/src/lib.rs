@@ -452,8 +452,14 @@ mod tests {
         assert_eq!(cs_dec.stats.unknown_opcodes, 0);
         let cs_ir = ir::lower_decoded_to_ir(ShaderStage::Compute, &cs_dec).expect("lower CS UAV");
         assert!(cs_ir.uses_storage_image, "debe activar storageImage en Set 0 binding 3");
-        assert!(cs_ir.uses_ssbo, "debe activar SSBO en Set 0 binding 0");
-        assert!(cs_ir.writes_ssbo, "debe marcar escritura RW en SSBO");
+        assert!(
+            cs_ir.uses_ssbo || cs_ir.ssbo_slot_count > 0,
+            "debe activar SSBO en Set 0 binding 0 o binding 7"
+        );
+        assert!(
+            cs_ir.writes_ssbo || cs_ir.ssbo_write_mask != 0,
+            "debe marcar escritura RW en SSBO"
+        );
         let cs_spv = spirv_emit::emit_spirv_from_ir(&cs_ir).expect("emit CS UAV spv");
         assert_valid_spirv_header(&cs_spv);
 
@@ -665,7 +671,7 @@ mod tests {
 
     #[test]
     fn fase18_image_fetch_get_resinfo_nsa_and_srt_offsets_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 32);
+        assert_eq!(LIFTER_ABI_VERSION, 33);
 
         // PS sintetico RDNA2: carga 2 T# en s[8:15] (SRT+0x40 = dword 16) y s[16:23] (SRT+0x338 = dword 206),
         // ejecuta image_get_resinfo (op=0x0E), image_load (op=0x00, dmask=0xF) con NSA y exporta mrt0.
@@ -1879,7 +1885,11 @@ mod tests {
         let cs_ir = ir::lower_decoded_to_ir(ShaderStage::Compute, &dec).expect("lower p26 cs");
         assert!(cs_ir.uses_ssbo && cs_ir.writes_ssbo);
         assert!(cs_ir.uses_lds && cs_ir.uses_local_invocation_id);
-        assert!(cs_ir.insts.iter().any(|i| matches!(i.op, ir::IrOp::SsboAtomicAddU32 { .. })));
+        assert!(cs_ir.insts.iter().any(|i| matches!(
+            i.op,
+            ir::IrOp::SsboAtomicAddU32 { .. }
+                | ir::IrOp::SsboSlotAtomicU32 { op: ir::SsboAtomicOp::Add, .. }
+        )));
         assert!(cs_ir.insts.iter().any(|i| matches!(i.op, ir::IrOp::LdsWriteU32 { .. })));
         assert!(cs_ir.insts.iter().any(|i| matches!(i.op, ir::IrOp::LdsReadU32 { .. })));
 
@@ -1925,7 +1935,7 @@ mod tests {
 
     #[test]
     fn p26_b2_abi_v26_binding7_atomics_fetch_table_and_ps_inline_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 32);
+        assert_eq!(LIFTER_ABI_VERSION, 33);
 
         // 1) Compute multi-V# en Set 0 binding 7[0..7]: s_load_dwordx4 desde s0+0x14, s0+0x24, s0+0x70,
         //    seguidos de MUBUF 0x32 AtomicAdd, 0x1e StoreDwordx4 y 0x3a AtomicOr.
@@ -2030,7 +2040,7 @@ mod tests {
 
     #[test]
     fn p26_b3_abi_v29_vcc_ptr_and_vs_indirect_cbv_binding7_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 32);
+        assert_eq!(LIFTER_ABI_VERSION, 33);
         // s_load_dwordx4 s[16:19], s[0:1], 0x40 (V# origin = (0, 0x40))
         // s_mov_b64 s[106:107], s[16:17] (no-bool -> debe preservar tsharp_origin en s106)
         // s_buffer_load_dwordx4 s[20:23], s[106:109], 0x10 (VS indirecto -> binding 7 slot 0 + LoadSsboSlotU32)
@@ -2054,7 +2064,7 @@ mod tests {
 
     #[test]
     fn p26_b3_abi_v30_vs_v5_vertex_index_and_ps_inline_s2_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 32);
+        assert_eq!(LIFTER_ABI_VERSION, 33);
         // 1) VS NGG patron 0x8001a4ae00: v_cndmask_b32 v0, v8, v5, s14 seguido de exp pos0.
         // v5 debe iniciar con VertexIndex (no cero) para evitar colapso al vertice 0.
         let vs_words: [u32; 6] = [
@@ -2109,7 +2119,7 @@ mod tests {
 
     #[test]
     fn p26_b3_abi_v31_ui_text_mubuf_x3x4_getpc_mulhi_ubyte_omod_dpp_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 32);
+        assert_eq!(LIFTER_ABI_VERSION, 33);
 
         // 1) Patron real de `vs=0x80003f9700`: v_mul_hi_u32 + s_getpc_b64 + s_add_u32 + s_addc_u32 +
         //    MUBUF PC-relativo sobre tabla [0,1,2,0,2,3] + LoadDwordx4 (0x0E) + LoadDwordx3 (0x0F) +
@@ -2197,7 +2207,7 @@ mod tests {
 
     #[test]
     fn p29_abi_v32_instance_index_24_ssbo_sad_vop3p_cs_ind_smem_validate() {
-        assert_eq!(LIFTER_ABI_VERSION, 32);
+        assert_eq!(LIFTER_ABI_VERSION, 33);
         assert_eq!(ir::MAX_SSBO_SLOTS, 24);
         assert_eq!(ir::SSBO_META_BASE_DWORD, 1920);
 
@@ -2285,5 +2295,108 @@ mod tests {
             );
         }
         validate_with_spirv_val("p29_ps_cfg_mrt_deterministic", &first.spirv_words);
+    }
+
+    #[test]
+    fn p31_abi_v33_fragment_ssbo_disjoint_nonwritable_cs_subsrt_and_determinism() {
+        assert_eq!(LIFTER_ABI_VERSION, 33);
+        assert_eq!(ir::MAX_SSBO_SLOTS, 24);
+        assert_eq!(ir::MAX_VS_SSBO_SLOTS, 12);
+        assert_eq!(ir::FS_SSBO_SLOT_BASE, 12);
+        assert_eq!(ir::MAX_FS_SSBO_SLOTS, 12);
+
+        // 1) Fragment Shader: carga V# desde SRT s[0:1]+0x40 (kind=1), sub-SRT *(s[0:1]+0x80)+0x10 (kind=4),
+        //    inline UD s[4:7] (kind=2), hace buffer_load_dword en los 3 y un buffer_store_dword que debe ser no-op.
+        let ps_words: [u32; 21] = [
+            0xF408_0200, 0xFA00_0040, // s_load_dwordx4 s[8:11], s[0:1], 0x40 (kind=1)
+            0xF404_0300, 0xFA00_0080, // s_load_dwordx2 s[12:13], s[0:1], 0x80 (sub-srt ptr)
+            0xF408_0406, 0xFA00_0010, // s_load_dwordx4 s[16:19], s[12:13], 0x10 (kind=4, sbase=12>>1=6)
+            0xE030_0000, 0x8002_0000, // buffer_load_dword v0, v0, s[8:11], 0 -> slot 12
+            0xE030_0000, 0x8004_0100, // buffer_load_dword v1, v0, s[16:19], 0 -> slot 13
+            0xE030_0000, 0x8001_0200, // buffer_load_dword v2, v0, s[4:7], 0 -> slot 14 (inline UD s4)
+            0xE070_0000, 0x8002_0000, // buffer_store_dword v0, v0, s[8:11], 0 -> no-op en Fragment
+            0xF800_080F, 0x0302_0100, // exp mrt0 v0, v1, v2, v3 done
+            0xBF81_0000,              // s_endpgm
+            0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000,
+        ];
+        let ps_bytes: Vec<u8> = ps_words[..17].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ps_lifted = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift ps v33");
+        assert_eq!(ps_lifted.stats.ssbo_slot_count, 15, "FS usa slots fisicos 12, 13, 14");
+        assert_eq!(ps_lifted.stats.ssbo_write_mask, 0, "FS nunca debe marcar escrituras SSBO");
+        for k in 0..12 {
+            assert_eq!(ps_lifted.stats.ssbo_slot_kind[k], ir::SSBO_SLOT_KIND_NONE);
+        }
+        assert_eq!(ps_lifted.stats.ssbo_slot_kind[12], ir::SSBO_SLOT_KIND_SRT_DWORD);
+        assert_eq!(ps_lifted.stats.ssbo_slot_arg0[12], 16);
+        assert_eq!(ps_lifted.stats.ssbo_slot_kind[13], ir::SSBO_SLOT_KIND_VS_SUB_SRT);
+        assert_eq!(ps_lifted.stats.ssbo_slot_arg0[13], 0x80);
+        assert_eq!(ps_lifted.stats.ssbo_slot_arg1[13], 0x10);
+        assert_eq!(ps_lifted.stats.ssbo_slot_kind[14], ir::SSBO_SLOT_KIND_INLINE_UD);
+        assert_eq!(ps_lifted.stats.ssbo_slot_arg0[14], 4);
+        // Verificar decoracion OpDecorate NonWritable (24) en el SPIR-V Fragment.
+        let mut has_non_writable = false;
+        let mut wi = 5usize;
+        while wi < ps_lifted.spirv_words.len() {
+            let w0 = ps_lifted.spirv_words[wi];
+            let wc = ((w0 >> 16) & 0xFFFF) as usize;
+            let op = w0 & 0xFFFF;
+            if wc == 0 || wi + wc > ps_lifted.spirv_words.len() {
+                break;
+            }
+            if op == 71 && wc >= 3 && ps_lifted.spirv_words[wi + 2] == 24 {
+                has_non_writable = true;
+            }
+            wi += wc;
+        }
+        assert!(has_non_writable, "Fragment SSBO binding 7 debe llevar OpDecorate NonWritable");
+        validate_with_spirv_val("p31_v33_ps_ssbo_disjoint", &ps_lifted.spirv_words);
+
+        // Determinismo bit-a-bit en 4 pasadas consecutivas.
+        for i in 0..4 {
+            let again = lift_rdna2_stage(ShaderStage::Fragment, &ps_bytes).expect("lift ps v33 det");
+            assert_eq!(
+                ps_lifted.spirv_words, again.spirv_words,
+                "SPIR-V v33 no determinista en pasada {i}"
+            );
+        }
+
+        // 2) Vertex Shader: acotado a slots fisicos 0..11 sin invadir 12..23.
+        let mut vs_words: Vec<u32> = Vec::new();
+        for i in 0u32..14u32 {
+            let sdata = 4 + (i % 14) * 4;
+            let srt_off = i * 16;
+            vs_words.push(0xF408_0000 | ((sdata & 0x7F) << 6));
+            vs_words.push(0xFA00_0000 | srt_off);
+            vs_words.push(0xE030_2000);
+            vs_words.push(0x8000_0008 | (((sdata / 4) & 0x1F) << 16));
+        }
+        vs_words.push(0xF800_08CF);
+        vs_words.push(0x0302_0100);
+        vs_words.push(0xBF81_0000);
+        let vs_bytes: Vec<u8> = vs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let vs_lifted = lift_rdna2_stage(ShaderStage::Vertex, &vs_bytes).expect("lift vs v33 cap12");
+        assert_eq!(vs_lifted.stats.ssbo_slot_count, 12, "VS acotado a 12 slots (0..11)");
+        for k in 12..24 {
+            assert_eq!(vs_lifted.stats.ssbo_slot_kind[k], ir::SSBO_SLOT_KIND_NONE);
+        }
+        validate_with_spirv_val("p31_v33_vs_cap12", &vs_lifted.spirv_words);
+
+        // 3) Compute Shader: sub-SRT kind=4 + inline UD kind=2 (s[4:7]) -> slots 0 y 1.
+        let cs_words: [u32; 9] = [
+            0xF404_0300, 0xFA00_0020, // s_load_dwordx2 s[12:13], s[0:1], 0x20
+            0xF408_0406, 0xFA00_0010, // s_load_dwordx4 s[16:19], s[12:13], 0x10 (sub-SRT kind=4)
+            0xE030_0000, 0x8004_0000, // buffer_load_dword v0, v0, s[16:19], 0 -> slot 0 (kind=4)
+            0xE030_0000, 0x8001_0100, // buffer_load_dword v1, v0, s[4:7], 0 -> slot 1 (kind=2, s4)
+            0xBF81_0000,              // s_endpgm
+        ];
+        let cs_bytes: Vec<u8> = cs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cs_lifted = lift_rdna2_stage(ShaderStage::Compute, &cs_bytes).expect("lift cs v33");
+        assert_eq!(cs_lifted.stats.ssbo_slot_count, 2);
+        assert_eq!(cs_lifted.stats.ssbo_slot_kind[0], ir::SSBO_SLOT_KIND_VS_SUB_SRT);
+        assert_eq!(cs_lifted.stats.ssbo_slot_arg0[0], 0x20);
+        assert_eq!(cs_lifted.stats.ssbo_slot_arg1[0], 0x10);
+        assert_eq!(cs_lifted.stats.ssbo_slot_kind[1], ir::SSBO_SLOT_KIND_INLINE_UD);
+        assert_eq!(cs_lifted.stats.ssbo_slot_arg0[1], 4);
+        validate_with_spirv_val("p31_v33_cs_kind2_kind4", &cs_lifted.spirv_words);
     }
 }

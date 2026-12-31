@@ -1193,19 +1193,32 @@ int main(int argc, char** argv) {
                 std::uint32_t th = fallback_h;
                 bool use_exact_srt = false;
                 if (srt_bytes != nullptr && srt_len >= 32 && srt_dword_offset >= 0) {
-                    std::uint64_t exact_addr = 0;
-                    std::uint32_t exact_w = 0;
-                    std::uint32_t exact_h = 0;
-                    std::uint32_t exact_d = 0;
-                    std::uint8_t exact_type = 0;
-                    if (yotei_runtime_peek_srt_bytes_tsharp_ext(
+                    const std::size_t off_bytes = static_cast<std::size_t>(srt_dword_offset) * 4u;
+                    if (off_bytes + 32u <= srt_len) {
+                        std::uint64_t exact_addr = 0;
+                        std::uint32_t exact_w = 0;
+                        std::uint32_t exact_h = 0;
+                        std::uint32_t exact_d = 0;
+                        std::uint8_t exact_type = 0;
+                        const YoteiStatus pst = yotei_runtime_peek_srt_bytes_tsharp_ext(
                             srt_bytes, srt_len, srt_dword_offset,
-                            &exact_addr, &exact_w, &exact_h, &exact_d, &exact_type) == YoteiStatus::Ok &&
-                        exact_addr >= 0x10000ULL && exact_w >= 1u && exact_h >= 1u) {
-                        taddr = exact_addr;
-                        tw = exact_w;
-                        th = exact_h;
-                        use_exact_srt = true;
+                            &exact_addr, &exact_w, &exact_h, &exact_d, &exact_type);
+                        if (pst == YoteiStatus::Ok && exact_type == 10u) {
+                            // Fase 31: no contaminar `tex_slots` 2D con un descriptor `SQ_RSRC_IMG_3D`.
+                            out_bind.addr = 0;
+                            return;
+                        }
+                        if (pst == YoteiStatus::Ok &&
+                            exact_addr >= 0x10000ULL && exact_w >= 1u && exact_h >= 1u) {
+                            taddr = exact_addr;
+                            tw = exact_w;
+                            th = exact_h;
+                            use_exact_srt = true;
+                        } else {
+                            // Descriptor exacto dentro del snapshot SRT pero invalido/nulo: no caer a fallback aleatorio.
+                            out_bind.addr = 0;
+                            return;
+                        }
                     }
                 }
                 bool is_excluded = false;
@@ -1220,6 +1233,15 @@ int main(int argc, char** argv) {
                 out_bind.addr = taddr;
                 out_bind.req_w = use_exact_srt ? std::min(tw, 3840u) : 0u;
                 out_bind.req_h = use_exact_srt ? std::min(th, 2160u) : 0u;
+                if (use_exact_srt && tw >= 1u && tw <= 4u && th >= 1u && th <= 4u) {
+                    std::uint16_t small_fmt = 0;
+                    std::uint16_t small_dst_sel = 0;
+                    if (yotei_runtime_peek_srt_bytes_tsharp_format(
+                            srt_bytes, srt_len, srt_dword_offset, &small_fmt, &small_dst_sel) == YoteiStatus::Ok) {
+                        out_bind.tsharp_fmt = small_fmt;
+                        out_bind.dst_sel = small_dst_sel;
+                    }
+                }
                 if (taddr < 0x10000ULL || is_excluded || tw < 1u || th < 1u) {
                     return;
                 }
@@ -1690,8 +1712,14 @@ int main(int argc, char** argv) {
                                 &cs_ssbo_meta,
                                 cs_ind_smem_srt_dwords.data(),
                                 cs_ind_smem_byte_offsets.data());
-                            if (st->overlay->guest_cs_pipelines_compiled() != prev_cs && st->window != nullptr) {
-                                st->window->poll_events();
+                            if (st->overlay->guest_cs_pipelines_compiled() != prev_cs) {
+                                if (st->window != nullptr) {
+                                    st->window->poll_events();
+                                }
+                                static std::uint32_t cs_pipe_yield_ctr = 0u;
+                                if ((++cs_pipe_yield_ctr & 3u) == 0u) {
+                                    Sleep(1);
+                                }
                             }
                         }
                         // Fase 19/20: snapshot inmutable SRT/V# ya copiado bajo el mismo lock que el drenaje.
@@ -1916,15 +1944,17 @@ int main(int argc, char** argv) {
                                 const std::uint8_t kind = cs_ssbo_meta.ssbo_slot_kind[k];
                                 YoteiVSharpInfo vinfo{};
                                 bool resolved = false;
-                                if (kind == 1u && disp_srt_bytes != nullptr && cs_ssbo_meta.ssbo_slot_arg0[k] >= 0) {
+                                const std::int32_t a0 = cs_ssbo_meta.ssbo_slot_arg0[k];
+                                if (kind == 1u && ((a0 >> 16) & 0xFF) == 0 && disp_srt_bytes != nullptr && a0 >= 0) {
                                     resolved = (yotei_runtime_peek_srt_bytes_vsharp(
-                                        disp_srt_bytes, slen, cs_ssbo_meta.ssbo_slot_arg0[k], &vinfo) == YoteiStatus::Ok);
-                                } else if (kind == 2u || kind == 4u) {
+                                        disp_srt_bytes, slen, a0, &vinfo) == YoteiStatus::Ok);
+                                }
+                                if (!resolved && (kind == 1u || kind == 2u || kind == 4u)) {
                                     resolved = (yotei_runtime_resolve_cs_ssbo_slot(
                                         ev.cs_ud,
                                         ev.cs_srt_ptr,
                                         kind,
-                                        cs_ssbo_meta.ssbo_slot_arg0[k],
+                                        a0,
                                         cs_ssbo_meta.ssbo_slot_arg1[k],
                                         &vinfo) == YoteiStatus::Ok);
                                 }
@@ -2223,8 +2253,14 @@ int main(int argc, char** argv) {
                                 ev.db_depth_control,
                                 ev.db_stencil_control,
                                 &gfx_ssbo_meta);
-                            if (st->overlay->guest_gfx_pipelines_compiled() != prev_gfx && st->window != nullptr) {
-                                st->window->poll_events();
+                            if (st->overlay->guest_gfx_pipelines_compiled() != prev_gfx) {
+                                if (st->window != nullptr) {
+                                    st->window->poll_events();
+                                }
+                                static std::uint32_t gfx_pipe_yield_ctr = 0u;
+                                if ((++gfx_pipe_yield_ctr & 3u) == 0u) {
+                                    Sleep(1);
+                                }
                             }
                             cmd_item.color_attachment_count = (att_count == 0u && pipe_depth_fmt != VK_FORMAT_UNDEFINED)
                                 ? 0u
@@ -2347,7 +2383,18 @@ int main(int argc, char** argv) {
                                     continue;
                                 }
                                 YoteiVSharpInfo vinfo{};
-                                if (yotei_runtime_resolve_vs_ssbo_slot(
+                                const bool is_fs_slot = (k >= 12u);
+                                const YoteiStatus res_st = is_fs_slot
+                                    ? yotei_runtime_resolve_ps_ssbo_slot(
+                                        ev.ps_ud,
+                                        ev.ps_srt_ptr,
+                                        draw_srt_bytes,
+                                        slen,
+                                        kind,
+                                        gfx_ssbo_meta.ssbo_slot_arg0[k],
+                                        gfx_ssbo_meta.ssbo_slot_arg1[k],
+                                        &vinfo)
+                                    : yotei_runtime_resolve_vs_ssbo_slot(
                                         ev.vs_ud,
                                         ev.vs_srt_ptr,
                                         ev.ps_srt_ptr,
@@ -2358,41 +2405,43 @@ int main(int argc, char** argv) {
                                         kind,
                                         gfx_ssbo_meta.ssbo_slot_arg0[k],
                                         gfx_ssbo_meta.ssbo_slot_arg1[k],
-                                        &vinfo) == YoteiStatus::Ok &&
-                                    vinfo.base_addr >= 0x10000ULL) {
+                                        &vinfo);
+                                if (res_st == YoteiStatus::Ok && vinfo.base_addr >= 0x10000ULL) {
                                     auto& sb = cmd_item.ssbo_slots[k];
                                     sb.addr = vinfo.base_addr;
                                     sb.size = vinfo.byte_size;
                                     sb.stride = vinfo.stride;
                                     sb.format_code = vinfo.format_code;
                                     sb.attr_byte_off = vinfo.attr_byte_off;
-                                    sb.is_write = ((gfx_ssbo_meta.ssbo_write_mask >> k) & 1u) != 0u;
-                                    // Fase 27: enlazar snapshot submit-time `VS_SRT` `V#` (hasta 32 KiB)
-                                    // para que los vertices de texto UI SDF no lean el ring sobreescrito.
-                                    const std::uint64_t vb_snap_va = st->draw_vs_srt_vb_vas_buf[i];
-                                    const std::size_t vb_snap_len = st->draw_vs_srt_vb_lens_buf[i];
-                                    if (!sb.is_write && vb_snap_va >= 0x10000ULL && vb_snap_len > 0 &&
-                                        sb.addr >= vb_snap_va &&
-                                        (sb.addr - vb_snap_va) < static_cast<std::uint64_t>(vb_snap_len)) {
-                                        const std::size_t vb_off = static_cast<std::size_t>(sb.addr - vb_snap_va);
-                                        sb.snap_bytes = st->batch_draw_vs_srt_vb_flat.data() +
-                                                        static_cast<std::size_t>(i) * LiveBridgeState::kMaxVsSrtVbSnap +
-                                                        vb_off;
-                                        sb.snap_bytes_len = vb_snap_len - vb_off;
-                                    }
-                                    // Fase 29 (Bloque B): para `SSBO_SLOT_KIND_INLINE_UD` (`kind == 2`,
-                                    // ej. compositor `vs=0x8000416a00` con `arg0=8`), propagar el snapshot
-                                    // inmutable `draw_vs_base` capturado en submit-time para evitar RAM reciclada.
-                                    if (!sb.is_write && sb.snap_bytes == nullptr && has_draw_snap && kind == 2u) {
-                                        const int arg0 = gfx_ssbo_meta.ssbo_slot_arg0[k];
-                                        const int ud_idx = (arg0 >= 8) ? (arg0 - 8) : arg0;
-                                        if (ud_idx >= 0 && ud_idx < 16 && ((ud_idx & 1) == 0)) {
-                                            const std::size_t vs_slot = static_cast<std::size_t>(ud_idx / 4);
-                                            if (vs_slot < 4u && draw_vs_lens[vs_slot] > 0 &&
-                                                ev.vs_vsharp_addrs[vs_slot] == sb.addr) {
-                                                sb.snap_bytes = draw_vs_base +
-                                                                vs_slot * LiveBridgeState::kMaxVSharpPayload;
-                                                sb.snap_bytes_len = draw_vs_lens[vs_slot];
+                                    sb.is_write = false;
+                                    if (!is_fs_slot) {
+                                        // Fase 27: enlazar snapshot submit-time `VS_SRT` `V#` (hasta 32 KiB)
+                                        // para que los vertices de texto UI SDF no lean el ring sobreescrito.
+                                        const std::uint64_t vb_snap_va = st->draw_vs_srt_vb_vas_buf[i];
+                                        const std::size_t vb_snap_len = st->draw_vs_srt_vb_lens_buf[i];
+                                        if (vb_snap_va >= 0x10000ULL && vb_snap_len > 0 &&
+                                            sb.addr >= vb_snap_va &&
+                                            (sb.addr - vb_snap_va) < static_cast<std::uint64_t>(vb_snap_len)) {
+                                            const std::size_t vb_off = static_cast<std::size_t>(sb.addr - vb_snap_va);
+                                            sb.snap_bytes = st->batch_draw_vs_srt_vb_flat.data() +
+                                                            static_cast<std::size_t>(i) * LiveBridgeState::kMaxVsSrtVbSnap +
+                                                            vb_off;
+                                            sb.snap_bytes_len = vb_snap_len - vb_off;
+                                        }
+                                        // Fase 29 (Bloque B): para `SSBO_SLOT_KIND_INLINE_UD` (`kind == 2`,
+                                        // ej. compositor `vs=0x8000416a00` con `arg0=8`), propagar el snapshot
+                                        // inmutable `draw_vs_base` capturado en submit-time para evitar RAM reciclada.
+                                        if (sb.snap_bytes == nullptr && has_draw_snap && kind == 2u) {
+                                            const int arg0 = gfx_ssbo_meta.ssbo_slot_arg0[k];
+                                            const int ud_idx = (arg0 >= 8) ? (arg0 - 8) : arg0;
+                                            if (ud_idx >= 0 && ud_idx < 16 && ((ud_idx & 1) == 0)) {
+                                                const std::size_t vs_slot = static_cast<std::size_t>(ud_idx / 4);
+                                                if (vs_slot < 4u && draw_vs_lens[vs_slot] > 0 &&
+                                                    ev.vs_vsharp_addrs[vs_slot] == sb.addr) {
+                                                    sb.snap_bytes = draw_vs_base +
+                                                                    vs_slot * LiveBridgeState::kMaxVSharpPayload;
+                                                    sb.snap_bytes_len = draw_vs_lens[vs_slot];
+                                                }
                                             }
                                         }
                                     }

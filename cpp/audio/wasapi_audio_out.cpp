@@ -150,6 +150,8 @@ bool WasapiAudioOut::initialize(bool muted) {
         last_error_ = "CreateThread fallo al iniciar hilo WASAPI";
         return false;
     }
+    // Fase 31: priorizar el hilo de drenaje WASAPI sobre los workers de compilacion/CPU.
+    SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
     thread_handle_ = h;
 
     // Esperar brevemente a que el hilo WASAPI termine la inicializacion COM/dispositivo.

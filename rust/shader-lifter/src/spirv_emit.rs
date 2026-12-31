@@ -628,8 +628,9 @@ pub fn emit_spirv_from_ir_with_mrt(
             let sv = e.declare_global_var(ptr_st, spv::STORAGE_STORAGE_BUFFER);
             push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_DESCRIPTOR_SET, 0]);
             push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_BINDING, 0]);
-            // Fase 16: omitir NonWritable cuando el Compute Shader emite escrituras MUBUF UAV.
-            if !ir.writes_ssbo {
+            // Fase 16/31: omitir NonWritable solo cuando Compute emite escrituras MUBUF UAV;
+            // Vertex/Fragment siempre declaran binding 0 como NonWritable.
+            if !ir.writes_ssbo || ir.stage != ShaderStage::Compute {
                 push_inst(&mut e.annotations, spv::OP_DECORATE, &[sv, spv::DEC_NON_WRITABLE]);
             }
             var_ssbo = Some(sv);
@@ -667,7 +668,7 @@ pub fn emit_spirv_from_ir_with_mrt(
             let slots_v = e.declare_global_var(ptr_arr_slots, spv::STORAGE_STORAGE_BUFFER);
             push_inst(&mut e.annotations, spv::OP_DECORATE, &[slots_v, spv::DEC_DESCRIPTOR_SET, 0]);
             push_inst(&mut e.annotations, spv::OP_DECORATE, &[slots_v, spv::DEC_BINDING, 7]);
-            if ir.ssbo_write_mask == 0 {
+            if ir.ssbo_write_mask == 0 || ir.stage != ShaderStage::Compute {
                 push_inst(&mut e.annotations, spv::OP_DECORATE, &[slots_v, spv::DEC_NON_WRITABLE]);
             }
             var_ssbo_slots = Some(slots_v);

@@ -925,11 +925,12 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
     entry.sampled_tex_slots = sampled_slots;
     entry.render_att_count = (compiled != VK_NULL_HANDLE) ? render_att_count : att_count;
     if (compiled != VK_NULL_HANDLE) {
-        const auto& src_dwords = (fs_st.sampled_tex_slots >= vs_st.sampled_tex_slots)
-            ? fs_st.sampled_tex_srt_dwords
-            : vs_st.sampled_tex_srt_dwords;
+        const bool fs_primary_2d = (fs_st.sampled_tex_slots >= vs_st.sampled_tex_slots);
+        const auto& src_dwords = fs_primary_2d ? fs_st.sampled_tex_srt_dwords : vs_st.sampled_tex_srt_dwords;
+        const auto& alt_dwords = fs_primary_2d ? vs_st.sampled_tex_srt_dwords : fs_st.sampled_tex_srt_dwords;
         for (int i = 0; i < 16; ++i) {
-            entry.sampled_tex_srt_dwords[static_cast<std::size_t>(i)] = src_dwords[i];
+            entry.sampled_tex_srt_dwords[static_cast<std::size_t>(i)] =
+                (src_dwords[i] >= 0) ? src_dwords[i] : alt_dwords[i];
         }
         entry.vs_mubuf_srsrc = vs_st.vs_mubuf_srsrc;
         entry.vs_smem_sbase = vs_st.vs_smem_sbase;
@@ -941,20 +942,27 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
             ? fs_st.sampled_tex3d_slots
             : vs_st.sampled_tex3d_slots;
         entry.sampled_tex3d_slots = tex3d_slots;
-        const auto& src3d_dwords = (fs_st.sampled_tex3d_slots >= vs_st.sampled_tex3d_slots)
-            ? fs_st.sampled_tex3d_srt_dwords
-            : vs_st.sampled_tex3d_srt_dwords;
+        const bool fs_primary_3d = (fs_st.sampled_tex3d_slots >= vs_st.sampled_tex3d_slots);
+        const auto& src3d_dwords = fs_primary_3d ? fs_st.sampled_tex3d_srt_dwords : vs_st.sampled_tex3d_srt_dwords;
+        const auto& alt3d_dwords = fs_primary_3d ? vs_st.sampled_tex3d_srt_dwords : fs_st.sampled_tex3d_srt_dwords;
         for (int i = 0; i < 4; ++i) {
-            entry.sampled_tex3d_srt_dwords[static_cast<std::size_t>(i)] = src3d_dwords[i];
+            entry.sampled_tex3d_srt_dwords[static_cast<std::size_t>(i)] =
+                (src3d_dwords[i] >= 0) ? src3d_dwords[i] : alt3d_dwords[i];
         }
-        const auto& ssbo_src = (vs_st.ssbo_slot_count > 0) ? vs_st : fs_st;
-        entry.ssbo_meta.ssbo_slot_count = ssbo_src.ssbo_slot_count;
-        entry.ssbo_meta.ssbo_write_mask = ssbo_src.ssbo_write_mask;
+        // Fase 31 (ABI v33): fusion disjunta de slots SSBO binding 7 (VS 0..11, FS 12..23, siempre RO en GFX).
+        std::uint8_t merged_ssbo_count = 0u;
+        entry.ssbo_meta.ssbo_write_mask = 0u;
         for (int i = 0; i < 24; ++i) {
-            entry.ssbo_meta.ssbo_slot_kind[static_cast<std::size_t>(i)] = ssbo_src.ssbo_slot_kind[i];
-            entry.ssbo_meta.ssbo_slot_arg0[static_cast<std::size_t>(i)] = ssbo_src.ssbo_slot_arg0[i];
-            entry.ssbo_meta.ssbo_slot_arg1[static_cast<std::size_t>(i)] = ssbo_src.ssbo_slot_arg1[i];
+            const auto& src = (i < 12) ? vs_st : fs_st;
+            const std::uint8_t kind = src.ssbo_slot_kind[i];
+            entry.ssbo_meta.ssbo_slot_kind[static_cast<std::size_t>(i)] = kind;
+            entry.ssbo_meta.ssbo_slot_arg0[static_cast<std::size_t>(i)] = src.ssbo_slot_arg0[i];
+            entry.ssbo_meta.ssbo_slot_arg1[static_cast<std::size_t>(i)] = src.ssbo_slot_arg1[i];
+            if (kind != 0u) {
+                merged_ssbo_count = static_cast<std::uint8_t>(i + 1);
+            }
         }
+        entry.ssbo_meta.ssbo_slot_count = merged_ssbo_count;
         for (int i = 0; i < 4; ++i) {
             entry.ssbo_meta.vs_cbv_sbases[static_cast<std::size_t>(i)] = vs_st.vs_cbv_sbases[i];
         }

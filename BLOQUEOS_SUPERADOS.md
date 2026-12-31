@@ -111,6 +111,9 @@
 | [BLK-101](#blk-101) | 2026-12-30 | Vulkan 1.3 G-Buffer / Depth / Caches (`vk_swapchain.{hpp,cpp}`, `vk_lifted_pipeline.{hpp,cpp}`) | Clear destructivo `res_changed`, alias de `DepthSurface` `0x5002870000` y saturacion de caches `512` en escena 3D post-`QUALITY` | `pre-v0.31` |
 | [BLK-102](#blk-102) | 2026-12-30 | FFI Shader Lifter (`rust/ffi/src/lib.rs`) | Truncamiento ISA a `16 KiB` de 7 Pixel Shaders 3D G-Buffer/PBR (`MAX_SHADER_LIFT_BYTES` `16384 -> 131072`) | `pre-v0.31` |
 | [BLK-103](#blk-103) | 2026-12-30 | Texturas UI `hd_tex_cache_` y `--auto-wizard` (`cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`) | Envenenamiento de `tick_tex_map` con `UPLOAD_CAP` en fuentes UI (`f=4822`) y bloqueo de `AutoWizard` por `kAutoWizardMinGfxPipes=115` | `pre-v0.31` |
+| [BLK-104](#blk-104) | 2026-12-30 | `shader-lifter` (`ABI v33`) / Vulkan 1.3 (`rust/shader-lifter/`, `cpp/gpu-vk/vk_lifted_pipeline.cpp`) | Fragment SSBO deshabilitado (`binding 7`), ausencia de `NonWritable` y resolucion sub-SRT CS en `shader-lifter` | `pre-v0.32` |
+| [BLK-105](#blk-105) | 2026-12-30 | PM4 3D / Vulkan 1.3 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`) | Enlace `UAV3D`/3D bloqueado en Fragment, decodificacion Thick 3D (`sw_mode=5/9/21/25`) y contaminacion de fallback 2D por `img_type=10` | `pre-v0.32` |
+| [BLK-106](#blk-106) | 2026-12-30 | PM4 Indirecto / Pacing / WASAPI (`rust/hle/src/{pm4,video_out}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `cpp/audio/wasapi_audio_out.{hpp,cpp}`) | `disp ind_miss` por hints indirectos ausentes, `IT_WRITE_DATA` sin trocear y drops de cola PM4 (`undrained_drops`) bajo carga 3D | `pre-v0.32` |
 
 ---
 
@@ -1510,3 +1513,52 @@
 - Archivos afectados: `cpp/main.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`.
 - Verificacion:
   - En `p30_close_rel_autowiz_240s.log`, `--auto-wizard` detecta la UI en `flip=2831` (`gfx_pipes=112`), dispara 8 pulsos `CROSS` y avanza hasta `guest_pipes=293/293+cs=385/385` con `validation_msgs=0` y `EXIT=0`; las 4 puertas Debug y Release 160 s pasan en verde.
+
+### [BLK-104] Fragment SSBO deshabilitado en `binding 7`, `NonWritable` y sub-SRT CS (`ABI v33`)
+
+- ID: `BLK-104`
+- Fecha: 2026-12-30
+- Categoria: `shader-lifter` (`ABI v33`) / Vulkan 1.3 (`rust/shader-lifter/src/{cache_key,ir,spirv_emit,lib}.rs`, `cpp/gpu-vk/vk_lifted_pipeline.cpp`)
+- Commit: `pre-v0.32`
+- Sintoma:
+  - En `pre-v0.31`, los Pixel Shaders de iluminacion diferida (`ps=0x80316cb600`, `ps=0x8000353700`) que leian `V#` via `MUBUF` colapsaban al `binding 0` legacy de 16 KiB y devolvian ceros; ademas los CS con descriptores en sub-SRT fallaban al resolver sus slots.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d380338eeffeJmKNN5JzuZhNvR`): `resolve_mubuf_ssbo_slot` en `rust/shader-lifter/src/ir.rs` devolvia `None` para `ShaderStage::Fragment`, sin particion disjunta de `binding 7` entre Vertex y Fragment ni decoracion `NonWritable`.
+- Solucion:
+  - Subido `LIFTER_ABI_VERSION` de 32 a 33 (`abi=0xd1b943c27b0b4bb2`), habilitado `MUBUF` en Fragment sobre indices disjuntos de `binding 7` con `NonWritable`, anadida resolucion sub-SRT en Compute y sincronizado el enlace en `cpp/gpu-vk/vk_lifted_pipeline.cpp`.
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,ir,spirv_emit,lib}.rs`, `cpp/gpu-vk/vk_lifted_pipeline.cpp`.
+- Verificacion:
+  - Test `p31_abi_v33_fragment_ssbo_disjoint_nonwritable_cs_subsrt_and_determinism` validado con `spirv-val.exe --target-env vulkan1.3` (`cargo test --workspace` 149/149, 0 warnings); `G:\Ghost of Yotei\pipelines.vkcache` bit-estable en `70950661 B` entre Debug Gate 4, Release 160 s y Release `--auto-wizard` 240 s con `validation_msgs=0`.
+
+### [BLK-105] Enlace `UAV3D`/3D bloqueado en Fragment, decodificacion Thick 3D y filtro `img_type != 10`
+
+- ID: `BLK-105`
+- Fecha: 2026-12-30
+- Categoria: PM4 3D / Vulkan 1.3 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`)
+- Commit: `pre-v0.32`
+- Sintoma:
+  - Los volumenes `UAV3D` (`0x50a67ab000`, `0x50a5eab000`) y LUTs 3D (`0x5062bf0000`, `0x5062cf0000`) caian en `STALE_UNBOUND` o contaminaban el fallback 2D al ser muestreados desde Fragment.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d380338eeffeJmKNN5JzuZhNvR`, `ses_d3786e17effeFOqH2xOzg8KNZN`): faltaba un decodificador Thick 3D (`sw_mode=5/9/21/25`) hacia `RGBA16F`, transicion a `GENERAL` (`ensure_img3d_general`) y exclusion `img_type != 10` en la ruta 2D.
+- Solucion:
+  - Implementado `decode_3d_to_rgba16f` en `rust/hle/src/pm4.rs` con exposicion FFI en `rust/ffi/src/lib.rs`, conectado `ensure_img3d_general`, enlace 3D/`UAV3D` en Fragment, filtro `img_type != 10`, merge per-slot SRT y `GPU_SSBO_TO_2D <= 4x4` en `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/gpu-vk/vk_lifted_pipeline.cpp` y `cpp/main.cpp`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.cpp`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificacion:
+  - Test `phase31_decode_3d_thick_sw4kb_identity_lut_and_indirect_hints` en verde (`cargo test --workspace` 149/149); Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`, `cap_hits=(0,0)`) y UI 4K intacta (`unique_rgb=826` en Release 160 s, `unique_rgb=1264` en pre-CROSS 240 s).
+
+### [BLK-106] `disp ind_miss` y drops de cola PM4 (`undrained_drops`) bajo carga 3D sostenida
+
+- ID: `BLK-106`
+- Fecha: 2026-12-30
+- Categoria: PM4 Indirecto / Pacing / WASAPI (`rust/hle/src/{pm4,video_out}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `cpp/audio/wasapi_audio_out.{hpp,cpp}`)
+- Commit: `pre-v0.32`
+- Sintoma:
+  - En `pre-v0.31`, las corridas 3D acumulaban `undrained_drops=(390, 694460, 0)` en 160 s y `(378773, 1304678, 67236)` en `--auto-wizard` 240 s con `disp ind_miss=772` y pausas de drenaje sobre el anillo WASAPI.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d3786e17effeFOqH2xOzg8KNZN`, `ses_d37145ef0ffeDGRUp1tj1D22M8`): los buffers indirectos escritos por CS/PM4 carecian de `indirect_page_hints`, `IT_SET_BASE` cubria rango insuficiente, `IT_WRITE_DATA` podia superar 256 B sin troceado y el pacing VSync no ponderaba `pending_disps`.
+- Solucion:
+  - Agregados `indirect_page_hints`, cobertura `IT_SET_BASE` de 16 KiB y troceado `IT_WRITE_DATA <= 256 B` en `rust/hle/src/pm4.rs` y `rust/ffi/src/lib.rs`, pacing cooperativo por `pending_disps` en `rust/hle/src/video_out.rs` (nuevo test `vsync_pacing_scales_cooperatively_with_pm4_backlog`), y colchon WASAPI `6144`/`4096` frames con `THREAD_PRIORITY_HIGHEST` en `cpp/audio/wasapi_audio_out.{hpp,cpp}`.
+- Archivos afectados: `rust/hle/src/{pm4,video_out}.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`, `cpp/audio/wasapi_audio_out.{hpp,cpp}`.
+- Verificacion:
+  - En Release 160 s (`p31_close_rel_160s.log`): `undrained_drops` cae de `(390, 694460, 0)` a `(0, 37010, 0)` (-94.7% disp), `WASAPI drops=0 underruns=1`, `validation_msgs=0`.
+  - En Release `--auto-wizard` 240 s (`p31_close_rel_autowiz_240s.log`): avanza a 10 pulsos `CROSS` (`724+408` pipelines, `1.03M` dispatches), baja `disp ind_miss` de `772` a `574` (-25.6%) y `undrained_drops` a `(166018, 285558, 0)` (-56.2% / -78.1% / -100%), con `WASAPI drops=0` (`underruns=3` en 240 s idle pre-CROSS, `23` bajo pico de 10 `CROSS`).

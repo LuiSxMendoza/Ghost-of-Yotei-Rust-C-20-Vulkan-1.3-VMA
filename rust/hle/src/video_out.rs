@@ -638,22 +638,30 @@ fn hle_video_out_is_flip_pending(_state: &mut HleRuntimeState, _args: &[u64]) ->
 pub(crate) fn compute_vsync_pacing_interval_us(
     pending_draws: u64,
     draw_pool_len: usize,
-    _pending_disps: u64,
-    _disp_pool_len: usize,
+    pending_disps: u64,
+    disp_pool_len: usize,
     consumer_active: bool,
 ) -> u64 {
     const MIN_FLIP_INTERVAL_US: u64 = 16_000;
     if !consumer_active || draw_pool_len == 0 {
         return MIN_FLIP_INTERVAL_US;
     }
-    // Fase 30: escalar pacing cooperativo solo por saturacion del pool de draws (escena 3D),
-    // manteniendo 16 ms durante la carga inicial para no frenar el avance VFS/APR.
+    // Fase 30/31: escalar pacing cooperativo por saturacion del pool de draws y, una vez activa
+    // la escena 3D (`pending_draws >= 128`), tambien por saturacion de dispatches (`disp_pct >= 80`)
+    // para reducir `undrained_drops` de compute/GDS sin frenar la carga inicial VFS/APR.
     let draw_pct = pending_draws.saturating_mul(100) / (draw_pool_len as u64);
-    if draw_pct >= 90 {
+    let disp_pct = if pending_draws >= 128 && disp_pool_len > 0 {
+        let raw = pending_disps.saturating_mul(100) / (disp_pool_len as u64);
+        if raw >= 80 { raw } else { 0 }
+    } else {
+        0
+    };
+    let eff_pct = draw_pct.max(disp_pct);
+    if eff_pct >= 90 {
         48_000
-    } else if draw_pct >= 75 {
+    } else if eff_pct >= 75 {
         36_000
-    } else if draw_pct >= 50 {
+    } else if eff_pct >= 50 {
         24_000
     } else {
         MIN_FLIP_INTERVAL_US
@@ -923,7 +931,11 @@ mod tests {
     #[test]
     fn vsync_pacing_scales_cooperatively_with_pm4_backlog() {
         assert_eq!(compute_vsync_pacing_interval_us(3800, 4096, 0, 16384, false), 16_000);
-        assert_eq!(compute_vsync_pacing_interval_us(1500, 4096, 15000, 16384, true), 16_000);
+        // Carga inicial sin backlog de draws: no frena VFS/APR aunque haya rafaga compute.
+        assert_eq!(compute_vsync_pacing_interval_us(32, 4096, 15000, 16384, true), 16_000);
+        // Escena 3D activa (`pending_draws >= 128`) con saturacion de dispatches >= 80%.
+        assert_eq!(compute_vsync_pacing_interval_us(500, 4096, 13500, 16384, true), 36_000);
+        assert_eq!(compute_vsync_pacing_interval_us(1500, 4096, 15000, 16384, true), 48_000);
         assert_eq!(compute_vsync_pacing_interval_us(2100, 4096, 0, 16384, true), 24_000);
         assert_eq!(compute_vsync_pacing_interval_us(3100, 4096, 0, 16384, true), 36_000);
         assert_eq!(compute_vsync_pacing_interval_us(3750, 4096, 0, 16384, true), 48_000);

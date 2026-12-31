@@ -2436,7 +2436,168 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                          (ds_eff_gen > 0u &&
                           (ds_eff_gen > cb_cand->write_gen ||
                            (ds_cand->gpu_written && ds_eff_gen > cb_real_gen))));
-                    if (pick_ds) {
+                    // Fase 31: fallback acotado `<=4x4` SSBO->2D para superficies diminutas escritas
+                    // por Compute en `ssbo_buffer_cache_` y muestreadas como `T#` 2D lineal (ej. 1x1
+                    // auto-exposicion `0x50091c0800` RGBA8 `0x38` leida por `ps=0x80003b0a00`).
+                    if (!pick_ds && !excluded && allow_custom_b1 &&
+                        ts.req_w >= 1u && ts.req_w <= 4u && ts.req_h >= 1u && ts.req_h <= 4u) {
+                        GpuSsboBuffer* ssbo_src = find_ssbo_containing(ts.addr);
+                        if (ssbo_src != nullptr && ssbo_src->buffer != VK_NULL_HANDLE && ssbo_src->initialized &&
+                            ssbo_src->gpu_written &&
+                            (cb_cand == nullptr || (!cb_cand->cb_written && ssbo_src->write_gen > cb_cand->write_gen))) {
+                            VkFormat s2d_fmt = VK_FORMAT_UNDEFINED;
+                            switch (ts.tsharp_fmt) {
+                                case 0x38u: case 0x39u: case 0x3Au: case 0x3Bu: case 0x3Cu: case 0x3Du: case 0x82u:
+                                    s2d_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+                                    break;
+                                case 0x47u:
+                                    s2d_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+                                    break;
+                                case 0x41u: case 0x42u: case 0x43u: case 0x44u: case 0x45u: case 0x46u:
+                                    s2d_fmt = VK_FORMAT_R16G16B16A16_UNORM;
+                                    break;
+                                case 0x16u:
+                                    s2d_fmt = VK_FORMAT_R32_SFLOAT;
+                                    break;
+                                case 0x1Du:
+                                    s2d_fmt = VK_FORMAT_R16G16_SFLOAT;
+                                    break;
+                                case 0x0Du:
+                                    s2d_fmt = VK_FORMAT_R16_SFLOAT;
+                                    break;
+                                case 0x24u:
+                                    s2d_fmt = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+                                    break;
+                                case 0x4Du:
+                                    s2d_fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
+                                    break;
+                                default:
+                                    break;
+                            }
+                            if (s2d_fmt != VK_FORMAT_UNDEFINED && cb_format_caps_.supports(s2d_fmt)) {
+                                const std::uint32_t bpp = vk_format_bytes_per_pixel(s2d_fmt);
+                                const VkDeviceSize ssbo_rel = static_cast<VkDeviceSize>(ts.addr - ssbo_src->base_va);
+                                const std::uint32_t row_elems = (ts.req_h > 1u)
+                                    ? std::max<std::uint32_t>(ts.req_w, 256u / std::max<std::uint32_t>(bpp, 1u))
+                                    : ts.req_w;
+                                const VkDeviceSize need_bytes =
+                                    static_cast<VkDeviceSize>(ts.req_h > 1u ? ((ts.req_h - 1u) * row_elems + ts.req_w) : ts.req_w) *
+                                    static_cast<VkDeviceSize>(bpp);
+                                const VkDeviceSize req_align = std::max<VkDeviceSize>(bpp, 4u);
+                                if (bpp > 0u && (ssbo_rel % req_align) == 0u &&
+                                    ssbo_rel + need_bytes <= ssbo_src->size_bytes) {
+                                    Cb0Surface* dst_s = ensure_cb0_surface(ts.addr, ts.req_w, ts.req_h, s2d_fmt);
+                                    if (dst_s != nullptr && !dst_s->is_3d && dst_s->image != VK_NULL_HANDLE &&
+                                        dst_s->view != VK_NULL_HANDLE && dst_s->format == s2d_fmt &&
+                                        dst_s->width == ts.req_w && dst_s->height == ts.req_h) {
+                                        VkMemoryBarrier2 buf_bar{};
+                                        buf_bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                                        buf_bar.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                                               VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                                        buf_bar.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                                                VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                                        buf_bar.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                                        buf_bar.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                                        VkImageMemoryBarrier2 to_dst{};
+                                        to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                                        if (dst_s->current_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                                            to_dst.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                                            to_dst.srcAccessMask = 0;
+                                        } else if (dst_s->current_layout == VK_IMAGE_LAYOUT_GENERAL) {
+                                            to_dst.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                                            to_dst.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                                                   VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                                        } else if (dst_s->current_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                                            to_dst.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                                            to_dst.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                                                   VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+                                        } else if (dst_s->current_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                                            to_dst.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                                            to_dst.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                                        } else {
+                                            to_dst.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                                            to_dst.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                                        }
+                                        to_dst.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                                        to_dst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                                        to_dst.oldLayout = dst_s->current_layout;
+                                        to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                                        to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                        to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                        to_dst.image = dst_s->image;
+                                        to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                                        VkDependencyInfo dep_pre{};
+                                        dep_pre.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                                        dep_pre.memoryBarrierCount = 1;
+                                        dep_pre.pMemoryBarriers = &buf_bar;
+                                        dep_pre.imageMemoryBarrierCount = 1;
+                                        dep_pre.pImageMemoryBarriers = &to_dst;
+                                        vkCmdPipelineBarrier2(cmd, &dep_pre);
+
+                                        VkBufferImageCopy copy_reg{};
+                                        copy_reg.bufferOffset = ssbo_rel;
+                                        copy_reg.bufferRowLength = (ts.req_h > 1u) ? row_elems : 0u;
+                                        copy_reg.bufferImageHeight = 0u;
+                                        copy_reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                                        copy_reg.imageExtent = {ts.req_w, ts.req_h, 1u};
+                                        vkCmdCopyBufferToImage(
+                                            cmd,
+                                            ssbo_src->buffer,
+                                            dst_s->image,
+                                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                            1,
+                                            &copy_reg);
+
+                                        VkImageMemoryBarrier2 to_sample{};
+                                        to_sample.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                                        to_sample.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                                        to_sample.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                                        to_sample.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                                        to_sample.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                                        to_sample.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                                        to_sample.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                        to_sample.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                        to_sample.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                        to_sample.image = dst_s->image;
+                                        to_sample.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                                        VkDependencyInfo dep_post{};
+                                        dep_post.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                                        dep_post.imageMemoryBarrierCount = 1;
+                                        dep_post.pImageMemoryBarriers = &to_sample;
+                                        vkCmdPipelineBarrier2(cmd, &dep_post);
+
+                                        dst_s->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                                        dst_s->initialized = true;
+                                        dst_s->gpu_written = true;
+                                        dst_s->write_gen = ssbo_src->write_gen;
+                                        dst_s->last_used_frame = frame_counter_;
+                                        ssbo_src->last_used_frame = frame_counter_;
+                                        custom_tex_views[t] = dst_s->view;
+                                        any_custom_tex2d = true;
+                                        bound_from_gpu = true;
+                                        if (trace_enabled_) {
+                                            trace_last_slots_[t].status = "GPU_SSBO_TO_2D";
+                                            trace_last_slots_[t].actual_addr = ts.addr;
+                                            trace_last_slots_[t].gen = ssbo_src->write_gen;
+                                            trace_last_slots_[t].w = dst_s->width;
+                                            trace_last_slots_[t].h = dst_s->height;
+                                            trace_last_slots_[t].actual_image = dst_s->image;
+                                            trace_last_slots_[t].actual_format = dst_s->format;
+                                            trace_last_slots_[t].actual_w = dst_s->width;
+                                            trace_last_slots_[t].actual_h = dst_s->height;
+                                            trace_last_slots_[t].can_trace_dump = true;
+                                        }
+                                        ++pm4_surface_chain_hit_counter_;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!bound_from_gpu && pick_ds) {
                         DepthSurface& src_ds = *ds_cand;
                         const std::uint32_t base_w = (src_ds.active_w > 0u) ? std::min(src_ds.active_w, src_ds.width) : src_ds.width;
                         const std::uint32_t base_h = (src_ds.active_h > 0u) ? std::min(src_ds.active_h, src_ds.height) : src_ds.height;
@@ -2456,9 +2617,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             bound_from_gpu = true;
                             if (trace_enabled_) {
                                 trace_last_slots_[t].status = ds_is_stencil ? "GPU_HIT_STENCIL_HD" : "GPU_HIT_DEPTH_HD";
+                                trace_last_slots_[t].actual_addr = ts.addr;
                                 trace_last_slots_[t].gen = ds_eff_gen;
                                 trace_last_slots_[t].w = ds_scratch->width;
                                 trace_last_slots_[t].h = ds_scratch->height;
+                                trace_last_slots_[t].actual_image = ds_scratch->image;
+                                trace_last_slots_[t].actual_format = rdna2_tex_format_;
+                                trace_last_slots_[t].actual_w = ds_scratch->width;
+                                trace_last_slots_[t].actual_h = ds_scratch->height;
+                                trace_last_slots_[t].can_trace_dump = true;
                             }
                             ++pm4_tsharp_cache_hit_counter_;
                         } else if (!use_native_ds &&
@@ -2471,9 +2638,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             bound_from_gpu = true;
                             if (trace_enabled_) {
                                 trace_last_slots_[t].status = ds_is_stencil ? "GPU_HIT_STENCIL" : "GPU_HIT_DEPTH";
+                                trace_last_slots_[t].actual_addr = rdna2_tex_cached_addrs_[t];
                                 trace_last_slots_[t].gen = ds_eff_gen;
                                 trace_last_slots_[t].w = src_w;
                                 trace_last_slots_[t].h = src_h;
+                                trace_last_slots_[t].actual_image = rdna2_tex_images_[t];
+                                trace_last_slots_[t].actual_format = rdna2_tex_format_;
+                                trace_last_slots_[t].actual_w = kRdna2TexWidth;
+                                trace_last_slots_[t].actual_h = kRdna2TexHeight;
+                                trace_last_slots_[t].can_trace_dump = true;
                             }
                             ++pm4_tsharp_cache_hit_counter_;
                         } else if (ensure_depth_conv_pipelines() && ds_conv_next_slot_ < kMaxDepthConvSetsPerFrame) {
@@ -2626,15 +2799,21 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                     trace_last_slots_[t].status = ds_is_stencil
                                         ? (to_scratch ? "GPU_CONV_STENCIL_HD" : "GPU_CONV_STENCIL")
                                         : (to_scratch ? "GPU_CONV_DEPTH_HD" : "GPU_CONV_DEPTH");
+                                    trace_last_slots_[t].actual_addr = to_scratch ? ts.addr : rdna2_tex_cached_addrs_[t];
                                     trace_last_slots_[t].gen = ds_eff_gen;
                                     trace_last_slots_[t].w = to_scratch ? dst_w : src_w;
                                     trace_last_slots_[t].h = to_scratch ? dst_h : src_h;
+                                    trace_last_slots_[t].actual_image = dst_img;
+                                    trace_last_slots_[t].actual_format = rdna2_tex_format_;
+                                    trace_last_slots_[t].actual_w = dst_w;
+                                    trace_last_slots_[t].actual_h = dst_h;
+                                    trace_last_slots_[t].can_trace_dump = true;
                                 }
                                 ++pm4_surface_chain_hit_counter_;
                                 ++pm4_depth_sample_conv_counter_;
                             }
                         }
-                    } else if (cb_cand != nullptr) {
+                    } else if (!bound_from_gpu && cb_cand != nullptr) {
                         Cb0Surface& src_cb0 = *cb_cand;
                         const std::uint32_t base_w = (src_cb0.active_w > 0u) ? std::min(src_cb0.active_w, src_cb0.width) : src_cb0.width;
                         const std::uint32_t base_h = (src_cb0.active_h > 0u) ? std::min(src_cb0.active_h, src_cb0.height) : src_cb0.height;
@@ -2644,6 +2823,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         // de extension completa y no entra en conflicto R/W (`!excluded`), evitando el
                         // downscale a `256x256` que pixelaba el texto UI compuesto sobre `CB0`.
                         const bool can_sample_native = allow_custom_b1 && !excluded &&
+                                                       !src_cb0.is_3d &&
                                                        src_cb0.view != VK_NULL_HANDLE &&
                                                        src_w == src_cb0.width && src_h == src_cb0.height;
                         if (can_sample_native) {
@@ -2682,9 +2862,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             bound_from_gpu = true;
                             if (trace_enabled_) {
                                 trace_last_slots_[t].status = src_cb0.is_storage_uav ? "GPU_NATIVE_UAV" : "GPU_NATIVE_CB0";
+                                trace_last_slots_[t].actual_addr = ts.addr;
                                 trace_last_slots_[t].gen = src_cb0.write_gen;
                                 trace_last_slots_[t].w = src_w;
                                 trace_last_slots_[t].h = src_h;
+                                trace_last_slots_[t].actual_image = src_cb0.image;
+                                trace_last_slots_[t].actual_format = src_cb0.format;
+                                trace_last_slots_[t].actual_w = src_cb0.width;
+                                trace_last_slots_[t].actual_h = src_cb0.height;
+                                trace_last_slots_[t].can_trace_dump = true;
                             }
                             ++pm4_surface_chain_hit_counter_;
                         } else {
@@ -2703,9 +2889,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                 trace_last_slots_[t].status = excluded
                                     ? (src_cb0.is_storage_uav ? "GPU_SNAP_HIT_UAV_HD" : "GPU_SNAP_HIT_CB0_HD")
                                     : (src_cb0.is_storage_uav ? "GPU_HIT_UAV_HD" : "GPU_HIT_CB0_HD");
+                                trace_last_slots_[t].actual_addr = ts.addr;
                                 trace_last_slots_[t].gen = src_cb0.write_gen;
                                 trace_last_slots_[t].w = cb_scratch->width;
                                 trace_last_slots_[t].h = cb_scratch->height;
+                                trace_last_slots_[t].actual_image = cb_scratch->image;
+                                trace_last_slots_[t].actual_format = rdna2_tex_format_;
+                                trace_last_slots_[t].actual_w = cb_scratch->width;
+                                trace_last_slots_[t].actual_h = cb_scratch->height;
+                                trace_last_slots_[t].can_trace_dump = true;
                             }
                             ++pm4_tsharp_cache_hit_counter_;
                         } else if (!use_native_cb &&
@@ -2720,9 +2912,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                 trace_last_slots_[t].status = excluded
                                     ? (src_cb0.is_storage_uav ? "GPU_SNAP_HIT_UAV" : "GPU_SNAP_HIT_CB0")
                                     : (src_cb0.is_storage_uav ? "GPU_HIT_UAV" : "GPU_HIT_CB0");
+                                trace_last_slots_[t].actual_addr = rdna2_tex_cached_addrs_[t];
                                 trace_last_slots_[t].gen = src_cb0.write_gen;
                                 trace_last_slots_[t].w = src_w;
                                 trace_last_slots_[t].h = src_h;
+                                trace_last_slots_[t].actual_image = rdna2_tex_images_[t];
+                                trace_last_slots_[t].actual_format = rdna2_tex_format_;
+                                trace_last_slots_[t].actual_w = kRdna2TexWidth;
+                                trace_last_slots_[t].actual_h = kRdna2TexHeight;
+                                trace_last_slots_[t].can_trace_dump = true;
                             }
                             ++pm4_tsharp_cache_hit_counter_;
                         } else {
@@ -2856,9 +3054,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                 : (src_cb0.is_storage_uav
                                        ? (to_scratch ? "GPU_BLIT_UAV_HD" : "GPU_BLIT_UAV")
                                        : (to_scratch ? "GPU_BLIT_CB0_HD" : "GPU_BLIT_CB0"));
+                            trace_last_slots_[t].actual_addr = to_scratch ? ts.addr : rdna2_tex_cached_addrs_[t];
                             trace_last_slots_[t].gen = src_cb0.write_gen;
                             trace_last_slots_[t].w = to_scratch ? dst_w : src_w;
                             trace_last_slots_[t].h = to_scratch ? dst_h : src_h;
+                            trace_last_slots_[t].actual_image = dst_img;
+                            trace_last_slots_[t].actual_format = rdna2_tex_format_;
+                            trace_last_slots_[t].actual_w = dst_w;
+                            trace_last_slots_[t].actual_h = dst_h;
+                            trace_last_slots_[t].can_trace_dump = true;
                         }
                         ++pm4_surface_chain_hit_counter_;
                         }
@@ -2908,9 +3112,11 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             trace_last_slots_[t].status = uploaded_hd_now
                                 ? (is_bcn_slot ? "CPU_TSHARP_BCN" : "CPU_TSHARP_HD")
                                 : "GPU_HIT_HD";
+                            trace_last_slots_[t].actual_addr = ts.addr;
                             trace_last_slots_[t].gen = ts.hash;
                             trace_last_slots_[t].w = hd_w;
                             trace_last_slots_[t].h = hd_h;
+                            trace_last_slots_[t].can_trace_dump = false;
                         }
                     }
                 }
@@ -2918,17 +3124,29 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     if (upload_tsharp_slot_if_needed(t, ts.rgba, ts.rgba_w, ts.rgba_h, ts.addr, ts.hash)) {
                         if (trace_enabled_) {
                             trace_last_slots_[t].status = "CPU_TSHARP";
+                            trace_last_slots_[t].actual_addr = rdna2_tex_cached_addrs_[t];
                             trace_last_slots_[t].gen = ts.hash;
                             trace_last_slots_[t].w = ts.rgba_w;
                             trace_last_slots_[t].h = ts.rgba_h;
+                            trace_last_slots_[t].actual_image = rdna2_tex_images_[t];
+                            trace_last_slots_[t].actual_format = rdna2_tex_format_;
+                            trace_last_slots_[t].actual_w = kRdna2TexWidth;
+                            trace_last_slots_[t].actual_h = kRdna2TexHeight;
+                            trace_last_slots_[t].can_trace_dump = true;
                         }
                     } else {
                         clear_tex_slot_if_dirty(t);
                         if (trace_enabled_) {
                             trace_last_slots_[t].status = "UPLOAD_CAP";
+                            trace_last_slots_[t].actual_addr = rdna2_tex_cached_addrs_[t];
                             trace_last_slots_[t].gen = 0;
                             trace_last_slots_[t].w = kRdna2TexWidth;
                             trace_last_slots_[t].h = kRdna2TexHeight;
+                            trace_last_slots_[t].actual_image = rdna2_tex_images_[t];
+                            trace_last_slots_[t].actual_format = rdna2_tex_format_;
+                            trace_last_slots_[t].actual_w = kRdna2TexWidth;
+                            trace_last_slots_[t].actual_h = kRdna2TexHeight;
+                            trace_last_slots_[t].can_trace_dump = true;
                         }
                     }
                 } else if (!bound_from_gpu) {
@@ -2937,9 +3155,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         if (ts.addr != 0 && !excluded) {
                             trace_last_slots_[t].status = "STALE_UNBOUND";
                         }
+                        trace_last_slots_[t].actual_addr = rdna2_tex_cached_addrs_[t];
                         trace_last_slots_[t].gen = 0;
                         trace_last_slots_[t].w = kRdna2TexWidth;
                         trace_last_slots_[t].h = kRdna2TexHeight;
+                        trace_last_slots_[t].actual_image = rdna2_tex_images_[t];
+                        trace_last_slots_[t].actual_format = rdna2_tex_format_;
+                        trace_last_slots_[t].actual_w = kRdna2TexWidth;
+                        trace_last_slots_[t].actual_h = kRdna2TexHeight;
+                        trace_last_slots_[t].can_trace_dump = true;
                     }
                 }
             }
@@ -3076,6 +3300,31 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 register_indirect_page(frame.pm4_draws[i].indirect_addr);
                 if (frame.pm4_draws[i].indirect_count_indirect) {
                     register_indirect_page(frame.pm4_draws[i].indirect_count_addr);
+                }
+            }
+        }
+        // Fase 31: propagar paginas indirectas a traves de copias `GDS -> Mem` (`kind == 2`) y
+        // cadenas `MEM_COPY` (`kind == 7`) antes de `apply_gds_op` para que `ensure_ssbo_buffer`
+        // preserve buffers indirectos escritos en el mismo lote.
+        if (frame.pm4_gds_ops != nullptr && frame.pm4_gds_ops_count > 0u) {
+            for (std::size_t i = 0; i < frame.pm4_gds_ops_count; ++i) {
+                const auto& gop = frame.pm4_gds_ops[i];
+                if (gop.kind == 2u) {
+                    register_indirect_page(gop.mem_va);
+                }
+            }
+            for (int pass = 0; pass < 2; ++pass) {
+                for (std::size_t i = 0; i < frame.pm4_gds_ops_count; ++i) {
+                    const auto& gop = frame.pm4_gds_ops[i];
+                    if (gop.kind == 7u && gop.src_mem_va >= 0x10000ULL && gop.mem_va >= 0x10000ULL) {
+                        const bool src_ind = known_indirect_pages_.count(gop.src_mem_va >> 12u) > 0u;
+                        const bool dst_ind = known_indirect_pages_.count(gop.mem_va >> 12u) > 0u;
+                        if (src_ind && !dst_ind) {
+                            register_indirect_page(gop.mem_va);
+                        } else if (dst_ind && !src_ind) {
+                            register_indirect_page(gop.src_mem_va);
+                        }
+                    }
                 }
             }
         }
@@ -3293,33 +3542,58 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 return;
             }
             const VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            VkImageMemoryBarrier2 to_clr{};
-            to_clr.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            to_clr.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-            to_clr.srcAccessMask = 0;
-            to_clr.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
-            to_clr.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            to_clr.oldLayout = s3d->current_layout;
-            to_clr.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            to_clr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            to_clr.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            to_clr.image = s3d->image;
-            to_clr.subresourceRange = rng;
-            VkDependencyInfo dep_clr{};
-            dep_clr.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-            dep_clr.imageMemoryBarrierCount = 1;
-            dep_clr.pImageMemoryBarriers = &to_clr;
-            vkCmdPipelineBarrier2(cmd, &dep_clr);
-            const VkClearColorValue zero{};
-            vkCmdClearColorImage(cmd, s3d->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &rng);
+            // Fase 31: solo limpiar a cero en inicializacion inicial (`!initialized || UNDEFINED`);
+            // si ya fue inicializada/escrita en otro layout, transicionar directo a GENERAL sin borrar.
+            if (!s3d->initialized || s3d->current_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                VkImageMemoryBarrier2 to_clr{};
+                to_clr.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                to_clr.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                to_clr.srcAccessMask = 0;
+                to_clr.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+                to_clr.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                to_clr.oldLayout = s3d->current_layout;
+                to_clr.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                to_clr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_clr.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_clr.image = s3d->image;
+                to_clr.subresourceRange = rng;
+                VkDependencyInfo dep_clr{};
+                dep_clr.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_clr.imageMemoryBarrierCount = 1;
+                dep_clr.pImageMemoryBarriers = &to_clr;
+                vkCmdPipelineBarrier2(cmd, &dep_clr);
+                const VkClearColorValue zero{};
+                vkCmdClearColorImage(cmd, s3d->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &rng);
+                VkImageMemoryBarrier2 to_gen{};
+                to_gen.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                to_gen.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+                to_gen.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                to_gen.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                to_gen.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                to_gen.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                to_gen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_gen.image = s3d->image;
+                to_gen.subresourceRange = rng;
+                VkDependencyInfo dep_gen{};
+                dep_gen.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_gen.imageMemoryBarrierCount = 1;
+                dep_gen.pImageMemoryBarriers = &to_gen;
+                vkCmdPipelineBarrier2(cmd, &dep_gen);
+                s3d->current_layout = VK_IMAGE_LAYOUT_GENERAL;
+                s3d->initialized = true;
+                return;
+            }
             VkImageMemoryBarrier2 to_gen{};
             to_gen.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            to_gen.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
-            to_gen.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            to_gen.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            to_gen.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
             to_gen.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
             to_gen.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
                                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-            to_gen.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_gen.oldLayout = s3d->current_layout;
             to_gen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
             to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -3331,7 +3605,6 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             dep_gen.pImageMemoryBarriers = &to_gen;
             vkCmdPipelineBarrier2(cmd, &dep_gen);
             s3d->current_layout = VK_IMAGE_LAYOUT_GENERAL;
-            s3d->initialized = true;
         };
 
         if (has_batch_dispatches || has_batch_draws) {
@@ -4738,7 +5011,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         ++pm4_uav_write_counter_;
                         any_uav_written = true;
                     }
-                    // Fase 22: gating unico por frame (mismo `trace_frame_active_` que los draws).
+        // Fase 22: gating unico por frame (mismo `trace_frame_active_` que los draws).
                     if (trace_frame_active_) {
                         if (!trace_this_disp && trace_disps_dumped_ < trace_max_disps_) {
                             didx = trace_disps_dumped_++;
@@ -4812,13 +5085,13 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                 }
                                 jmeta << "{\"t\":" << t << ",\"st\":\"" << si.status
                                       << "\",\"addr\":\"0x" << std::hex << si.addr << std::dec
-                                      << "\",\"cached\":\"0x" << std::hex << rdna2_tex_cached_addrs_[t] << std::dec
+                                      << "\",\"cached\":\"0x" << std::hex << si.actual_addr << std::dec
                                       << "\",\"gen\":" << si.gen
                                       << ",\"w\":" << si.w << ",\"h\":" << si.h
                                       << ",\"prod\":\"" << describe_producer(si.addr, d.trace_seq, d.op_seq, frame_counter_) << "\"}";
                                 if (u == 0) {
                                     tmeta << "t" << t << ":" << si.status << "@0x" << std::hex << si.addr
-                                          << "(" << std::dec << si.w << "x" << si.h << ",act=0x" << std::hex << rdna2_tex_cached_addrs_[t] << std::dec << ")"
+                                          << "(" << std::dec << si.w << "x" << si.h << ",act=0x" << std::hex << si.actual_addr << std::dec << ")"
                                           << "[" << describe_producer(si.addr, d.trace_seq, d.op_seq, frame_counter_) << "]";
                                 }
                             }
@@ -6065,7 +6338,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             ++pm4_guest_draw_counter_;
             ++pm4_draw_counter_;
 
-            // Fase 22: mismo `trace_frame_active_` que los dispatches (draws y dispatches del
+            // Fase 22: mismo `trace_frame_active_` que los draws (draws y dispatches del
             // mismo frame comparten ventana); se conserva el umbral original por contador de draws.
             if (cb0 != nullptr && trace_frame_active_ && pm4_guest_draw_counter_ > trace_after_draw_ &&
                 trace_draws_dumped_ < trace_max_draws_) {
@@ -6151,12 +6424,12 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     if (t > 0) { jmeta << ","; tmeta << " | "; }
                     jmeta << "{\"t\":" << t << ",\"st\":\"" << si.status
                           << "\",\"addr\":\"0x" << std::hex << si.addr << std::dec
-                          << "\",\"cached\":\"0x" << std::hex << rdna2_tex_cached_addrs_[t] << std::dec
+                          << "\",\"cached\":\"0x" << std::hex << si.actual_addr << std::dec
                           << "\",\"gen\":" << si.gen
                           << ",\"w\":" << si.w << ",\"h\":" << si.h
                           << ",\"prod\":\"" << describe_producer(si.addr, dc.trace_seq, dc.op_seq, frame_counter_) << "\"}";
                     tmeta << "t" << t << ":" << si.status << "@0x" << std::hex << si.addr
-                          << "(act=0x" << rdna2_tex_cached_addrs_[t] << ")"
+                          << "(act=0x" << si.actual_addr << ")"
                           << "[" << describe_producer(si.addr, dc.trace_seq, dc.op_seq, frame_counter_) << "]" << std::dec;
                 }
                 jmeta << "],\"png\":\"" << pname.str() << "\"";
@@ -6170,29 +6443,34 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     is_bgra, pname.str(), jmeta.str(), tmeta.str());
 
                 for (std::uint32_t t = 0; t < dc.tex_slot_count && t < kMaxSampledTexSlots; ++t) {
-                    const std::uint64_t tkey = (static_cast<std::uint64_t>(t) << 56) ^ rdna2_tex_cached_addrs_[t] ^ (rdna2_tex_cached_gens_[t] * 1315423911ULL);
+                    const auto& si = trace_last_slots_[t];
+                    if (!si.can_trace_dump || si.actual_image == VK_NULL_HANDLE ||
+                        si.actual_w == 0u || si.actual_h == 0u || si.actual_format == VK_FORMAT_UNDEFINED) {
+                        continue;
+                    }
+                    const std::uint64_t tkey = (static_cast<std::uint64_t>(t) << 56) ^ si.actual_addr ^ (si.gen * 1315423911ULL);
                     if (trace_dumped_tex_keys_.find(tkey) != trace_dumped_tex_keys_.end()) {
                         continue;
                     }
                     trace_dumped_tex_keys_[tkey] = didx;
                     std::ostringstream tpname, tjmeta, ttmeta;
-                    tpname << "tex_s" << t << "_0x" << std::hex << rdna2_tex_cached_addrs_[t]
-                           << "_g" << std::dec << (rdna2_tex_cached_gens_[t] & 0xFFFFULL)
+                    tpname << "tex_s" << t << "_0x" << std::hex << si.actual_addr
+                           << "_g" << std::dec << (si.gen & 0xFFFFULL)
                            << "_d" << didx << ".png";
                     tjmeta << "\"kind\":\"tex\",\"draw_idx\":" << didx
                            << ",\"slot\":" << t
-                           << ",\"status\":\"" << trace_last_slots_[t].status << "\""
-                           << ",\"req_addr\":\"0x" << std::hex << trace_last_slots_[t].addr << "\""
-                           << ",\"actual_addr\":\"0x" << rdna2_tex_cached_addrs_[t] << "\"" << std::dec
-                           << ",\"gen\":" << rdna2_tex_cached_gens_[t]
-                           << ",\"w\":" << kRdna2TexWidth << ",\"h\":" << kRdna2TexHeight
+                           << ",\"status\":\"" << si.status << "\""
+                           << ",\"req_addr\":\"0x" << std::hex << si.addr << "\""
+                           << ",\"actual_addr\":\"0x" << si.actual_addr << "\"" << std::dec
+                           << ",\"gen\":" << si.gen
+                           << ",\"w\":" << si.actual_w << ",\"h\":" << si.actual_h
                            << ",\"png\":\"" << tpname.str() << "\"";
-                    ttmeta << "  TEX slot=" << t << " (" << trace_last_slots_[t].status
-                           << ") req=0x" << std::hex << trace_last_slots_[t].addr
-                           << " actual=0x" << rdna2_tex_cached_addrs_[t] << std::dec
-                           << " gen=" << rdna2_tex_cached_gens_[t];
+                    ttmeta << "  TEX slot=" << t << " (" << si.status
+                           << ") req=0x" << std::hex << si.addr
+                           << " actual=0x" << si.actual_addr << std::dec
+                           << " gen=" << si.gen;
                     enqueue_trace_image(
-                        rdna2_tex_images_[t], kRdna2TexWidth, kRdna2TexHeight, rdna2_tex_format_,
+                        si.actual_image, si.actual_w, si.actual_h, si.actual_format,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
@@ -8867,7 +9145,8 @@ VkSwapchain::NativeScratchTex* VkSwapchain::acquire_native_scratch_tex(
         ici.arrayLayers = 1;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
         ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VmaAllocationCreateInfo aci{};

@@ -1966,7 +1966,10 @@ impl Rdna2ImageDesc {
     /// Respeta el pitch lineal de PS5 (`AlignUp(w, 256 / bpe) * bpe`, `slice_pitch = pitch * h`)
     /// y aplica `DST_SEL_X/Y/Z/W` en punto flotante.
     pub fn decode_3d_to_rgba16f(&self, dst_rgba16f: &mut [u16]) -> Option<DecodedTSharpInfo> {
-        if self.img_type != 10 || self.sw_mode != 0 {
+        // Fase 31: soportar texturas 3D lineales (`sw_mode == 0`) y Thick 3D
+        // `SW_4KB_S` / `SW_4KB_S_X` / `SW_64KB_S` / `SW_64KB_S_X` (`sw_mode == 5 | 21 | 9 | 25`,
+        // ej. LUT 32x32x32 `0x9008aa1000` en `cs=0x80003c7b00`) usando `PS_SWIZZLE_EQUATIONS`.
+        if self.img_type != 10 || !matches!(self.sw_mode, 0 | 5 | 9 | 21 | 25) {
             return None;
         }
         let w = self.width;
@@ -1987,25 +1990,71 @@ impl Rdna2ImageDesc {
         if !matches!(bpp, 1 | 2 | 4 | 8 | 16) {
             return None;
         }
-        let geom = PsDetileGeom::new(self.base_addr, w, h, bpp, self.sw_mode)?;
-        let pitch_bytes = geom.pitch_bytes as usize;
-        let slice_bytes = pitch_bytes.checked_mul(h as usize)?;
-        let total_bytes = slice_bytes.checked_mul(d as usize)?;
+        let is_tiled_3d = matches!(self.sw_mode, 5 | 9 | 21 | 25);
+        let (norm_base, pipe_bank_xor, pitch_bytes, slice_bytes, blk_bytes, blk_w, blk_h, blk_d, blks_x, blks_y, total_bytes, eq_3d) = if !is_tiled_3d {
+            let geom = PsDetileGeom::new(self.base_addr, w, h, bpp, 0)?;
+            let pb = geom.pitch_bytes as usize;
+            let sb = pb.checked_mul(h as usize)?;
+            let tb = sb.checked_mul(d as usize)?;
+            (geom.norm_base, 0u32, pb, sb, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, tb, None)
+        } else {
+            let eq_key = 0x100u32 | u32::from(self.sw_mode);
+            let eq = *find_ps_swizzle_equation(eq_key, bpp)?;
+            let is_64kb = matches!(self.sw_mode, 9 | 25);
+            let bb: u32 = if is_64kb { 65536 } else { 4096 };
+            // ThickBlockExtent PS5 (coincide bit a bit con `PS_SWIZZLE_EQUATIONS` 0x105/0x109/0x115/0x119).
+            let (bw, bh, bd) = if is_64kb {
+                match bpp {
+                    1 => (64u32, 32u32, 32u32),
+                    2 => (32u32, 32u32, 32u32),
+                    4 => (32u32, 32u32, 16u32),
+                    8 => (32u32, 16u32, 16u32),
+                    _ => (16u32, 16u32, 16u32),
+                }
+            } else {
+                match bpp {
+                    1 => (16u32, 16u32, 16u32),
+                    2 => (8u32, 16u32, 16u32),
+                    4 => (8u32, 16u32, 8u32),
+                    8 => (8u32, 8u32, 8u32),
+                    _ => (4u32, 8u32, 8u32),
+                }
+            };
+            let pw = ps_align_up(w, bw);
+            let ph = ps_align_up(h, bh);
+            let pd = ps_align_up(d, bd);
+            let bx = pw / bw;
+            let by = ph / bh;
+            let bz = pd / bd;
+            let tb = (bx as usize).checked_mul(by as usize)?.checked_mul(bz as usize)?.checked_mul(bb as usize)?;
+            let (nb, xor_b) = match self.sw_mode {
+                21 => {
+                    let xb = (self.base_addr & 0xfff) as u32;
+                    (self.base_addr - u64::from(xb), xb)
+                }
+                25 => {
+                    let xb = (self.base_addr & 0xffff) as u32;
+                    (self.base_addr - u64::from(xb), xb)
+                }
+                _ => (self.base_addr, 0u32),
+            };
+            (nb, xor_b, 0usize, 0usize, bb, bw, bh, bd, bx, by, tb, Some(eq))
+        };
         if total_bytes == 0 || total_bytes > 16 * 1024 * 1024 {
             return None;
         }
         let readable = if has_registered_guest_ranges() {
-            is_guest_readable_cached(geom.norm_base, total_bytes)
-                || (is_guest_mapped_address(geom.norm_base, total_bytes)
-                    && ensure_guest_range_readable(geom.norm_base, total_bytes))
+            is_guest_readable_cached(norm_base, total_bytes)
+                || (is_guest_mapped_address(norm_base, total_bytes)
+                    && ensure_guest_range_readable(norm_base, total_bytes))
         } else {
-            ensure_guest_range_readable(geom.norm_base, total_bytes)
+            ensure_guest_range_readable(norm_base, total_bytes)
         };
         if !readable {
             return None;
         }
         let src_slice = unsafe {
-            std::slice::from_raw_parts(geom.norm_base as usize as *const u8, total_bytes)
+            std::slice::from_raw_parts(norm_base as usize as *const u8, total_bytes)
         };
         let dst_sel = (self.raw[3] & 0x0FFF) as u16;
         let is_rgba16f = self.format == 0x47;
@@ -2089,7 +2138,16 @@ impl Rdna2ImageDesc {
             for y in 0..h {
                 let y_off = z_off + (y as usize) * pitch_bytes;
                 for x in 0..w {
-                    let off = y_off + (x as usize) * (bpp as usize);
+                    let off = if let Some(eq) = eq_3d.as_ref() {
+                        let bx = x / blk_w;
+                        let by = y / blk_h;
+                        let bz = z / blk_d;
+                        let block_idx = (bz * blks_y + by) * blks_x + bx;
+                        let inside = (ps_equation_offset(eq, x, y, z) ^ pipe_bank_xor) & (blk_bytes - 1);
+                        (block_idx as usize) * (blk_bytes as usize) + (inside as usize)
+                    } else {
+                        y_off + (x as usize) * (bpp as usize)
+                    };
                     let raw = if off + (bpp as usize) <= src_slice.len() {
                         if is_rgba16 {
                             let r16 = u16::from_le_bytes([src_slice[off], src_slice[off + 1]]);
@@ -2698,6 +2756,73 @@ pub fn resolve_cs_sub_srt_slot(
     if sub_ptr < 0x0001_0000 || sub_ptr >= 0x0000_8000_0000_0000 || (sub_ptr & 0x3) != 0 {
         return None;
     }
+    let vsharp_addr = sub_ptr.checked_add(arg1 as u64)?;
+    let desc = read_guest_vsharp_at(vsharp_addr)?;
+    Some(ResolvedVsSsboSlot {
+        desc,
+        format_code: vsharp_format_code(desc.format),
+        attr_byte_off: 0,
+        instanced: false,
+    })
+}
+
+/// Fase 31 (ABI v33): resuelve un slot `SSBO_SLOT_KIND_VS_SUB_SRT` (kind == 4) en Fragment
+/// usando `ps_ud[0..31]` (sin desplazamiento `-8` de NGG VS), `ps_srt_ptr` y el snapshot `srt_bytes`.
+pub fn resolve_ps_sub_srt_slot(
+    ps_ud: &[u32; GFX_USER_DATA_REG_COUNT],
+    ps_srt_ptr: u64,
+    srt_bytes: Option<&[u8]>,
+    arg0: i32,
+    arg1: i32,
+) -> Option<ResolvedVsSsboSlot> {
+    if arg1 < 0 || arg1 > 4096 {
+        return None;
+    }
+    let parent_sgpr = ((arg0 >> 16) & 0xFF) as u8;
+    let parent_off = (arg0 & 0xFFFF) as u64;
+    let sub_ptr_from_snap = if parent_sgpr == 0 {
+        srt_bytes.and_then(|s| {
+            let off = parent_off as usize;
+            if off + 8 <= s.len() {
+                let p = u64::from_le_bytes([
+                    s[off], s[off + 1], s[off + 2], s[off + 3],
+                    s[off + 4], s[off + 5], s[off + 6], s[off + 7],
+                ]);
+                (p >= 0x0001_0000 && p < 0x0000_8000_0000_0000 && (p & 0x3) == 0).then_some(p)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let sub_ptr = if let Some(p) = sub_ptr_from_snap {
+        p
+    } else {
+        let parent_ptr = if (parent_sgpr as usize) + 2 <= GFX_USER_DATA_REG_COUNT {
+            read_ud_ptr64(ps_ud, parent_sgpr as usize)
+                .or_else(|| (parent_sgpr == 0 && ps_srt_ptr >= 0x10000).then_some(ps_srt_ptr))?
+        } else if parent_sgpr == 0 && ps_srt_ptr >= 0x10000 {
+            ps_srt_ptr
+        } else {
+            return None;
+        };
+        let ptr_addr = parent_ptr.checked_add(parent_off)?;
+        let readable = if has_registered_guest_ranges() {
+            is_guest_readable_cached(ptr_addr, 8)
+                || (is_guest_mapped_address(ptr_addr, 8) && ensure_guest_range_readable(ptr_addr, 8))
+        } else {
+            ensure_guest_range_readable(ptr_addr, 8)
+        };
+        if !readable {
+            return None;
+        }
+        let p = unsafe { std::ptr::read_unaligned(ptr_addr as usize as *const u64) };
+        if p < 0x0001_0000 || p >= 0x0000_8000_0000_0000 || (p & 0x3) != 0 {
+            return None;
+        }
+        p
+    };
     let vsharp_addr = sub_ptr.checked_add(arg1 as u64)?;
     let desc = read_guest_vsharp_at(vsharp_addr)?;
     Some(ResolvedVsSsboSlot {
@@ -4495,9 +4620,13 @@ pub struct Pm4Tracker {
     /// Fase 16: direcciones VRAM de superficies escritas por GPU (CB0 o UAV de Compute)
     /// para priorizar el encadenamiento GPU-to-GPU sobre texturas vacias en RAM.
     pub gpu_written_surfaces: HashSet<u64>,
-    /// Fase 29 (Bloque C): paginas de 64 KiB (`va >> 16`) de buffers `V#` de Compute y direcciones
-    /// indirectas observadas en PM4 para filtrar `MEM_FILL`/`MEM_WRITE`/`MEM_COPY` irrelevantes.
+    /// Fase 29/30: paginas de 4 KiB (`va >> 12`) de buffers `V#` de Compute observadas en PM4
+    /// para filtrar `MEM_FILL`/`MEM_WRITE`/`MEM_COPY` irrelevantes.
     pub gpu_ssbo_page_hints: HashSet<u64>,
+    /// Fase 31: conjunto dedicado de paginas de 4 KiB para buffers indirectos (`IT_SET_BASE`,
+    /// `DISPATCH_INDIRECT`, `DRAW_INDIRECT` y copias DMA relacionadas), inmune a la saturacion
+    /// de `MAX_HINT_PAGES` en `gpu_ssbo_page_hints`.
+    pub indirect_page_hints: HashSet<u64>,
     pub gpu_ssbo_hints_active: bool,
     /// Fase 19: memoria GDS de 64 KiB (Global Data Share) compartida para `DMA_DATA` (`0x50`).
     pub gds_mem: Vec<u8>,
@@ -5447,15 +5576,24 @@ impl Pm4Tracker {
                 if payload.len() >= 3 {
                     let base_index = payload[0] & 0xF;
                     let addr = (u64::from(payload[2]) << 32) | u64::from(payload[1] & !7u32);
-                    let q = self.queue_mut(is_async_compute);
-                    match base_index {
-                        // En PS5/GFX10 `SET_BASE` con `base_index=1` fija la base de buffers
-                        // indirectos (`DISPATCH_INDIRECT` / `DRAW_INDIRECT`), verificado en vivo.
-                        1 => {
-                            q.dispatch_indirect_base = addr;
-                            q.draw_indirect_base = addr;
+                    let mut reg_ind_hint = false;
+                    {
+                        let q = self.queue_mut(is_async_compute);
+                        match base_index {
+                            // En PS5/GFX10 `SET_BASE` con `base_index=1` fija la base de buffers
+                            // indirectos (`DISPATCH_INDIRECT` / `DRAW_INDIRECT`), verificado en vivo.
+                            1 => {
+                                q.dispatch_indirect_base = addr;
+                                q.draw_indirect_base = addr;
+                                reg_ind_hint = addr >= 0x10000;
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                    }
+                    // Fase 31: registrar 16 KiB desde la base indirecta en el conjunto dedicado
+                    // (inmune a `MAX_HINT_PAGES`) para no descartar `WRITE_DATA`/`DMA_DATA`.
+                    if reg_ind_hint {
+                        self.register_indirect_hint_range(addr, 16384);
                     }
                 }
             }
@@ -5899,23 +6037,24 @@ impl Pm4Tracker {
             let sl = unsafe { std::slice::from_raw_parts(addr as usize as *const u8, 256) };
             sl.iter().any(|&b| b != 0)
         };
+        // Fase 31: excluir `img_type == 10` (`SQ_RSRC_IMG_3D`) del fallback 2D `tsharps` y
+        // `primary_tsharp` (los slots 3D usan exclusivamente `peek_srt_bytes_tsharp_ext`).
         let pick_best_tsharp = |imgs: &[Rdna2ImageDesc]| -> Option<Rdna2ImageDesc> {
             imgs.iter()
                 .copied()
-                .filter(|t| t.width >= 16 && t.height >= 16)
+                .filter(|t| t.img_type != 10 && t.width >= 16 && t.height >= 16)
                 .max_by_key(|t| {
                     let in_gpu = u8::from(gpu_written.contains(&t.base_addr));
                     let in_ram = u8::from(in_gpu == 0 && tsharp_ram_nonzero(t.base_addr));
                     let area = u64::from(t.width) * u64::from(t.height);
                     (in_gpu, in_ram, area)
                 })
-                .or_else(|| imgs.first().copied())
+                .or_else(|| imgs.iter().copied().find(|t| t.img_type != 10))
         };
         let primary_tsharp = pick_best_tsharp(&ps_res.images)
             .or_else(|| pick_best_tsharp(&vs_res.images))
             .or_else(|| pick_best_tsharp(&gs_res.images));
-        // Fase 17: preservar el orden exacto de la SRT (PS primero, luego VS/GS) para que cada
-        // slot `0..7` de `sampler2D[8]` corresponda al descriptor `T#` que el shader indexa.
+        // Fase 17/31: preservar el orden exacto de la SRT (PS primero, luego VS/GS) solo para 2D.
         let mut tsharps: [Option<Rdna2ImageDesc>; MAX_EVENT_TSHARPS] = [None; MAX_EVENT_TSHARPS];
         let mut tsharp_slot_count: usize = 0;
         for img in ps_res
@@ -5924,6 +6063,9 @@ impl Pm4Tracker {
             .chain(vs_res.images.iter())
             .chain(gs_res.images.iter())
         {
+            if img.img_type == 10 {
+                continue;
+            }
             if tsharp_slot_count >= MAX_EVENT_TSHARPS {
                 break;
             }
@@ -5998,10 +6140,10 @@ impl Pm4Tracker {
             } else {
                 64
             };
-            self.register_gpu_ssbo_hint_range(indirect_addr, span);
+            self.register_indirect_hint_range(indirect_addr, span);
         }
         if is_multi_indirect && indirect_count_indirect && indirect_count_addr >= 0x10000 {
-            self.register_gpu_ssbo_hint_range(indirect_count_addr, 64);
+            self.register_indirect_hint_range(indirect_count_addr, 64);
         }
         if raw_cb0_base != 0 {
             self.last_cb0_base = raw_cb0_base;
@@ -6217,6 +6359,9 @@ impl Pm4Tracker {
                 0
             };
             indirect_addr_out = indirect_addr;
+            if indirect_addr >= 0x10000 {
+                self.register_indirect_hint_range(indirect_addr, 4096);
+            }
             let mut dims = (0u32, 0u32, 0u32);
             let readable = indirect_addr >= 0x10000
                 && (if has_registered_guest_ranges() {
@@ -6284,14 +6429,17 @@ impl Pm4Tracker {
             .images
             .iter()
             .copied()
-            .filter(|t| t.width >= 16 && t.height >= 16 && !cs_ram_nonzero(t.base_addr))
+            .filter(|t| t.img_type != 10 && t.width >= 16 && t.height >= 16 && !cs_ram_nonzero(t.base_addr))
             .max_by_key(|t| u64::from(t.width) * u64::from(t.height));
         let primary_vsharp = cs_res.buffers.first().copied();
         let primary_ssharp = cs_res.samplers.first().copied();
-        // Fase 17: recolectar hasta 8 descriptores `T#` en orden SRT para lectura multi-textura en Compute.
+        // Fase 17/31: recolectar hasta 16 descriptores `T#` 2D (excluyendo `img_type == 10`) en orden SRT.
         let mut tsharps: [Option<Rdna2ImageDesc>; MAX_EVENT_TSHARPS] = [None; MAX_EVENT_TSHARPS];
         let mut tsharp_slot_count: usize = 0;
         for img in &cs_res.images {
+            if img.img_type == 10 {
+                continue;
+            }
             if tsharp_slot_count >= MAX_EVENT_TSHARPS {
                 break;
             }
@@ -6363,7 +6511,7 @@ impl Pm4Tracker {
             }
         }
         if indirect_addr_out >= 0x10000 {
-            self.register_gpu_ssbo_hint_range(indirect_addr_out, 64);
+            self.register_indirect_hint_range(indirect_addr_out, 64);
         }
         if let Some(s) = primary_ssharp {
             self.last_ssharp = Some(s);
@@ -6541,7 +6689,9 @@ impl Pm4Tracker {
                     data.len(),
                 );
             }
-            // Fase 26/29: encolar escrituras pequenas (<= 64 B) solo si tocan paginas SSBO Compute.
+            // Fase 26/29/31: encolar escrituras <= 64 B en paginas SSBO Compute y trocear hasta
+            // 256 B en chunks de 64 B estrictamente sobre `indirect_page_hints` (ej. bloques de
+            // 128 B = 4 slots indirectos contiguos en anillos `0x20_xxxx_xxxx`).
             if dst_addr >= 0x10000 && bytes <= 64 && self.is_gpu_ssbo_hint(dst_addr) {
                 let mut inline_data = [0u8; 64];
                 for (i, &w) in data.iter().enumerate() {
@@ -6555,6 +6705,26 @@ impl Pm4Tracker {
                     inline_data,
                     ..Pm4GdsOp::default()
                 });
+            } else if dst_addr >= 0x10000
+                && bytes > 64
+                && bytes <= 256
+                && self.indirect_page_hints.contains(&(dst_addr >> 12))
+            {
+                for (ci, chunk) in data.chunks(16).enumerate() {
+                    let chunk_bytes = chunk.len() * 4;
+                    let mut inline_data = [0u8; 64];
+                    for (i, &w) in chunk.iter().enumerate() {
+                        inline_data[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                    self.push_gds_op(Pm4GdsOp {
+                        kind: PM4_GDS_OP_MEM_WRITE,
+                        mem_va: dst_addr.saturating_add((ci * 64) as u64),
+                        size_bytes: chunk_bytes as u32,
+                        inline_len: chunk_bytes as u32,
+                        inline_data,
+                        ..Pm4GdsOp::default()
+                    });
+                }
             }
         }
     }
@@ -6658,11 +6828,32 @@ impl Pm4Tracker {
     }
 
     #[inline]
+    fn register_indirect_hint_range(&mut self, addr: u64, byte_size: u64) {
+        const MAX_INDIRECT_HINT_PAGES: usize = 8192;
+        if addr < 0x10000 {
+            return;
+        }
+        let start_page = addr >> 12;
+        let span = byte_size.clamp(1, 65536);
+        let end_page = addr.saturating_add(span.saturating_sub(1)) >> 12;
+        let mut p = start_page;
+        while p <= end_page && self.indirect_page_hints.len() < MAX_INDIRECT_HINT_PAGES {
+            self.indirect_page_hints.insert(p);
+            p = p.saturating_add(1);
+        }
+        self.register_gpu_ssbo_hint_range(addr, byte_size);
+    }
+
+    #[inline]
     fn is_gpu_ssbo_hint(&self, addr: u64) -> bool {
         if !self.gpu_ssbo_hints_active {
             return true;
         }
-        addr >= 0x10000 && self.gpu_ssbo_page_hints.contains(&(addr >> 12))
+        if addr < 0x10000 {
+            return false;
+        }
+        let page = addr >> 12;
+        self.indirect_page_hints.contains(&page) || self.gpu_ssbo_page_hints.contains(&page)
     }
 
     fn push_gds_op(&mut self, mut op: Pm4GdsOp) {
@@ -6907,7 +7098,14 @@ impl Pm4Tracker {
                     && (self.is_gpu_ssbo_hint(src_or_pattern) || self.is_gpu_ssbo_hint(dst_addr))
                 {
                     if self.gpu_ssbo_hints_active {
-                        self.register_gpu_ssbo_hint_range(dst_addr, byte_count as u64);
+                        let src_is_ind = self.indirect_page_hints.contains(&(src_or_pattern >> 12));
+                        let dst_is_ind = self.indirect_page_hints.contains(&(dst_addr >> 12));
+                        if src_is_ind || dst_is_ind {
+                            self.register_indirect_hint_range(dst_addr, byte_count as u64);
+                            self.register_indirect_hint_range(src_or_pattern, byte_count as u64);
+                        } else {
+                            self.register_gpu_ssbo_hint_range(dst_addr, byte_count as u64);
+                        }
                     }
                     self.push_gds_op(Pm4GdsOp {
                         kind: PM4_GDS_OP_MEM_COPY,
@@ -9602,5 +9800,116 @@ mod tests {
         assert_eq!(tr.recent_gds_ops.len(), gds_before + 1);
         assert_eq!(tr.recent_gds_ops.back().unwrap().kind, PM4_GDS_OP_MEM_WRITE);
         assert_eq!(tr.recent_gds_ops.back().unwrap().mem_va, dst_va);
+    }
+
+    #[test]
+    fn phase31_decode_3d_thick_sw4kb_identity_lut_and_indirect_hints() {
+        // 1) LUT 3D 32x32x32 RGBA8 (`format=0x38`, `sw_mode=5` SW_4KB_S y `sw_mode=21` SW_4KB_S_X):
+        //    empaqueta cada voxel (x,y,z) con `PS_SWIZZLE_EQUATIONS` (0x105/0x115) y verifica
+        //    que `decode_3d_to_rgba16f` recupera la LUT identidad sin transposicion de ejes.
+        const W: u32 = 32;
+        const H: u32 = 32;
+        const D: u32 = 32;
+        const BLK_W: u32 = 8;
+        const BLK_H: u32 = 16;
+        const BLK_D: u32 = 8;
+        const BLKS_X: u32 = W / BLK_W;
+        const BLKS_Y: u32 = H / BLK_H;
+        const TOTAL_BYTES: usize = (W * H * D * 4) as usize;
+
+        for &(sw_mode, eq_key, xor_bits) in &[(5u8, 0x105u32, 0u32), (21u8, 0x115u32, 0x300u32)] {
+            let eq = *find_ps_swizzle_equation(eq_key, 4).expect("ecuacion 3D thick bpp=4");
+            // Alinear el respaldo a 4096 B para poder aplicar `pipe_bank_xor` exacto en `base_addr`.
+            let mut backing = vec![0u8; TOTAL_BYTES + 4096];
+            let raw_ptr = backing.as_mut_ptr() as usize;
+            let aligned_off = (4096 - (raw_ptr & 0xfff)) & 0xfff;
+            let slice = &mut backing[aligned_off..aligned_off + TOTAL_BYTES];
+            for z in 0..D {
+                for y in 0..H {
+                    for x in 0..W {
+                        let bx = x / BLK_W;
+                        let by = y / BLK_H;
+                        let bz = z / BLK_D;
+                        let block_idx = (bz * BLKS_Y + by) * BLKS_X + bx;
+                        let inside = (ps_equation_offset(&eq, x, y, z) ^ xor_bits) & 0xfff;
+                        let off = (block_idx as usize) * 4096 + (inside as usize);
+                        slice[off] = (x * 8) as u8;
+                        slice[off + 1] = (y * 8) as u8;
+                        slice[off + 2] = (z * 8) as u8;
+                        slice[off + 3] = 255;
+                    }
+                }
+            }
+            let norm_va = slice.as_ptr() as u64;
+            let _guard = ScopedGuestReadable::new(norm_va, TOTAL_BYTES);
+            let base_va = norm_va + u64::from(xor_bits);
+            let desc = Rdna2ImageDesc {
+                base_addr: base_va,
+                width: W,
+                height: H,
+                depth: D,
+                format: 0x38,
+                img_type: 10,
+                sw_mode,
+                base_level: 0,
+                last_level: 0,
+                raw: [0, 0, 0, 0x0FAC, 0, 0, 0, 0],
+            };
+            let mut out = vec![0u16; (W * H * D * 4) as usize];
+            let info = desc.decode_3d_to_rgba16f(&mut out).expect("decode_3d_to_rgba16f ok");
+            assert!(info.has_nonzero_pixels);
+            let f16_approx = |bits: u16| -> f32 {
+                let exp = ((bits >> 10) & 0x1F) as i32;
+                let frac = (bits & 0x03FF) as u32;
+                if exp == 0 { 0.0 } else { (1.0 + frac as f32 / 1024.0) * 2.0f32.powi(exp - 15) }
+            };
+            for &(tx, ty, tz) in &[(0u32, 0, 0), (31, 0, 0), (0, 31, 0), (0, 0, 31), (13, 21, 7), (31, 31, 31)] {
+                let idx = (((tz * H + ty) * W + tx) * 4) as usize;
+                let r = f16_approx(out[idx]);
+                let g = f16_approx(out[idx + 1]);
+                let b = f16_approx(out[idx + 2]);
+                let a = f16_approx(out[idx + 3]);
+                assert!((r - (tx * 8) as f32 / 255.0).abs() < 0.01, "sw={sw_mode} R mismatch at ({tx},{ty},{tz}): {r}");
+                assert!((g - (ty * 8) as f32 / 255.0).abs() < 0.01, "sw={sw_mode} G mismatch at ({tx},{ty},{tz}): {g}");
+                assert!((b - (tz * 8) as f32 / 255.0).abs() < 0.01, "sw={sw_mode} B mismatch at ({tx},{ty},{tz}): {b}");
+                assert!((a - 1.0).abs() < 0.01, "sw={sw_mode} A mismatch at ({tx},{ty},{tz}): {a}");
+            }
+        }
+
+        // 2) `indirect_page_hints` permanece operativo incluso cuando `gpu_ssbo_page_hints` satura 32768.
+        let mut tr = Pm4Tracker::default();
+        tr.gpu_ssbo_hints_active = true;
+        for i in 0..32768u64 {
+            tr.gpu_ssbo_page_hints.insert(0x5000_0000 + i);
+        }
+        tr.register_indirect_hint_range(0x50_0085_0000, 65536);
+        assert!(tr.is_gpu_ssbo_hint(0x50_0085_0000));
+        assert!(tr.is_gpu_ssbo_hint(0x50_0085_d540));
+        assert!(tr.is_gpu_ssbo_hint(0x50_0085_f000));
+        assert!(!tr.is_gpu_ssbo_hint(0x50_0086_0000));
+
+        // 3) `IT_WRITE_DATA` de 128 B sobre `indirect_page_hints` se trocea en 2 chunks de 64 B.
+        let mut ind_buf = [0u32; 32];
+        let dst_va = ind_buf.as_mut_ptr() as u64;
+        let _ind_guard = ScopedGuestReadable::new(dst_va, 128);
+        tr.register_indirect_hint_range(dst_va, 128);
+        let mut wd_payload = Vec::with_capacity(3 + 32);
+        wd_payload.push(5u32 << 8); // dst_sel = 5 (memory_sync)
+        wd_payload.push((dst_va & 0xFFFF_FFFF) as u32);
+        wd_payload.push((dst_va >> 32) as u32);
+        for i in 0..32u32 {
+            wd_payload.push(0x1000 + i);
+        }
+        let before_ops = tr.recent_gds_ops.len();
+        tr.apply_write_data(&wd_payload);
+        assert_eq!(tr.recent_gds_ops.len(), before_ops + 2);
+        assert_eq!(tr.recent_gds_ops[before_ops].kind, PM4_GDS_OP_MEM_WRITE);
+        assert_eq!(tr.recent_gds_ops[before_ops].mem_va, dst_va);
+        assert_eq!(tr.recent_gds_ops[before_ops].inline_len, 64);
+        assert_eq!(tr.recent_gds_ops[before_ops + 1].kind, PM4_GDS_OP_MEM_WRITE);
+        assert_eq!(tr.recent_gds_ops[before_ops + 1].mem_va, dst_va + 64);
+        assert_eq!(tr.recent_gds_ops[before_ops + 1].inline_len, 64);
+        assert_eq!(ind_buf[0], 0x1000);
+        assert_eq!(ind_buf[31], 0x101F);
     }
 }

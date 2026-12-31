@@ -125,6 +125,8 @@ struct GuestFramePresentData {
         /// Fase 28: formato Vulkan nativo BCn (`BC6H`/`BC7`) y swizzle `dst_sel` (`VK_FORMAT_UNDEFINED` = RGBA8).
         VkFormat vk_format = VK_FORMAT_UNDEFINED;
         std::uint16_t dst_sel = 0;
+        /// Fase 31: codigo de formato `T#` PS5 crudo (`dw1[28:20]`) para fallback acotado `<=4x4` SSBO->2D.
+        std::uint16_t tsharp_fmt = 0;
         std::size_t raw_bytes_len = 0;
     };
     /// Fase 19 (ABI v18): carga util CPU->GPU de una textura 3D (`RGBA16F`) hacia `cb0_surface_cache_`.
@@ -599,7 +601,7 @@ private:
     static constexpr std::uint32_t kMaxIndSanSetsPerFrame = 1536;
     static constexpr std::uint32_t kMaxMultiIndDrawsPerCmd = 256;
     static constexpr std::uint32_t kMaxMultiIndCmdsPerFrame = 256;
-    static constexpr std::size_t kMaxKnownIndirectPages = 2048;
+    static constexpr std::size_t kMaxKnownIndirectPages = 8192;
     GpuSsboBuffer* find_ssbo_containing(std::uint64_t guest_va) noexcept;
     GpuSsboBuffer* ensure_ssbo_buffer(
         VkCommandBuffer cmd,
@@ -955,9 +957,15 @@ private:
     struct TraceSlotInfo {
         const char* status = "UNUSED";
         std::uint64_t addr = 0;
+        std::uint64_t actual_addr = 0;
         std::uint64_t gen = 0;
         std::uint32_t w = 0;
         std::uint32_t h = 0;
+        VkImage actual_image = VK_NULL_HANDLE;
+        VkFormat actual_format = VK_FORMAT_UNDEFINED;
+        std::uint32_t actual_w = 0;
+        std::uint32_t actual_h = 0;
+        bool can_trace_dump = false;
     };
     bool trace_init_done_ = false;
     bool trace_enabled_ = false;

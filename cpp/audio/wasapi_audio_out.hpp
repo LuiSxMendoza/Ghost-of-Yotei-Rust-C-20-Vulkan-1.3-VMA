@@ -84,9 +84,11 @@ private:
     // Fase 29: capacidad de ~600 ms a 48 kHz (28800 frames estereo) con pre-buffering inicial
     // de ~85 ms (4096 frames) y re-buffering de 64 ms (3072 frames, superior al buffer WASAPI
     // de 40 ms) para evitar cascadas de vaciado bajo carga 3D sostenida.
+    // Fase 31: subir pre-buffering a ~128 ms (6144 frames) y re-buffering a ~85 ms (4096 frames)
+    // para absorber pausas de compilacion cold de pipelines sin cascadas de underruns WASAPI.
     static constexpr std::size_t kRingCapacityFrames = 28800;
-    static constexpr std::size_t kPrebufferFrames = 4096;
-    static constexpr std::size_t kRebufferFrames = 3072;
+    static constexpr std::size_t kPrebufferFrames = 6144;
+    static constexpr std::size_t kRebufferFrames = 4096;
 
     mutable std::mutex ring_mutex_;
     std::vector<float> ring_stereo_;
