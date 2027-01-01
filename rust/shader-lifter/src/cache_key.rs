@@ -7,11 +7,11 @@
 
 use crate::ir::{LiftOptions, ShaderStage};
 
-/// Versión numérica explícita de la ABI del shader lifter (Fase 31 ABI v33: Fragment SSBO b7 en slots 12..23 disjuntos de VS 0..11, Compute SSBO kind=2/4 y VS/FS SSBO estrictamente RO).
-pub const LIFTER_ABI_VERSION: u32 = 33;
+/// Versión numérica explícita de la ABI del shader lifter (Fase 33 ABI v35: snapshot/restore de orígenes SGPR por bloque CFG, 32 slots SSBO con partición VS `0..19` / FS `20..31`, preservación de slots VGPR en fronteras CFG, modificadores F32 en `v_mov_b32`/`v_cndmask_b32` y opcodes NGG VS).
+pub const LIFTER_ABI_VERSION: u32 = 35;
 
 const ABI_SIGNATURE: &[u8] =
-    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=33:pushc=16B:smem-ssbo=8KB:vsharp-rw=16KB:ssbo-slots=24:b7-raw-arrlen:multitex=16:img-fetch:resinfo:nsa:srt-offsets:multi-uav=8:uav-img=b3:tex3d=4:uav3d=4:localsize-dyn:vs-out4:ps-mrt8:mubuf-idx:logical-glsl450:gather4lz:exp-compr-f16x2:vop3-gfx10-fix:exec-pred:sop2-gfx10-fix:gds-b4:mbcnt:vs-smem-hi:vs-srsrc:smem-soffset:cfg-switch:cfg-pc-preload:cs-smem-base0:smem-oob-zero:ds-read2-lds:ps-ind-vsharp=16:vop3-cndmask-mod:vop3-clamp:uav2d-fmt-unk:mimg-lzo-l-g4c-afmax:ds-w128:ps-fragdepth:mubuf-fmt-atom-glc-carry:mimg-sd123-sclz:ds-addtid-3d:mubuf-atomics-full-cas-incdec:vs-fetch-table:vs-multi-cbv=4:vs-vcc-fetch-inline-ud:vcc-ptr-vs-cbv-b7-ud0:vs-v5-vid-v8-iid:mubuf-x3x4-fix:mulhi-u32:cvt-ubyte:getpc-table:sdwa-omod:dpp-dpdx:vop3-sad-u32:vop3p-mix-pkf16:cs-ind-smem:ps-b7-12-23:cs-b7-ud-subsrt:gfx-ssbo-ro";
+    b"yotei-shader-lifter:rdna2-gfx10.3->spirv1.6:abi=35:pushc=16B:smem-ssbo=8KB:vsharp-rw=16KB:ssbo-slots=32:b7-raw-arrlen:multitex=16:img-fetch:resinfo:nsa:srt-offsets:multi-uav=8:uav-img=b3:tex3d=4:uav3d=4:localsize-dyn:vs-out4:ps-mrt8:mubuf-idx:logical-glsl450:gather4lz:exp-compr-f16x2:vop3-gfx10-fix:exec-pred:sop2-gfx10-fix:gds-b4:mbcnt:vs-smem-hi:vs-srsrc:smem-soffset:cfg-switch:cfg-pc-preload:cs-smem-base0:smem-oob-zero:ds-read2-lds:ps-ind-vsharp=16:vop3-cndmask-mod:vop3-clamp:uav2d-fmt-unk:mimg-lzo-l-g4c-afmax:ds-w128:ps-fragdepth:mubuf-fmt-atom-glc-carry:mimg-sd123-sclz:ds-addtid-3d:mubuf-atomics-full-cas-incdec:vs-fetch-table:vs-multi-cbv=4:vs-vcc-fetch-inline-ud:vcc-ptr-vs-cbv-b7-ud0:vs-v5-vid-v8-iid:mubuf-x3x4-fix:mulhi-u32:cvt-ubyte:getpc-table:sdwa-omod:dpp-dpdx:vop3-sad-u32:vop3p-mix-pkf16:cs-ind-smem:ps-b7-20-31:cs-b7-ud-subsrt:gfx-ssbo-ro:cfg-vgpr-slot-fix:mov-cndmask-f32-mod:ngg-opcodes-v34:cfg-sgpr-origins-v35";
 
 /// Hash determinista FNV-1a de 64 bits de la ABI actual del lifter.
 pub const LIFTER_ABI_HASH: u64 = fnv1a_64_const(ABI_SIGNATURE);

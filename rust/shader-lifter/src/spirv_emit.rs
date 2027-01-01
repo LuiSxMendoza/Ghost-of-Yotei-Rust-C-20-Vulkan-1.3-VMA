@@ -180,6 +180,7 @@ mod spv {
     pub const BUILTIN_INSTANCE_INDEX: u32 = 43;
 
     // GLSL.std.450 extended instruction IDs
+    pub const GLSL_ROUND_EVEN: u32 = 2;
     pub const GLSL_TRUNC: u32 = 3;
     pub const GLSL_FABS: u32 = 4;
     pub const GLSL_FLOOR: u32 = 8;
@@ -2421,6 +2422,13 @@ pub fn emit_spirv_from_ir_with_mrt(
                     &mut e.functions,
                     spv::OP_EXT_INST,
                     &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_CEIL, id_of(a)],
+                );
+            }
+            IrOp::RndneF32(a) => {
+                push_inst(
+                    &mut e.functions,
+                    spv::OP_EXT_INST,
+                    &[res_ty, res_id, e.glsl_ext_id, spv::GLSL_ROUND_EVEN, id_of(a)],
                 );
             }
             IrOp::FloorF32(a) => {

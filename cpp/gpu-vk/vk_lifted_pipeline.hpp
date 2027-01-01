@@ -26,13 +26,13 @@ struct LiftedPushConstants {
 };
 static_assert(sizeof(LiftedPushConstants) == 16, "LiftedPushConstants debe medir exactamente 16 bytes");
 
-/// Fase 29 (ABI v32): metadatos de slots SSBO `Set 0 binding 7[0..23]` y regiones SMEM de VS.
+/// Fase 29/33 (ABI v35): metadatos de slots SSBO `Set 0 binding 7[0..31]` y regiones SMEM de VS.
 struct LiftedSsboMeta {
     std::uint8_t ssbo_slot_count = 0;
     std::uint32_t ssbo_write_mask = 0;
-    std::array<std::uint8_t, 24> ssbo_slot_kind{};
-    std::array<std::int32_t, 24> ssbo_slot_arg0{};
-    std::array<std::int32_t, 24> ssbo_slot_arg1{};
+    std::array<std::uint8_t, 32> ssbo_slot_kind{};
+    std::array<std::int32_t, 32> ssbo_slot_arg0{};
+    std::array<std::int32_t, 32> ssbo_slot_arg1{};
     std::array<std::int8_t, 4> vs_cbv_sbases{-1, -1, -1, -1};
     std::array<std::int8_t, 2> vs_srt_sbases{-1, -1};
 };

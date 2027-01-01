@@ -119,7 +119,7 @@ bool VkLiftedPipeline::ensure_descriptor_set_layout() {
 
     bindings[7].binding = 7;
     bindings[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    bindings[7].descriptorCount = 24;
+    bindings[7].descriptorCount = 32;
     bindings[7].stageFlags =
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
@@ -976,11 +976,11 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_graphics(
             entry.sampled_tex3d_srt_dwords[static_cast<std::size_t>(i)] =
                 (src3d_dwords[i] >= 0) ? src3d_dwords[i] : alt3d_dwords[i];
         }
-        // Fase 31 (ABI v33): fusion disjunta de slots SSBO binding 7 (VS 0..11, FS 12..23, siempre RO en GFX).
+        // Fase 31/33 (ABI v35): fusion disjunta de slots SSBO binding 7 (VS 0..19, FS 20..31, siempre RO en GFX).
         std::uint8_t merged_ssbo_count = 0u;
         entry.ssbo_meta.ssbo_write_mask = 0u;
-        for (int i = 0; i < 24; ++i) {
-            const auto& src = (i < 12) ? vs_st : fs_st;
+        for (int i = 0; i < 32; ++i) {
+            const auto& src = (i < 20) ? vs_st : fs_st;
             const std::uint8_t kind = src.ssbo_slot_kind[i];
             entry.ssbo_meta.ssbo_slot_kind[static_cast<std::size_t>(i)] = kind;
             entry.ssbo_meta.ssbo_slot_arg0[static_cast<std::size_t>(i)] = src.ssbo_slot_arg0[i];
@@ -1257,7 +1257,7 @@ VkPipeline VkLiftedPipeline::get_or_compile_guest_compute(
         }
         entry.ssbo_meta.ssbo_slot_count = st_info.ssbo_slot_count;
         entry.ssbo_meta.ssbo_write_mask = st_info.ssbo_write_mask;
-        for (int i = 0; i < 24; ++i) {
+        for (int i = 0; i < 32; ++i) {
             entry.ssbo_meta.ssbo_slot_kind[static_cast<std::size_t>(i)] = st_info.ssbo_slot_kind[i];
             entry.ssbo_meta.ssbo_slot_arg0[static_cast<std::size_t>(i)] = st_info.ssbo_slot_arg0[i];
             entry.ssbo_meta.ssbo_slot_arg1[static_cast<std::size_t>(i)] = st_info.ssbo_slot_arg1[i];

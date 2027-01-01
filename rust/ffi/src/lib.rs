@@ -127,12 +127,12 @@ pub struct YoteiLiftStats {
     pub color_export_mask: u8,
     /// Fase 25 (ABI v24): verdadero si el Fragment Shader emite `exp mrtz` (`BuiltIn FragDepth`).
     pub exports_depth: bool,
-    /// Fase 29 (ABI v32): metadatos de slots SSBO `Set 0 binding 7[0..23]` y regiones SMEM de VS.
+    /// Fase 29/33 (ABI v35): metadatos de slots SSBO `Set 0 binding 7[0..31]` y regiones SMEM de VS.
     pub ssbo_slot_count: u8,
     pub ssbo_write_mask: u32,
-    pub ssbo_slot_kind: [u8; 24],
-    pub ssbo_slot_arg0: [i32; 24],
-    pub ssbo_slot_arg1: [i32; 24],
+    pub ssbo_slot_kind: [u8; 32],
+    pub ssbo_slot_arg0: [i32; 32],
+    pub ssbo_slot_arg1: [i32; 32],
     pub vs_cbv_sbases: [i8; 4],
     pub vs_srt_sbases: [i8; 2],
     pub shader_key: u64,
@@ -654,6 +654,11 @@ pub struct YoteiPm4DrawEvent {
     pub vport_xoffset: f32,
     pub vport_yscale: f32,
     pub vport_yoffset: f32,
+    /// Fase 33: profundidad de viewport 0 (`PA_CL_VPORT_ZSCALE`/`ZOFFSET`) y `PA_CL_CLIP_CNTL`.
+    pub has_vport_z: bool,
+    pub vport_zscale: f32,
+    pub vport_zoffset: f32,
+    pub pa_clip_cntl: u32,
     pub has_scissor: bool,
     pub scissor_tl_x: u32,
     pub scissor_tl_y: u32,
@@ -2294,6 +2299,10 @@ fn map_pm4_draw_event(ev: &yotei_hle::pm4::Pm4DrawEvent) -> YoteiPm4DrawEvent {
         vport_xoffset: ev.vport_xoffset,
         vport_yscale: ev.vport_yscale,
         vport_yoffset: ev.vport_yoffset,
+        has_vport_z: ev.has_vport_z,
+        vport_zscale: ev.vport_zscale,
+        vport_zoffset: ev.vport_zoffset,
+        pa_clip_cntl: ev.pa_clip_cntl,
         has_scissor: ev.has_scissor,
         scissor_tl_x: ev.scissor_tl_x,
         scissor_tl_y: ev.scissor_tl_y,
@@ -3066,11 +3075,26 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
         let start_idx = pm4
             .recent_draws
             .partition_point(|ev| ev.draw_seq <= r.after_draw_seq);
+        let mut deferred_db_clears = std::mem::take(&mut pm4.deferred_drain_db_clears);
         for ev in pm4.recent_draws.iter().skip(start_idx) {
             if ev.draw_seq <= r.after_draw_seq {
                 continue;
             }
+            let ev_db_va = if ev.db_z_write_base >= 0x10000 {
+                ev.db_z_write_base
+            } else if ev.db_z_read_base >= 0x10000 {
+                ev.db_z_read_base
+            } else {
+                0
+            };
             if ev.op_seq < floor_op {
+                // Fase 33: preservar `db_clear_mask` de draws saltados por `floor_op`.
+                if ev.db_clear_mask != 0
+                    && ev_db_va >= 0x10000
+                    && (deferred_db_clears.len() < 64 || deferred_db_clears.contains_key(&ev_db_va))
+                {
+                    *deferred_db_clears.entry(ev_db_va).or_insert(0) |= ev.db_clear_mask;
+                }
                 if ev.draw_seq > res.last_draw_seq {
                     res.last_draw_seq = ev.draw_seq;
                 }
@@ -3084,6 +3108,16 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
                 break;
             }
             dst[written] = map_pm4_draw_event(ev);
+            if !deferred_db_clears.is_empty()
+                && ev_db_va >= 0x10000
+                && (ev.db_z_info & 0x7) != 0
+                && (ev.db_depth_control & 0x6) == 0x6
+                && ev.vs_pgm != 0
+            {
+                if let Some(carried) = deferred_db_clears.remove(&ev_db_va) {
+                    dst[written].db_clear_mask |= carried;
+                }
+            }
             if ev.draw_seq > res.last_draw_seq {
                 res.last_draw_seq = ev.draw_seq;
             }
@@ -3237,6 +3271,7 @@ pub unsafe extern "C" fn yotei_runtime_pm4_drain_batch(
             }
             written += 1;
         }
+        pm4.deferred_drain_db_clears = deferred_db_clears;
         pm4.last_drained_draw_seq = max_seq;
         res.draw_count = written as u32;
         res.draw_snap_misses = misses;
@@ -4880,8 +4915,34 @@ pub unsafe extern "C" fn yotei_runtime_resolve_vs_ssbo_slot(
                 None
             }
         }
-        3 => yotei_hle::pm4::resolve_vs_fetch_table_slot(vs_ud_arr, arg0, arg1),
-        4 => yotei_hle::pm4::resolve_vs_sub_srt_slot(vs_ud_arr, vs_srt_ptr, arg0, arg1),
+        3 => {
+            let extra = if !extra_snap.is_null() && extra_len > 0 {
+                std::slice::from_raw_parts(extra_snap, extra_len)
+            } else {
+                &[]
+            };
+            yotei_hle::pm4::resolve_vs_fetch_table_slot_with_snap(
+                vs_ud_arr,
+                vs_srt_ptr,
+                extra,
+                arg0,
+                arg1,
+            )
+        }
+        4 => {
+            let extra = if !extra_snap.is_null() && extra_len > 0 {
+                std::slice::from_raw_parts(extra_snap, extra_len)
+            } else {
+                &[]
+            };
+            yotei_hle::pm4::resolve_vs_sub_srt_slot_with_snap(
+                vs_ud_arr,
+                vs_srt_ptr,
+                extra,
+                arg0,
+                arg1,
+            )
+        }
         _ => None,
     };
     let Some(r) = resolved else {

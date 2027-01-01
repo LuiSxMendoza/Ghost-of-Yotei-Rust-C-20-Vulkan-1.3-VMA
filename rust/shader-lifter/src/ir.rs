@@ -61,11 +61,11 @@ pub const MAX_INDIRECT_SMEM_SLOTS: usize = 16;
 pub const INDIRECT_SMEM_BASE_DWORD: u32 = 256;
 pub const INDIRECT_SMEM_SLOT_DWORDS: u32 = 16;
 
-/// Fase 29/31 (ABI v33): hasta 24 slots SSBO `V#` RAW independientes en `Set 0 binding 7[0..23]`
-/// (particion disjunta en Graphics: VS `0..11`, FS `12..23`; Compute: `0..23`).
-pub const MAX_SSBO_SLOTS: usize = 24;
-pub const MAX_VS_SSBO_SLOTS: usize = 12;
-pub const FS_SSBO_SLOT_BASE: usize = 12;
+/// Fase 29/31/33 (ABI v35): hasta 32 slots SSBO `V#` RAW independientes en `Set 0 binding 7[0..31]`
+/// (particion disjunta en Graphics: VS `0..19`, FS `20..31`; Compute: `0..31`).
+pub const MAX_SSBO_SLOTS: usize = 32;
+pub const MAX_VS_SSBO_SLOTS: usize = 20;
+pub const FS_SSBO_SLOT_BASE: usize = 20;
 pub const MAX_FS_SSBO_SLOTS: usize = 12;
 /// Tamaño total del SSBO de constantes SMEM/SRT en `Set 0 binding 2` (8 KiB = 2048 dwords).
 pub const SMEM_SSBO_MAX_DWORDS: u32 = 2048;
@@ -77,7 +77,7 @@ pub const VS_CBV_STRIDE_DWORDS: u32 = 256;
 pub const MAX_VS_SRT_SLOTS: usize = 2;
 pub const VS_SRT_BASE_DWORD: u32 = 1536;
 pub const VS_SRT_STRIDE_DWORDS: u32 = 128;
-/// Tabla de metadatos para `binding 7[0..23]` en `binding 2[1920..2015]` (4 dwords por slot:
+/// Tabla de metadatos para `binding 7[0..31]` en `binding 2[1920..2047]` (4 dwords por slot:
 /// `[0]=base_dword_bias`, `[1]=stride_bytes`, `[2]=format_code`, `[3]=attr_byte_off`).
 pub const SSBO_META_BASE_DWORD: u32 = 1920;
 pub const SSBO_META_STRIDE_DWORDS: u32 = 4;
@@ -213,6 +213,7 @@ pub enum IrOp {
     FractF32(ValueId),
     TruncF32(ValueId),
     CeilF32(ValueId),
+    RndneF32(ValueId),
     FloorF32(ValueId),
     SinF32(ValueId),
     CosF32(ValueId),
@@ -662,6 +663,52 @@ struct LowerCtx {
     sgpr_const_u32: [Option<u32>; 108],
     /// Fase 26 (ABI v31): VGPR origen copiado con DPP `quad_perm:[0,0,0,0]` (`0x00`) para reconocer `dFdx`/`dFdy`.
     vgpr_dpp_quad0_src: [Option<Vgpr>; 256],
+}
+
+/// Fase 33 (ABI v35): snapshot de tablas de origen SGPR por bloque basico CFG.
+/// Evita que un bloque mutuamente excluyente (p. ej. Bloque 1 con `Branch` a Bloque 3)
+/// machaque los origenes SGPR (`sgpr_ud_origin[20]`, etc.) vistos por Bloque 2.
+#[derive(Clone)]
+struct SgprOriginState {
+    sgpr_tsharp_origin: [Option<(u8, i32)>; 108],
+    sgpr_ud_origin: [Option<u8>; 108],
+    sgpr_fetch_origin: [Option<(u8, i32)>; 108],
+    sgpr_sub_srt_ptr: [Option<(u8, i32)>; 108],
+    sgpr_sub_srt_word: [Option<(u8, i32, i32)>; 108],
+    sgpr_ssbo_slot: [Option<u8>; 108],
+    sgpr_pc_offset: [Option<usize>; 108],
+    sgpr_const_u32: [Option<u32>; 108],
+}
+
+impl SgprOriginState {
+    fn intersect_with(&mut self, other: &Self) {
+        for i in 0..108 {
+            if self.sgpr_tsharp_origin[i] != other.sgpr_tsharp_origin[i] {
+                self.sgpr_tsharp_origin[i] = None;
+            }
+            if self.sgpr_ud_origin[i] != other.sgpr_ud_origin[i] {
+                self.sgpr_ud_origin[i] = None;
+            }
+            if self.sgpr_fetch_origin[i] != other.sgpr_fetch_origin[i] {
+                self.sgpr_fetch_origin[i] = None;
+            }
+            if self.sgpr_sub_srt_ptr[i] != other.sgpr_sub_srt_ptr[i] {
+                self.sgpr_sub_srt_ptr[i] = None;
+            }
+            if self.sgpr_sub_srt_word[i] != other.sgpr_sub_srt_word[i] {
+                self.sgpr_sub_srt_word[i] = None;
+            }
+            if self.sgpr_ssbo_slot[i] != other.sgpr_ssbo_slot[i] {
+                self.sgpr_ssbo_slot[i] = None;
+            }
+            if self.sgpr_pc_offset[i] != other.sgpr_pc_offset[i] {
+                self.sgpr_pc_offset[i] = None;
+            }
+            if self.sgpr_const_u32[i] != other.sgpr_const_u32[i] {
+                self.sgpr_const_u32[i] = None;
+            }
+        }
+    }
 }
 
 impl LowerCtx {
@@ -1204,6 +1251,30 @@ impl LowerCtx {
         }
     }
 
+    fn capture_sgpr_origins(&self) -> SgprOriginState {
+        SgprOriginState {
+            sgpr_tsharp_origin: self.sgpr_tsharp_origin,
+            sgpr_ud_origin: self.sgpr_ud_origin,
+            sgpr_fetch_origin: self.sgpr_fetch_origin,
+            sgpr_sub_srt_ptr: self.sgpr_sub_srt_ptr,
+            sgpr_sub_srt_word: self.sgpr_sub_srt_word,
+            sgpr_ssbo_slot: self.sgpr_ssbo_slot,
+            sgpr_pc_offset: self.sgpr_pc_offset,
+            sgpr_const_u32: self.sgpr_const_u32,
+        }
+    }
+
+    fn restore_sgpr_origins(&mut self, st: &SgprOriginState) {
+        self.sgpr_tsharp_origin = st.sgpr_tsharp_origin;
+        self.sgpr_ud_origin = st.sgpr_ud_origin;
+        self.sgpr_fetch_origin = st.sgpr_fetch_origin;
+        self.sgpr_sub_srt_ptr = st.sgpr_sub_srt_ptr;
+        self.sgpr_sub_srt_word = st.sgpr_sub_srt_word;
+        self.sgpr_ssbo_slot = st.sgpr_ssbo_slot;
+        self.sgpr_pc_offset = st.sgpr_pc_offset;
+        self.sgpr_const_u32 = st.sgpr_const_u32;
+    }
+
     fn reset_block_cache(&mut self) {
         self.sgpr = [None; 108];
         self.vgpr = [None; 256];
@@ -1384,6 +1455,51 @@ impl LowerCtx {
             return self.coerce(val, expected);
         }
         self.emit_zero(expected)
+    }
+
+    /// Devuelve `true` solo si el VGPR nunca fue escrito ni en el bloque actual ni en
+    /// bloques previos del CFG (en `cfg_mode`, `reset_block_cache()` limpia `self.vgpr`
+    /// pero preserva `self.vgpr_slot`).
+    #[inline]
+    fn is_vgpr_unwritten(&self, v: Vgpr) -> bool {
+        self.vgpr[v as usize].is_none()
+            && (!self.cfg_mode || self.vgpr_slot[v as usize].is_none())
+    }
+
+    fn read_src_u64(&mut self, src: SrcOperand) -> (ValueId, ValueId) {
+        let lo = self.read_src(src, ValueType::U32);
+        let hi = match src {
+            SrcOperand::Sgpr(s) => self.read_sgpr(s.saturating_add(1), ValueType::U32),
+            SrcOperand::VccLo => self.read_sgpr(107, ValueType::U32),
+            SrcOperand::InlineInt(i) if i < 0 => {
+                self.emit(ValueType::U32, IrOp::ConstU32(u32::MAX))
+            }
+            _ => self.emit_zero(ValueType::U32),
+        };
+        (lo, hi)
+    }
+
+    /// Desplazamiento logico a la derecha de 64 bits `(lo, hi) >> (off & 63)` libre de UB
+    /// en SPIR-V (todos los shifts sobre `u32` quedan en `0..=31`).
+    fn emit_lshr_u64(&mut self, lo: ValueId, hi: ValueId, off: ValueId) -> (ValueId, ValueId) {
+        let c0 = self.emit(ValueType::U32, IrOp::ConstU32(0));
+        let c31 = self.emit(ValueType::U32, IrOp::ConstU32(31));
+        let c32 = self.emit(ValueType::U32, IrOp::ConstU32(32));
+        let c63 = self.emit(ValueType::U32, IrOp::ConstU32(63));
+        let off6 = self.emit(ValueType::U32, IrOp::BitAnd(off, c63));
+        let sh = self.emit(ValueType::U32, IrOp::BitAnd(off6, c31));
+        let off_is_0 = self.emit(ValueType::Bool, IrOp::CmpU32 { op: CmpOp::Eq, lhs: off6, rhs: c0 });
+        let off_ge_32 = self.emit(ValueType::Bool, IrOp::CmpU32 { op: CmpOp::Ge, lhs: off6, rhs: c32 });
+        let inv_raw = self.emit(ValueType::U32, IrOp::SubU32(c32, sh));
+        let inv_sh = self.emit(ValueType::U32, IrOp::BitAnd(inv_raw, c31));
+        let lo_shr = self.emit(ValueType::U32, IrOp::Lshr(lo, sh));
+        let hi_shl = self.emit(ValueType::U32, IrOp::Shl(hi, inv_sh));
+        let lo_mix = self.emit(ValueType::U32, IrOp::BitOr(lo_shr, hi_shl));
+        let lo_lt32 = self.emit(ValueType::U32, IrOp::Select { cond: off_is_0, on_true: lo, on_false: lo_mix });
+        let hi_shr = self.emit(ValueType::U32, IrOp::Lshr(hi, sh));
+        let out_lo = self.emit(ValueType::U32, IrOp::Select { cond: off_ge_32, on_true: hi_shr, on_false: lo_lt32 });
+        let out_hi = self.emit(ValueType::U32, IrOp::Select { cond: off_ge_32, on_true: c0, on_false: hi_shr });
+        (out_lo, out_hi)
     }
 
     fn emit_zero(&mut self, ty: ValueType) -> ValueId {
@@ -2243,7 +2359,21 @@ pub fn lower_decoded_to_ir_with_options(
         block_spans.push((0, decoded.instructions.len()));
     }
 
+    // Fase 33 (ABI v35): estado de origenes SGPR a la entrada de cada bloque CFG.
+    let initial_sgpr_origins = ctx.capture_sgpr_origins();
+    let mut block_in_origins: Vec<Option<SgprOriginState>> = vec![None; block_spans.len()];
+    if ctx.cfg_mode && !block_in_origins.is_empty() {
+        block_in_origins[0] = Some(initial_sgpr_origins.clone());
+    }
+
     for (b_idx, &(start_i, end_i)) in block_spans.iter().enumerate() {
+        if ctx.cfg_mode {
+            if let Some(ref st) = block_in_origins[b_idx] {
+                ctx.restore_sgpr_origins(st);
+            } else {
+                ctx.restore_sgpr_origins(&initial_sgpr_origins);
+            }
+        }
         let block_inst_start = ctx.insts.len();
         let mut explicit_term: Option<IrTerminator> = None;
         for inst in &decoded.instructions[start_i..end_i] {
@@ -2311,7 +2441,7 @@ pub fn lower_decoded_to_ir_with_options(
                             ctx.emit(ValueType::U32, IrOp::WorkgroupBarrier);
                         }
                     }
-                    SoppOp::Nop | SoppOp::WaitCnt => {}
+                    SoppOp::Nop | SoppOp::WaitCnt | SoppOp::SendMsg => {}
                     _ => {}
                 },
 
@@ -2803,6 +2933,39 @@ pub fn lower_decoded_to_ir_with_options(
                         let sh = ctx.emit(ValueType::U32, IrOp::BitAnd(b, m31));
                         ctx.emit(ValueType::U32, IrOp::Lshr(a, sh))
                     }
+                    Sop2Op::LshrB64 => {
+                        // Prologo NGG VS (`s_lshr_b64 exec, -1, vcc_lo`): en Vulkan VS cada invocacion
+                        // ya representa un vertice activo y `s3` no porta `gs_tg_info`; mantener `EXEC = true`.
+                        if stage == ShaderStage::Vertex
+                            && *sdst == 126
+                            && matches!(*ssrc0, SrcOperand::InlineInt(-1))
+                        {
+                            let t = ctx.emit(ValueType::Bool, IrOp::ConstBool(true));
+                            ctx.write_scc(t);
+                            t
+                        } else {
+                            let (lo, hi) = ctx.read_src_u64(*ssrc0);
+                            let sh = ctx.read_src(*ssrc1, ValueType::U32);
+                            let (out_lo, out_hi) = ctx.emit_lshr_u64(lo, hi, sh);
+                            let c0 = ctx.emit(ValueType::U32, IrOp::ConstU32(0));
+                            let any = ctx.emit(ValueType::U32, IrOp::BitOr(out_lo, out_hi));
+                            let nz = ctx.emit(
+                                ValueType::Bool,
+                                IrOp::CmpU32 {
+                                    op: CmpOp::Ne,
+                                    lhs: any,
+                                    rhs: c0,
+                                },
+                            );
+                            ctx.write_scc(nz);
+                            if *sdst == 126 {
+                                nz
+                            } else {
+                                ctx.write_sgpr(sdst.saturating_add(1), out_hi);
+                                out_lo
+                            }
+                        }
+                    }
                     Sop2Op::AshrI32 => {
                         let a = ctx.read_src(*ssrc0, ValueType::I32);
                         let b = ctx.read_src(*ssrc1, ValueType::U32);
@@ -2856,6 +3019,40 @@ pub fn lower_decoded_to_ir_with_options(
                             let normal = ctx.coerce(normal_i, ValueType::U32);
                             let non_zero = ctx.emit(ValueType::U32, IrOp::Select { cond: w_ge_32, on_true: full_u, on_false: normal });
                             ctx.emit(ValueType::U32, IrOp::Select { cond: w_is_zero, on_true: c0, on_false: non_zero })
+                        }
+                    }
+                    Sop2Op::BfeU64 => {
+                        let (s_lo, s_hi) = ctx.read_src_u64(*ssrc0);
+                        let ctl = ctx.read_src(*ssrc1, ValueType::U32);
+                        let c0 = ctx.emit(ValueType::U32, IrOp::ConstU32(0));
+                        let c1 = ctx.emit(ValueType::U32, IrOp::ConstU32(1));
+                        let c16 = ctx.emit(ValueType::U32, IrOp::ConstU32(16));
+                        let c31 = ctx.emit(ValueType::U32, IrOp::ConstU32(31));
+                        let c32 = ctx.emit(ValueType::U32, IrOp::ConstU32(32));
+                        let c64 = ctx.emit(ValueType::U32, IrOp::ConstU32(64));
+                        let c7f = ctx.emit(ValueType::U32, IrOp::ConstU32(0x7F));
+                        let all1 = ctx.emit(ValueType::U32, IrOp::ConstU32(u32::MAX));
+                        let (sh_lo, sh_hi) = ctx.emit_lshr_u64(s_lo, s_hi, ctl);
+                        let w_hi = ctx.emit(ValueType::U32, IrOp::Lshr(ctl, c16));
+                        let w = ctx.emit(ValueType::U32, IrOp::BitAnd(w_hi, c7f));
+                        let w_lt_32 = ctx.emit(ValueType::Bool, IrOp::CmpU32 { op: CmpOp::Lt, lhs: w, rhs: c32 });
+                        let w_ge_64 = ctx.emit(ValueType::Bool, IrOp::CmpU32 { op: CmpOp::Ge, lhs: w, rhs: c64 });
+                        let w_m31 = ctx.emit(ValueType::U32, IrOp::BitAnd(w, c31));
+                        let p2 = ctx.emit(ValueType::U32, IrOp::Shl(c1, w_m31));
+                        let mask_m31 = ctx.emit(ValueType::U32, IrOp::SubU32(p2, c1));
+                        let mask_lo = ctx.emit(ValueType::U32, IrOp::Select { cond: w_lt_32, on_true: mask_m31, on_false: all1 });
+                        let mask_hi_ge32 = ctx.emit(ValueType::U32, IrOp::Select { cond: w_ge_64, on_true: all1, on_false: mask_m31 });
+                        let mask_hi = ctx.emit(ValueType::U32, IrOp::Select { cond: w_lt_32, on_true: c0, on_false: mask_hi_ge32 });
+                        let out_lo = ctx.emit(ValueType::U32, IrOp::BitAnd(sh_lo, mask_lo));
+                        let out_hi = ctx.emit(ValueType::U32, IrOp::BitAnd(sh_hi, mask_hi));
+                        let any = ctx.emit(ValueType::U32, IrOp::BitOr(out_lo, out_hi));
+                        let nz = ctx.emit(ValueType::Bool, IrOp::CmpU32 { op: CmpOp::Ne, lhs: any, rhs: c0 });
+                        ctx.write_scc(nz);
+                        if *sdst == 126 {
+                            nz
+                        } else {
+                            ctx.write_sgpr(sdst.saturating_add(1), out_hi);
+                            out_lo
                         }
                     }
                     Sop2Op::AbsdiffI32 => {
@@ -3056,38 +3253,46 @@ pub fn lower_decoded_to_ir_with_options(
                             },
                         )
                     }
-                    SopcOp::CmpLgU64 => {
-                        let read_u64 = |ctx: &mut LowerCtx, src: SrcOperand| -> (ValueId, ValueId) {
-                            let lo = ctx.read_src(src, ValueType::U32);
-                            let hi = match src {
-                                SrcOperand::Sgpr(s) => ctx.read_sgpr(s.saturating_add(1), ValueType::U32),
-                                SrcOperand::VccLo => ctx.read_sgpr(107, ValueType::U32),
-                                SrcOperand::InlineInt(i) if i < 0 => {
-                                    ctx.emit(ValueType::U32, IrOp::ConstU32(u32::MAX))
-                                }
-                                _ => ctx.emit_zero(ValueType::U32),
-                            };
-                            (lo, hi)
-                        };
-                        let (lo0, hi0) = read_u64(&mut ctx, *ssrc0);
-                        let (lo1, hi1) = read_u64(&mut ctx, *ssrc1);
-                        let ne_lo = ctx.emit(
-                            ValueType::Bool,
-                            IrOp::CmpU32 {
-                                op: CmpOp::Ne,
-                                lhs: lo0,
-                                rhs: lo1,
-                            },
-                        );
-                        let ne_hi = ctx.emit(
-                            ValueType::Bool,
-                            IrOp::CmpU32 {
-                                op: CmpOp::Ne,
-                                lhs: hi0,
-                                rhs: hi1,
-                            },
-                        );
-                        ctx.emit_bool_or(ne_lo, ne_hi)
+                    SopcOp::CmpEqU64 | SopcOp::CmpLgU64 => {
+                        let (lo0, hi0) = ctx.read_src_u64(*ssrc0);
+                        let (lo1, hi1) = ctx.read_src_u64(*ssrc1);
+                        if matches!(op, SopcOp::CmpEqU64) {
+                            let eq_lo = ctx.emit(
+                                ValueType::Bool,
+                                IrOp::CmpU32 {
+                                    op: CmpOp::Eq,
+                                    lhs: lo0,
+                                    rhs: lo1,
+                                },
+                            );
+                            let eq_hi = ctx.emit(
+                                ValueType::Bool,
+                                IrOp::CmpU32 {
+                                    op: CmpOp::Eq,
+                                    lhs: hi0,
+                                    rhs: hi1,
+                                },
+                            );
+                            ctx.emit_bool_and(eq_lo, eq_hi)
+                        } else {
+                            let ne_lo = ctx.emit(
+                                ValueType::Bool,
+                                IrOp::CmpU32 {
+                                    op: CmpOp::Ne,
+                                    lhs: lo0,
+                                    rhs: lo1,
+                                },
+                            );
+                            let ne_hi = ctx.emit(
+                                ValueType::Bool,
+                                IrOp::CmpU32 {
+                                    op: CmpOp::Ne,
+                                    lhs: hi0,
+                                    rhs: hi1,
+                                },
+                            );
+                            ctx.emit_bool_or(ne_lo, ne_hi)
+                        }
                     }
                     SopcOp::Other(_) => ctx.emit(ValueType::Bool, IrOp::ConstBool(false)),
                 };
@@ -3534,19 +3739,25 @@ pub fn lower_decoded_to_ir_with_options(
             } => match op {
                 Vop1Op::Nop => {}
                 Vop1Op::MovB32 | Vop1Op::MovrelsB32 => {
-                    // Preserva el tipo F32 si el origen es literal float o F32, y si no U32.
-                    let pref = match src0 {
-                        SrcOperand::InlineFloatBits(_) => ValueType::F32,
-                        SrcOperand::Sgpr(s) => ctx
-                            .sgpr
-                            .get(*s as usize)
-                            .and_then(|x| *x)
-                            .map(|id| ctx.type_of(id))
-                            .unwrap_or(ValueType::F32),
-                        SrcOperand::Vgpr(v) => ctx.vgpr[*v as usize]
-                            .map(|id| ctx.type_of(id))
-                            .unwrap_or(ValueType::U32),
-                        _ => ValueType::U32,
+                    // Preserva el tipo F32 si hay modificadores float (`abs`/`neg`/`clamp`/`omod`),
+                    // o si el origen es literal float / F32, y si no U32.
+                    let has_f32_mod = *abs || *neg || *clamp || *omod != 0;
+                    let pref = if has_f32_mod {
+                        ValueType::F32
+                    } else {
+                        match src0 {
+                            SrcOperand::InlineFloatBits(_) => ValueType::F32,
+                            SrcOperand::Sgpr(s) => ctx
+                                .sgpr
+                                .get(*s as usize)
+                                .and_then(|x| *x)
+                                .map(|id| ctx.type_of(id))
+                                .unwrap_or(ValueType::F32),
+                            SrcOperand::Vgpr(v) => ctx.vgpr[*v as usize]
+                                .map(|id| ctx.type_of(id))
+                                .unwrap_or(ValueType::U32),
+                            _ => ValueType::U32,
+                        }
                     };
                     let mut val = ctx.read_src(*src0, pref);
                     if pref == ValueType::F32 {
@@ -3671,6 +3882,14 @@ pub fn lower_decoded_to_ir_with_options(
                     let v = ctx.apply_f32_clamp(v, *clamp);
                     ctx.write_vgpr(*vdst, v);
                 }
+                Vop1Op::RndneF32 => {
+                    let a = ctx.read_src(*src0, ValueType::F32);
+                    let a = ctx.apply_f32_mods(a, *abs, *neg);
+                    let v = ctx.emit(ValueType::F32, IrOp::RndneF32(a));
+                    let v = ctx.apply_f32_omod(v, *omod);
+                    let v = ctx.apply_f32_clamp(v, *clamp);
+                    ctx.write_vgpr(*vdst, v);
+                }
                 Vop1Op::FloorF32 => {
                     let a = ctx.read_src(*src0, ValueType::F32);
                     let a = ctx.apply_f32_mods(a, *abs, *neg);
@@ -3757,18 +3976,22 @@ pub fn lower_decoded_to_ir_with_options(
                 };
                 let out = match op {
                     Vop2Op::CndmaskB32 => {
-                        let target_ty = match src1 {
-                            SrcOperand::InlineFloatBits(_) => ValueType::F32,
-                            SrcOperand::Sgpr(s) => ctx
-                                .sgpr
-                                .get(*s as usize)
-                                .and_then(|x| *x)
-                                .map(|id| ctx.type_of(id))
-                                .unwrap_or(ValueType::F32),
-                            SrcOperand::Vgpr(v) => ctx.vgpr[*v as usize]
-                                .map(|id| ctx.type_of(id))
-                                .unwrap_or(ValueType::F32),
-                            _ => ValueType::F32,
+                        let target_ty = if *abs != 0 || *neg != 0 {
+                            ValueType::F32
+                        } else {
+                            match src1 {
+                                SrcOperand::InlineFloatBits(_) => ValueType::F32,
+                                SrcOperand::Sgpr(s) => ctx
+                                    .sgpr
+                                    .get(*s as usize)
+                                    .and_then(|x| *x)
+                                    .map(|id| ctx.type_of(id))
+                                    .unwrap_or(ValueType::F32),
+                                SrcOperand::Vgpr(v) => ctx.vgpr[*v as usize]
+                                    .map(|id| ctx.type_of(id))
+                                    .unwrap_or(ValueType::F32),
+                                _ => ValueType::F32,
+                            }
                         };
                         let mut on_false = ctx.read_src(*src0, target_ty);
                         let mut on_true = ctx.read_src(*src1, target_ty);
@@ -5182,7 +5405,7 @@ pub fn lower_decoded_to_ir_with_options(
                     let attr_off_b = ctx.emit_ssbo_meta_load(slot, 3);
 
                     let read_v_idx = |ctx: &mut LowerCtx, reg: u8| -> ValueId {
-                        if stage == ShaderStage::Vertex && ctx.vgpr[reg as usize].is_none() {
+                        if stage == ShaderStage::Vertex && ctx.is_vgpr_unwritten(reg) {
                             let vid = ctx.emit(
                                 ValueType::U32,
                                 IrOp::LoadInput(InputSemantic::VertexIndex),
@@ -5452,7 +5675,7 @@ pub fn lower_decoded_to_ir_with_options(
                             ctx.vs_mubuf_srsrc = *srsrc as i8;
                         }
                         let base_idx = if stage == ShaderStage::Vertex {
-                            let elem_idx = if ctx.vgpr[*vaddr as usize].is_none() {
+                            let elem_idx = if ctx.is_vgpr_unwritten(*vaddr) {
                                 let vid = ctx.emit(
                                     ValueType::U32,
                                     IrOp::LoadInput(InputSemantic::VertexIndex),
@@ -5646,6 +5869,7 @@ pub fn lower_decoded_to_ir_with_options(
                     ExportTarget::Param(idx) => ExportTargetIr::Param(idx),
                     ExportTarget::Mrt(idx) => ExportTargetIr::Color(idx),
                     ExportTarget::MrtZ => ExportTargetIr::Depth,
+                    ExportTarget::Null | ExportTarget::Prim => continue,
                     _ => continue,
                 };
                 let mut components = [None; 4];
@@ -5688,7 +5912,7 @@ pub fn lower_decoded_to_ir_with_options(
                             // descartar todos los triangulos por `gl_Position.w == 0.0`.
                             if ir_target == ExportTargetIr::Position
                                 && c == 3
-                                && ctx.vgpr[vsrcs[3] as usize].is_none()
+                                && ctx.is_vgpr_unwritten(vsrcs[3])
                             {
                                 components[3] = Some(ctx.emit(ValueType::F32, IrOp::ConstF32(1.0f32.to_bits())));
                             } else {
@@ -6234,6 +6458,31 @@ pub fn lower_decoded_to_ir_with_options(
                     IrTerminator::Return
                 }
             };
+            let out_origins = ctx.capture_sgpr_origins();
+            let mut propagate_origins = |succ_bid: u32| {
+                if succ_bid >= 1 && succ_bid != u32::MAX {
+                    let s_idx = (succ_bid - 1) as usize;
+                    if s_idx < block_in_origins.len() {
+                        match &mut block_in_origins[s_idx] {
+                            Some(existing) => existing.intersect_with(&out_origins),
+                            None => block_in_origins[s_idx] = Some(out_origins.clone()),
+                        }
+                    }
+                }
+            };
+            match term {
+                IrTerminator::Branch(t) => propagate_origins(t),
+                IrTerminator::Fallthrough(n) => propagate_origins(n),
+                IrTerminator::CondBranch {
+                    target,
+                    fallthrough,
+                    ..
+                } => {
+                    propagate_origins(target);
+                    propagate_origins(fallthrough);
+                }
+                IrTerminator::Return => {}
+            }
             blocks.push(IrBlock {
                 start: block_inst_start,
                 end: ctx.insts.len(),

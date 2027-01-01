@@ -1,30 +1,34 @@
-Compactaciones: 0/4 | Ciclo: 144 | Actualizado: 2026-12-31 12:38
+Compactaciones: 0/4 | Ciclo: 148 | Actualizado: 2027-01-01 13:30
 
-# SESION_ACTUAL: Corte `pre-v0.33` (Fase 32 cerrada) -> punto de partida Fase 33
+# SESION_ACTUAL: Inicio limpio de Fase 34 (base `pre-v0.34`)
 
 ## 1. Proceso activo
 
-- Fase 32 cerrada y cortada como `pre-v0.33` sobre `master` en `LIFTER_ABI_VERSION=33` (`abi=0xd1b943c27b0b4bb2`), lista para iniciar Fase 33 segun `SIGUIENTE_PASO.md`.
+- Corte `pre-v0.34` (cierre completo de Fase 33 bajo `LIFTER_ABI_VERSION=35`, `abi=0x3144fb9f19a269b5`) listo para publicacion y relevo limpio a Fase 34.
 
 ## 2. Pendientes
 
-- Ejecutar Fase 33: traza `z_only` de `0x5002870000` (`dm[0]`/`dm[87]`/`dm[216]`), preservar `pending_db_clear_flags` ante `undrained_drops` (`rust/hle/src/pm4.rs:6229,6260-6267`), auditar VS Z-prepass/G-Buffer (`VS_PROBE` + `PA_CL_VPORT_ZSCALE`/`ZOFFSET`/`PA_CL_CLIP_CNTL`, evaluar `LIFTER_ABI_VERSION=34`), limpiar aliasing `0x5063c20000` (`primary_va` vs `dc.cb0_addr`) y auditar `DISP #20..#28` / `cs=0x8000417600`.
+- Auditar y bajar reducciones wavefront Compute DPP (`273..280`/`228`), `Permlanex16B32`, `ReadlaneB32` y eleccion de lane en `0x80003fec00`/`0x8000400700` para poblar los `ind16` en cero.
+- Diagnosticar el clear de profundidad en `f=10131 dm=1` (`0x5002870000`) y trazar la cadena de iluminacion diferida `0x504ec10000 -> 0x5063c20000 -> 0x5000860000 -> 0x5007190000`.
+- Bajar `WASAPI underruns` (`12 -> <10`) y eliminar los `4` `draw ind_miss buf` residuales en `--auto-wizard` 280 s (`701+400` pipelines).
 
 ## 3. Informacion recabada
 
-- Baseline `pre-v0.33`: `cargo test --workspace` `151/151` (`11+85+16+39`, 0 warnings), Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`, `fallbacks=0`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`), Release build 0 warnings, `G:\Ghost of Yotei\pipelines.vkcache` bit-estable en `70998783 B` (`abi=0xd1b943c27b0b4bb2`).
-- Release 160 s (`p32_close_rel_160s.log`): `EXIT=0`, `WASAPI drops=0`, `underruns=1`, `disp ind_miss=1593(buf=0)`, UI 4K nitida. Release `--auto-wizard` 240/280 s (`p32_close2_wizard_240s.log`, `p32_close2_wizard_280s.log`): `EXIT=0`, `0` timeouts, `CROSS #9`, `guest_pipes=315+399`, `WASAPI drops=0`, `underruns=5..6`, `ind_miss buf=0`, `ssbo_cache mem_ops=56222..70878`.
-- 5 auditorias `@arquitecto` de Fase 32: `ses_d36743099ffe4NiktWzegABeei`, `ses_d3607917cffefsb65wHp2Pl9wy`, `ses_d33fee9bdffdpBAkXA2XEPJOXi`, `ses_d33fee9bdffek4PqYzHkfrvjNd`, `ses_d33734445ffemyBSleRr7LSJFq`.
+- `DepthSurface 0x5002870000` poblada (`z=[0.005612, 1.0]`, `mean=0.43433..0.61515`, `nan_inf=0`) y G-Buffer `0x5052bd0000` con geometria 3D (`ps=0x8030cc3200`, `nz=5447/518400`, `max=253`).
+- `IND16` activos sobre `0x504ec10000`: `0x8000414800` (`[65535,1,1]`) y `0x80003a2e00` (`[22959,1,1]`); `uav_alias_clear` activo sobre `0x5063c20000` (`uav_alias=190..655`).
+- `G:\Ghost of Yotei\pipelines.vkcache` bit-determinista en `71001326 B` (`sha256=593b781c325973e8f6a444a0288d7448bdb540441e31e214a05c7a20d98600ec`).
 
 ## 4. Descartado
 
-- Parchear solo el aliasing `0x5063c20000` antes de resolver `0x5002870000` en `0.999512..1.0` y `DISP #20..#28` `grid=[0,0,0]` (solo cambiaria blanco lavado por negro).
-- Modificar `cpp/abi-sys/guest_threads.cpp`, `kDepthToRgba16fSpv`, `ds_conv_sampler_` o `REG_DB_DEPTH_CLEAR` (`0.0f`) sin nueva evidencia.
+- Retocar `REG_DB_DEPTH_CLEAR` (`0.0f`), `decode_pm4_compare_op`, `depth_att_info.loadOp=LOAD`, `kDepthToRgba16fSpv` o `SMEM_SSBO_MAX_DWORDS=2048`.
+- Asumir que `0x80003b0a00` fallaba por `IrExport.components=[None; 4]` (usa `StoreOutput` en `cfg_mode` y slot FS 20).
 
 ## 5. Confirmado
 
-- `BLK-107`..`BLK-109` consolidados en `pre-v0.33`: clear por frame `DepthSurface`/HTILE, sub-SRT PBR ABI-neutral (`slot_from_vs`), endurecimiento indirecto (`ind_miss buf=0`), pacing `disp_pct >= 65`, WASAPI `1000 ms` (`underruns` `23 -> 5..6`) y `kMaxWait=15000 ms` (`0` timeouts post-`CROSS #8`).
+- Fase 33 consolidada (`BLK-110`..`BLK-112`, 4 auditorias `@arquitecto`: `ses_d31b8420effeAL4nuDDG9X3Rc9`, `ses_d30c5bb25ffe55RLww7A4bMB6N`, `ses_d30799f64ffeyn8ErQWglIQJOc`, `ses_d303be4b8ffeZXAVnnYso1jEJt`).
+- Puertas en verde: `RESIDUAL_HITS=0`, `155/155` tests Rust (0 warnings), Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`, `undrained_drops=(0,0,0)`), Release build 0 warnings, Release 160 s (`WASAPI drops=0`, `underruns=2`, `disp ind_miss` -46.7%, `ind_miss buf=0`, UI 4K intacta) y `--auto-wizard` 240/280 s (`EXIT=0`, `0` timeouts, `701+400` pipelines, `validation_msgs=0`).
 
 ## 6. Cambios aplicados
 
-- Corte documental y codigo de Fase 32 listo para commit y tag `pre-v0.33` (19 archivos versionados, `RESIDUAL_HITS=0`, `LEAKED_FILES=0`).
+- Migracion documental de release `pre-v0.34` completa (`CHANGELOG.md`, `ESTADO_PROYECTO.md`, `README.md`, `BLOQUEOS_SUPERADOS.md`, `SIGUIENTE_PASO.md`, `SESION_ACTUAL.md`, `docs/phase33_vs_probe_depth_aliasing_3d_report.md`).
+- Base de trabajo siguiente: tag `pre-v0.34` en rama `master`.

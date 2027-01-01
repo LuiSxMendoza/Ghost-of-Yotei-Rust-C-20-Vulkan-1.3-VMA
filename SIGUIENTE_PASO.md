@@ -1,33 +1,27 @@
-# SIGUIENTE_PASO: Fase 33 (diagnostico raiz Depth 1.0, VS Z-prepass/G-Buffer, aliasing 0x5063c20000 y deferred lighting)
+# SIGUIENTE_PASO: Fase 34 (reducciones wavefront Compute `ind16`, deferred lighting `0x504ec10000 -> 0x5063c20000`, clear de depth `f=10131` y pulido WASAPI)
 
-## Base publicada (`pre-v0.33`, cierre de Fase 32)
+## Base publicada (`pre-v0.34`, cierre completo de Fase 33)
 
-- Consolidados `BLK-107`..`BLK-109` en `pre-v0.33` (rama `master`), cerrando Fase 32 en rama de congelamiento `LIFTER_ABI_VERSION=33` (`abi=0xd1b943c27b0b4bb2`, `G:\Ghost of Yotei\pipelines.vkcache` bit-estable en `70998783 B`).
-- Bloques publicados: Bloque A (clear por frame `DepthSurface`/HTILE), Bloque B (sub-SRT PBR ABI-neutral con `slot_from_vs` / `PM4_VS_SRT_SNAP_KEY=-100`), Bloque C (`IT_SET_BASE` 32 KiB, `inline_data` 256 B, fallback CPU->SSBO acotado, clamps `262144u`, `ind_miss buf=0`, `ssbo_cache mem_ops=56222..70878`), pacing `disp_pct >= 65`, WASAPI `1000 ms` (`underruns=5..6` en `--auto-wizard`, `drops=0`) y `kMaxWait=15000 ms` en `wait_fence_pumped` (`0` timeouts post-`CROSS #8`).
-- Validacion de cierre en verde: `RESIDUAL_HITS=0`, `git ls-files` limpio (`LEAKED_FILES=0`), `cargo test --workspace` 151/151 (`11+85+16+39`, 0 fallos, 0 warnings), Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`, `fallbacks=0`, `undrained_drops=(0,0,0)`, `snap_miss=(0,0)`), Release build 0 warnings, Release 160 s (`EXIT=0`, `WASAPI drops=0 underruns=1`, `disp ind_miss=1593 buf=0`, UI 4K nitida) y Release `--auto-wizard` 240 s / 280 s (`EXIT=0`, `CROSS #9`, `guest_pipes=315+399`, `WASAPI drops=0`, `underruns=5..6`, `ind_miss buf=0`, `validation_msgs=0`).
+- Consolidados `BLK-110`..`BLK-112` sobre `pre-v0.33` (`69defdd`, rama `master`), elevando el shader lifter a `LIFTER_ABI_VERSION=35` (`abi=0x3144fb9f19a269b5`, `G:\Ghost of Yotei\pipelines.vkcache` bit-estable en `71001326 B` con `0 B` de deriva en 2 pasadas).
+- Logros validados en Fase 33:
+  - `DepthSurface 0x5002870000` ya contiene profundidad 3D real no constante (`z_mean=0.43433..0.61515`, `nan_inf=0`) y el G-Buffer 3D `0x5052bd0000` rasteriza geometria real (`nz=5447/518400`, `max=253`).
+  - `MAX_SSBO_SLOTS = 32` (`VS 0..19` / `FS 20..31`), `SgprOriginState` por bloque CFG, `is_vgpr_unwritten`, modificadores F32, opcodes NGG/VS, snapshots submit-time `kind:3`/`kind:4`, `deferred_drain_db_clears` + `pending_vk_db_clear_`, `USER_SGPR` + `V#` inline en `DBCLR_CS`, `uav_alias_clear` sobre `0x5063c20000` (`uav_alias=190..952`) y `pick_indirect_anchor` (`draw/disp ind_miss buf=0` en 160 s y `--auto-wizard` 240 s).
+  - Puertas en verde: `RESIDUAL_HITS=0`, `LEAKED_FILES=0`, `cargo test --workspace` 155/155 (`11+87+16+41`, 0 warnings), Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`, `undrained_drops=(0,0,0)`), Release build 0 warnings, Release 160 s (`WASAPI drops=0`, `underruns=1..2`, UI 4K `unique_rgb=5622..7579`) y Release `--auto-wizard` 240/280 s (`EXIT=0`, `0` timeouts, `701+400` pipelines, `validation_msgs=0`).
 
-## Diagnostico confirmado de entrada (dictamen `@arquitecto` `ses_d33734445ffemyBSleRr7LSJFq`)
+## Frentes prioritarios de Fase 34
 
-- La escena 3D post-`CROSS #9` (`p32_close2_wiz280_preview.png`) sigue lavada en blanco porque concurren dos bloqueos acoplados: `DepthSurface` `0x5002870000` permanece en `0.999512..1.0` tras Z-prepass y G-Buffer, y `0x5063c20000` arrastra aliasing `UAV2D dfmt=0x16 -> CB0 fmt=6/12` mientras los dispatches de iluminacion diferida `DISP #20..#28` corren con `grid=[0,0,0]`.
-- Corregir unicamente el aliasing de `0x5063c20000` solo sustituiria el blanco lavado por negro mientras `0x5002870000` siga en `~1.0` y los VS del Z-prepass/G-Buffer no proyecten geometria real.
+1. Reducciones Compute wavefront y productores de `ind16` en cero:
+   - Auditar via `@arquitecto` el lowering de reducciones DPP (`273..280`, `228`), `Permlanex16B32`, `ReadlaneB32` y eleccion de lane (`s_sub_u32 0, vcc` + `s_and_b64 exec, vcc, exec`) en `rust/shader-lifter/src/ir.rs` sobre los productores `0x80003fec00` (`grid=[480,270,1]`), `0x8000400700` (`grid=[3,1,1]`), `0x80003f7b00` y `0x8000404c00`.
+   - Verificar por que `ind16 #0..#16` y `#19..#30` (`0x5052bd0000`, `0x505cb30000`, `0x504ec10000`) mantienen `gpu=[0,0,0]` mientras `0x8000414800` (`[65535,1,1]`) y `0x80003a2e00` (`[22959,1,1]`) ejecutan.
 
-## Plan de entrada de Fase 33 (escena 3D con profundidad, G-Buffer e iluminacion reales)
+2. Cadena de iluminacion diferida y composicion 3D final (`0x504ec10000 -> 0x5063c20000 -> 0x5000860000 -> 0x5007190000`):
+   - Investigar por que `f=10131` ejecuta un clear `ds_clr=1` sobre `0x5002870000` en `dm=1` (`db_dc=0x767`, `vs=0x802120c300`) que deja `z_mean=0.0` al cierre de ese sub-lote, afectando a pases dependientes del Z-prepass.
+   - Trazar los pases finales de iluminacion diferida (`0x80003e9000`, `0x80003bc700`, `0x80003b0a00`, `0x80003f9b00`) para poblar la escena 3D con color real sin salida oscura (`unique_rgb=3`) ni flashes blancos puntuales.
 
-1. Traza dirigida de profundidad `0x5002870000` y preservacion de `pending_db_clear_flags`:
-   - Extender la traza de `cpp/gpu-vk/vk_swapchain.cpp:6547` a draws `z_only` con dump de `0x5002870000` tras `dm[0]`, tras `dm[87]` (fin del Z-prepass) y tras `dm[216]` (fin del G-Buffer).
-   - Preservar `pending_db_clear_flags` frente a `undrained_drops` en `rust/hle/src/pm4.rs:6229,6260-6267` para evitar que un lote descartado consuma el clear de profundidad antes de llegar a GPU.
+3. Estabilidad bajo carga extrema (`701+400` pipelines):
+   - Reducir los `4` `draw ind_miss buf` residuales observados en `--auto-wizard` 280 s (`p33_close2_wizard_280s.log`) y devolver `WASAPI underruns` por debajo de `10` durante la rafaga de compilacion `CROSS #9/#10` (`drops=0`).
 
-2. Auditoria de Vertex Shaders Z-prepass/G-Buffer y posible `LIFTER_ABI_VERSION=34`:
-   - Instrumentar `VS_PROBE` temporal (marcada `// [SONDA TEMPORAL]`) sobre los VS del Z-prepass (`0x8021f97500`, `0x8025c50400`, `0x8021f51500`) y G-Buffer (`0x80323b5f00`, `0x80322ea600`, `0x8025beea00`), registrando `PA_CL_VPORT_ZSCALE` (`0xA113`), `PA_CL_VPORT_ZOFFSET` (`0xA114`) y `PA_CL_CLIP_CNTL` (`0xA204`).
-   - Diagnosticar `vsh=[0;16]` en esos draws y, si se confirma defecto en la emision SPIR-V de VS/depth, elevar `LIFTER_ABI_VERSION` a `34` validando todos los modulos con `spirv-val.exe --target-env vulkan1.3`.
+## Criterios de salida de Fase 34
 
-3. Limpieza de aliasing `0x5063c20000` y auditoria de iluminacion diferida:
-   - Limpiar `cb0_surface_cache_` ante aliasing `UAV2D dfmt=0x16 -> CB0 fmt=6/12` (`0x5063c20000`) sin borrar pases de color consecutivos.
-   - Separar `primary_va` de `dc.cb0_addr` en `cpp/gpu-vk/vk_swapchain.cpp:6556`.
-   - Rastrear por que `DISP #20..#28` (deferred lighting) reciben `grid=[0,0,0]` y auditar `cs=0x8000417600` (`op=2787151`).
-
-## Criterios de salida de Fase 33
-
-- `DepthSurface` `0x5002870000` poblada con profundidad geometrica real no plana tras Z-prepass/G-Buffer (`dm[87]`/`dm[216]`) y eliminacion del lavado blanco en `0x5063c20000` -> `VideoOut` manteniendo UI 4K nitida.
-- `DISP #20..#28` ejecutando con grid no nulo y aporte visible de iluminacion diferida en escena 3D post-`CROSS`.
-- `RESIDUAL_HITS=0`, `git ls-files` limpio, `cargo test --workspace >= 151` (0 warnings), Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`, `undrained_drops=(0,0,0)`), Release build 0 warnings, Release 160 s y Release `--auto-wizard` con `WASAPI drops=0`, `underruns < 10`, `0` timeouts y `pipelines.vkcache` bit-estable.
+- Escena 3D post-`CROSS` con iluminacion diferida no vacia y `DepthSurface 0x5002870000` consistente entre frames consecutivos, preservando la UI 4K intacta.
+- `RESIDUAL_HITS=0`, `LEAKED_FILES=0`, `cargo test --workspace` >= 155/155 (`0` warnings), Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`, `undrained_drops=(0,0,0)`), `pipelines.vkcache` bit-estable (`0 B` de deriva), `draw/disp ind_miss buf=0`, `WASAPI drops=0` y `underruns < 10`.

@@ -117,6 +117,9 @@
 | [BLK-107](#blk-107) | 2026-12-31 | PM4 Depth / `shader-lifter` ABI v33 neutral (`pm4.rs`, `ir.rs`, `vk_lifted_pipeline.{hpp,cpp}`, `vk_swapchain.{hpp,cpp}`, `main.cpp`) | Clear por frame de `DepthSurface`/HTILE ausente y resolucion sub-SRT PBR en G-Buffer con `slot_from_vs` | `pre-v0.33` |
 | [BLK-108](#blk-108) | 2026-12-31 | PM4 Indirecto / Pacing / WASAPI (`pm4.rs`, `video_out.rs`, `ffi/lib.rs`, `vk_swapchain.{hpp,cpp}`, `wasapi_audio_out.{hpp,cpp}`) | `ind_miss` sin fallback CPU->SSBO acotado, `IT_SET_BASE` corto (16 KiB) y picos de `WASAPI underruns=23` en `--auto-wizard` | `pre-v0.33` |
 | [BLK-109](#blk-109) | 2026-12-31 | Vulkan 1.3 `VkSwapchain` (`cpp/gpu-vk/vk_swapchain.cpp`) | Timeout forense `5000 ms` en `wait_fence_pumped` durante picos GPU legitimos de la transicion 3D post-`CROSS #8` sin `DEVICE_LOST` | `pre-v0.33` |
+| [BLK-110](#blk-110) | 2027-01-01 | `shader-lifter` (`ABI v35`) / PM4 (`ir.rs`, `rdna2_decode.rs`, `spirv_emit.rs`, `pm4.rs`, `vk_lifted_pipeline.{hpp,cpp}`, `main.cpp`) | `DepthSurface 0x5002870000` atascada en constante `1.0` y G-Buffer 3D vacio por perdida de VGPR inicial, contaminacion CFG de `SgprOriginState`, banco SSBO corto y falta de snapshots `kind:3`/`kind:4` | (Fase 33) |
+| [BLK-111](#blk-111) | 2027-01-01 | PM4 Depth / Vulkan 1.3 (`pm4.rs`, `ffi/lib.rs`, `vk_swapchain.{hpp,cpp}`, `main.cpp`) | Clears PM4 de `DepthSurface` perdidos en `undrained_drops`, `DBCLR_CS` bloqueado por cola `USER_SGPR` y aliasing `UAV2D -> CB0` en `0x5063c20000` | (Fase 33) |
+| [BLK-112](#blk-112) | 2027-01-01 | Vulkan 1.3 `VkSwapchain` (`cpp/gpu-vk/vk_swapchain.cpp`) | `draw ind_miss buf=5..42` en `MultiDrawIndirectCount` y `DrawIndirect` por ancla fija de pagina `4 KiB` y falta de `draw_ind_probe_zero` en `want_cnt` | (Fase 33) |
 
 ---
 
@@ -1616,3 +1619,53 @@
 - Archivos afectados: `cpp/gpu-vk/vk_swapchain.cpp`.
 - Verificacion:
   - Debug Gates 1..4 (`p32_close2_gate1..4_debug.log`, `Validation: ON`, `validation_msgs=0`), Release `--auto-wizard` 240 s (`p32_close2_wizard_240s.log`) y Release `--auto-wizard` 280 s (`p32_close2_wizard_280s.log`, `CROSS #9`, `guest_pipes=315+399`, `WASAPI drops=0`, `underruns=6`) completan con `0` timeouts y `EXIT=0`.
+
+### [BLK-110] `DepthSurface 0x5002870000` constante en `1.0` y G-Buffer 3D vacio (ABI v35, CFG `SgprOriginState` y 32 SSBOs)
+
+- ID: `BLK-110`
+- Fecha: 2027-01-01
+- Categoria: `shader-lifter` (`ABI v35`) / PM4 (`rust/shader-lifter/`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`)
+- Commit: pendiente (Fase 33)
+- Sintoma:
+  - En la escena 3D post-`CROSS #8/#9`, los VS de Z-prepass y G-Buffer dejaban `DepthSurface 0x5002870000` en constante `~1.0` y `0x5052bd0000` sin geometria 3D.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d31b8420effeAL4nuDDG9X3Rc9`, `ses_d30c5bb25ffe55RLww7A4bMB6N`, `ses_d30799f64ffeyn8ErQWglIQJOc`): `cfg_mode` sobreescribia VGPRs no escritos de entrada, faltaban modificadores F32 en `v_mov_b32` y opcodes NGG/VS, `SgprOriginState` no hacia snapshot/restauracion/interseccion por bloque CFG (corrompiendo `fetch-table` y sub-SRTs), el banco SSBO quedaba corto frente a shaders 3D y faltaban snapshots submit-time `kind:3`/`kind:4` en `pm4.rs`.
+- Solucion:
+  - Elevado `LIFTER_ABI_VERSION` a `35` (`abi=0x3144fb9f19a269b5`) con `is_vgpr_unwritten`, modificadores F32 en `v_mov_b32`, opcodes NGG/VS, `SgprOriginState` por bloque CFG, `MAX_SSBO_SLOTS = 32` (`VS 0..19` / `FS 20..31`) en toda la cadena Rust/FFI/C++ y snapshots submit-time `kind:3`/`kind:4` en `rust/hle/src/pm4.rs`.
+- Archivos afectados: `rust/shader-lifter/src/{cache_key,ir,lib,rdna2_decode,spirv_emit}.rs`, `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_lifted_pipeline.{hpp,cpp}`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificacion:
+  - Tests `fase33_v34_cfg_vgpr_preserve_mov_f32_mods_and_ngg_opcodes`, `fase33_v35_cfg_sgpr_origin_preserve_fetch_table_and_merge_block` y `fase33_vs_fetch_table_and_sub_srt_submit_time_snapshots` en verde (`cargo test --workspace` 155/155, `spirv-val.exe --target-env vulkan1.3` ok).
+  - Trazas 3D (`p33_f3_trace`, `p33_f3_trace2`) confirman `DepthSurface 0x5002870000` poblado (`z_mean=0.592699..0.61515` en `f=7565` y `z_mean=0.43433` en `f=10130`, `nan_inf=0`) y G-Buffer `0x5052bd0000` con geometria 3D (`nz=5447/518400`, `max=253`).
+
+### [BLK-111] Perdida de clears PM4 de profundidad, `DBCLR_CS` acotado por `USER_SGPR` y aliasing `UAV2D -> CB0` en `0x5063c20000`
+
+- ID: `BLK-111`
+- Fecha: 2027-01-01
+- Categoria: PM4 Depth / Vulkan 1.3 (`rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`)
+- Commit: pendiente (Fase 33)
+- Sintoma:
+  - `pending_db_clear_flags` se perdia cuando un lote sufria `undrained_drops`, los clears `DBCLR_CS` (`cs=...8200`) sobre HTILE `0x50050c0000` fallaban en escena 3D al arrastrar registros `user_data` pegajosos y la reutilizacion `UAV2D -> CB0` sobre `0x5063c20000` dejaba lavado blanco residual.
+- Causa raiz:
+  - Confirmado via `@arquitecto` (`ses_d31b8420effeAL4nuDDG9X3Rc9`, `ses_d303be4b8ffeZXAVnnYso1jEJt`): los drops de cola descartaban `db_clear_mask`, `decode_user_data_resources` no acotaba la lectura al campo `USER_SGPR` de `COMPUTE_PGM_RSRC2` ni validaba el `V#` inline en `ud[0..4]` antes de los filtros multi-buffer, y faltaba `uav_alias_clear` selectivo para `UAV2D -> CB0`.
+- Solucion:
+  - Implementados `deferred_drain_db_clears` y `pending_vk_db_clear_` con comprobacion `vs_pgm != 0`, acotado `USER_SGPR` + comprobacion `V#` inline `DBCLR_CS`, seguimiento `PA_CL_VPORT_Z*`/`PA_CL_CLIP_CNTL`, `guest_active_w/h` en `DepthSurface` y limpieza selectiva `uav_alias_clear` en `cpp/gpu-vk/vk_swapchain.cpp`.
+- Archivos afectados: `rust/hle/src/pm4.rs`, `rust/ffi/src/lib.rs`, `cpp/gpu-vk/vk_swapchain.{hpp,cpp}`, `cpp/main.cpp`.
+- Verificacion:
+  - Test `fase33_db_clear_cs_bufs_limit_and_undrained_preservation_and_pa_cl_z` en verde (`cargo test --workspace` 155/155).
+  - `ds_clr pm4` sube de `945..2181` a `2454..6317` (`hits[2]=14582..25351`), `uav_alias=190..952` dispara en `0x5063c20000` (`f=10131 dm=113`) y `pre_dm30` limpia `0x5002870000` a `0.0` exacto.
+
+### [BLK-112] `draw ind_miss buf` en `MultiDrawIndirectCount` y `DrawIndirect` por ancla fija de pagina y `want_cnt`
+
+- ID: `BLK-112`
+- Fecha: 2027-01-01
+- Categoria: Vulkan 1.3 `VkSwapchain` (`cpp/gpu-vk/vk_swapchain.cpp`)
+- Commit: pendiente (Fase 33)
+- Sintoma:
+  - En corridas Release `--auto-wizard` bajo ABI v35 aparecian `draw ind_miss buf=5..42` en la escena 3D post-`CROSS #9/#10`.
+- Causa raiz:
+  - El fallback CPU->SSBO de `want_cnt` no verificaba alineacion de 4 B, no marcaba `draw_ind_probe_zero` cuando `probe_cnt == 0` ni vinculaba directamente `created->buffer`; ademas, anclar siempre a `page_base = va & ~4095ULL` provocaba truncamiento por `gap` en `ensure_ssbo_buffer` cuando ya existia un SSBO sub-pagina en `[page_base, va]` dentro de `ssbo_buffer_cache_`.
+- Solucion:
+  - Corregido el fallback `want_cnt` (alineacion 4 B, enlace directo de `created->buffer`, `draw_ind_probe_zero = true` en `probe_cnt == 0` y `eff_max_draws == 0`) y anadido `pick_indirect_anchor` para anclar en `va` cuando existe una entrada previa dentro de la misma pagina de 4 KiB en `ssbo_buffer_cache_`.
+- Archivos afectados: `cpp/gpu-vk/vk_swapchain.cpp`.
+- Verificacion:
+  - Debug Gates 1..4 `EXIT=0` (`Validation: ON`, `validation_msgs=0`), Release 160 s (`p33_final_rel_160s.log`, `draw/disp ind_miss buf=0`), Release `--auto-wizard` 240 s (`p33_close2_wizard_240s.log`, `CROSS #10`, `draw/disp ind_miss buf=0`, `pipelines.vkcache` `0 B` de deriva) y 280 s (`p33_close2_wizard_280s.log`, `701+400` pipelines, `draw ind_miss buf=4`, `disp ind_miss buf=0`).

@@ -115,6 +115,8 @@ pub enum ExportTarget {
     Null,
     /// Posicion de vertice `pos0..pos3` (`target 12..=15`).
     Pos(u8),
+    /// Primitiva NGG (`target 20`).
+    Prim,
     /// Parametro interpolado `param0..param31` (`target 32..=63`).
     Param(u8),
     /// Otro target reservado.
@@ -129,6 +131,7 @@ impl ExportTarget {
             8 => Self::MrtZ,
             9 => Self::Null,
             12..=15 => Self::Pos(raw - 12),
+            20 => Self::Prim,
             32..=63 => Self::Param(raw - 32),
             other => Self::Other(other),
         }
@@ -141,6 +144,7 @@ impl ExportTarget {
             Self::MrtZ => 8,
             Self::Null => 9,
             Self::Pos(i) => 12 + (i & 0x3),
+            Self::Prim => 20,
             Self::Param(i) => 32 + (i & 0x1F),
             Self::Other(v) => v & 0x3F,
         }
@@ -161,6 +165,7 @@ pub enum SoppOp {
     CBranchExecnz,
     Barrier,
     WaitCnt,
+    SendMsg,
     Other(u8),
 }
 
@@ -218,11 +223,13 @@ pub enum Sop2Op {
     XnorB64,
     LshlB32,
     LshrB32,
+    LshrB64,
     AshrI32,
     BfmB32,
     MulI32,
     BfeU32,
     BfeI32,
+    BfeU64,
     AbsdiffI32,
     Lshl1AddU32,
     Lshl2AddU32,
@@ -262,6 +269,7 @@ pub enum SopcOp {
     CmpLtU32,
     CmpLeU32,
     Bitcmp1B32,
+    CmpEqU64,
     CmpLgU64,
     Other(u8),
 }
@@ -287,6 +295,7 @@ pub enum Vop1Op {
     FractF32,
     TruncF32,
     CeilF32,
+    RndneF32,
     FloorF32,
     ExpF32,
     LogF32,
@@ -814,6 +823,7 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 9 => SoppOp::CBranchExecnz,
                 10 => SoppOp::Barrier,
                 12 => SoppOp::WaitCnt,
+                16 => SoppOp::SendMsg,
                 // GFX10.3 `s_inst_prefetch` (0x20): hint no-op.
                 32 => SoppOp::Nop,
                 other => SoppOp::Other(other),
@@ -849,6 +859,7 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 10 => SopcOp::CmpLtU32,
                 11 => SopcOp::CmpLeU32,
                 13 => SopcOp::Bitcmp1B32,
+                18 => SopcOp::CmpEqU64,
                 19 => SopcOp::CmpLgU64,
                 other => SopcOp::Other(other),
             };
@@ -971,11 +982,13 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
             0x1D => Sop2Op::XnorB64,
             0x1E => Sop2Op::LshlB32,
             0x20 => Sop2Op::LshrB32,
+            0x21 => Sop2Op::LshrB64,
             0x22 => Sop2Op::AshrI32,
             0x24 => Sop2Op::BfmB32,
             0x26 => Sop2Op::MulI32,
             0x27 => Sop2Op::BfeU32,
             0x28 => Sop2Op::BfeI32,
+            0x29 => Sop2Op::BfeU64,
             0x2C => Sop2Op::AbsdiffI32,
             0x2E => Sop2Op::Lshl1AddU32,
             0x2F => Sop2Op::Lshl2AddU32,
@@ -1056,6 +1069,7 @@ fn decode_one(bytes: &[u8], offset: usize, w0: u32) -> DecodedInst {
                 32 => Vop1Op::FractF32,
                 33 => Vop1Op::TruncF32,
                 34 => Vop1Op::CeilF32,
+                35 => Vop1Op::RndneF32,
                 36 => Vop1Op::FloorF32,
                 37 => Vop1Op::ExpF32,
                 39 => Vop1Op::LogF32,

@@ -206,6 +206,7 @@ pub const REG_CB_BLEND_RED: u32 = 0xA105;
 pub const REG_CB_BLEND_GREEN: u32 = 0xA106;
 pub const REG_CB_BLEND_BLUE: u32 = 0xA107;
 pub const REG_CB_BLEND_ALPHA: u32 = 0xA108;
+pub const REG_PA_CL_CLIP_CNTL: u32 = 0xA204;
 pub const REG_PA_SU_SC_MODE_CNTL: u32 = 0xA205;
 /// Fase 19/27: parametros del viewport 0 (`PA_CL_VPORT_X/Y/Z_SCALE/OFFSET`, f32).
 /// Cuando `YSCALE` es negativo (convencion PS5/DX), Vulkan requiere altura de viewport
@@ -2637,11 +2638,14 @@ pub struct ResolvedVsSsboSlot {
     pub instanced: bool,
 }
 
-/// Fase 26: resuelve un slot `SSBO_SLOT_KIND_VS_FETCH_TABLE` (`arg0 = (vtable_sgpr<<16)|fetch_sgpr`,
-/// `arg1 = fetch_dword_idx`) decodificando el dword de la fetch-table (`vtable_off=(w<<4)&0x1f0`,
+/// Fase 26/33: resuelve un slot `SSBO_SLOT_KIND_VS_FETCH_TABLE` (`arg0 = (vtable_sgpr<<16)|fetch_sgpr`,
+/// `arg1 = fetch_dword_idx`) priorizando snapshots submit-time en `extra_snap` (`VS_UD_PTR`/`VS_SRT`)
+/// sobre la lectura viva de RAM, decodificando el dword de la fetch-table (`vtable_off=(w<<4)&0x1f0`,
 /// `fmt=(w>>7)&0x7f`, `attr_off=(w>>14)&0xfff`, `inst=(w>>26)&1`) y leyendo el `V#` de `vtable`.
-pub fn resolve_vs_fetch_table_slot(
+pub fn resolve_vs_fetch_table_slot_with_snap(
     vs_ud: &[u32; GFX_USER_DATA_REG_COUNT],
+    vs_srt_ptr: u64,
+    extra_snap: &[u8],
     arg0: i32,
     arg1: i32,
 ) -> Option<ResolvedVsSsboSlot> {
@@ -2654,23 +2658,59 @@ pub fn resolve_vs_fetch_table_slot(
     let fetch_idx = vs_sgpr_to_ud_index(fetch_sgpr)?;
     let vtable_ptr = read_ud_ptr64(vs_ud, vtable_idx)?;
     let fetch_ptr = read_ud_ptr64(vs_ud, fetch_idx)?;
-    let fetch_addr = fetch_ptr.checked_add((arg1 as u64).checked_mul(4)?)?;
-    let readable = if has_registered_guest_ranges() {
-        is_guest_readable_cached(fetch_addr, 4)
-            || (is_guest_mapped_address(fetch_addr, 4) && ensure_guest_range_readable(fetch_addr, 4))
-    } else {
-        ensure_guest_range_readable(fetch_addr, 4)
+    let fetch_byte_off = (arg1 as usize).checked_mul(4)?;
+    let find_ptr_snap = |ud_idx: usize, ptr: u64| -> Option<&[u8]> {
+        if extra_snap.is_empty() {
+            return None;
+        }
+        read_cbv_snap_entry(extra_snap, pm4_vs_ud_ptr_snap_key(ud_idx)).or_else(|| {
+            (ptr == vs_srt_ptr && vs_srt_ptr >= 0x10000)
+                .then(|| read_cbv_snap_entry(extra_snap, PM4_VS_SRT_SNAP_KEY))
+                .flatten()
+        })
     };
-    if !readable {
-        return None;
-    }
-    let word = unsafe { std::ptr::read_unaligned(fetch_addr as usize as *const u32) };
-    let vtable_off = u64::from((word << 4) & 0x1F0);
+    let word = if let Some(fsnap) = find_ptr_snap(fetch_idx, fetch_ptr)
+        .filter(|s| fetch_byte_off + 4 <= s.len())
+    {
+        u32::from_le_bytes([
+            fsnap[fetch_byte_off],
+            fsnap[fetch_byte_off + 1],
+            fsnap[fetch_byte_off + 2],
+            fsnap[fetch_byte_off + 3],
+        ])
+    } else {
+        let fetch_addr = fetch_ptr.checked_add(fetch_byte_off as u64)?;
+        let readable = if has_registered_guest_ranges() {
+            is_guest_readable_cached(fetch_addr, 4)
+                || (is_guest_mapped_address(fetch_addr, 4) && ensure_guest_range_readable(fetch_addr, 4))
+        } else {
+            ensure_guest_range_readable(fetch_addr, 4)
+        };
+        if !readable {
+            return None;
+        }
+        unsafe { std::ptr::read_unaligned(fetch_addr as usize as *const u32) }
+    };
+    let vtable_off = ((word << 4) & 0x1F0) as usize;
     let fmt_override = ((word >> 7) & 0x7F) as u8;
     let attr_byte_off = (word >> 14) & 0xFFF;
     let instanced = ((word >> 26) & 1) != 0;
-    let vsharp_addr = vtable_ptr.checked_add(vtable_off)?;
-    let desc = read_guest_vsharp_at(vsharp_addr)?;
+    let desc_from_snap = find_ptr_snap(vtable_idx, vtable_ptr).and_then(|vsnap| {
+        if vtable_off + 16 <= vsnap.len() {
+            let dw4 = [
+                u32::from_le_bytes([vsnap[vtable_off], vsnap[vtable_off + 1], vsnap[vtable_off + 2], vsnap[vtable_off + 3]]),
+                u32::from_le_bytes([vsnap[vtable_off + 4], vsnap[vtable_off + 5], vsnap[vtable_off + 6], vsnap[vtable_off + 7]]),
+                u32::from_le_bytes([vsnap[vtable_off + 8], vsnap[vtable_off + 9], vsnap[vtable_off + 10], vsnap[vtable_off + 11]]),
+                u32::from_le_bytes([vsnap[vtable_off + 12], vsnap[vtable_off + 13], vsnap[vtable_off + 14], vsnap[vtable_off + 15]]),
+            ];
+            let d = Rdna2BufferDesc::decode(dw4)?;
+            is_valid_guest_resource_addr(d.base_addr, 4).then_some(d)
+        } else {
+            None
+        }
+    });
+    let desc = desc_from_snap
+        .or_else(|| vtable_ptr.checked_add(vtable_off as u64).and_then(read_guest_vsharp_at))?;
     let eff_fmt = if fmt_override != 0 { fmt_override } else { desc.format };
     Some(ResolvedVsSsboSlot {
         desc,
@@ -2680,11 +2720,21 @@ pub fn resolve_vs_fetch_table_slot(
     })
 }
 
-/// Fase 26: resuelve un slot `SSBO_SLOT_KIND_VS_SUB_SRT` (`arg0 = (parent_sgpr<<16)|parent_byte_off`,
-/// `arg1 = sub_byte_off`, p. ej. skinning `*(s8+0x60) + 0x10/0x30/0x40` en `0x8021f58d00`).
-pub fn resolve_vs_sub_srt_slot(
+/// Fase 26: wrapper de compatibilidad sin snapshot para `SSBO_SLOT_KIND_VS_FETCH_TABLE`.
+pub fn resolve_vs_fetch_table_slot(
+    vs_ud: &[u32; GFX_USER_DATA_REG_COUNT],
+    arg0: i32,
+    arg1: i32,
+) -> Option<ResolvedVsSsboSlot> {
+    resolve_vs_fetch_table_slot_with_snap(vs_ud, 0, &[], arg0, arg1)
+}
+
+/// Fase 26/33: resuelve un slot `SSBO_SLOT_KIND_VS_SUB_SRT` (`arg0 = (parent_sgpr<<16)|parent_byte_off`,
+/// `arg1 = sub_byte_off`) priorizando snapshot submit-time del sub-SRT en `extra_snap` sobre lectura viva.
+pub fn resolve_vs_sub_srt_slot_with_snap(
     vs_ud: &[u32; GFX_USER_DATA_REG_COUNT],
     vs_srt_ptr: u64,
+    extra_snap: &[u8],
     arg0: i32,
     arg1: i32,
 ) -> Option<ResolvedVsSsboSlot> {
@@ -2692,29 +2742,78 @@ pub fn resolve_vs_sub_srt_slot(
         return None;
     }
     let parent_sgpr = ((arg0 >> 16) & 0xFF) as u8;
-    let parent_off = (arg0 & 0xFFFF) as u64;
-    let parent_ptr = if let Some(idx) = vs_sgpr_to_ud_index(parent_sgpr) {
+    let parent_off = (arg0 & 0xFFFF) as usize;
+    let sub_off = arg1 as usize;
+    let ud_idx_opt = vs_sgpr_to_ud_index(parent_sgpr);
+    let parent_ptr = if let Some(idx) = ud_idx_opt {
         read_ud_ptr64(vs_ud, idx).or_else(|| (vs_srt_ptr >= 0x10000).then_some(vs_srt_ptr))?
     } else if vs_srt_ptr >= 0x10000 {
         vs_srt_ptr
     } else {
         return None;
     };
-    let ptr_addr = parent_ptr.checked_add(parent_off)?;
-    let readable = if has_registered_guest_ranges() {
-        is_guest_readable_cached(ptr_addr, 8)
-            || (is_guest_mapped_address(ptr_addr, 8) && ensure_guest_range_readable(ptr_addr, 8))
+    if !extra_snap.is_empty() && parent_ptr == vs_srt_ptr && vs_srt_ptr >= 0x10000 {
+        if let Some(sub_snap) = read_cbv_snap_entry(extra_snap, pm4_vs_sub_srt_snap_key(parent_off)) {
+            if sub_off + 16 <= sub_snap.len() {
+                let dw4 = [
+                    u32::from_le_bytes([sub_snap[sub_off], sub_snap[sub_off + 1], sub_snap[sub_off + 2], sub_snap[sub_off + 3]]),
+                    u32::from_le_bytes([sub_snap[sub_off + 4], sub_snap[sub_off + 5], sub_snap[sub_off + 6], sub_snap[sub_off + 7]]),
+                    u32::from_le_bytes([sub_snap[sub_off + 8], sub_snap[sub_off + 9], sub_snap[sub_off + 10], sub_snap[sub_off + 11]]),
+                    u32::from_le_bytes([sub_snap[sub_off + 12], sub_snap[sub_off + 13], sub_snap[sub_off + 14], sub_snap[sub_off + 15]]),
+                ];
+                if let Some(desc) = Rdna2BufferDesc::decode(dw4)
+                    .filter(|d| is_valid_guest_resource_addr(d.base_addr, 4))
+                {
+                    return Some(ResolvedVsSsboSlot {
+                        desc,
+                        format_code: vsharp_format_code(desc.format),
+                        attr_byte_off: 0,
+                        instanced: false,
+                    });
+                }
+            }
+        }
+    }
+    let sub_ptr_from_snap = if !extra_snap.is_empty() {
+        let parent_snap = if parent_ptr == vs_srt_ptr && vs_srt_ptr >= 0x10000 {
+            read_cbv_snap_entry(extra_snap, PM4_VS_SRT_SNAP_KEY)
+        } else {
+            ud_idx_opt.and_then(|idx| read_cbv_snap_entry(extra_snap, pm4_vs_ud_ptr_snap_key(idx)))
+        };
+        parent_snap.and_then(|ps| {
+            if parent_off + 8 <= ps.len() {
+                let sp = u64::from_le_bytes([
+                    ps[parent_off], ps[parent_off + 1], ps[parent_off + 2], ps[parent_off + 3],
+                    ps[parent_off + 4], ps[parent_off + 5], ps[parent_off + 6], ps[parent_off + 7],
+                ]);
+                (sp >= 0x0001_0000 && sp < 0x0000_8000_0000_0000 && (sp & 0x3) == 0).then_some(sp)
+            } else {
+                None
+            }
+        })
     } else {
-        ensure_guest_range_readable(ptr_addr, 8)
+        None
     };
-    if !readable {
-        return None;
-    }
-    let sub_ptr = unsafe { std::ptr::read_unaligned(ptr_addr as usize as *const u64) };
-    if sub_ptr < 0x0001_0000 || sub_ptr >= 0x0000_8000_0000_0000 || (sub_ptr & 0x3) != 0 {
-        return None;
-    }
-    let vsharp_addr = sub_ptr.checked_add(arg1 as u64)?;
+    let sub_ptr = if let Some(sp) = sub_ptr_from_snap {
+        sp
+    } else {
+        let ptr_addr = parent_ptr.checked_add(parent_off as u64)?;
+        let readable = if has_registered_guest_ranges() {
+            is_guest_readable_cached(ptr_addr, 8)
+                || (is_guest_mapped_address(ptr_addr, 8) && ensure_guest_range_readable(ptr_addr, 8))
+        } else {
+            ensure_guest_range_readable(ptr_addr, 8)
+        };
+        if !readable {
+            return None;
+        }
+        let sp = unsafe { std::ptr::read_unaligned(ptr_addr as usize as *const u64) };
+        if sp < 0x0001_0000 || sp >= 0x0000_8000_0000_0000 || (sp & 0x3) != 0 {
+            return None;
+        }
+        sp
+    };
+    let vsharp_addr = sub_ptr.checked_add(sub_off as u64)?;
     let desc = read_guest_vsharp_at(vsharp_addr)?;
     Some(ResolvedVsSsboSlot {
         desc,
@@ -2722,6 +2821,16 @@ pub fn resolve_vs_sub_srt_slot(
         attr_byte_off: 0,
         instanced: false,
     })
+}
+
+/// Fase 26: wrapper de compatibilidad sin snapshot para `SSBO_SLOT_KIND_VS_SUB_SRT`.
+pub fn resolve_vs_sub_srt_slot(
+    vs_ud: &[u32; GFX_USER_DATA_REG_COUNT],
+    vs_srt_ptr: u64,
+    arg0: i32,
+    arg1: i32,
+) -> Option<ResolvedVsSsboSlot> {
+    resolve_vs_sub_srt_slot_with_snap(vs_ud, vs_srt_ptr, &[], arg0, arg1)
 }
 
 /// Fase 28: resuelve un slot `SSBO_SLOT_KIND_VS_SUB_SRT` (kind == 4) en Compute usando `cs_ud[0..15]`.
@@ -2837,9 +2946,23 @@ pub fn resolve_ps_sub_srt_slot(
 
 /// Fase 26: clave de snapshot para el SRT principal de Vertex en `extra_snap`.
 pub const PM4_VS_SRT_SNAP_KEY: i32 = -100;
-/// Fase 26: tamano por draw del slab compacto submit-time para CBVs `PS_IND` y `VS_SRT`.
+/// Fase 33: prefijo de claves submit-time para punteros pares 64-bit en `vs_ud` (`kind:3` `VS_FETCH_TABLE`).
+pub const PM4_VS_UD_PTR_SNAP_KEY_BASE: i32 = -200;
+/// Fase 33: prefijo de claves submit-time para sub-SRTs de `vs_srt_ptr + parent_off` (`kind:4` `VS_SUB_SRT`).
+pub const PM4_VS_SUB_SRT_SNAP_KEY_BASE: i32 = -0x1_0000;
+/// Fase 26: tamano por draw del slab compacto submit-time para CBVs `PS_IND`, `VS_SRT`, `VS_UD_PTR` y `VS_SUB_SRT`.
 pub const PM4_DRAW_EXTRA_SNAP_MAX_BYTES: usize = 4096;
 const PM4_CBV_SNAP_ENTRY_MAX_BYTES: usize = 512;
+
+#[inline]
+pub const fn pm4_vs_ud_ptr_snap_key(ud_idx: usize) -> i32 {
+    PM4_VS_UD_PTR_SNAP_KEY_BASE - (ud_idx as i32)
+}
+
+#[inline]
+pub const fn pm4_vs_sub_srt_snap_key(parent_off: usize) -> i32 {
+    PM4_VS_SUB_SRT_SNAP_KEY_BASE - (parent_off as i32)
+}
 
 /// Fase 26: busca una entrada `(key, len, flags, payload...)` en un slab compacto `extra_snap`.
 pub fn read_cbv_snap_entry(blob: &[u8], key: i32) -> Option<&[u8]> {
@@ -2896,6 +3019,27 @@ fn append_cbv_snap_entry(
     dst[*cursor + 6..*cursor + 8].fill(0);
     *cursor += 8 + aligned;
     true
+}
+
+/// Fase 33: captura adaptativa (512/256/128/64/32/16 B) de tablas VS de tamano no declarado
+/// (`vtable`, `fetch_table`, `sub_srt`) evitando fallo en bordes de pagina o tablas cortas.
+fn append_ptr_snap_entry(
+    dst: &mut [u8],
+    cursor: &mut usize,
+    key: i32,
+    src_addr: u64,
+    max_bytes: usize,
+) -> bool {
+    let cap = max_bytes.min(PM4_CBV_SNAP_ENTRY_MAX_BYTES);
+    for &cand in &[cap, 256, 128, 64, 32, 16] {
+        if cand > cap {
+            continue;
+        }
+        if append_cbv_snap_entry(dst, cursor, key, src_addr, cand) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Fase 26: copia hasta 4 CBVs de VS (`binding 2[512..1535]`, 4x1024 B) y hasta 2 SRTs de VS
@@ -3541,6 +3685,11 @@ pub struct Pm4DrawEvent {
     pub vport_xoffset: f32,
     pub vport_yscale: f32,
     pub vport_yoffset: f32,
+    /// Fase 33: profundidad de viewport 0 (`PA_CL_VPORT_ZSCALE`/`ZOFFSET`, `0xA113`/`0xA114`) y `PA_CL_CLIP_CNTL` (`0xA204`).
+    pub has_vport_z: bool,
+    pub vport_zscale: f32,
+    pub vport_zoffset: f32,
+    pub pa_clip_cntl: u32,
     pub has_scissor: bool,
     pub scissor_tl_x: u32,
     pub scissor_tl_y: u32,
@@ -4294,6 +4443,30 @@ impl Pm4QueueState {
         (false, 0.0, 0.0, 0.0, 0.0)
     }
 
+    /// Fase 33: devuelve `(has_vport_z, zscale, zoffset)` de `PA_CL_VPORT_ZSCALE`/`ZOFFSET` (`0xA113`/`0xA114`).
+    pub fn pa_vport0_z(&self) -> (bool, f32, f32) {
+        let read_f32 = |reg: u32| -> Option<f32> {
+            let v = *self.context_regs.get(&reg)?;
+            let f = f32::from_bits(v);
+            f.is_finite().then_some(f)
+        };
+        if let (Some(zs), Some(zo)) = (
+            read_f32(REG_PA_CL_VPORT_ZSCALE),
+            read_f32(REG_PA_CL_VPORT_ZOFFSET),
+        ) {
+            return (true, zs, zo);
+        }
+        (false, 0.0, 0.0)
+    }
+
+    /// Fase 33: devuelve `PA_CL_CLIP_CNTL` (`0xA204`, bits DX_CLIP_SPACE_DEF/ZCLIP_NEAR_DISABLE/etc.).
+    pub fn pa_clip_cntl(&self) -> u32 {
+        self.context_regs
+            .get(&REG_PA_CL_CLIP_CNTL)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Fase 27: devuelve `(has_scissor, tl_x, tl_y, br_x, br_y)` del scissor activo (GFX10.3/Oberon).
     pub fn pa_scissor0(&self) -> (bool, u32, u32, u32, u32) {
         const PAIRS: [(u32, u32); 6] = [
@@ -4640,6 +4813,9 @@ pub struct Pm4Tracker {
     pub known_htile_to_depth: BTreeMap<u64, u64>,
     pub known_depth_vas: HashSet<u64>,
     pub pending_db_clear_flags: BTreeMap<u64, u8>,
+    /// Fase 33: mascara de clear D/S preservada de draws saltados por `floor_op`, eviccion o
+    /// `advance_all_drained_to_latest` para aplicarse al siguiente draw elegible drenado en `drain_batch`.
+    pub deferred_drain_db_clears: BTreeMap<u64, u8>,
     pub db_clear_hits: [u64; 3],
     /// Fase 16: direcciones VRAM de superficies escritas por GPU (CB0 o UAV de Compute)
     /// para priorizar el encadenamiento GPU-to-GPU sobre texturas vacias en RAM.
@@ -4716,6 +4892,7 @@ impl Pm4Tracker {
         fallback_ud: &[u32],
         primary_vsharp: Option<Rdna2BufferDesc>,
         vs_ud_vsharps: &[Option<Rdna2BufferDesc>; 4],
+        vs_ud: &[u32; GFX_USER_DATA_REG_COUNT],
         ps_ud: &[u32; GFX_USER_DATA_REG_COUNT],
         vs_srt_ptr: u64,
         want_vs_srt_vb: bool,
@@ -4840,6 +5017,66 @@ impl Pm4Tracker {
                 }
             }
         }
+        // Fase 33: prioridad #2 en `extra_snap` -> hasta 3 punteros pares 64-bit en `vs_ud` (!= `vs_srt_ptr`)
+        // para `kind:3` (`VS_FETCH_TABLE`: `vtable` y `fetch_table`, hasta 512 B c/u), antes de `PS_IND`.
+        let mut vs_ud_ptr_captured = 0usize;
+        let mut vu = 0usize;
+        let has_ranges_vs = has_registered_guest_ranges();
+        while vu + 2 <= GFX_USER_DATA_REG_COUNT && vs_ud_ptr_captured < 3 {
+            if vs_srt_ptr >= 0x10000 && read_ud_ptr64(vs_ud, vu) == Some(vs_srt_ptr) {
+                vu += 2;
+                continue;
+            }
+            if vu + 8 <= GFX_USER_DATA_REG_COUNT {
+                let dw8 = [
+                    vs_ud[vu],
+                    vs_ud[vu + 1],
+                    vs_ud[vu + 2],
+                    vs_ud[vu + 3],
+                    vs_ud[vu + 4],
+                    vs_ud[vu + 5],
+                    vs_ud[vu + 6],
+                    vs_ud[vu + 7],
+                ];
+                if let Some(img) = Rdna2ImageDesc::decode(dw8) {
+                    if is_valid_guest_resource_addr(img.base_addr, 64) {
+                        vu += 8;
+                        continue;
+                    }
+                }
+            }
+            if vu + 4 <= GFX_USER_DATA_REG_COUNT {
+                if let Some(v) = read_inline_vsharp_from_ud(vs_ud, vu) {
+                    let next_is_guest_ptr = read_ud_ptr64(vs_ud, vu + 2).is_some_and(|p| {
+                        !has_ranges_vs
+                            || is_guest_readable_cached(p, 16)
+                            || is_guest_mapped_address(p, 16)
+                    });
+                    if v.raw[3] >= 0x8000 || v.stride > 0 || !next_is_guest_ptr {
+                        vu += 4;
+                        continue;
+                    }
+                }
+            }
+            if let Some(ptr) = read_ud_ptr64(vs_ud, vu) {
+                if ptr != vs_srt_ptr
+                    && ptr != 0x0000_0080_0000_0000
+                    && (!has_ranges_vs
+                        || is_guest_readable_cached(ptr, 16)
+                        || is_guest_mapped_address(ptr, 16))
+                    && append_ptr_snap_entry(
+                        extra_dst,
+                        &mut extra_cur,
+                        pm4_vs_ud_ptr_snap_key(vu),
+                        ptr,
+                        512,
+                    )
+                {
+                    vs_ud_ptr_captured += 1;
+                }
+            }
+            vu += 2;
+        }
         let mut u = 0usize;
         while u < GFX_USER_DATA_REG_COUNT {
             if u + 8 <= GFX_USER_DATA_REG_COUNT {
@@ -4909,6 +5146,87 @@ impl Pm4Tracker {
                 }
             }
             u += 2;
+        }
+        // Fase 33: prioridad #4 en `extra_snap` -> hasta 4 sub-SRTs de `vs_srt_ptr + parent_off`
+        // (256 B c/u) para `kind:4` (`VS_SUB_SRT`), priorizando los offsets observados en VS 3D
+        // (`0x58`, `0x60`, `0x98`, `0x248` que excede los 512 B de `VS_SRT`).
+        if vs_srt_ptr >= 0x0001_0000 && vs_srt_ptr != 0x0000_0080_0000_0000 {
+            const PRIORITY_SUB_OFFS: [usize; 4] = [0x58, 0x60, 0x98, 0x248];
+            let mut captured_sub_offs = [usize::MAX; 4];
+            let mut vs_sub_captured = 0usize;
+            let has_ranges = has_registered_guest_ranges();
+            let read_sub_ptr = |off: usize| -> Option<u64> {
+                let ptr_addr = vs_srt_ptr.checked_add(off as u64)?;
+                let readable = if has_ranges {
+                    is_guest_readable_cached(ptr_addr, 8)
+                        || (is_guest_mapped_address(ptr_addr, 8)
+                            && ensure_guest_range_readable(ptr_addr, 8))
+                } else {
+                    ensure_guest_range_readable(ptr_addr, 8)
+                };
+                if !readable {
+                    return None;
+                }
+                let sp = unsafe { std::ptr::read_unaligned(ptr_addr as usize as *const u64) };
+                if sp >= 0x0001_0000
+                    && sp < 0x0000_8000_0000_0000
+                    && (sp & 0x3) == 0
+                    && sp != 0x0000_0080_0000_0000
+                    && sp != vs_srt_ptr
+                {
+                    Some(sp)
+                } else {
+                    None
+                }
+            };
+            for &off in &PRIORITY_SUB_OFFS {
+                if vs_sub_captured >= 4 {
+                    break;
+                }
+                if let Some(sp) = read_sub_ptr(off) {
+                    if (!has_ranges
+                        || is_guest_readable_cached(sp, 16)
+                        || is_guest_mapped_address(sp, 16))
+                        && append_ptr_snap_entry(
+                            extra_dst,
+                            &mut extra_cur,
+                            pm4_vs_sub_srt_snap_key(off),
+                            sp,
+                            256,
+                        )
+                    {
+                        captured_sub_offs[vs_sub_captured] = off;
+                        vs_sub_captured += 1;
+                    }
+                }
+            }
+            if vs_sub_captured < 4 {
+                let mut off = 0usize;
+                while off + 8 <= 512 && vs_sub_captured < 4 {
+                    if !captured_sub_offs[..vs_sub_captured].contains(&off) {
+                        if let Some(sp) = read_sub_ptr(off) {
+                            let has_vsharp = (0..5usize).any(|k| {
+                                sp.checked_add((k * 16) as u64)
+                                    .and_then(read_guest_vsharp_at)
+                                    .is_some()
+                            });
+                            if has_vsharp
+                                && append_ptr_snap_entry(
+                                    extra_dst,
+                                    &mut extra_cur,
+                                    pm4_vs_sub_srt_snap_key(off),
+                                    sp,
+                                    256,
+                                )
+                            {
+                                captured_sub_offs[vs_sub_captured] = off;
+                                vs_sub_captured += 1;
+                            }
+                        }
+                    }
+                    off += 8;
+                }
+            }
         }
         pool.metas[slot] = Pm4DrawSnapMeta {
             seq: draw_seq,
@@ -5967,6 +6285,8 @@ impl Pm4Tracker {
         let front_face_cw = q.pa_front_face_cw();
         let vport_y_flip = q.pa_vport_y_flip();
         let (has_vport, vport_xscale, vport_xoffset, vport_yscale, vport_yoffset) = q.pa_vport0();
+        let (has_vport_z, vport_zscale, vport_zoffset) = q.pa_vport0_z();
+        let pa_clip_cntl = q.pa_clip_cntl();
         let (has_scissor, scissor_tl_x, scissor_tl_y, scissor_br_x, scissor_br_y) = q.pa_scissor0();
         let vs_ud = q.user_data_vs();
         let ps_ud = q.user_data_ps();
@@ -6224,8 +6544,8 @@ impl Pm4Tracker {
             if reg_mask != 0 {
                 self.db_clear_hits[0] = self.db_clear_hits[0].saturating_add(1);
             }
-            let z_write_enabled = (db_depth_control & 0x4) != 0;
-            let pend_mask = if reg_mask != 0 || z_write_enabled {
+            let z_clear_eligible = (db_depth_control & 0x6) == 0x6 && vs_pgm != 0;
+            let pend_mask = if reg_mask != 0 || z_clear_eligible {
                 self.pending_db_clear_flags.remove(&db_va).unwrap_or(0)
             } else {
                 0
@@ -6267,6 +6587,58 @@ impl Pm4Tracker {
                     self.undrained_draws_dropped = self.undrained_draws_dropped.saturating_add(1);
                     self.min_live_op_seq =
                         self.min_live_op_seq.max(evicted.op_seq.saturating_add(1));
+                    // Fase 33: preservar `db_clear_mask` si el draw evictado llevaba un clear D/S
+                    // pendiente de drenar, propagandolo al siguiente draw sin drenar de la misma VA
+                    // o reinsertandolo en `pending_db_clear_flags`.
+                    if evicted.db_clear_mask != 0 {
+                        let ev_db_va = if evicted.db_z_write_base != 0 {
+                            evicted.db_z_write_base
+                        } else {
+                            evicted.db_z_read_base
+                        };
+                        if ev_db_va >= 0x10000 {
+                            let mut propagated = false;
+                            for d in self.recent_draws.iter_mut() {
+                                if d.draw_seq <= self.last_drained_draw_seq
+                                    || d.op_seq < self.min_live_op_seq
+                                {
+                                    continue;
+                                }
+                                if (d.db_z_info & 0x7) == 0
+                                    || (d.db_depth_control & 0x6) != 0x6
+                                    || d.vs_pgm == 0
+                                {
+                                    continue;
+                                }
+                                let d_va = if d.db_z_write_base != 0 {
+                                    d.db_z_write_base
+                                } else {
+                                    d.db_z_read_base
+                                };
+                                if d_va == ev_db_va {
+                                    d.db_clear_mask |= evicted.db_clear_mask;
+                                    propagated = true;
+                                    break;
+                                }
+                            }
+                            if !propagated
+                                && ev_db_va == db_va
+                                && (db_z_info & 0x7) != 0
+                                && (((db_depth_control & 0x6) == 0x6 && vs_pgm != 0)
+                                    || (db_render_control & 0x3) != 0)
+                            {
+                                db_clear_mask |= evicted.db_clear_mask;
+                                propagated = true;
+                            }
+                            if !propagated
+                                && (self.deferred_drain_db_clears.len() < 64
+                                    || self.deferred_drain_db_clears.contains_key(&ev_db_va))
+                            {
+                                *self.deferred_drain_db_clears.entry(ev_db_va).or_insert(0) |=
+                                    evicted.db_clear_mask;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6294,6 +6666,7 @@ impl Pm4Tracker {
             draw_srt_ud,
             primary_vsharp,
             &vs_ud_vsharps,
+            &vs_ud,
             &ps_ud,
             vs_srt_ptr,
             want_vs_srt_vb,
@@ -6343,6 +6716,10 @@ impl Pm4Tracker {
             vport_xoffset,
             vport_yscale,
             vport_yoffset,
+            has_vport_z,
+            vport_zscale,
+            vport_zoffset,
+            pa_clip_cntl,
             has_scissor,
             scissor_tl_x,
             scissor_tl_y,
@@ -6460,7 +6837,21 @@ impl Pm4Tracker {
                 self.dcb_state.compute_pgm_rsrc2(),
             )
         };
-        let cs_res = decode_user_data_resources(&cs_ud);
+        // Fase 33: acotar la decodificacion de `COMPUTE_USER_DATA` al rango declarado por
+        // `COMPUTE_PGM_RSRC2.USER_SGPR` (`[5:1]`) cuando esta presente (`1..=16`), evitando
+        // que `ud[4..15]` pegajosos de shaders 3D previos contaminen `cs_res` y `DBCLR_CS`.
+        let cs_user_sgpr = if compute_pgm_rsrc2 != 0 {
+            let n = ((compute_pgm_rsrc2 >> 1) & 0x1F) as usize;
+            if (1..=USER_DATA_REG_COUNT).contains(&n) {
+                n
+            } else {
+                USER_DATA_REG_COUNT
+            }
+        } else {
+            USER_DATA_REG_COUNT
+        };
+        let eff_cs_ud = &cs_ud[..cs_user_sgpr];
+        let cs_res = decode_user_data_resources(eff_cs_ud);
         let vsharp_count = cs_res.buffers.len() as u32;
         let tsharp_count = cs_res.images.len() as u32;
         let ssharp_count = cs_res.samplers.len() as u32;
@@ -6567,67 +6958,81 @@ impl Pm4Tracker {
         };
         // Fase 29 (Bloque C): registrar paginas 64 KiB de V# Compute y args indirectos
         // para filtrar `MEM_FILL`/`MEM_WRITE`/`MEM_COPY` que no tocan SSBOs en GPU.
-        // Fase 32 (Bloque A): detectar clears Compute sobre HTILE/Depth exigiendo `tsharp_count == 0`
-        // y sin imagenes UAV (excluye shaders de lectura/resolve como C#5) y coincidencia exacta con HTILE o DepthVA.
-        if tsharp_count == 0
-            && cs_res.images.is_empty()
-            && (!self.known_htile_to_depth.is_empty() || !self.known_depth_vas.is_empty())
-        {
+        // Fase 32/33: detectar clears Compute sobre HTILE/Depth.
+        // Primero comprobar el `V#` inline directo en `eff_cs_ud[0..4]` contra `known_htile_to_depth`
+        // (caso `cs=...8200` fast-clear HTILE incluso si `ud` conserva cola pegajosa), y luego el
+        // camino general exigiendo `tsharp_count == 0`, sin imagenes UAV y `cs_res.buffers.len() <= 1`
+        // (excluye shaders multi-buffer como `cs=0x8000417600` con 4 V#).
+        if !self.known_htile_to_depth.is_empty() || !self.known_depth_vas.is_empty() {
             let mut matched_clear: Option<(u64, u8)> = None;
-            for buf in &cs_res.buffers {
-                if buf.byte_size() < 16384 {
-                    continue;
-                }
-                if let Some(&depth_va) = self.known_htile_to_depth.get(&buf.base_addr) {
-                    matched_clear = Some((depth_va, 0x3));
-                    break;
-                }
-                if self.known_depth_vas.contains(&buf.base_addr) {
-                    matched_clear = Some((buf.base_addr, 0x1));
-                    break;
-                }
-            }
-            if matched_clear.is_none() {
-                for i in (0..USER_DATA_REG_COUNT).step_by(2) {
-                    let ptr = (u64::from(cs_ud[i + 1]) << 32) | u64::from(cs_ud[i]);
-                    if ptr < 0x10000 || (ptr & 0xFF) != 0 {
-                        continue;
-                    }
-                    if let Some(&depth_va) = self.known_htile_to_depth.get(&ptr) {
+            if let Some(desc) = read_inline_vsharp_from_ud(eff_cs_ud, 0) {
+                if desc.byte_size() >= 16384 {
+                    if let Some(&depth_va) = self.known_htile_to_depth.get(&desc.base_addr) {
                         matched_clear = Some((depth_va, 0x3));
-                        break;
-                    }
-                    if self.known_depth_vas.contains(&ptr) {
-                        matched_clear = Some((ptr, 0x1));
-                        break;
                     }
                 }
             }
             if matched_clear.is_none()
-                && cs_srt_ptr >= 0x10000
-                && (cs_srt_ptr & 3) == 0
-                && (is_guest_readable_cached(cs_srt_ptr, 256) || ensure_guest_range_readable(cs_srt_ptr, 256))
+                && tsharp_count == 0
+                && cs_res.images.is_empty()
+                && cs_res.buffers.len() <= 1
             {
-                let mut srt_words = [0u32; 64];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        cs_srt_ptr as usize as *const u32,
-                        srt_words.as_mut_ptr(),
-                        64,
-                    );
-                }
-                for i in (0..64).step_by(2) {
-                    let ptr = (u64::from(srt_words[i + 1]) << 32) | u64::from(srt_words[i]);
-                    if ptr < 0x10000 || (ptr & 0xFF) != 0 {
+                for buf in &cs_res.buffers {
+                    if buf.byte_size() < 16384 {
                         continue;
                     }
-                    if let Some(&depth_va) = self.known_htile_to_depth.get(&ptr) {
+                    if let Some(&depth_va) = self.known_htile_to_depth.get(&buf.base_addr) {
                         matched_clear = Some((depth_va, 0x3));
                         break;
                     }
-                    if self.known_depth_vas.contains(&ptr) {
-                        matched_clear = Some((ptr, 0x1));
+                    if self.known_depth_vas.contains(&buf.base_addr) {
+                        matched_clear = Some((buf.base_addr, 0x1));
                         break;
+                    }
+                }
+                if matched_clear.is_none() {
+                    let ud_pairs_end = eff_cs_ud.len() & !1usize;
+                    for i in (0..ud_pairs_end).step_by(2) {
+                        let ptr = (u64::from(eff_cs_ud[i + 1]) << 32) | u64::from(eff_cs_ud[i]);
+                        if ptr < 0x10000 || (ptr & 0xFF) != 0 {
+                            continue;
+                        }
+                        if let Some(&depth_va) = self.known_htile_to_depth.get(&ptr) {
+                            matched_clear = Some((depth_va, 0x3));
+                            break;
+                        }
+                        if self.known_depth_vas.contains(&ptr) {
+                            matched_clear = Some((ptr, 0x1));
+                            break;
+                        }
+                    }
+                }
+                if matched_clear.is_none()
+                    && cs_srt_ptr >= 0x10000
+                    && (cs_srt_ptr & 3) == 0
+                    && (is_guest_readable_cached(cs_srt_ptr, 256) || ensure_guest_range_readable(cs_srt_ptr, 256))
+                {
+                    let mut srt_words = [0u32; 64];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            cs_srt_ptr as usize as *const u32,
+                            srt_words.as_mut_ptr(),
+                            64,
+                        );
+                    }
+                    for i in (0..64).step_by(2) {
+                        let ptr = (u64::from(srt_words[i + 1]) << 32) | u64::from(srt_words[i]);
+                        if ptr < 0x10000 || (ptr & 0xFF) != 0 {
+                            continue;
+                        }
+                        if let Some(&depth_va) = self.known_htile_to_depth.get(&ptr) {
+                            matched_clear = Some((depth_va, 0x3));
+                            break;
+                        }
+                        if self.known_depth_vas.contains(&ptr) {
+                            matched_clear = Some((ptr, 0x1));
+                            break;
+                        }
                     }
                 }
             }
@@ -7403,6 +7808,25 @@ impl Pm4Tracker {
     /// (p. ej. mientras un video a pantalla completa de `Videodec2` cubre la ventana) y devuelve
     /// `(last_dispatch_seq, last_gds_op_seq, last_draw_seq, dma_total_pkts)`.
     pub fn advance_all_drained_to_latest(&mut self) -> (u64, u64, u64, u64) {
+        // Fase 33: preservar `db_clear_mask` de draws no drenados que se saltan al avanzar cursores.
+        for d in &self.recent_draws {
+            if d.draw_seq <= self.last_drained_draw_seq || d.db_clear_mask == 0 {
+                continue;
+            }
+            let d_va = if d.db_z_write_base >= 0x10000 {
+                d.db_z_write_base
+            } else if d.db_z_read_base >= 0x10000 {
+                d.db_z_read_base
+            } else {
+                0
+            };
+            if d_va >= 0x10000
+                && (self.deferred_drain_db_clears.len() < 64
+                    || self.deferred_drain_db_clears.contains_key(&d_va))
+            {
+                *self.deferred_drain_db_clears.entry(d_va).or_insert(0) |= d.db_clear_mask;
+            }
+        }
         let last_d = self
             .recent_dispatches
             .back()
@@ -9526,7 +9950,7 @@ mod tests {
         let mut tracker = Pm4Tracker::default();
         let mut vs_vsharps = [None; 4];
         vs_vsharps[0] = Rdna2BufferDesc::decode([vs_ud[0], vs_ud[1], vs_ud[2], vs_ud[3]]);
-        tracker.capture_draw_snapshot(1, 0, &ps_ud, None, &vs_vsharps, &ps_ud, 0, false, 0, 0);
+        tracker.capture_draw_snapshot(1, 0, &ps_ud, None, &vs_vsharps, &vs_ud, &ps_ud, 0, false, 0, 0);
 
         // Sobrescribir la RAM viva como hace el ring buffer efimero del motor.
         vs_cbv0_live.fill(0);
@@ -9609,7 +10033,7 @@ mod tests {
         ps_ud_9a[30] = 0x0000_0010; // sticky != 0 que antes disparaba falso V# inline en u=28
         ps_ud_9a[31] = 0x0000_0000;
 
-        tracker.capture_draw_snapshot(2, 0, &ps_ud_9a, None, &[None; 4], &ps_ud_9a, 0, false, 0, 0);
+        tracker.capture_draw_snapshot(2, 0, &ps_ud_9a, None, &[None; 4], &[0u32; GFX_USER_DATA_REG_COUNT], &ps_ud_9a, 0, false, 0, 0);
         cbv_sub0.fill(0);
         cbv_sub4.fill(0);
         cbv_inl24.fill(0);
@@ -9860,7 +10284,7 @@ mod tests {
         assert!(vs_ud_vsharps[0].is_some() && vs_ud_vsharps[1].is_some());
         let mut tr = Pm4Tracker::default();
         let ps_ud = [0u32; GFX_USER_DATA_REG_COUNT];
-        tr.capture_draw_snapshot(1, 0, &ps_ud, None, &vs_ud_vsharps, &ps_ud, srt_ptr, false, 0, 0);
+        tr.capture_draw_snapshot(1, 0, &ps_ud, None, &vs_ud_vsharps, &vs_ud, &ps_ud, srt_ptr, false, 0, 0);
         // Destruir la RAM viva despues del submit: fill_vs_smem_regions debe leer el snapshot.
         cbv0_live.fill(0);
         cbv1_live.fill(0);
@@ -10066,6 +10490,12 @@ mod tests {
 
         // 1) Primer draw registra DepthVA <-> HTILE y consume DB_RENDER_CONTROL (bits 0..1).
         let mut dcb = Vec::new();
+        dcb.extend_from_slice(&[
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_SPI_SHADER_PGM_LO_VS - PM4_SH_REG_BASE,
+            0x0001_0000,
+            0x0000_0008,
+        ]);
         dcb.extend_from_slice(&set_ctx(REG_DB_Z_INFO, 0xA000_0183));
         dcb.extend_from_slice(&set_ctx(REG_DB_Z_READ_BASE, (depth_va >> 8) as u32));
         dcb.extend_from_slice(&set_ctx(REG_DB_Z_WRITE_BASE, (depth_va >> 8) as u32));
@@ -10128,5 +10558,277 @@ mod tests {
         let _ = tr.process_words(&sb_pkt, false, 0, &|_| false);
         assert!(tr.indirect_page_hints.contains(&((base_va + 17152) >> 12)));
         assert!(tr.indirect_page_hints.contains(&((base_va + 28672) >> 12)));
+    }
+
+    #[test]
+    fn fase33_db_clear_cs_bufs_limit_and_undrained_preservation_and_pa_cl_z() {
+        let set_ctx = |reg: u32, val: u32| -> [u32; 3] {
+            [pm4_type3(IT_SET_CONTEXT_REG, 2), reg - PM4_CONTEXT_REG_BASE, val]
+        };
+        let mut tr = Pm4Tracker::default();
+        let depth_va: u64 = 0x50_0287_0000;
+        let htile_va: u64 = 0x50_050c_0000;
+
+        // 1) PA_CL_VPORT_ZSCALE / ZOFFSET y PA_CL_CLIP_CNTL se capturan en Pm4DrawEvent.
+        let mut dcb = Vec::new();
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_INFO, 0xA000_0183));
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_READ_BASE, (depth_va >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(REG_DB_Z_WRITE_BASE, (depth_va >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(REG_DB_HTILE_DATA_BASE, (htile_va >> 8) as u32));
+        dcb.extend_from_slice(&set_ctx(REG_DB_DEPTH_CONTROL, 0x6));
+        dcb.extend_from_slice(&set_ctx(REG_PA_CL_VPORT_ZSCALE, (-0.5f32).to_bits()));
+        dcb.extend_from_slice(&set_ctx(REG_PA_CL_VPORT_ZOFFSET, 0.5f32.to_bits()));
+        dcb.extend_from_slice(&set_ctx(REG_PA_CL_CLIP_CNTL, 0x0008_0000));
+        dcb.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        let _ = tr.process_words(&dcb, false, 0, &|_| false);
+        let ev0 = tr.recent_draws.back().unwrap();
+        assert!(ev0.has_vport_z);
+        assert_eq!(ev0.vport_zscale, -0.5f32);
+        assert_eq!(ev0.vport_zoffset, 0.5f32);
+        assert_eq!(ev0.pa_clip_cntl, 0x0008_0000);
+
+        // 2) Compute multi-buffer (>= 2 V# en SRT, ej. cs=0x8000417600 con 4 V#) NO dispara DBCLR_CS.
+        struct ScopedGuestReserved {
+            start: u64,
+            len: usize,
+        }
+        impl ScopedGuestReserved {
+            fn new(start: u64, len: usize) -> Self {
+                crate::guest_heap::register_guest_reserved_range(start, len);
+                Self { start, len }
+            }
+        }
+        impl Drop for ScopedGuestReserved {
+            fn drop(&mut self) {
+                crate::guest_heap::unregister_guest_range(self.start, self.len);
+            }
+        }
+        let _r_htile = ScopedGuestReserved::new(htile_va, 65536);
+        let _r_extra = ScopedGuestReserved::new(0x50_0900_0000, 0x30_0000);
+        let make_vsharp = |addr: u64, size: u32| -> [u32; 4] {
+            [
+                (addr & 0xFFFF_FFFF) as u32,
+                (((addr >> 32) & 0xFFFF) as u32) | (4u32 << 16),
+                size,
+                0x0002_0000,
+            ]
+        };
+        let mut srt_multi = [0u32; 64];
+        srt_multi[0..4].copy_from_slice(&make_vsharp(htile_va, 65536));
+        srt_multi[4..8].copy_from_slice(&make_vsharp(0x50_0900_0000, 65536));
+        srt_multi[8..12].copy_from_slice(&make_vsharp(0x50_0910_0000, 65536));
+        srt_multi[12..16].copy_from_slice(&make_vsharp(0x50_0920_0000, 65536));
+        let srt_multi_va = srt_multi.as_ptr() as u64;
+        let _g_multi = ScopedGuestReadable::new(srt_multi_va, std::mem::size_of_val(&srt_multi));
+        let mut cs_multi = Vec::new();
+        cs_multi.extend_from_slice(&[
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_COMPUTE_USER_DATA_0 - PM4_SH_REG_BASE,
+            (srt_multi_va & 0xFFFF_FFFF) as u32,
+            (srt_multi_va >> 32) as u32,
+        ]);
+        cs_multi.extend_from_slice(&[pm4_type3(IT_DISPATCH_DIRECT, 4), 2560, 1, 1, 0]);
+        let _ = tr.process_words(&cs_multi, false, 0, &|_| false);
+        assert_eq!(tr.recent_dispatches.back().unwrap().vsharp_count, 4);
+        assert_eq!(tr.db_clear_hits[2], 0);
+        assert!(tr.pending_db_clear_flags.get(&depth_va).is_none());
+
+        // 3) Compute de 1 solo buffer V# sobre HTILE (ej. cs=0x167b64d8200) SI dispara DBCLR_CS.
+        let mut srt_single = [0u32; 64];
+        srt_single[0..4].copy_from_slice(&make_vsharp(htile_va, 65536));
+        let srt_single_va = srt_single.as_ptr() as u64;
+        let _g_single = ScopedGuestReadable::new(srt_single_va, std::mem::size_of_val(&srt_single));
+        let mut cs_single = Vec::new();
+        cs_single.extend_from_slice(&[
+            pm4_type3(IT_SET_SH_REG, 3),
+            REG_COMPUTE_USER_DATA_0 - PM4_SH_REG_BASE,
+            (srt_single_va & 0xFFFF_FFFF) as u32,
+            (srt_single_va >> 32) as u32,
+        ]);
+        cs_single.extend_from_slice(&[pm4_type3(IT_DISPATCH_DIRECT, 4), 16, 16, 1, 0]);
+        let _ = tr.process_words(&cs_single, false, 0, &|_| false);
+        assert_eq!(tr.recent_dispatches.back().unwrap().vsharp_count, 1);
+        assert_eq!(tr.db_clear_hits[2], 1);
+        assert_eq!(tr.pending_db_clear_flags.get(&depth_va), Some(&0x3));
+
+        // 4) Si un draw sin drenar con `db_clear_mask != 0` es evictado de `recent_draws`, su clear
+        // se preserva en el siguiente draw sin drenar de la misma VA (sin perder el clear por overflow).
+        let mut tr2 = Pm4Tracker::default();
+        tr2.last_drained_draw_seq = 0;
+        tr2.recent_draws.push_back(Pm4DrawEvent {
+            draw_seq: 1,
+            op_seq: 1,
+            db_z_write_base: depth_va,
+            db_clear_mask: 0x3,
+            ..Pm4DrawEvent::default()
+        });
+        for k in 2..=PM4_SNAPSHOT_POOL_LEN {
+            // k=2 tiene dc=0x70 (zen=0, zwr=0): NO debe robar el db_clear_mask evictado.
+            let dc = if k == 2 { 0x70 } else { 0x6 };
+            tr2.recent_draws.push_back(Pm4DrawEvent {
+                draw_seq: k as u64,
+                op_seq: k as u64,
+                vs_pgm: 0x8000_10000,
+                db_z_info: 0xA000_0183,
+                db_depth_control: dc,
+                db_z_write_base: depth_va,
+                db_clear_mask: 0,
+                ..Pm4DrawEvent::default()
+            });
+        }
+        tr2.draw_count = PM4_SNAPSHOT_POOL_LEN as u64;
+        let mut dcb_over = Vec::new();
+        dcb_over.extend_from_slice(&set_ctx(REG_DB_Z_INFO, 0xA000_0183));
+        dcb_over.extend_from_slice(&set_ctx(REG_DB_Z_WRITE_BASE, (depth_va >> 8) as u32));
+        dcb_over.extend_from_slice(&set_ctx(REG_DB_DEPTH_CONTROL, 0x6));
+        dcb_over.extend_from_slice(&[pm4_type3(IT_DRAW_INDEX_AUTO, 2), 3, 0]);
+        let _ = tr2.process_words(&dcb_over, false, 0, &|_| false);
+        assert_eq!(tr2.undrained_draws_dropped, 1);
+        assert_eq!(tr2.recent_draws.front().unwrap().draw_seq, 2);
+        assert_eq!(tr2.recent_draws.front().unwrap().db_clear_mask, 0);
+        assert_eq!(tr2.recent_draws.get(1).unwrap().draw_seq, 3);
+        assert_eq!(tr2.recent_draws.get(1).unwrap().db_clear_mask, 0x3);
+
+        // 5) `advance_all_drained_to_latest` devuelve `db_clear_mask` saltado a `deferred_drain_db_clears`.
+        let _ = tr2.advance_all_drained_to_latest();
+        assert_eq!(tr2.deferred_drain_db_clears.get(&depth_va), Some(&0x3));
+
+        // 6) Fase 33: `COMPUTE_USER_DATA_4..15` pegajoso de un CS 3D previo NO bloquea `DBCLR_CS`
+        // cuando el clear HTILE declara `USER_SGPR=4` y pasa un `V#` inline en `ud[0..4]`.
+        let mut tr3 = Pm4Tracker::default();
+        tr3.known_htile_to_depth.insert(htile_va, depth_va);
+        tr3.known_depth_vas.insert(depth_va);
+        let mut cs_sticky = Vec::new();
+        cs_sticky.extend_from_slice(&[
+            pm4_type3(IT_SET_SH_REG, 2),
+            REG_COMPUTE_PGM_RSRC2 - PM4_SH_REG_BASE,
+            8u32 << 1,
+        ]);
+        cs_sticky.extend_from_slice(&[
+            pm4_type3(IT_SET_SH_REG, 3),
+            (REG_COMPUTE_USER_DATA_0 + 4) - PM4_SH_REG_BASE,
+            (srt_multi_va & 0xFFFF_FFFF) as u32,
+            (srt_multi_va >> 32) as u32,
+        ]);
+        cs_sticky.extend_from_slice(&[pm4_type3(IT_DISPATCH_DIRECT, 4), 1, 1, 1, 0]);
+        let _ = tr3.process_words(&cs_sticky, false, 0, &|_| false);
+        assert_eq!(tr3.db_clear_hits[2], 0);
+
+        let htile_vsharp = make_vsharp(htile_va, 655_360);
+        let mut cs_htile_clr = Vec::new();
+        cs_htile_clr.extend_from_slice(&[
+            pm4_type3(IT_SET_SH_REG, 2),
+            REG_COMPUTE_PGM_RSRC2 - PM4_SH_REG_BASE,
+            4u32 << 1,
+        ]);
+        cs_htile_clr.extend_from_slice(&[
+            pm4_type3(IT_SET_SH_REG, 5),
+            REG_COMPUTE_USER_DATA_0 - PM4_SH_REG_BASE,
+            htile_vsharp[0],
+            htile_vsharp[1],
+            htile_vsharp[2],
+            htile_vsharp[3],
+        ]);
+        cs_htile_clr.extend_from_slice(&[pm4_type3(IT_DISPATCH_DIRECT, 4), 40960, 1, 1, 0]);
+        let _ = tr3.process_words(&cs_htile_clr, false, 0, &|_| false);
+        assert_eq!(tr3.recent_dispatches.back().unwrap().vsharp_count, 1);
+        assert_eq!(tr3.recent_dispatches.back().unwrap().tsharp_count, 0);
+        assert_eq!(tr3.db_clear_hits[2], 1);
+        assert_eq!(tr3.pending_db_clear_flags.get(&depth_va), Some(&0x3));
+    }
+
+    #[test]
+    fn fase33_vs_fetch_table_and_sub_srt_submit_time_snapshots() {
+        let make_vsharp = |base: u64, num_records: u32, stride: u32, format: u8| -> [u32; 4] {
+            [
+                base as u32,
+                (((base >> 32) as u32) & 0xFFFF) | ((stride & 0x3FFF) << 16),
+                num_records,
+                ((u32::from(format) & 0x7F) << 12) | 0x0FAC,
+            ]
+        };
+        let vb_dummy = [0u32; 16];
+        let vb_va = vb_dummy.as_ptr() as u64;
+        let _g_vb = ScopedGuestReadable::new(vb_va, 64);
+
+        // `kind:3` (`VS_FETCH_TABLE`): vtable en s[10:11] (`vs_ud[2..4]`), fetch_table en s[12:13] (`vs_ud[4..6]`).
+        let mut vtable = [0u32; 32];
+        vtable[4..8].copy_from_slice(&make_vsharp(vb_va, 64, 12, 74)); // vtable_off = 0x10 (word_idx=1)
+        let mut fetch_table = [0u32; 16];
+        // word: vtable_off=(w<<4)&0x1F0 -> w&0x1F = 1 => 0x10; fmt=74 en [13:7]; attr_off=8 en [25:14]; inst=1 en [26].
+        fetch_table[2] = 1u32 | (74u32 << 7) | (8u32 << 14) | (1u32 << 26);
+        let _g_vt = ScopedGuestReadable::new(vtable.as_ptr() as u64, 128);
+        let _g_ft = ScopedGuestReadable::new(fetch_table.as_ptr() as u64, 64);
+
+        // `kind:4` (`VS_SUB_SRT`): `vs_srt_ptr + 0x58` y `vs_srt_ptr + 0x248` (> 512 B).
+        let mut sub_58 = [0u32; 64];
+        sub_58[4..8].copy_from_slice(&make_vsharp(vb_va, 32, 16, 74)); // sub_off = 0x10
+        let mut sub_248 = [0u32; 64];
+        sub_248[48..52].copy_from_slice(&make_vsharp(vb_va, 128, 8, 74)); // sub_off = 192 (0xC0)
+        let mut vs_srt = [0u32; 160]; // 640 B (cubre 0x248 = 584 B)
+        let sub_58_ptr = sub_58.as_ptr() as u64;
+        let sub_248_ptr = sub_248.as_ptr() as u64;
+        vs_srt[0x58 / 4] = sub_58_ptr as u32;
+        vs_srt[0x58 / 4 + 1] = (sub_58_ptr >> 32) as u32;
+        vs_srt[0x248 / 4] = sub_248_ptr as u32;
+        vs_srt[0x248 / 4 + 1] = (sub_248_ptr >> 32) as u32;
+        let vs_srt_ptr = vs_srt.as_ptr() as u64;
+        let _g_s58 = ScopedGuestReadable::new(sub_58_ptr, 256);
+        let _g_s248 = ScopedGuestReadable::new(sub_248_ptr, 256);
+        let _g_srt = ScopedGuestReadable::new(vs_srt_ptr, 640);
+
+        let mut vs_ud = [0u32; GFX_USER_DATA_REG_COUNT];
+        vs_ud[0] = vs_srt_ptr as u32;
+        vs_ud[1] = (vs_srt_ptr >> 32) as u32;
+        let vt_ptr = vtable.as_ptr() as u64;
+        let ft_ptr = fetch_table.as_ptr() as u64;
+        vs_ud[2] = vt_ptr as u32;
+        vs_ud[3] = (vt_ptr >> 32) as u32;
+        vs_ud[4] = ft_ptr as u32;
+        vs_ud[5] = (ft_ptr >> 32) as u32;
+        let ps_ud = [0u32; GFX_USER_DATA_REG_COUNT];
+
+        let mut tr = Pm4Tracker::default();
+        tr.capture_draw_snapshot(1, 0, &ps_ud, None, &[None; 4], &vs_ud, &ps_ud, vs_srt_ptr, false, 0, 0);
+
+        // Destruir toda la RAM viva tras submit: `kind:3` y `kind:4` deben resolver desde `extra_snap`.
+        vtable.fill(0);
+        fetch_table.fill(0);
+        sub_58.fill(0);
+        sub_248.fill(0);
+        vs_srt.fill(0);
+        let _ = vb_dummy[0];
+
+        let mut srt_out = vec![0u8; 64];
+        let mut pv_out = vec![0u8; 64];
+        let mut vs0 = vec![0u8; 64];
+        let mut vs1 = vec![0u8; 64];
+        let mut vs2 = vec![0u8; 64];
+        let mut vs3 = vec![0u8; 64];
+        let mut vs_slices: [&mut [u8]; 4] = [&mut vs0, &mut vs1, &mut vs2, &mut vs3];
+        let mut idx_out = vec![0u8; 64];
+        let mut extra_out = vec![0u8; PM4_DRAW_EXTRA_SNAP_MAX_BYTES];
+        let (_, _, _, _, extra_len) = tr
+            .copy_draw_snapshot_all(1, &mut srt_out, &mut pv_out, &mut vs_slices, &mut idx_out, &mut extra_out)
+            .expect("snap draw 1");
+        assert!(extra_len > 0);
+        let extra = &extra_out[..extra_len];
+
+        let r3 = resolve_vs_fetch_table_slot_with_snap(&vs_ud, vs_srt_ptr, extra, (10 << 16) | 12, 2)
+            .expect("kind:3 desde extra_snap tras wipe RAM");
+        assert_eq!(r3.desc.base_addr, vb_va);
+        assert_eq!(r3.desc.stride, 12);
+        assert_eq!(r3.attr_byte_off, 8);
+        assert!(r3.instanced);
+
+        let r4_58 = resolve_vs_sub_srt_slot_with_snap(&vs_ud, vs_srt_ptr, extra, (8 << 16) | 0x58, 0x10)
+            .expect("kind:4 off=0x58 desde extra_snap tras wipe RAM");
+        assert_eq!(r4_58.desc.base_addr, vb_va);
+        assert_eq!(r4_58.desc.stride, 16);
+
+        let r4_248 = resolve_vs_sub_srt_slot_with_snap(&vs_ud, vs_srt_ptr, extra, (8 << 16) | 0x248, 192)
+            .expect("kind:4 off=0x248 desde extra_snap tras wipe RAM");
+        assert_eq!(r4_248.desc.base_addr, vb_va);
+        assert_eq!(r4_248.desc.stride, 8);
     }
 }

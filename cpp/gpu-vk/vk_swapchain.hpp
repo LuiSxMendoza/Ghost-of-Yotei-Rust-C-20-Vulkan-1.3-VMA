@@ -101,7 +101,7 @@ struct GuestFramePresentData {
     static constexpr std::uint32_t kMaxSampledTex3DSlots = 4;
     static constexpr std::uint32_t kMaxUav3DImageSlots = 4;
     /// Fase 29 (ABI v32): numero maximo de slots SSBO persistentes por VA en `Set 0 binding 7[0..23]`.
-    static constexpr std::uint32_t kMaxSsboSlots = 24;
+    static constexpr std::uint32_t kMaxSsboSlots = 32;
     struct SsboSlotBind {
         std::uint64_t addr = 0;
         std::uint64_t size = 0;
@@ -161,6 +161,8 @@ struct GuestFramePresentData {
         std::array<std::uint64_t, kMaxUavImageSlots> uav_addrs{};
         std::array<std::uint32_t, kMaxUavImageSlots> uav_widths{};
         std::array<std::uint32_t, kMaxUavImageSlots> uav_heights{};
+        /// Fase 33: formato guest `T#` (`dw[1][28:20]`, ej. `0x16` = `R32_FLOAT`) de cada slot UAV.
+        std::array<std::uint16_t, kMaxUavImageSlots> uav_guest_formats{};
         const std::uint8_t* vsharp_bytes = nullptr;
         std::size_t vsharp_bytes_len = 0;
         const std::uint8_t* smem_bytes = nullptr;
@@ -259,6 +261,11 @@ struct GuestFramePresentData {
         float vport_xoffset = 0.0f;
         float vport_yscale = 0.0f;
         float vport_yoffset = 0.0f;
+        /// Fase 33: profundidad de viewport 0 (`PA_CL_VPORT_ZSCALE`/`ZOFFSET`) y `PA_CL_CLIP_CNTL`.
+        bool has_vport_z = false;
+        float vport_zscale = 0.0f;
+        float vport_zoffset = 0.0f;
+        std::uint32_t pa_clip_cntl = 0u;
         bool has_scissor = false;
         std::uint32_t scissor_tl_x = 0;
         std::uint32_t scissor_tl_y = 0;
@@ -413,6 +420,7 @@ public:
     [[nodiscard]] std::uint64_t pm4_depth_clears_vk() const noexcept { return pm4_depth_clears_vk_counter_; }
     [[nodiscard]] std::uint64_t pm4_depth_clears_init_vk() const noexcept { return pm4_depth_clears_init_vk_counter_; }
     [[nodiscard]] std::uint64_t pm4_depth_clears_pm4_vk() const noexcept { return pm4_depth_clears_pm4_vk_counter_; }
+    [[nodiscard]] std::uint64_t pm4_uav_alias_clears_vk() const noexcept { return pm4_uav_alias_clears_vk_counter_; }
     [[nodiscard]] std::uint64_t pm4_ssbo_buffers_cached() const noexcept { return static_cast<std::uint64_t>(ssbo_buffer_cache_.size()); }
     [[nodiscard]] std::uint64_t pm4_ssbo_mem_ops() const noexcept { return pm4_ssbo_mem_ops_counter_; }
     // Fase 22 (Bloque 1): eventos recortados por el tope de slots por frame (`128` disp / `256` total).
@@ -550,6 +558,11 @@ private:
         std::uint64_t last_used_frame = 0;
         /// Fase 27: huella VRAM estimada en bytes para control de presupuesto al escalar a 3840x2160.
         VkDeviceSize est_bytes = 0;
+        /// Fase 33: rol y formato del ultimo escritor (`0=none, 1=CB, 2=UAV`) para detectar aliasing
+        /// destructivo UAV `R32_FLOAT` (`0x16`) -> CB `COLOR_10_11_11`/`16_16_16_16`/`8_8_8_8` (`0x5063c20000`).
+        std::uint8_t last_writer_role = 0u;
+        std::uint16_t last_uav_dfmt = 0u;
+        std::uint8_t last_cb_fmt = 0u;
     };
     struct RetiredCb0Surface {
         Cb0Surface surface{};
@@ -570,6 +583,10 @@ private:
         std::uint32_t height = 0;
         std::uint32_t active_w = 0;
         std::uint32_t active_h = 0;
+        /// Fase 33: resolucion logica del guest (`db_width x db_height`) para evitar ping-pong
+        /// `ds_res_changed` (`1920x1080 <-> 3840x2160`) cuando solo cambia `any_att_4k`.
+        std::uint32_t guest_active_w = 0;
+        std::uint32_t guest_active_h = 0;
         VkFormat format = VK_FORMAT_UNDEFINED;
         bool has_stencil = false;
         VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -921,6 +938,8 @@ private:
     std::uint64_t pm4_depth_clears_vk_counter_ = 0;
     std::uint64_t pm4_depth_clears_init_vk_counter_ = 0;
     std::uint64_t pm4_depth_clears_pm4_vk_counter_ = 0;
+    std::unordered_map<std::uint64_t, std::uint8_t> pending_vk_db_clear_;
+    std::uint64_t pm4_uav_alias_clears_vk_counter_ = 0;
     std::uint64_t pm4_ssbo_mem_ops_counter_ = 0;
     std::uint64_t pm4_dispatch_cap_drop_counter_ = 0;
     std::uint64_t pm4_draw_cap_drop_counter_ = 0;

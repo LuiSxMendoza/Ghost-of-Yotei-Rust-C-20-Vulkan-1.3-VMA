@@ -34,7 +34,6 @@
 #include <iostream>
 #include <limits>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1901,6 +1900,7 @@ int main(int argc, char** argv) {
                                 std::uint64_t uaddr = 0;
                                 std::uint32_t uw = 0;
                                 std::uint32_t uh = 0;
+                                std::uint16_t ufmt = 0;
                                 if (disp_srt_bytes != nullptr && cs_uav_srt_dwords[u] >= 0) {
                                     std::uint64_t exact_addr = 0;
                                     std::uint32_t exact_w = 0;
@@ -1917,12 +1917,19 @@ int main(int argc, char** argv) {
                                         uaddr = exact_addr;
                                         uw = exact_w;
                                         uh = exact_h;
+                                        std::uint16_t u_dst_sel = 0;
+                                        if (yotei_runtime_peek_srt_bytes_tsharp_format(
+                                                disp_srt_bytes, slen, cs_uav_srt_dwords[u],
+                                                &ufmt, &u_dst_sel) != YoteiStatus::Ok) {
+                                            ufmt = 0;
+                                        }
                                     }
                                 }
                                 if (uaddr >= 0x10000ULL) {
                                     cmd_item.uav_addrs[u] = uaddr;
                                     cmd_item.uav_widths[u] = uw;
                                     cmd_item.uav_heights[u] = uh;
+                                    cmd_item.uav_guest_formats[u] = ufmt;
                                     active_uav_count = u + 1u;
                                 }
                             }
@@ -1941,6 +1948,15 @@ int main(int argc, char** argv) {
                                         cmd_item.uav_addrs[0] = ev.primary_tsharp_addr;
                                         cmd_item.uav_widths[0] = ev.primary_tsharp_width;
                                         cmd_item.uav_heights[0] = ev.primary_tsharp_height;
+                                        std::uint16_t prim_fmt = 0u;
+                                        const std::uint32_t ts_lim = std::min<std::uint32_t>(ev.tsharp_slot_count, 8u);
+                                        for (std::uint32_t k = 0; k < ts_lim; ++k) {
+                                            if (ev.tsharp_addrs[k] == ev.primary_tsharp_addr) {
+                                                prim_fmt = ev.tsharp_formats[k];
+                                                break;
+                                            }
+                                        }
+                                        cmd_item.uav_guest_formats[0] = prim_fmt;
                                         if (active_uav_count == 0u) {
                                             active_uav_count = 1u;
                                         }
@@ -2194,6 +2210,10 @@ int main(int argc, char** argv) {
                         cmd_item.vport_xoffset = ev.vport_xoffset;
                         cmd_item.vport_yscale = ev.vport_yscale;
                         cmd_item.vport_yoffset = ev.vport_yoffset;
+                        cmd_item.has_vport_z = ev.has_vport_z;
+                        cmd_item.vport_zscale = ev.vport_zscale;
+                        cmd_item.vport_zoffset = ev.vport_zoffset;
+                        cmd_item.pa_clip_cntl = ev.pa_clip_cntl;
                         cmd_item.has_scissor = ev.has_scissor;
                         cmd_item.scissor_tl_x = ev.scissor_tl_x;
                         cmd_item.scissor_tl_y = ev.scissor_tl_y;
@@ -2518,7 +2538,7 @@ int main(int argc, char** argv) {
                                     continue;
                                 }
                                 YoteiVSharpInfo vinfo{};
-                                const bool is_fs_slot = (k >= 12u);
+                                const bool is_fs_slot = (k >= 20u);
                                 const YoteiStatus res_st = is_fs_slot
                                     ? yotei_runtime_resolve_ps_ssbo_slot(
                                         ev.ps_ud,
@@ -2929,6 +2949,7 @@ int main(int argc, char** argv) {
                   << ", ds_clr=" << swapchain.pm4_depth_clears_vk()
                   << "(init=" << swapchain.pm4_depth_clears_init_vk()
                   << ",pm4=" << swapchain.pm4_depth_clears_pm4_vk()
+                  << ",uav_alias=" << swapchain.pm4_uav_alias_clears_vk()
                   << ",hits=[" << summary_pm4.db_clear_hits[0]
                   << "," << summary_pm4.db_clear_hits[1]
                   << "," << summary_pm4.db_clear_hits[2] << "])"

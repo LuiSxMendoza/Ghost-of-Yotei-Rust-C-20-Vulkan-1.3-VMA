@@ -1774,6 +1774,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
         std::string txt_meta;
     };
     std::vector<TraceReadbackItem> trace_pending;
+    std::uint32_t trace_frame_dm_idx = 0u;
 
     auto enqueue_trace_image = [&](VkImage img,
                                    std::uint32_t w,
@@ -5061,6 +5062,10 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         uav->guest_active_w = (d.uav_widths[u] > 0u) ? std::min(d.uav_widths[u], 3840u) : uav->width;
                         uav->guest_active_h = (d.uav_heights[u] > 0u) ? std::min(d.uav_heights[u], 2160u) : uav->height;
                         uav->write_gen = ++global_gpu_write_gen_;
+                        uav->last_writer_role = 2u;
+                        if (d.uav_guest_formats[u] != 0u) {
+                            uav->last_uav_dfmt = d.uav_guest_formats[u];
+                        }
                         ++pm4_uav_write_counter_;
                         any_uav_written = true;
                     }
@@ -5231,6 +5236,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             // ademas `DB_Z_INFO.FORMAT` (bits [2:0]) != 0, porque `IT_CLEAR_STATE` no resetea el
             // contexto y un `DB_DEPTH_CONTROL` residual queda pegajoso. Con ventana explicita la
             // tabla se puebla en RAM desde el frame 1; las lineas `*_meta` solo salen en la ventana.
+            const std::uint32_t cur_dm = trace_frame_dm_idx++;
             if (trace_meta_active_ || trace_producers_active_) {
                 const bool emit = trace_meta_active_;
                 const bool z_enable = (dc.db_depth_control & 0x2u) != 0u;
@@ -5239,18 +5245,24 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 const bool has_pipe = (dc.pipeline != VK_NULL_HANDLE);
                 std::ostringstream jm, tm;
                 if (emit) {
-                    jm << "\"kind\":\"draw_meta\",\"frame\":" << frame_counter_
+                    jm << "\"kind\":\"draw_meta\",\"dm\":" << cur_dm
+                       << ",\"frame\":" << frame_counter_
                        << ",\"seq\":" << dc.trace_seq
                        << ",\"op_seq\":" << dc.op_seq
                        << ",\"vs_va\":\"0x" << std::hex << dc.vs_va << "\",\"ps_va\":\"0x" << dc.ps_va << "\""
                        << ",\"cb0\":\"0x" << dc.cb0_addr << "\",\"pipe\":" << (has_pipe ? 1 : 0)
                        << ",\"tm\":\"0x" << dc.cb_target_mask << "\",\"sm\":\"0x" << dc.cb_shader_mask << "\""
-                       << std::dec << ",\"cb\":[";
-                    tm << "DRAW_META f=" << frame_counter_ << " seq=" << dc.trace_seq
+                       << ",\"clip_cntl\":\"0x" << dc.pa_clip_cntl << "\"" << std::dec
+                       << ",\"has_vp_z\":" << (dc.has_vport_z ? 1 : 0)
+                       << ",\"vp_z\":[" << dc.vport_zscale << "," << dc.vport_zoffset << "]"
+                       << ",\"cb\":[";
+                    tm << "DRAW_META dm=" << cur_dm << " f=" << frame_counter_ << " seq=" << dc.trace_seq
                        << " op=" << dc.op_seq
                        << " vs=0x" << std::hex << dc.vs_va << " ps=0x" << dc.ps_va
                        << " cb0=0x" << dc.cb0_addr << " tm=0x" << dc.cb_target_mask
-                       << " sm=0x" << dc.cb_shader_mask << std::dec << " pipe=" << (has_pipe ? 1 : 0)
+                       << " sm=0x" << dc.cb_shader_mask << " clip=0x" << dc.pa_clip_cntl << std::dec
+                       << " vpz=" << (dc.has_vport_z ? 1 : 0) << "(" << dc.vport_zscale << "," << dc.vport_zoffset << ")"
+                       << " pipe=" << (has_pipe ? 1 : 0)
                        << " cb=";
                 }
                 bool first_t = true;
@@ -5273,14 +5285,22 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                             tm << ",";
                         }
                         first_t = false;
+                        auto uac_it = cb0_surface_cache_.find(va);
+                        const bool uac_prot =
+                            is_known_videoout_va(va) || va == active_preferred_cb0_va_ || va == frame.flip_fb_va;
+                        const bool uac = aw && !uac_prot && uac_it != cb0_surface_cache_.end() &&
+                            uac_it->second.initialized && uac_it->second.last_writer_role == 2u &&
+                            uac_it->second.last_uav_dfmt == 0x16u &&
+                            (fmt == 6u || fmt == 10u || fmt == 12u || fmt == 14u);
                         jm << "{\"k\":\"" << kTraceMrtKinds[t] << "\",\"va\":\"0x" << std::hex << va << std::dec
                            << "\",\"fmt\":" << fmt << ",\"raw\":\"0x" << std::hex << dc.cb_infos[t] << std::dec
                            << "\",\"w\":" << dc.cb_widths[t]
-                           << ",\"h\":" << dc.cb_heights[t] << ",\"aw\":" << (aw ? 1 : 0) << "}";
+                           << ",\"h\":" << dc.cb_heights[t] << ",\"aw\":" << (aw ? 1 : 0)
+                           << ",\"uac\":" << (uac ? 1 : 0) << "}";
                         tm << kTraceMrtKinds[t] << ":0x" << std::hex << va << std::dec
                            << "/f" << fmt << "/info0x" << std::hex << dc.cb_infos[t] << std::dec
                            << "/" << dc.cb_widths[t] << "x" << dc.cb_heights[t]
-                           << (aw ? "/W" : "/w");
+                           << (aw ? "/W" : "/w") << (uac ? "/uac" : "");
                     }
                 }
                 // Fase 22 (Bloque 1): la VA que se renderiza de verdad (`cb0_addr`) puede llegar por
@@ -5371,7 +5391,13 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 (((dc.cb_color_control >> 4u) & 7u) != 0u);
             if (dc.pipeline == VK_NULL_HANDLE || (!cb_color_enabled && !has_valid_ds) ||
                 overlay_pipeline == nullptr || overlay_pipeline->layout() == VK_NULL_HANDLE) {
+                if (dc.db_clear_mask != 0u && depth_va >= 0x10000ULL) {
+                    pending_vk_db_clear_[depth_va] |= dc.db_clear_mask;
+                }
                 return false;
+            }
+            if (!has_valid_ds && dc.db_clear_mask != 0u && depth_va >= 0x10000ULL) {
+                pending_vk_db_clear_[depth_va] |= dc.db_clear_mask;
             }
             const std::uint32_t att_count = cb_color_enabled ? std::min<std::uint32_t>(dc.color_attachment_count, 8u) : 0u;
             std::array<std::uint64_t, 8> att_vas{};
@@ -5485,6 +5511,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             std::array<Cb0Surface*, 8> att_surfs{};
             std::array<bool, 8> att_need_clear{};
             std::array<bool, 8> att_res_changed{};
+            std::array<bool, 8> att_uav_alias_clear{};
             std::array<VkImageMemoryBarrier2, 8> clear_prep_barriers{};
             std::uint32_t clear_prep_count = 0u;
             std::array<VkImageMemoryBarrier2, 8> barriers{};
@@ -5535,14 +5562,28 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         ? (att_raw_w[t] != surf->guest_active_w || att_raw_h[t] != surf->guest_active_h)
                         : phys_res_changed;
                 const bool res_changed = explicit_va && phys_res_changed && guest_res_changed;
-                const bool need_clear_t = (!surf->initialized || (t == 0u && dc.clear_before) || res_changed);
+                // Fase 33: detectar aliasing UAV `R32_FLOAT` (`0x16`) -> CB color (`6, 10, 12, 14`, ej. `0x5063c20000`)
+                // y limpiar la superficie completa a `{0,0,0,0}` antes de `vkCmdBeginRendering`, protegiendo VideoOut
+                // y preservando `CB -> CB` (`LOAD_OP_LOAD`).
+                const std::uint8_t cb_fmt = static_cast<std::uint8_t>((dc.cb_infos[t] >> 2u) & 0x1Fu);
+                const bool is_protected_vo =
+                    is_known_videoout_va(att_vas[t]) ||
+                    att_vas[t] == active_preferred_cb0_va_ ||
+                    att_vas[t] == frame.flip_fb_va;
+                const bool uav_alias_clear =
+                    explicit_va && surf->initialized && !is_protected_vo &&
+                    surf->last_writer_role == 2u && surf->last_uav_dfmt == 0x16u &&
+                    (cb_fmt == 6u || cb_fmt == 10u || cb_fmt == 12u || cb_fmt == 14u);
+                const bool full_clear_t = res_changed || uav_alias_clear;
+                const bool need_clear_t = (!surf->initialized || (t == 0u && dc.clear_before) || full_clear_t);
                 att_need_clear[t] = need_clear_t;
                 att_res_changed[t] = res_changed;
+                att_uav_alias_clear[t] = uav_alias_clear;
 
-                if (res_changed) {
-                    // Fase 24: `LOAD_OP_CLEAR` solo limpia `renderArea` (`draw_w x draw_h`),
-                    // dejando contenido obsoleto fuera de la nueva resolucion. Al cambiar
-                    // resolucion, limpiar la imagen completa con `vkCmdClearColorImage`
+                if (full_clear_t) {
+                    // Fase 24/33: `LOAD_OP_CLEAR` solo limpia `renderArea` (`draw_w x draw_h`),
+                    // dejando contenido obsoleto fuera de la nueva resolucion o residuos del aliasing
+                    // UAV `R32_FLOAT` -> CB. Limpiar la imagen completa con `vkCmdClearColorImage`
                     // antes de `vkCmdBeginRendering`.
                     VkImageMemoryBarrier2& to_clr = clear_prep_barriers[clear_prep_count++];
                     to_clr = {};
@@ -5578,7 +5619,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 VkImageMemoryBarrier2& to_att = barriers[barrier_count++];
                 to_att = {};
                 to_att.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                if (res_changed) {
+                if (full_clear_t) {
                     to_att.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
                     to_att.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
                     to_att.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -5612,7 +5653,7 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 to_att.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
                 att_infos[t].imageView = surf->view;
-                att_infos[t].loadOp = (need_clear_t && !res_changed) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+                att_infos[t].loadOp = (need_clear_t && !full_clear_t) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
                 att_infos[t].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                 att_infos[t].clearValue.color.float32[0] = frame.cb0_clear_rgba[0];
                 att_infos[t].clearValue.color.float32[1] = frame.cb0_clear_rgba[1];
@@ -5645,10 +5686,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
             bool ds_res_changed = false;
             std::uint32_t ds_tw = 0u;
             std::uint32_t ds_th = 0u;
+            std::uint32_t ds_raw_w = 0u;
+            std::uint32_t ds_raw_h = 0u;
+            std::uint8_t eff_db_clear_mask = dc.db_clear_mask;
             VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
             if (has_valid_ds) {
                 const std::uint32_t raw_dw = (dc.db_width >= 16u) ? dc.db_width : ((cb0 != nullptr) ? req_w : extent_.width);
                 const std::uint32_t raw_dh = (dc.db_height >= 16u) ? dc.db_height : ((cb0 != nullptr) ? req_h : extent_.height);
+                ds_raw_w = raw_dw;
+                ds_raw_h = raw_dh;
                 const std::uint32_t ds_req_w = std::min(raw_dw, any_att_4k ? 3840u : 1920u);
                 const std::uint32_t ds_req_h = std::min(raw_dh, any_att_4k ? 2160u : 1080u);
                 ds = ensure_depth_surface(depth_va, ds_req_w, ds_req_h, req_ds_fmt);
@@ -5661,8 +5707,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     }
                     ds_tw = std::min(ds_req_w, ds->width);
                     ds_th = std::min(ds_req_h, ds->height);
-                    ds_res_changed = ds->active_w > 0u && ds->active_h > 0u &&
-                                     (ds_tw != ds->active_w || ds_th != ds->active_h);
+                    // Fase 33: exigir cambio real de resolucion logica del guest (`guest_active_w/h`)
+                    // igual que `Cb0Surface`, evitando `ds_full_init` destructivo por ping-pong `any_att_4k`.
+                    const bool ds_phys_res_changed = ds->active_w > 0u && ds->active_h > 0u &&
+                                                     (ds_tw != ds->active_w || ds_th != ds->active_h);
+                    const bool ds_guest_res_changed =
+                        (ds->guest_active_w > 0u && ds->guest_active_h > 0u)
+                            ? (raw_dw != ds->guest_active_w || raw_dh != ds->guest_active_h)
+                            : ds_phys_res_changed;
+                    ds_res_changed = ds_phys_res_changed && ds_guest_res_changed;
                     // Fase 26 B3: si la VA de depth fue escrita como CB0/UAV despues del ultimo Z-write
                     // (ej. 0x505c830000 CB0 en DRAW #0 -> DB en UI DRAW #13), re-limpiar DepthSurface
                     // al iniciar un nuevo pase con escritura Z (`z_write_dc`), evitando depth stale.
@@ -5676,14 +5729,18 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                         }
                     }
                     const bool ds_full_init = (!ds->initialized || ds_res_changed || ds_cb_aliased);
+                    if (const auto pit = pending_vk_db_clear_.find(depth_va); pit != pending_vk_db_clear_.end()) {
+                        eff_db_clear_mask |= pit->second;
+                        pending_vk_db_clear_.erase(pit);
+                    }
                     VkImageAspectFlags ds_clear_aspect_sel = 0;
                     if (ds_full_init) {
                         ds_clear_aspect_sel = ds_aspect;
                     } else {
-                        if ((dc.db_clear_mask & 1u) != 0u) {
+                        if ((eff_db_clear_mask & 1u) != 0u) {
                             ds_clear_aspect_sel |= VK_IMAGE_ASPECT_DEPTH_BIT;
                         }
-                        if (ds->has_stencil && (dc.db_clear_mask & 2u) != 0u) {
+                        if (ds->has_stencil && (eff_db_clear_mask & 2u) != 0u) {
                             ds_clear_aspect_sel |= VK_IMAGE_ASPECT_STENCIL_BIT;
                         }
                     }
@@ -5702,9 +5759,15 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 }
             }
             if ((cb0 == nullptr && ds == nullptr) || draw_w == 0u || draw_h == 0u) {
+                if (eff_db_clear_mask != 0u && depth_va >= 0x10000ULL) {
+                    pending_vk_db_clear_[depth_va] |= eff_db_clear_mask;
+                }
                 return false;
             }
             if (is_depth_only && ds == nullptr) {
+                if (eff_db_clear_mask != 0u && depth_va >= 0x10000ULL) {
+                    pending_vk_db_clear_[depth_va] |= eff_db_clear_mask;
+                }
                 return false;
             }
 
@@ -5720,17 +5783,22 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 full_clear.float32[1] = frame.cb0_clear_rgba[1];
                 full_clear.float32[2] = frame.cb0_clear_rgba[2];
                 full_clear.float32[3] = frame.cb0_clear_rgba[3];
+                const VkClearColorValue zero_clear{{0.0f, 0.0f, 0.0f, 0.0f}};
                 const VkImageSubresourceRange full_rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 for (std::uint32_t t = 0; t < att_count; ++t) {
-                    if (att_res_changed[t] && att_surfs[t] != nullptr) {
+                    if ((att_res_changed[t] || att_uav_alias_clear[t]) && att_surfs[t] != nullptr) {
+                        const VkClearColorValue& clr_val = att_uav_alias_clear[t] ? zero_clear : full_clear;
                         vkCmdClearColorImage(
                             cmd,
                             att_surfs[t]->image,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            &full_clear,
+                            &clr_val,
                             1,
                             &full_rng);
                         att_surfs[t]->current_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        if (att_uav_alias_clear[t]) {
+                            ++pm4_uav_alias_clears_vk_counter_;
+                        }
                     }
                 }
             }
@@ -5965,8 +6033,21 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 VkDeviceSize src_cnt_size = 0;
                 VkDeviceSize src_cnt_off = 0;
                 bool cnt_from_ssbo = false;
-                if (feats_ok && eff_max_draws > 0u &&
+                if (eff_max_draws == 0u) {
+                    draw_ind_probe_zero = true;
+                } else if (feats_ok &&
                     ind_san_next_slot_ + need_slots <= kMaxIndSanSetsPerFrame) {
+                    auto pick_indirect_anchor = [&](std::uint64_t va) -> std::uint64_t {
+                        const std::uint64_t page_base = va & ~4095ULL;
+                        if (find_ssbo_containing(va) != nullptr) {
+                            return va;
+                        }
+                        auto nit = ssbo_buffer_cache_.lower_bound(page_base);
+                        if (nit != ssbo_buffer_cache_.end() && nit->first <= va) {
+                            return va;
+                        }
+                        return page_base;
+                    };
                     resolve_indirect_src(
                         dc.indirect_addr, 20u, src_ind_buf, src_ind_size, src_ind_off, ind_from_ssbo);
                     if (src_ind_buf == VK_NULL_HANDLE) {
@@ -5981,16 +6062,16 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                  probe_ind[1] > 0u && probe_ind[1] <= 4096u &&
                                  probe_ind[2] < idx_cnt);
                             if (sane_multi) {
-                                const std::uint64_t page_base = dc.indirect_addr & ~4095ULL;
+                                const std::uint64_t anchor_va = pick_indirect_anchor(dc.indirect_addr);
                                 const std::uint64_t need_bytes = std::min<std::uint64_t>(
                                     static_cast<std::uint64_t>(kMaxSsboSingleBytes),
                                     std::max<std::uint64_t>(
                                         4096ULL,
-                                        (dc.indirect_addr - page_base) +
+                                        (dc.indirect_addr - anchor_va) +
                                             static_cast<std::uint64_t>(eff_max_draws) * stride_bytes));
                                 GpuSsboBuffer* created = ensure_ssbo_buffer(
                                     cmd,
-                                    page_base,
+                                    anchor_va,
                                     need_bytes,
                                     false,
                                     ssbo_staging_cursor,
@@ -6014,7 +6095,8 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     if (want_cnt) {
                         resolve_indirect_src(
                             dc.indirect_count_addr, 4u, src_cnt_buf, src_cnt_size, src_cnt_off, cnt_from_ssbo);
-                        if (src_cnt_buf == VK_NULL_HANDLE && dc.indirect_count_addr >= 0x10000ULL) {
+                        if (src_cnt_buf == VK_NULL_HANDLE && dc.indirect_count_addr >= 0x10000ULL &&
+                            (dc.indirect_count_addr & 3ULL) == 0ULL) {
                             std::uint32_t probe_cnt = 0;
                             std::size_t cp = 0;
                             if (yotei_runtime_copy_guest_buffer_bytes(
@@ -6023,19 +6105,34 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                                     reinterpret_cast<std::uint8_t*>(&probe_cnt),
                                     4u,
                                     &cp) == YoteiStatus::Ok &&
-                                cp >= 4u && probe_cnt > 0u) {
-                                const std::uint64_t page_base = dc.indirect_count_addr & ~4095ULL;
-                                (void)ensure_ssbo_buffer(
-                                    cmd,
-                                    page_base,
-                                    4096ULL,
-                                    false,
-                                    ssbo_staging_cursor,
-                                    ssbo_uploaded_any,
-                                    ssbo_checked_this_frame,
-                                    nullptr);
-                                resolve_indirect_src(
-                                    dc.indirect_count_addr, 4u, src_cnt_buf, src_cnt_size, src_cnt_off, cnt_from_ssbo);
+                                cp >= 4u) {
+                                if (probe_cnt > 0u) {
+                                    const std::uint64_t anchor_va = pick_indirect_anchor(dc.indirect_count_addr);
+                                    const std::uint64_t need_bytes = std::max<std::uint64_t>(
+                                        4096ULL, (dc.indirect_count_addr - anchor_va) + 4ULL);
+                                    GpuSsboBuffer* created = ensure_ssbo_buffer(
+                                        cmd,
+                                        anchor_va,
+                                        need_bytes,
+                                        false,
+                                        ssbo_staging_cursor,
+                                        ssbo_uploaded_any,
+                                        ssbo_checked_this_frame,
+                                        nullptr);
+                                    if (created != nullptr && created->buffer != VK_NULL_HANDLE &&
+                                        created->initialized) {
+                                        const VkDeviceSize off =
+                                            static_cast<VkDeviceSize>(dc.indirect_count_addr - created->base_va);
+                                        if ((off & 3u) == 0 && off + 4u <= created->size_bytes) {
+                                            src_cnt_buf = created->buffer;
+                                            src_cnt_size = created->size_bytes;
+                                            src_cnt_off = off;
+                                            cnt_from_ssbo = true;
+                                        }
+                                    }
+                                } else {
+                                    draw_ind_probe_zero = true;
+                                }
                             }
                         }
                     }
@@ -6156,11 +6253,17 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                              (!dc.is_indexed || probe_ind[2] < idx_cnt));
                         if (sane_draw) {
                             const std::uint64_t page_base = dc.indirect_addr & ~4095ULL;
+                            auto nit = ssbo_buffer_cache_.lower_bound(page_base);
+                            const std::uint64_t anchor_va =
+                                (find_ssbo_containing(dc.indirect_addr) != nullptr ||
+                                 (nit != ssbo_buffer_cache_.end() && nit->first <= dc.indirect_addr))
+                                    ? dc.indirect_addr
+                                    : page_base;
                             const std::uint64_t alloc_bytes = std::max<std::uint64_t>(
-                                4096ULL, (dc.indirect_addr - page_base) + static_cast<std::uint64_t>(need_bytes));
+                                4096ULL, (dc.indirect_addr - anchor_va) + static_cast<std::uint64_t>(need_bytes));
                             GpuSsboBuffer* created = ensure_ssbo_buffer(
                                 cmd,
-                                page_base,
+                                anchor_va,
                                 alloc_bytes,
                                 false,
                                 ssbo_staging_cursor,
@@ -6435,6 +6538,8 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 surf->cb_written = true;
                 surf->write_gen = ++global_gpu_write_gen_;
                 surf->cb_write_gen = surf->write_gen;
+                surf->last_writer_role = 1u;
+                surf->last_cb_fmt = static_cast<std::uint8_t>((dc.cb_infos[t] >> 2u) & 0x1Fu);
                 ++surf->draw_count;
                 if (dc.cb_bases[t] >= 0x10000ULL) {
                     surf->active_w = draw_w;
@@ -6448,6 +6553,10 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 ds->initialized = true;
                 ds->active_w = ds_tw;
                 ds->active_h = ds_th;
+                if (ds_raw_w >= 16u && ds_raw_h >= 16u) {
+                    ds->guest_active_w = ds_raw_w;
+                    ds->guest_active_h = ds_raw_h;
+                }
                 // Fase 26 B3: separar write_gen de depth vs stencil para que un pase stencil-only
                 // (`z_write_dc == false`, ej. seq=130872 sobre 0x5002870000) no pise `UAV2D`.
                 if (ds_need_clear || z_write_dc) {
@@ -6497,17 +6606,23 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                 std::ostringstream pname, jmeta, tmeta;
                 pname << "draw_" << std::setw(3) << std::setfill('0') << didx
                       << "_seq" << dc.trace_seq
-                      << "_cb0_" << std::hex << dc.cb0_addr
-                      << "_ps_" << dc.ps_va << ".png";
+                      << "_prim_" << std::hex << primary_va;
+                if (primary_idx > 0u) {
+                    pname << "_s" << std::dec << primary_idx << std::hex;
+                }
+                pname << "_ps_" << dc.ps_va << ".png";
                 jmeta << "\"kind\":\"draw\",\"idx\":" << didx
+                      << ",\"dm\":" << cur_dm
                       << ",\"frame\":" << frame_counter_
                       << ",\"seq\":" << dc.trace_seq
                       << ",\"op_seq\":" << dc.op_seq
+                      << ",\"primary_va\":\"0x" << std::hex << primary_va << "\"" << std::dec
+                      << ",\"primary_slot\":" << primary_idx
                       << ",\"cb0_va\":\"0x" << std::hex << dc.cb0_addr << "\""
                       << ",\"vs_va\":\"0x" << dc.vs_va << "\""
                       << ",\"ps_va\":\"0x" << dc.ps_va << "\""
                       << ",\"srt_va\":\"0x" << dc.srt_va << "\"" << std::dec
-                      << ",\"req_w\":" << dc.cb0_width << ",\"req_h\":" << dc.cb0_height
+                      << ",\"req_w\":" << req_w << ",\"req_h\":" << req_h
                       << ",\"surf_w\":" << cb0->width << ",\"surf_h\":" << cb0->height
                       << ",\"draw_w\":" << draw_w << ",\"draw_h\":" << draw_h
                       << ",\"prim\":" << dc.primitive_type
@@ -6521,6 +6636,10 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                       << ",\"idx_cnt\":" << idx_cnt
                       << ",\"exec_path\":\"" << draw_exec_path << "\""
                       << ",\"vp\":[" << vp.x << "," << vp.y << "," << vp.width << "," << vp.height << "]"
+                      << ",\"has_vp_z\":" << (dc.has_vport_z ? "true" : "false")
+                      << ",\"vp_z\":[" << dc.vport_zscale << "," << dc.vport_zoffset << "]"
+                      << ",\"clip_cntl\":\"0x" << std::hex << dc.pa_clip_cntl << "\"" << std::dec
+                      << ",\"uav_alias_clr\":" << (att_uav_alias_clear[primary_idx] ? "true" : "false")
                       << ",\"ds_clr\":" << (ds_need_clear ? "true" : "false")
                       << ",\"ds_val\":" << dc.db_depth_clear
                       << ",\"clear\":" << (need_clear ? "true" : "false")
@@ -6560,12 +6679,13 @@ bool VkSwapchain::render_guest_frame(Win32Window& window,
                     jmeta << "]";
                 }
                 jmeta << ",\"slots\":[";
-                tmeta << "DRAW #" << didx << " f=" << frame_counter_ << " seq=" << dc.trace_seq
+                tmeta << "DRAW #" << didx << " dm=" << cur_dm << " f=" << frame_counter_ << " seq=" << dc.trace_seq
                       << " op=" << dc.op_seq
+                      << " prim=0x" << std::hex << primary_va << "(s" << std::dec << primary_idx << ")"
                       << " cb0=0x" << std::hex << dc.cb0_addr << std::dec
-                      << " (" << dc.cb0_width << "x" << dc.cb0_height << " -> " << draw_w << "x" << draw_h << ")"
+                      << " (" << req_w << "x" << req_h << " -> " << draw_w << "x" << draw_h << ")"
                       << " vs=0x" << std::hex << dc.vs_va << " ps=0x" << dc.ps_va << std::dec
-                      << " prim=" << dc.primitive_type << " v=" << vcnt << " path=" << draw_exec_path
+                      << " prim_ty=" << dc.primitive_type << " v=" << vcnt << " path=" << draw_exec_path
                       << " idx=" << idx_cnt << " ind=0x" << std::hex << dc.indirect_addr << std::dec
                       << " clr=" << (need_clear ? 1 : 0)
                       << " bl=" << (dc.blend_enable ? 1 : 0) << " slots=[";
@@ -9915,6 +10035,7 @@ void VkSwapchain::destroy_depth_surfaces() noexcept {
     }
     depth_surface_cache_.clear();
     stencil_va_to_depth_va_.clear();
+    pending_vk_db_clear_.clear();
     depth_cache_total_bytes_ = 0;
 }
 
